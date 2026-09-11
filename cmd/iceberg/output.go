@@ -43,6 +43,7 @@ type Output interface {
 	Snapshots(tbl *table.Table)
 	Refs(tbl *table.Table, filterType string)
 	PartitionStats(tbl *table.Table, snapshotID *int64, all bool)
+	ComputeStatsResult(result ComputeStatsResult)
 	SchemaWithDefaults(schema *iceberg.Schema)
 	ExpireSnapshotsResult(result ExpireSnapshotsResult)
 	CleanOrphanFilesResult(result CleanOrphanFilesResult)
