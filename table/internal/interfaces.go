@@ -127,6 +127,8 @@ func GetFileFormat(format iceberg.FileFormat) FileFormat {
 	switch format {
 	case iceberg.ParquetFile:
 		return parquetFormat{}
+	case iceberg.AvroFile:
+		return avroFormat{}
 	default:
 		return nil
 	}
@@ -136,6 +138,8 @@ func FormatFromFileName(fileName string) FileFormat {
 	switch path.Ext(fileName) {
 	case ".parquet":
 		return parquetFormat{}
+	case ".avro":
+		return avroFormat{}
 	default:
 		return nil
 	}

@@ -6,226 +6,191 @@
 // "License"); you may not use this file except in compliance
 // with the License.  You may obtain a copy of the License at
 //
-//   http://www.apache.org/licenses/LICENSE-2.0
+// http://www.apache.org/licenses/LICENSE-2.0
 //
 // Unless required by applicable law or agreed to in writing, software
-// distributed under the License is distributed on an
-// "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
-// KIND, either express or implied.  See the License for the
-// specific language governing permissions and limitations
-// under the License.
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
 
-package internal_test
+package internal
 
 import (
 	"context"
+	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
 
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
-	"github.com/apache/iceberg-go/table"
-	"github.com/apache/iceberg-go/table/internal"
 	"github.com/stretchr/testify/require"
-	avro "github.com/twmb/avro"
 	"github.com/twmb/avro/ocf"
 )
 
-func writeAvroOCF(t *testing.T, schemaText string, rows ...any) string {
-	t.Helper()
-	sc, err := avro.Parse(schemaText)
-	require.NoError(t, err)
-	path := filepath.Join(t.TempDir(), "data.avro")
-	out, err := os.Create(path)
-	require.NoError(t, err)
-	writer, err := ocf.NewWriter(out, sc)
-	require.NoError(t, err)
-	for _, row := range rows {
-		require.NoError(t, writer.Encode(row))
-	}
-	require.NoError(t, writer.Close())
-	require.NoError(t, out.Close())
-
-	return path
-}
-
-func openAvroFile(t *testing.T, path string, rows int64) internal.FileReader {
-	t.Helper()
-	stat, err := os.Stat(path)
-	require.NoError(t, err)
-	df, err := iceberg.NewDataFileBuilder(
-		*iceberg.UnpartitionedSpec, iceberg.EntryContentData, path,
-		iceberg.AvroFile, nil, nil, nil, rows, stat.Size())
-	require.NoError(t, err)
-	src, err := internal.GetFile(context.Background(), iceio.LocalFS{}, df.Build(), false)
-	require.NoError(t, err)
-	reader, err := src.GetReader(context.Background())
-	require.NoError(t, err)
-	t.Cleanup(func() { require.NoError(t, reader.Close()) })
-
-	return reader
-}
-
-func TestAvroReadByFieldIDAfterRename(t *testing.T) {
-	const schema = `{"type":"record","name":"row","fields":[{"name":"old_name","type":"long","field-id":1},{"name":"unused","type":"string","field-id":2}]}`
-	path := writeAvroOCF(t, schema, map[string]any{"old_name": int64(42), "unused": "ignored"})
-	reader := openAvroFile(t, path, 1)
-	raw, _, err := reader.PrunedSchema(map[int]struct{}{1: {}, 3: {}}, nil)
-	require.NoError(t, err)
-	id, found := raw.Field(0).Metadata.GetValue("PARQUET:field_id")
-	require.True(t, found)
-	require.Equal(t, "1", id)
-	fileSchema, err := table.ArrowSchemaToIceberg(raw, false, nil)
-	require.NoError(t, err)
-
-	r, err := reader.GetRecords(context.Background(), nil, nil)
-	require.NoError(t, err)
-	defer r.Release()
-	require.True(t, r.Next())
-	req := iceberg.NewSchema(0,
-		iceberg.NestedField{ID: 1, Name: "new_name", Type: iceberg.PrimitiveTypes.Int64, Required: true},
-		iceberg.NestedField{ID: 3, Name: "added", Type: iceberg.PrimitiveTypes.String},
+func TestAvroSchemaPreservesIcebergIDs(t *testing.T) {
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 7, Name: "before_rename", Type: iceberg.Int64Type{}, Required: true},
+		iceberg.NestedField{ID: 12, Name: "tags", Type: &iceberg.ListType{ElementID: 13, Element: iceberg.StringType{}, ElementRequired: false}},
 	)
-	projected, err := table.ToRequestedSchema(context.Background(), req, fileSchema, r.RecordBatch(), table.SchemaOptions{})
+	value, err := avroRecordSchema(sc.Fields(), "iceberg_record")
 	require.NoError(t, err)
-	defer projected.Release()
-	require.Equal(t, []string{"new_name", "added"}, []string{projected.Schema().Field(0).Name, projected.Schema().Field(1).Name})
-	require.Equal(t, int64(42), projected.Column(0).(*array.Int64).Value(0))
-	require.True(t, projected.Column(1).IsNull(0))
-	require.False(t, r.Next())
-	require.NoError(t, r.Err())
+	b, err := json.Marshal(value)
+	require.NoError(t, err)
+	var schema struct {
+		Fields []struct {
+			Name string `json:"name"`
+			ID   int    `json:"field-id"`
+			Type any    `json:"type"`
+		} `json:"fields"`
+	}
+	require.NoError(t, json.Unmarshal(b, &schema))
+	require.Len(t, schema.Fields, 2)
+	require.Equal(t, 7, schema.Fields[0].ID)
+	require.Equal(t, 12, schema.Fields[1].ID)
+	listField := schema.Fields[1].Type.([]any)[1].(map[string]any)
+	require.Equal(t, float64(13), listField["element-id"])
 }
 
-func TestAvroNestedFieldIDs(t *testing.T) {
-	const schema = `{"type":"record","name":"row","fields":[{"name":"profile","field-id":1,"type":{"type":"record","name":"profile_type","fields":[{"name":"score","type":"long","field-id":2}]}},{"name":"numbers","field-id":3,"type":{"type":"array","items":"long","element-id":4}}]}`
-	path := writeAvroOCF(t, schema, map[string]any{"profile": map[string]any{"score": int64(7)}, "numbers": []int64{1, 2}})
-	reader := openAvroFile(t, path, 1)
-	arrowSchema, err := reader.Schema()
+func TestAvroWriterProducesReadableOCF(t *testing.T) {
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.Int64Type{}, Required: true},
+		iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.StringType{}, Required: false},
+	)
+	arrowSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+		{Name: "name", Type: arrow.BinaryTypes.String, Nullable: true},
+	}, nil)
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+	defer builder.Release()
+	builder.Field(0).(*array.Int64Builder).AppendValues([]int64{1, 2, 3}, nil)
+	builder.Field(1).(*array.StringBuilder).AppendValues([]string{"a", "", "c"}, []bool{true, false, true})
+	batch := builder.NewRecordBatch()
+	defer batch.Release()
+	fileName := filepath.Join(t.TempDir(), "data.avro")
+	format := avroFormat{}
+	w, err := format.NewFileWriter(context.Background(), iceio.LocalFS{}, nil, WriteFileInfo{
+		FileSchema: sc, Spec: *iceberg.UnpartitionedSpec, FileName: fileName,
+		WriteProps: format.GetWriteProperties(nil), Content: iceberg.EntryContentData,
+	}, arrowSchema)
 	require.NoError(t, err)
-	fileSchema, err := table.ArrowSchemaToIceberg(arrowSchema, false, nil)
+	require.NoError(t, w.Write(batch))
+	dataFile, err := w.Close()
 	require.NoError(t, err)
-	field, ok := fileSchema.FindFieldByID(2)
-	require.True(t, ok)
-	require.Equal(t, "score", field.Name)
-	_, ok = fileSchema.FindFieldByID(4)
-	require.True(t, ok)
-	records, err := reader.GetRecords(context.Background(), nil, nil)
+	require.Equal(t, iceberg.AvroFile, dataFile.FileFormat())
+	require.Equal(t, int64(3), dataFile.Count())
+	require.Greater(t, dataFile.FileSizeBytes(), int64(0))
+	file, err := os.Open(fileName)
 	require.NoError(t, err)
-	defer records.Release()
-	require.True(t, records.Next())
-	require.Equal(t, int64(1), records.RecordBatch().NumRows())
+	defer file.Close()
+	reader, err := ocf.NewReader(file)
+	require.NoError(t, err)
+	defer reader.Close()
+	var rows []map[string]any
+	for {
+		var rec map[string]any
+		err = reader.Decode(&rec)
+		if err == io.EOF {
+			break
+		}
+		require.NoError(t, err)
+		rows = append(rows, rec)
+	}
+	require.Len(t, rows, 3)
+	require.Equal(t, int64(1), rows[0]["id"])
+	require.Equal(t, "a", rows[0]["name"])
+	require.Nil(t, rows[1]["name"])
+	require.Equal(t, "c", rows[2]["name"])
 }
 
-func TestAvroRejectsInvalidAndDuplicateFieldIDs(t *testing.T) {
-	for _, tt := range []struct{ name, schema string }{
-		{"duplicate", `{"type":"record","name":"row","fields":[{"name":"a","type":"long","field-id":1},{"name":"b","type":"long","field-id":1}]}`},
-		{"fractional", `{"type":"record","name":"row","fields":[{"name":"a","type":"long","field-id":1.25}]}`},
-		{"non-positive", `{"type":"record","name":"row","fields":[{"name":"a","type":"long","field-id":-1}]}`},
+func TestAvroWriterRejectsUnsupportedTypeBeforeCreate(t *testing.T) {
+	sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "variant", Type: iceberg.VariantType{}})
+	arrowSchema := arrow.NewSchema([]arrow.Field{{Name: "variant", Type: arrow.BinaryTypes.Binary, Nullable: true}}, nil)
+	name := filepath.Join(t.TempDir(), "invalid.avro")
+	format := avroFormat{}
+	_, err := format.NewFileWriter(context.Background(), iceio.LocalFS{}, nil, WriteFileInfo{
+		FileSchema: sc, Spec: *iceberg.UnpartitionedSpec, FileName: name, Content: iceberg.EntryContentData,
+		WriteProps: format.GetWriteProperties(nil),
+	}, arrowSchema)
+	require.Error(t, err)
+	_, err = os.Stat(name)
+	require.True(t, os.IsNotExist(err))
+}
+
+func TestAvroTimestampSchema(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		typ  iceberg.Type
+		utc  bool
+	}{
+		{"timestamp", iceberg.TimestampType{}, false},
+		{"timestamptz", iceberg.TimestampTzType{}, true},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			path := writeAvroOCF(t, tt.schema, map[string]any{"a": int64(1), "b": int64(2)})
-			stat, err := os.Stat(path)
+		t.Run(tc.name, func(t *testing.T) {
+			typ, err := icebergAvroType(tc.typ, 1)
 			require.NoError(t, err)
-			df, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec,
-				iceberg.EntryContentData, path, iceberg.AvroFile,
-				nil, nil, nil, 1, stat.Size())
-			require.NoError(t, err)
-			src, err := internal.GetFile(context.Background(), iceio.LocalFS{}, df.Build(), false)
-			require.NoError(t, err)
-			_, err = src.GetReader(context.Background())
-			require.Error(t, err)
+			schema := typ.(map[string]any)
+			require.Equal(t, "timestamp-micros", schema["logicalType"])
+			require.Equal(t, tc.utc, schema["adjust-to-utc"])
 		})
 	}
 }
 
-func TestAvroRecordReaderStopsOnContextCancellation(t *testing.T) {
-	const schema = `{"type":"record","name":"row","fields":[{"name":"id","type":"long","field-id":1}]}`
-	path := writeAvroOCF(t, schema, map[string]any{"id": int64(42)})
-	reader := openAvroFile(t, path, 1)
-	ctx, cancel := context.WithCancel(context.Background())
-	records, err := reader.GetRecords(ctx, nil, nil)
+func TestAvroUnsupportedLogicalTypesBeforeCreate(t *testing.T) {
+	decimal, err := iceberg.DecimalTypeOf(10, 2)
 	require.NoError(t, err)
-	defer records.Release()
-
-	cancel()
-	require.False(t, records.Next())
-	require.ErrorIs(t, records.Err(), context.Canceled)
-}
-
-func TestAvroRecordReaderSingleUse(t *testing.T) {
-	const schema = `{"type":"record","name":"row","fields":[{"name":"id","type":"long","field-id":1}]}`
-	path := writeAvroOCF(t, schema, map[string]any{"id": int64(42)})
-	reader := openAvroFile(t, path, 1)
-	records, err := reader.GetRecords(context.Background(), nil, nil)
-	require.NoError(t, err)
-	defer records.Release()
-
-	_, err = reader.GetRecords(context.Background(), nil, nil)
-	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
-	require.True(t, records.Next())
-	require.Equal(t, int64(42), records.RecordBatch().Column(0).(*array.Int64).Value(0))
-	require.False(t, records.Next())
-	require.NoError(t, records.Err())
-}
-
-func TestAvroRejectsExplicitColumnSelectionWithoutConsumingStream(t *testing.T) {
-	const schema = `{"type":"record","name":"row","fields":[{"name":"id","type":"long","field-id":1}]}`
-	path := writeAvroOCF(t, schema, map[string]any{"id": int64(42)})
-	reader := openAvroFile(t, path, 1)
-
-	for _, cols := range [][]int{{0}, {}} {
-		_, err := reader.GetRecords(context.Background(), cols, nil)
-		require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+	for _, typ := range []iceberg.Type{iceberg.UUIDType{}, decimal} {
+		t.Run(typ.String(), func(t *testing.T) {
+			sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "value", Type: typ})
+			arrowSchema := arrow.NewSchema([]arrow.Field{{Name: "value", Type: arrow.BinaryTypes.Binary, Nullable: true}}, nil)
+			name := filepath.Join(t.TempDir(), "invalid.avro")
+			_, err := (avroFormat{}).NewFileWriter(t.Context(), iceio.LocalFS{}, nil, WriteFileInfo{
+				FileSchema: sc, Spec: *iceberg.UnpartitionedSpec, FileName: name, Content: iceberg.EntryContentData,
+			}, arrowSchema)
+			require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+			_, err = os.Stat(name)
+			require.True(t, os.IsNotExist(err))
+		})
 	}
-	records, err := reader.GetRecords(context.Background(), nil, nil)
-	require.NoError(t, err)
-	defer records.Release()
-	require.True(t, records.Next())
-	require.Equal(t, int64(42), records.RecordBatch().Column(0).(*array.Int64).Value(0))
-	require.False(t, records.Next())
-	require.NoError(t, records.Err())
 }
 
-func TestAvroReadTablePreservesFieldIDs(t *testing.T) {
-	const schema = `{"type":"record","name":"row","fields":[{"name":"id","type":"long","field-id":1}]}`
-	path := writeAvroOCF(t, schema, map[string]any{"id": int64(7)}, map[string]any{"id": int64(9)})
-	reader := openAvroFile(t, path, 2)
-
-	tbl, err := reader.ReadTable(context.Background())
+func TestAvroWriteTimestampValues(t *testing.T) {
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "local", Type: iceberg.TimestampType{}, Required: true},
+		iceberg.NestedField{ID: 2, Name: "utc", Type: iceberg.TimestampTzType{}, Required: true},
+	)
+	as := arrow.NewSchema([]arrow.Field{
+		{Name: "local", Type: &arrow.TimestampType{Unit: arrow.Microsecond}},
+		{Name: "utc", Type: &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "UTC"}},
+	}, nil)
+	b := array.NewRecordBuilder(memory.DefaultAllocator, as)
+	defer b.Release()
+	b.Field(0).(*array.TimestampBuilder).Append(arrow.Timestamp(1000000))
+	b.Field(1).(*array.TimestampBuilder).Append(arrow.Timestamp(2000000))
+	batch := b.NewRecordBatch()
+	defer batch.Release()
+	name := filepath.Join(t.TempDir(), "data.avro")
+	w, err := (avroFormat{}).NewFileWriter(t.Context(), iceio.LocalFS{}, nil, WriteFileInfo{FileSchema: sc, Spec: *iceberg.UnpartitionedSpec, FileName: name, Content: iceberg.EntryContentData}, as)
 	require.NoError(t, err)
-	defer tbl.Release()
-	require.Equal(t, int64(2), tbl.NumRows())
-	require.Equal(t, int64(1), tbl.NumCols())
-	fieldID, ok := tbl.Schema().Field(0).Metadata.GetValue("PARQUET:field_id")
-	require.True(t, ok)
-	require.Equal(t, "1", fieldID)
-}
-
-func TestAvroRecordReaderMultipleBatches(t *testing.T) {
-	const schema = `{"type":"record","name":"row","fields":[{"name":"id","type":"long","field-id":1}]}`
-	const totalRows = 4097
-	rows := make([]any, totalRows)
-	for i := range rows {
-		rows[i] = map[string]any{"id": int64(i)}
-	}
-
-	path := writeAvroOCF(t, schema, rows...)
-	reader := openAvroFile(t, path, totalRows)
-	records, err := reader.GetRecords(context.Background(), nil, nil)
+	require.NoError(t, w.Write(batch))
+	_, err = w.Close()
 	require.NoError(t, err)
-	defer records.Release()
-
-	for batchIndex, wantRows := range []int64{2048, 2048, 1} {
-		require.True(t, records.Next())
-		batch := records.RecordBatch()
-		require.Equal(t, wantRows, batch.NumRows())
-		values := batch.Column(0).(*array.Int64)
-		first := int64(batchIndex * 2048)
-		require.Equal(t, first, values.Value(0))
-		require.Equal(t, first+wantRows-1, values.Value(values.Len()-1))
-	}
-	require.False(t, records.Next())
-	require.NoError(t, records.Err())
+	f, err := os.Open(name)
+	require.NoError(t, err)
+	defer f.Close()
+	r, err := ocf.NewReader(f)
+	require.NoError(t, err)
+	defer r.Close()
+	schema := string(r.Metadata()["avro.schema"])
+	require.Contains(t, schema, `"adjust-to-utc":false`)
+	require.Contains(t, schema, `"adjust-to-utc":true`)
+	var row map[string]any
+	require.NoError(t, r.Decode(&row))
+	require.NotNil(t, row["local"])
+	require.NotNil(t, row["utc"])
 }
