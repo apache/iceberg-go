@@ -154,6 +154,55 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		fileSchema = sanitized
 	}
 
+	fileFormat, err := iceberg.FileFormatFromString(
+		iceberg.Properties(meta.props).Get(WriteFormatDefaultKey, WriteFormatDefaultDefault))
+	if err != nil {
+		stopCount()
+
+		return nil, err
+	}
+	if fileFormat == iceberg.ParquetFile {
+		if err := tblutils.ValidateParquetWriteProperties(meta.props); err != nil {
+			stopCount()
+
+			return nil, err
+		}
+	}
+
+	format := tblutils.GetFileFormat(fileFormat)
+	if format == nil {
+		stopCount()
+
+		return nil, fmt.Errorf("%w: writing %s files is not supported", iceberg.ErrNotImplemented, fileFormat)
+	}
+
+	var rowGroupTargetSizeBytes int64
+	if fileFormat == iceberg.ParquetFile {
+		rowGroupTargetSizeBytes, err = tblutils.ParquetRowGroupTargetSizeBytes(meta.props)
+		if err != nil {
+			stopCount()
+
+			return nil, err
+		}
+	}
+
+	arrowSchema, err := SchemaToArrowSchemaWithOptions(fileSchema, ArrowSchemaOptions{
+		IncludeFieldIDs: true,
+		TableProperties: meta.props,
+	})
+	if err != nil {
+		stopCount()
+
+		return nil, err
+	}
+
+	currentSpec, err := meta.CurrentSpec()
+	if err != nil || currentSpec == nil {
+		stopCount()
+
+		return nil, fmt.Errorf("%w: cannot write files without a current spec", err)
+	}
+
 	f := &writerFactory{
 		fs:               args.fs,
 		writeUUID:        args.writeUUID,
