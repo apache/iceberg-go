@@ -29,6 +29,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"runtime"
 	"slices"
@@ -648,9 +649,9 @@ func doPost[Payload, Result any](ctx context.Context, baseURI *url.URL, path []s
 		return req, err
 	})
 	if err != nil {
-		if cfg.unknownCommitStateOnTransport {
-			// A dial failure may follow an earlier attempt whose response was
-			// lost when the HTTP transport retries the request.
+		if cfg.unknownCommitStateOnTransport && requestWritten.Load() {
+			// A later retry may fail to dial after an earlier attempt wrote the
+			// request, so its error still has an unknown commit outcome.
 			return ret, fmt.Errorf("%w: %w", ErrCommitStateUnknown, err)
 		}
 
