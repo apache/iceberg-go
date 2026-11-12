@@ -678,6 +678,10 @@ func doPost[Payload, Result any](ctx context.Context, baseURI *url.URL, path []s
 	}
 
 	if err = decodeJSONResponse(rsp.Body, &ret); err != nil {
+		if cfg.unknownCommitStateOnTransport {
+			return ret, fmt.Errorf("%w: %w", ErrCommitStateUnknown, err)
+		}
+
 		return ret, err
 	}
 
