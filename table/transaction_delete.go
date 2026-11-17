@@ -1530,8 +1530,8 @@ func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO
 	// must include those positions because readers ignore position deletes
 	// once a DV applies to the data file.
 	existingDVs := make(map[string]iceberg.DataFile)
-	existingDVBitmaps := make(map[string]*dv.RoaringPositionBitmap, len(oldPositionDeletes)+len(dvs))
-	for path, bitmap := range oldPositionDeletes {
+	existingDVBitmaps := make(map[string]*dv.RoaringPositionBitmap, len(oldPositionDeletes.bitmaps)+len(dvs))
+	for path, bitmap := range oldPositionDeletes.bitmaps {
 		existingDVBitmaps[path] = bitmap
 	}
 	for _, df := range files {
@@ -1585,8 +1585,17 @@ func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO
 		}
 	}
 
-	// Supersede an old DV only after a merged replacement was staged for its
-	// data file. A candidate file with no new positions keeps its old DV.
+	// Supersede only deletes for files that received a replacement DV.
+	// File-scoped legacy position deletes are now represented by that DV;
+	// shared position-delete files must stay live for their other targets.
+	for dataFilePath, deleteFiles := range oldPositionDeletes.fileScoped {
+		if _, replaced := seen[dataFilePath]; !replaced {
+			continue
+		}
+		for _, deleteFile := range deleteFiles {
+			updater.removeDeleteFile(deleteFile)
+		}
+	}
 	for dataFilePath, dvFile := range existingDVs {
 		if _, replaced := seen[dataFilePath]; replaced {
 			updater.removeDeletionVector(dvFile)
