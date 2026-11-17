@@ -1530,8 +1530,8 @@ func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO
 	// must include those positions because readers ignore position deletes
 	// once a DV applies to the data file.
 	existingDVs := make(map[string]iceberg.DataFile)
-	existingDVBitmaps := make(map[string]*dv.RoaringPositionBitmap, len(oldPositionDeletes.bitmaps)+len(dvs))
-	maps.Copy(existingDVBitmaps, oldPositionDeletes.bitmaps)
+	existingDeletes := make(map[string]*dv.RoaringPositionBitmap, len(oldPositionDeletes.bitmaps)+len(dvs))
+	maps.Copy(existingDeletes, oldPositionDeletes.bitmaps)
 	for _, df := range files {
 		entry, ok := dvs[df.FilePath()]
 		if !ok {
@@ -1541,11 +1541,11 @@ func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO
 		if err != nil {
 			return nil, fmt.Errorf("failed to read existing deletion vector for %s: %w", df.FilePath(), err)
 		}
-		if oldPositions, ok := existingDVBitmaps[df.FilePath()]; ok {
+		if oldPositions, ok := existingDeletes[df.FilePath()]; ok {
 			bitmap.Or(oldPositions)
 		}
 		existingDVs[df.FilePath()] = entry.DataFile()
-		existingDVBitmaps[df.FilePath()] = bitmap
+		existingDeletes[df.FilePath()] = bitmap
 	}
 	// A file without a DV starts from the positions its v2 position deletes removed. maps.Copy overwrites,
 	// so this relies on foldPositionDeletes skipping files that already have a DV: their bitmap above is the
@@ -1557,7 +1557,7 @@ func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO
 		itr:         recordsWithPaths,
 		writeUUID:   &commitUUID,
 		fs:          wfs,
-		existingDVs: existingDVBitmaps,
+		existingDeletes: existingDeletes,
 	})
 
 	var referenced []string
