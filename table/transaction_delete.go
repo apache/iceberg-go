@@ -1531,9 +1531,7 @@ func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO
 	// once a DV applies to the data file.
 	existingDVs := make(map[string]iceberg.DataFile)
 	existingDVBitmaps := make(map[string]*dv.RoaringPositionBitmap, len(oldPositionDeletes.bitmaps)+len(dvs))
-	for path, bitmap := range oldPositionDeletes.bitmaps {
-		existingDVBitmaps[path] = bitmap
-	}
+	maps.Copy(existingDVBitmaps, oldPositionDeletes.bitmaps)
 	for _, df := range files {
 		entry, ok := dvs[df.FilePath()]
 		if !ok {
