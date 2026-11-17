@@ -1526,9 +1526,10 @@ func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO
 	// removed. Without this a second delete on the same file would write a
 	// second live DV, corrupting the table (buildDVIndex rejects it).
 	// dvs is empty on v2.
-	// A v2 table upgraded to v3 may still have position deletes. A new DV
-	// must include those positions because readers ignore position deletes
-	// once a DV applies to the data file.
+	// A v2 table upgraded to v3 may still have position deletes. Seed
+	// those positions too: once a DV applies, readers ignore old position
+	// deletes for that data file. The writer only uses a seed after finding
+	// at least one position not already covered by it.
 	existingDVs := make(map[string]iceberg.DataFile)
 	existingDeletes := make(map[string]*dv.RoaringPositionBitmap, len(oldPositionDeletes.bitmaps)+len(dvs))
 	maps.Copy(existingDeletes, oldPositionDeletes.bitmaps)
