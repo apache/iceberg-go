@@ -1553,10 +1553,10 @@ func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO
 	maps.Copy(existingDVBitmaps, folded.seeds)
 
 	posDeleteFiles := positionDeleteRecordsToDataFiles(ctx, meta.loc, meta, partitionContextByFilePath, recordWritingArgs{
-		sc:          PositionalDeleteArrowSchema,
-		itr:         recordsWithPaths,
-		writeUUID:   &commitUUID,
-		fs:          wfs,
+		sc:              PositionalDeleteArrowSchema,
+		itr:             recordsWithPaths,
+		writeUUID:       &commitUUID,
+		fs:              wfs,
 		existingDeletes: existingDeletes,
 	})
 
