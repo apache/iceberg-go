@@ -1451,18 +1451,39 @@ func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO
 		return nil, err
 	}
 
+	partitionContextByFilePath := make(map[string]partitionContext, len(files))
+	for _, df := range files {
+		partitionContextByFilePath[df.FilePath()] = partitionContext{partitionData: df.Partition(), specID: df.SpecID()}
+	}
+
+	// Read existing DVs before starting the record scan so a failed Puffin
+	// read cannot strand scan workers or their Arrow buffers.
+	existingDeletes := make(map[string]*dv.RoaringPositionBitmap, min(len(dvs), len(files)))
+	for _, df := range files {
+		path := df.FilePath()
+		entry, ok := dvs[path]
+		if !ok {
+			continue
+		}
+		bitmap, err := dv.ReadDV(ctx, fs, entry.DataFile())
+		if err != nil {
+			return nil, fmt.Errorf("failed to read existing deletion vector for %s: %w", path, err)
+		}
+		existingDeletes[path] = bitmap
+	}
 	posDeleteRecIter, oldPositionDeletes, err := t.makePositionDeleteRecordsForFilter(ctx, fs, files, filter, caseSensitive, concurrency)
 	if err != nil {
 		return nil, err
 	}
-	wfs, err := requireWriteFileIO(fs)
-	if err != nil {
-		return nil, err
-	}
-
-	partitionContextByFilePath := make(map[string]partitionContext, len(files))
-	for _, df := range files {
-		partitionContextByFilePath[df.FilePath()] = partitionContext{partitionData: df.Partition(), specID: df.SpecID()}
+	// An upgraded table may still have v2 position deletes that need to be
+	// carried into the first DV. The writer uses a seed only after finding
+	// at least one position that it does not already cover.
+	for path, bitmap := range oldPositionDeletes.bitmaps {
+		if existing := existingDeletes[path]; existing != nil {
+			existing.Or(bitmap)
+		} else {
+			existingDeletes[path] = bitmap
+		}
 	}
 
 	// A v2 output file can contain deletes for multiple data files and then
@@ -1557,7 +1578,7 @@ func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO
 		sc:              PositionalDeleteArrowSchema,
 		itr:             recordsWithPaths,
 		writeUUID:       &commitUUID,
-		fs:              wfs,
+		fs:              fs,
 		existingDeletes: existingDeletes,
 	})
 
@@ -1585,7 +1606,7 @@ func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO
 	}
 
 	// Only replace old deletes for data files that actually received a DV.
-	supersedeDeletesForWrittenDVs(updater, seen, oldPositionDeletes, existingDVs)
+	supersedeDeletesForWrittenDVs(updater, seen, oldPositionDeletes, dvs)
 
 	return referenced, nil
 }
@@ -1594,13 +1615,13 @@ func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO
 // received a replacement DV. File-scoped legacy deletes are folded into the
 // new bitmap; shared position-delete files must remain live because another
 // data file can still need them.
-func supersedeDeletesForWrittenDVs(updater *snapshotProducer, replacedPaths map[string]struct{}, oldPositionDeletes *legacyPositionDeletes, oldDVs map[string]iceberg.DataFile) {
+func supersedeDeletesForWrittenDVs(updater *snapshotProducer, replacedPaths map[string]struct{}, oldPositionDeletes *legacyPositionDeletes, oldDVs liveDeletionVectors) {
 	for dataFilePath := range replacedPaths {
 		for _, deleteFile := range oldPositionDeletes.fileScoped[dataFilePath] {
 			updater.removeDeleteFile(deleteFile)
 		}
-		if dvFile, ok := oldDVs[dataFilePath]; ok {
-			updater.removeDeletionVector(dvFile)
+		if entry, ok := oldDVs[dataFilePath]; ok {
+			updater.removeDeletionVector(entry.DataFile())
 		}
 	}
 	for _, f := range folded.drop {
