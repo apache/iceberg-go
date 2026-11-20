@@ -95,6 +95,18 @@ func (t *Transaction) NewRewrite(snapshotProps iceberg.Properties) *RewriteFiles
 	return &RewriteFiles{txn: t, snapshotProps: maps.Clone(snapshotProps)}
 }
 
+// ValidateFromSnapshot sets the snapshot used to read the files being
+// rewritten. A rewrite rejects conflicting deletes committed after this
+// snapshot. Worker results supplied through [RewriteFiles.ApplyResult] must
+// agree with the snapshot when they carry their own planning snapshot ID.
+// Without an explicit ID or any worker snapshot IDs, validation starts at
+// the transaction's base as usual.
+func (r *RewriteFiles) ValidateFromSnapshot(snapshotID int64) *RewriteFiles {
+	r.planningSnapshotID = &snapshotID
+
+	return r
+}
+
 // DeleteFile marks a file for removal in this rewrite. Routes by
 // content type: data files are queued as data-file replacements;
 // pos/eq-delete files are queued for delete-file removal alongside
@@ -269,6 +281,14 @@ func (r *RewriteFiles) AddFile(df iceberg.DataFile) *RewriteFiles {
 // For v3 rewrites, results must carry [CompactionGroupResult.SourceRowLineage]
 // and set [CompactionGroupResult.PreservedRowLineage].
 func (r *RewriteFiles) ApplyResult(gr CompactionGroupResult) *RewriteFiles {
+	if r.err == nil && len(gr.OldDataFiles) > 0 {
+		r.err = r.workerSnapshots.add(gr.PlanningSnapshotID)
+	}
+
+	return r.applyResult(gr)
+}
+
+func (r *RewriteFiles) applyResult(gr CompactionGroupResult) *RewriteFiles {
 	for _, df := range gr.OldDataFiles {
 		r.DeleteFile(df)
 		if r.err != nil {
