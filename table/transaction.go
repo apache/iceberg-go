@@ -1706,6 +1706,7 @@ type dataFileCfg struct {
 	skipDuplicateCheck           bool
 	skipReplacementPathTracking  bool
 	rewriteSemantics             bool
+	rewriteFromSnapshotID        *int64
 	equalityDeleteToDVConversion bool
 	dataSequenceNumber           *int64
 	// Keep dataFileCfg comparable because it is part of WriteOption's signature.
@@ -1985,6 +1986,9 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 	if s == nil {
 		return fmt.Errorf("%w: cannot replace files in a table without an existing snapshot", ErrInvalidOperation)
 	}
+	if err := t.validateRewriteFromSnapshot(ctx, meta, s, cfg.rewriteFromSnapshotID, filesToDelete); err != nil {
+		return err
+	}
 
 	fs, err := planning.tbl.fsF(ctx)
 	if err != nil {
@@ -2038,6 +2042,12 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 	op := OpOverwrite
 	if cfg.rewriteSemantics {
 		op = OpReplace
+	}
+
+	t.mx.Lock()
+	defer t.mx.Unlock()
+	if err := t.checkRewriteParentLocked(cfg, s); err != nil {
+		return err
 	}
 
 	commitUUID := uuid.New()
@@ -2250,6 +2260,9 @@ func (t *Transaction) replaceFiles(
 	s := planning.planningSnapshot(meta)
 	if s == nil {
 		return fmt.Errorf("%w: cannot replace files in a table without an existing snapshot", ErrInvalidOperation)
+	}
+	if err := t.validateRewriteFromSnapshot(ctx, meta, s, cfg.rewriteFromSnapshotID, dataFilesToDelete); err != nil {
+		return err
 	}
 
 	fs, err := planning.tbl.fsF(ctx)
@@ -2499,6 +2512,12 @@ func (t *Transaction) replaceFiles(
 	op := OpOverwrite
 	if cfg.rewriteSemantics {
 		op = OpReplace
+	}
+
+	t.mx.Lock()
+	defer t.mx.Unlock()
+	if err := t.checkRewriteParentLocked(cfg, s); err != nil {
+		return err
 	}
 
 	commitUUID := uuid.New()

@@ -522,6 +522,11 @@ func (t *Transaction) RewriteDataFiles(ctx context.Context, groups []CompactionT
 
 	result := &RewriteResult{}
 	rewrite := t.NewRewrite(opts.SnapshotProps)
+	if checkedHead != nil {
+		// The earlier interval is already validated. Check for any staged
+		// changes between that head and the parent used to replace the files.
+		rewrite.ValidateFromSnapshot(checkedHead.SnapshotID)
+	}
 	stagedDeleteFiles := make(map[string]struct{})
 	var outputs []CompactionGroupResult
 	defer func() {
@@ -551,11 +556,17 @@ func (t *Transaction) RewriteDataFiles(ctx context.Context, groups []CompactionT
 			outputs = append(outputs, gr)
 		}
 		if err != nil {
+			if len(gr.NewDataFiles) > 0 {
+				outputs = append(outputs, gr)
+			}
 			return result, err
 		}
 
 		if len(gr.OldDataFiles) == 0 && len(gr.NewDataFiles) == 0 {
 			continue
+		}
+		if len(gr.NewDataFiles) > 0 {
+			outputs = append(outputs, gr)
 		}
 
 		// The whole plan was checked above, before writing any outputs.
@@ -1190,9 +1201,8 @@ var errSnapshotHistoryIncompleteForRewrite = errors.New(
 // validateRewriteFromSnapshot covers changes already visible when the rewrite
 // is staged. The transaction's existing validators cover subsequent changes
 // discovered during commit retries.
-func (t *Transaction) validateRewriteFromSnapshot(ctx context.Context, meta *MetadataBuilder, snapshotID *int64, rewrittenFiles []iceberg.DataFile) error {
-	head := t.planningSnapshot(meta)
-	if head != nil && head.SnapshotID == *snapshotID {
+func (t *Transaction) validateRewriteFromSnapshot(ctx context.Context, meta *MetadataBuilder, head *Snapshot, snapshotID *int64, rewrittenFiles []iceberg.DataFile) error {
+	if snapshotID == nil || (head != nil && head.SnapshotID == *snapshotID) {
 		return nil
 	}
 	current, err := meta.Build()
@@ -1213,7 +1223,7 @@ func (t *Transaction) validateRewriteFromSnapshot(ctx context.Context, meta *Met
 		if err != nil {
 			return err
 		}
-		cc, err = newConflictContextAt(ctx, current, t.branch, t.planningSnapshot(full), snapshotID, fs, true)
+		cc, err = newConflictContextAt(ctx, current, t.branch, current.SnapshotByID(head.SnapshotID), snapshotID, fs, true)
 	}
 	if err != nil {
 		return err
