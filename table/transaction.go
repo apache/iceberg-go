@@ -614,12 +614,17 @@ func (t *Transaction) applyPinned(updates []Update, reqs []Requirement, refs []s
 	t.mx.Lock()
 	defer t.mx.Unlock()
 
-	return t.applyPinnedLocked(updates, reqs, refs)
-}
-
-func (t *Transaction) applyPinnedLocked(updates []Update, reqs []Requirement, refs []string) error {
 	if err := t.applyLocked(updates, reqs); err != nil {
 		return err
+	}
+	t.recordPinnedRefsLocked(refs)
+
+	return nil
+}
+
+func (t *Transaction) recordPinnedRefsLocked(refs []string) {
+	if len(refs) == 0 {
+		return
 	}
 	if t.pinnedRefs == nil {
 		t.pinnedRefs = make(map[string]struct{}, len(refs))
@@ -627,8 +632,6 @@ func (t *Transaction) applyPinnedLocked(updates []Update, reqs []Requirement, re
 	for _, ref := range refs {
 		t.pinnedRefs[ref] = struct{}{}
 	}
-
-	return nil
 }
 
 // AssertDefaultShape registers requirements pinning the table's default
@@ -2075,7 +2078,7 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 		updater.appendDataFile(df)
 	}
 
-	updates, reqs, err := updater.commit(ctx)
+	updates, reqs, pins, err := t.prepareRewriteCommit(ctx, updater, cfg.rewriteSemantics)
 	if err != nil {
 		return err
 	}
@@ -2563,7 +2566,7 @@ func (t *Transaction) replaceFiles(
 		updater.removeDeletionVector(df)
 	}
 
-	updates, reqs, err := updater.commit(ctx)
+	updates, reqs, pins, err := t.prepareRewriteCommit(ctx, updater, cfg.rewriteSemantics && len(markedDataForDeletion) > 0)
 	if err != nil {
 		return err
 	}

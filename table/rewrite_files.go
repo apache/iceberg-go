@@ -287,10 +287,6 @@ func (r *RewriteFiles) ApplyResult(gr CompactionGroupResult) *RewriteFiles {
 		r.err = r.workerSnapshots.add(gr.PlanningSnapshotID)
 	}
 
-	return r.applyResult(gr)
-}
-
-func (r *RewriteFiles) applyResult(gr CompactionGroupResult) *RewriteFiles {
 	for _, df := range gr.OldDataFiles {
 		r.DeleteFile(df)
 		if r.err != nil {
