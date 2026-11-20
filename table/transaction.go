@@ -614,6 +614,10 @@ func (t *Transaction) applyPinned(updates []Update, reqs []Requirement, refs []s
 	t.mx.Lock()
 	defer t.mx.Unlock()
 
+	return t.applyPinnedLocked(updates, reqs, refs)
+}
+
+func (t *Transaction) applyPinnedLocked(updates []Update, reqs []Requirement, refs []string) error {
 	if err := t.applyLocked(updates, reqs); err != nil {
 		return err
 	}
@@ -969,7 +973,7 @@ func (t *Transaction) ExpireSnapshots(ctx context.Context, opts ...ExpireSnapsho
 	}
 	base := t.tbl
 	if base.snapshotHistoryRefsOnly {
-		base, meta, err = loadExpirationHistory(ctx, base, meta)
+		base, meta, err = loadStagedSnapshotHistory(ctx, base, meta, errSnapshotHistoryIncompleteForExpiration)
 		if err != nil {
 			return err
 		}
