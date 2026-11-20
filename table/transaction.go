@@ -2046,7 +2046,7 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 
 	t.mx.Lock()
 	defer t.mx.Unlock()
-	if err := t.checkRewriteParentLocked(cfg, s); err != nil {
+	if err := t.checkRewriteParentLocked(s); err != nil {
 		return err
 	}
 
@@ -2516,7 +2516,7 @@ func (t *Transaction) replaceFiles(
 
 	t.mx.Lock()
 	defer t.mx.Unlock()
-	if err := t.checkRewriteParentLocked(cfg, s); err != nil {
+	if err := t.checkRewriteParentLocked(s); err != nil {
 		return err
 	}
 
