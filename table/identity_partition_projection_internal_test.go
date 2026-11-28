@@ -339,6 +339,12 @@ func TestDeleteOnIdentityPartitionColumnMissingFromDataFile(t *testing.T) {
 			"east", iceberg.NewAnd(iceberg.EqualTo(region, "east"), iceberg.EqualTo(id, int64(1))),
 			[]string{"1:west", "2:east", "3:west"},
 		},
+		{
+			// The rows kept are region = 'east' AND id != 1. Read as null, the
+			// missing column would prune the east row group and drop id 2.
+			"outside east or id 1", iceberg.NewOr(iceberg.NotEqualTo(region, "east"), iceberg.EqualTo(id, int64(1))),
+			[]string{"2:east"},
+		},
 	}
 	for _, version := range []string{"2", "3"} {
 		for _, mode := range []string{WriteModeCopyOnWrite, WriteModeMergeOnRead} {
