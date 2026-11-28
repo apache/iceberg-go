@@ -3331,16 +3331,28 @@ make integration-external-rest
 <p><strong><code>AddDataFiles</code> and <code>AddDataFilesByPath</code> no longer add a file twice on retry.</strong> When a commit retry finds that a concurrent commit already added one of the same paths, the commit now fails with <code>table.ErrDuplicateDataFiles</code>, which also matches <code>table.ErrTransactionUnusable</code>. Previously, the retry added the file a second time and scans returned its rows twice. With <code>WithoutDuplicateCheck</code> or <code>ignoreDuplicates=true</code>, the retry still adds the file again, as before.</p>
 </li>
 <li>
+<p><strong>The minimum Go version is now 1.26.3.</strong> v0.7.0 required Go 1.25.9. See the <a href="./install.html">installation guide</a> for build requirements.</p>
+</li>
+<li>
+<p><strong>OpenTelemetry commit totals are gauges.</strong> Commit totals describe table state after each commit. Update dashboards and alerts to use the latest value for each attribute set. See <a href="./metrics-reporting.html#opentelemetry">OpenTelemetry metrics</a> for the instrument names.</p>
+</li>
+<li>
 <p><strong>gocloud types are no longer exposed by <code>blobfs</code> and <code>gcs</code>.</strong> <code>blobfs.New</code> now returns the <code>blobfs.FileIO</code> interface, which lists the iceberg-go io interfaces and <code>io.Closer</code>, instead of a struct that embeds <code>*blob.Bucket</code>. <code>FileIO.NewWriter</code>, <code>blobfs.Writer</code> and <code>gcs.ParseGCSConfig</code> are removed; use <code>Create</code>, or configure GCS through properties. To migrate, replace <code>*blobfs.FileIO</code> with <code>blobfs.FileIO</code> in fields, signatures and <code>var _ X = (*blobfs.FileIO)(nil)</code> assertions, and assert <code>Sys()</code> results to <code>blobfs.FileIO</code> instead of <code>*blobfs.FileIO</code>.</p>
 </li>
 <li>
-<p><strong>Catalog and view FileIO may use isolated registries.</strong> Glue, Hadoop, Hive and SQL accept <code>WithIORegistry</code>, as REST already does. <code>hadoop.NewCatalog</code>, <code>sql.NewCatalog</code>, <code>view.CreateView</code>, <code>view.CreateViewWithIOProperties</code>, <code>view.CreateViewFromVersion</code> and <code>view.WriteMetadata</code> now take a trailing variadic option. Existing calls still compile. Function values assigned to a type with the old signature need a wrapper that calls the function without options. The default remains the global registry, including for <code>catalog.Load</code>.</p>
+<p><strong>Catalog and view FileIO may use isolated registries.</strong> Glue, Hadoop, Hive and SQL accept <code>WithIORegistry</code>, as REST already does. <code>hadoop.NewCatalog</code>, <code>sql.NewCatalog</code>, <code>view.CreateView</code>, <code>view.CreateViewWithIOProperties</code>, <code>view.CreateViewFromVersion</code> and <code>view.WriteMetadata</code> now take a trailing variadic option. Existing calls still compile without the new options. See the Hadoop and SQL constructor notes below for the separate context changes. Assignments to a function type with an older signature need a wrapper. The default remains the global registry, including for <code>catalog.Load</code>.</p>
+</li>
+<li>
+<p><strong>Deprecated <code>io/gocloud</code> aliases are removed.</strong> Use <code>blobfs.FileIO</code>, <code>blobfs.KeyExtractor</code>, <code>blobfs.ErrEmptyObjectKey</code>, and <code>blobfs.ErrUnsupportedObjectAuthority</code> from <code>io/gocloud/blobfs</code>. Use <code>s3.ParseAWSConfig</code> from <code>io/gocloud/s3</code>. Replace <code>gocloud.ParseGCSConfig</code> with <a href="./configuration.html#google-cloud-storage">GCS FileIO properties</a>.</p>
 </li>
 <li>
 <p><strong><code>RowDelta.Commit</code> can be called once per builder.</strong> A second <code>Commit</code> on the same <code>RowDelta</code> now returns an error wrapping <code>table.ErrInvalidOperation</code> and stages nothing, even if the first call failed, as <code>RewriteFiles.Commit</code> does. Previously, calling <code>Commit</code> again after a failed first call could succeed, and calling it again after a successful one staged the builder's files a second time. Create a new builder with <code>Transaction.NewRowDelta</code> for each commit.</p>
 </li>
 <li>
 <p><strong>Data-file replacements now reject concurrent deletes.</strong> Commits staged through <code>ReplaceDataFiles</code>, <code>ReplaceDataFilesByPath</code>, <code>ReplaceFiles</code>, or rewrite operations can return <code>table.ErrConflictingDeleteFiles</code> when a concurrent position delete targets a replaced file or any concurrent equality delete is added. Compaction on tables with streaming equality deletes may see additional conflicts.</p>
+</li>
+<li>
+<p><strong>Row deltas reject duplicate data-file paths.</strong> <code>RowDelta</code> returns <code>table.ErrDuplicateDataFiles</code> for repeated paths within one delta or a duplicate added by a concurrent commit during retry.</p>
 </li>
 <li>
 <p><strong>Orphan cleanup now rejects <code>gc.enabled=false</code>.</strong> <code>DeleteOrphanFiles</code>, <code>PlanOrphanFiles</code>, <code>ExecuteOrphanCleanup</code>, and dry runs now return an error before filesystem access. The <code>iceberg clean-orphan-files</code> command is also affected.</p>
@@ -3397,6 +3409,15 @@ make integration-external-rest
 <p><strong>Table history logs reject missing or null required fields.</strong> Loading table metadata now fails with <code>table.ErrInvalidMetadata</code> if a <code>snapshot-log</code> entry omits or sets <code>snapshot-id</code> or <code>timestamp-ms</code> to <code>null</code>, or a <code>metadata-log</code> entry omits or sets <code>metadata-file</code> or <code>timestamp-ms</code> to <code>null</code>. Older iceberg-go releases silently accepted omitted or null fields as zero values, but Java Iceberg already rejects such metadata. Explicit zero values remain valid. Repair affected metadata through an atomic catalog metadata replacement instead of editing the currently referenced metadata file in place.</p>
 </li>
 <li>
+<p><strong>Additional metadata validation.</strong></p>
+<ul>
+<li>Nested structs require a <code>fields</code> array. Write <code>[]</code> for an empty struct.</li>
+<li>Required statistics and Puffin footer fields must be present and non-null. Legacy statistics <code>blob-metadata</code> and <code>fields</code> arrays written as <code>null</code> by v0.7.0 still decode as empty.</li>
+<li>Puffin property values must be strings.</li>
+<li>Scans return <code>table.ErrInvalidMetadata</code> for a deletion vector without <code>referenced_data_file</code> or multiple live vectors for the same file.</li>
+</ul>
+</li>
+<li>
 <p><strong><code>UpdateSchema</code> rejects deleting an identifier field.</strong> <code>DeleteColumn</code> on an identifier column used to succeed and quietly drop the column from the table's identifier fields. Now <code>Apply</code> (and <code>Commit</code>) fails with <code>cannot delete identifier field …</code>, as in Java. Deleting a struct that contains one already failed, and now reports <code>cannot delete field … as it will delete nested identifier field …</code>. To delete the column anyway, also call <code>SetIdentifierField</code> with the identifier fields the schema should keep (for example <code>SetIdentifierField([][]string{})</code> to clear them). This also stops a new column that reuses a deleted identifier column's name from becoming the identifier.</p>
 </li>
 <li>
@@ -3406,7 +3427,16 @@ make integration-external-rest
 <p><strong>Schema JSON defaults preserve integer precision.</strong> <code>long</code> defaults now decode as <code>int64</code> instead of <code>float64</code>; non-integral, non-numeric, or out-of-range values now fail to parse. Numeric literals inside object and list defaults decode as <code>json.Number</code> rather than <code>float64</code>.</p>
 </li>
 <li>
+<p><strong>New Parquet decimal files use precision-based encodings.</strong> Decimal precision through 9 uses <code>INT32</code>, precision through 18 uses <code>INT64</code>, and higher precision uses fixed-length bytes. The Iceberg decimal types and previously written files retain their existing representations.</p>
+</li>
+<li>
 <p><strong>REST mutation keys can enable transport replay.</strong> Namespace, table, view, transaction and scan-cancellation mutations listed in the <a href="./configuration.html">REST catalog documentation</a> now carry fresh UUIDv7 <code>Idempotency-Key</code> headers when <code>GET /v1/config</code> returns a non-null <code>idempotency-key-lifetime</code>. Go's HTTP transport may replay certain failed requests on reused connections with the same key; the advertised lifetime is not yet enforced. Scan plan and task key handling is unchanged. When a lifetime is advertised, a default <code>Idempotency-Key</code> configured via <code>WithHeaders</code> is dropped after <code>GET /v1/config</code>.</p>
+</li>
+<li>
+<p><strong>REST catalog and OAuth requests reject cross-origin redirects.</strong> A rejected redirect reports <code>rest.ErrRESTError</code> with a <code>refusing redirect</code> message. Set the catalog's <code>uri</code> or the OAuth token endpoint's <code>oauth2-server-uri</code> (legacy alias <code>rest.authorization-url</code>) directly to the intended URL.</p>
+</li>
+<li>
+<p><strong>REST SigV4 signing uses an optional backend.</strong> Migrate <code>rest.WithAwsConfig</code> to <code>sigv4.WithAWSConfig</code>. For property-based signing, register the backend with a blank import of <code>catalog/rest/sigv4</code>. See <a href="./configuration.html#rest-catalogrest">REST catalog configuration</a>.</p>
 </li>
 <li>
 <p><strong><code>StructType.Fields()</code> returns a copy.</strong> Changing the returned slice no longer changes the struct, matching <code>ListType.Fields()</code> and <code>MapType.Fields()</code>. Build a new type with <code>NewStructType</code> instead. <code>NumFields()</code> and <code>Field(i)</code> read fields without copying, and <code>NewListType</code> and <code>NewMapType</code> are the constructors for the other nested types. The struct's field list is no longer exported; see the next note.</p>
@@ -3473,10 +3503,19 @@ make integration-external-rest
 <p><strong>Rename IO methods take a context.</strong> <code>RenameIO.Rename</code> and <code>RenameNoReplaceIO.RenameNoReplace</code> now take <code>context.Context</code> first, so custom implementations and callers must update.</p>
 </li>
 <li>
-<p><strong><code>ReplaceFilesWithDeleteFiles</code> removed.</strong> For delete-file replacements, use <code>tx.NewRewrite(snapshotProps)</code>, call <code>DeleteFile</code> for each source file and <code>AddDeleteFileWithDataSequenceNumber</code> for each replacement, then commit the builder. Rewrites record a <code>replace</code> snapshot instead of <code>overwrite</code>. The five-argument <code>ReplaceFiles</code> API is unchanged and remains available for compaction and delete-file removals.</p>
+<p><strong><code>ReplaceFilesWithDeleteFiles</code> and <code>DeleteFileAddition</code> removed.</strong> For delete-file replacements, use <code>tx.NewRewrite(snapshotProps)</code>, call <code>DeleteFile</code> for each source file and <code>AddDeleteFileWithDataSequenceNumber</code> for each replacement, then commit the builder. Rewrites record a <code>replace</code> snapshot instead of <code>overwrite</code>. The five-argument <code>ReplaceFiles</code> API is unchanged and remains available for compaction and delete-file removals.</p>
 </li>
 <li>
 <p><strong>Manifest and deletion-vector reads take a context.</strong> <code>Snapshot.Manifests</code>, <code>ManifestFile.Entries</code>, <code>iceberg.EntriesWithProjection</code>, <code>dv.ReadDV</code> and <code>dv.ReadDVs</code> now take a <code>context.Context</code> first argument and pass it to <code>IO.Open</code>. Custom <code>ManifestFile</code> implementations must add it to <code>Entries</code>.</p>
+</li>
+<li>
+<p><strong><code>ManifestFile.FetchEntries</code> is removed.</strong> Range over <code>manifest.Entries(ctx, fs, discardDeleted)</code> and check each yielded error. Remove calls to <code>DataFile.DistinctValueCounts</code> and <code>DataFileBuilder.DistinctValueCounts</code>. Manifests containing older distinct counts still load.</p>
+</li>
+<li>
+<p><strong><code>WitMaxConcurrency</code> is removed.</strong> Use <code>table.WithMaxConcurrency</code>.</p>
+</li>
+<li>
+<p><strong><code>RewriteFiles.Apply</code> is removed.</strong> Pass a <code>table.CompactionGroupResult</code> to <code>RewriteFiles.ApplyResult</code>.</p>
 </li>
 <li>
 <p><strong>Path-based data-file addition renamed.</strong> Replace <code>Transaction.AddFiles</code> with <code>AddDataFilesByPath</code>, <code>AddFilesOption</code> with <code>AddDataFilesByPathOption</code>, and <code>WithAddFilesConcurrency</code> with <code>WithAddDataFilesByPathConcurrency</code>. Behavior is unchanged.</p>
@@ -3518,6 +3557,9 @@ make integration-external-rest
 <p><strong>SQL and Hive catalog construction takes a context.</strong> <code>sql.NewCatalog(name, db, dialect, props)</code> becomes <code>sql.NewCatalog(ctx, name, db, dialect, props)</code>, and <code>hive.NewCatalog(props, opts...)</code> becomes <code>hive.NewCatalog(ctx, props, opts...)</code>. The context bounds the SQL table setup queries and is checked before the Hive metastore connect.</p>
 </li>
 <li>
+<p><strong><code>hive.NewCatalogWithClient</code> and <code>view.New</code> take variadic options.</strong> Existing direct calls work. Wrap the constructor if you assign it to a function type with its old signature.</p>
+</li>
+<li>
 <p><strong>Config loading reports errors.</strong> <code>config.LoadConfig</code> now returns <code>([]byte, error)</code>, and <code>config.LoadConfigFile</code> is removed; call <code>LoadConfig</code> instead. A missing default <code>~/.iceberg-go.yaml</code> still returns no data and no error.</p>
 </li>
 <li>
@@ -3549,6 +3591,9 @@ make integration-external-rest
 </li>
 <li>
 <p><strong>Remaining exported names use Go initialisms.</strong> <code>table.PropertyUuid</code> and <code>table.PropertyCurrentSnapshotId</code> become <code>table.PropertyUUID</code> and <code>table.PropertyCurrentSnapshotID</code>; <code>table.ReassignedIds</code> becomes <code>table.ReassignedIDs</code>; the <code>table.WriteTask.Uuid</code> field becomes <code>UUID</code>; <code>glue.CatalogIdKey</code> becomes <code>glue.CatalogIDKey</code>; <code>io.ADLSSasTokenPrefix</code> becomes <code>io.ADLSSASTokenPrefix</code>; and <code>rest.Oauth2AuthManager</code> and <code>rest.NewOauth2AuthManager</code> become <code>rest.OAuth2AuthManager</code> and <code>rest.NewOAuth2AuthManager</code>. The property and config key strings are unchanged.</p>
+</li>
+<li>
+<p><strong>OAuth2 token refresh honors the waiting caller's context.</strong> <code>AuthHeaderWithContext</code> returns when the caller's context ends, and any shared refresh can continue for other callers. <code>rest.OAuth2AuthManager</code> now contains non-comparable state. Use a pointer if you compare manager identity or use it as a map key.</p>
 </li>
 <li>
 <p><strong>KMS factory registration now takes a context.</strong> Change <code>encryption.KMSFactory</code> implementations to accept <code>(context.Context, map[string]string)</code> instead of only properties, and call <code>encryption.LoadKeyManagementClient(ctx, props)</code> instead of <code>LoadKeyManagementClient(props)</code>. The existing global <code>RegisterKMS</code>, <code>UnregisterKMS</code>, and <code>GetRegisteredKMSNames</code> functions still use the default registry; <code>RegisterKMS</code> still panics for invalid registrations. Use <code>encryption.MustRegisterKMS</code> for provider initialization. For isolated registrations, create <code>registry := encryption.NewKMSRegistry()</code> after importing any KMS providers and call <code>registry.Register</code>, <code>registry.Load(ctx, props)</code>, <code>registry.Names</code>, or <code>registry.Unregister</code>. New registries snapshot the global registrations; subsequent changes do not propagate.</p>
@@ -3634,9 +3679,6 @@ make integration-external-rest
 </li>
 <li>
 <p><strong>Data-file replacement methods renamed.</strong> Use <code>ReplaceDataFilesByPath</code> for string paths. Use <code>ReplaceDataFiles</code> for prebuilt <code>DataFile</code> values instead of <code>ReplaceDataFilesWithDataFiles</code>.</p>
-</li>
-<li>
-<p><code>maintenance.PurgeFiles</code> (previously <code>Table.PurgeFiles</code>) now calls <code>IO.Remove</code> concurrently, with up to 32 calls in flight, when the filesystem does not implement <code>BulkRemovableIO</code>. Custom IO implementations, including those registered with <code>io.Register</code>, must make <code>Remove</code> safe for concurrent use and synchronize any shared mutable state. The bulk deletion path is unchanged.</p>
 </li>
 <li>
 <p><strong>Snapshot summaries report deletion vectors separately.</strong> On v3 tables, DVs are counted under <code>added-dvs</code> and <code>removed-dvs</code> instead of <code>added-position-delete-files</code> and <code>removed-position-delete-files</code>. <code>added-files-size</code> and <code>removed-files-size</code> use each DV's <code>content_size_in_bytes</code> instead of its whole Puffin file, so they go down for commits with DVs. <code>total-files-size</code> is updated from these values. Partition summaries, commit reports and OTel metrics change the same way. Existing snapshots are not rewritten.</p>
