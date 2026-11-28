@@ -674,7 +674,8 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 
 	var rewritten []iceberg.DataFile
 	for _, entry := range entries {
-		task, err := fileScanTaskForDataEntry(entry, deletes.positional, deletes.dvs, deletes.equality)
+		task, err := fileScanTaskForDataEntry(
+			entry, deletes.positional, deletes.dvs, deletes.equality, meta.GetSpecByID, meta.CurrentSchema())
 		if err != nil {
 			return nil, err
 		}
