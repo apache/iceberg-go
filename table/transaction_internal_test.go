@@ -2526,3 +2526,56 @@ func TestTransactionStagedTableConcurrentWithExpireSnapshots(t *testing.T) {
 	})
 	wg.Wait()
 }
+
+// Why: Scan read the transaction's metadata builder without the transaction
+// lock while apply swaps it, a data race under -race.
+// Condition: Scan and SetProperties run concurrently on one transaction.
+// Assertion: both succeed with no race reported, and the final scan sees
+// every property.
+func TestTransactionScanConcurrentWithSetProperties(t *testing.T) {
+	txn := createTestTransaction(t, iceio.LocalFS{}, *iceberg.UnpartitionedSpec)
+
+	const n = 50
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for i := range n {
+			assert.NoError(t, txn.SetProperties(iceberg.Properties{fmt.Sprintf("k%d", i): "v"}))
+		}
+	})
+	wg.Go(func() {
+		for range n {
+			_, err := txn.Scan()
+			assert.NoError(t, err)
+		}
+	})
+	wg.Wait()
+
+	scan, err := txn.Scan()
+	require.NoError(t, err)
+	for i := range n {
+		assert.Equal(t, "v", scan.metadata.Properties()[fmt.Sprintf("k%d", i)])
+	}
+}
+
+// Why: ExpireSnapshots swaps t.tbl under the transaction lock, and Scan read
+// t.tbl's fields without it.
+// Condition: Scan and ExpireSnapshots run concurrently on one transaction.
+// Assertion: both succeed with no race reported.
+func TestTransactionScanConcurrentWithExpireSnapshots(t *testing.T) {
+	txn := createTestTransaction(t, iceio.LocalFS{}, *iceberg.UnpartitionedSpec)
+
+	const n = 3000
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		for range n {
+			assert.NoError(t, txn.ExpireSnapshots(t.Context()))
+		}
+	})
+	wg.Go(func() {
+		for range n {
+			_, err := txn.Scan()
+			assert.NoError(t, err)
+		}
+	})
+	wg.Wait()
+}

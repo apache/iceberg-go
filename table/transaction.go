@@ -2695,7 +2695,19 @@ func (t *Transaction) Overwrite(ctx context.Context, rdr array.RecordReader, sna
 }
 
 func (t *Transaction) Scan(opts ...ScanOption) (*Scan, error) {
+	if err := t.checkNotNil(); err != nil {
+		return nil, err
+	}
+	// apply swaps t.meta and ExpireSnapshots swaps t.tbl under t.mx, so copy
+	// the builder and read the table under the lock, then build the scan from
+	// those.
+	t.mx.Lock()
+	tbl := t.tbl
 	meta, err := t.txnMeta()
+	if err == nil {
+		meta = meta.clone()
+	}
+	t.mx.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -2705,12 +2717,12 @@ func (t *Transaction) Scan(opts ...ScanOption) (*Scan, error) {
 	}
 
 	s := &Scan{
-		identifier:           slices.Clone(t.tbl.identifier),
+		identifier:           slices.Clone(tbl.identifier),
 		metadata:             updatedMeta,
-		metadataLocation:     t.tbl.metadataLocation,
-		ioF:                  t.tbl.fsF,
+		metadataLocation:     tbl.metadataLocation,
+		ioF:                  tbl.fsF,
 		manifestCache:        newSnapshotManifestCacheForMetadata(updatedMeta),
-		manifestContentCache: t.tbl.manifestContentCache,
+		manifestContentCache: tbl.manifestContentCache,
 		// Catalog planners can only see committed table state, not metadata
 		// staged inside this transaction. Keep transaction scans local so auto
 		// mode cannot silently return stale tasks. The catalog's
@@ -2724,7 +2736,7 @@ func (t *Transaction) Scan(opts ...ScanOption) (*Scan, error) {
 		caseSensitive:  true,
 		limit:          ScanNoLimit,
 		concurrency:    runtime.GOMAXPROCS(0),
-		reporter:       t.tbl.MetricsReporter(),
+		reporter:       tbl.MetricsReporter(),
 	}
 
 	for _, opt := range opts {
