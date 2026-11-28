@@ -2389,6 +2389,18 @@ func TestToRequestedSchemaInitialDefaultJSONRoundTrip(t *testing.T) {
 				}
 			},
 		},
+		// Older iceberg-go versions wrote a number. One beyond float64's
+		// 53-bit mantissa must still read exactly.
+		{
+			name:      "timestamp_ns as legacy number",
+			fieldJSON: `{"id":2,"name":"ts","type":"timestamp_ns","required":false,"initial-default":1510871468123456789}`,
+			check: func(t *testing.T, col arrow.Array) {
+				arr := col.(*array.Timestamp)
+				for i := range arr.Len() {
+					assert.Equal(t, arrow.Timestamp(1510871468123456789), arr.Value(i), "row %d", i)
+				}
+			},
+		},
 		{
 			name:      "uuid as string",
 			fieldJSON: `{"id":2,"name":"uid","type":"uuid","required":false,"initial-default":"f79c3e09-677c-4bbd-a479-512f87f77acf"}`,

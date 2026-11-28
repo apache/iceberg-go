@@ -3403,6 +3403,8 @@ func TestAddColumnTemporalDefaultsSurviveMetadataRoundTrip(t *testing.T) {
 	require.NoError(t, err)
 	reloaded, err := ParseMetadataBytes(metaJSON)
 	require.NoError(t, err)
+	assert.True(t, tbl.Schema().Equals(reloaded.CurrentSchema()),
+		"schema before the round trip: %v, after: %v", tbl.Schema().Fields(), reloaded.CurrentSchema().Fields())
 	dayField, ok := reloaded.CurrentSchema().FindFieldByName("day")
 	require.True(t, ok)
 	assert.Equal(t, "2017-11-16", dayField.InitialDefault)
