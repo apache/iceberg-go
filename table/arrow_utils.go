@@ -1574,7 +1574,8 @@ func projectToRequestedSchema(ctx context.Context, requested, fileSchema *iceber
 // convertPartitionConstants widens each constant to the type its field has in
 // the requested schema: a manifest keeps the partition type the file was
 // written with, so a field promoted since still carries the narrower value.
-// It returns constants itself when nothing needs converting.
+// It returns constants itself when there are none, and otherwise allocates a
+// new map per call, which is once per record batch.
 func convertPartitionConstants(requested *iceberg.Schema, constants map[int]any) (map[int]any, error) {
 	if len(constants) == 0 {
 		return constants, nil

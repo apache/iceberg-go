@@ -180,6 +180,26 @@ func identityPartitionTestTable(t *testing.T, schema *iceberg.Schema, spec icebe
 func addIDOnlyFile(t *testing.T, tbl *Table, name string, partition map[int]any, ids string) *Table {
 	t.Helper()
 
+	return addDataFilesAndCommit(t, tbl, buildIDOnlyFile(t, tbl, name, partition, ids))
+}
+
+// addDataFilesAndCommit adds files in one AddDataFiles call and one commit.
+func addDataFilesAndCommit(t *testing.T, tbl *Table, files ...iceberg.DataFile) *Table {
+	t.Helper()
+
+	txn := tbl.NewTransaction()
+	require.NoError(t, txn.AddDataFiles(t.Context(), files, nil))
+	tbl, err := txn.Commit(t.Context())
+	require.NoError(t, err)
+
+	return tbl
+}
+
+// buildIDOnlyFile writes the parquet file addIDOnlyFile commits and returns
+// its data file without committing it.
+func buildIDOnlyFile(t *testing.T, tbl *Table, name string, partition map[int]any, ids string) iceberg.DataFile {
+	t.Helper()
+
 	idOnly := arrow.NewSchema([]arrow.Field{{
 		Name: "id", Type: arrow.PrimitiveTypes.Int64,
 		Metadata: arrow.NewMetadata([]string{ArrowParquetFieldIDKey}, []string{"1"}),
@@ -202,12 +222,8 @@ func addIDOnlyFile(t *testing.T, tbl *Table, name string, partition map[int]any,
 	if tbl.Metadata().FormatVersion() >= 3 {
 		b.FirstRowID(tbl.Metadata().NextRowID())
 	}
-	txn := tbl.NewTransaction()
-	require.NoError(t, txn.AddDataFiles(t.Context(), []iceberg.DataFile{b.Build()}, nil))
-	tbl, err = txn.Commit(t.Context())
-	require.NoError(t, err)
 
-	return tbl
+	return b.Build()
 }
 
 // scanIDAndColumn returns each row of a two-column (id, value) scan as
@@ -248,7 +264,8 @@ func idAndColumnRows(t *testing.T, schema *arrow.Schema, records iter.Seq2[arrow
 	return rows
 }
 
-// regionTestTable has id 1 in both partitions, in files that store only id.
+// regionTestTable has id 1 in both partitions, in files that store only id,
+// both added in one commit.
 func regionTestTable(t *testing.T, props iceberg.Properties) *Table {
 	t.Helper()
 
@@ -260,9 +277,10 @@ func regionTestTable(t *testing.T, props iceberg.Properties) *Table {
 		SourceIDs: []int{2}, FieldID: 1000, Name: "region", Transform: iceberg.IdentityTransform{},
 	})
 	tbl := identityPartitionTestTable(t, schema, spec, props)
-	tbl = addIDOnlyFile(t, tbl, "east", map[int]any{1000: "east"}, `[{"id":1},{"id":2}]`)
 
-	return addIDOnlyFile(t, tbl, "west", map[int]any{1000: "west"}, `[{"id":1},{"id":3}]`)
+	return addDataFilesAndCommit(t, tbl,
+		buildIDOnlyFile(t, tbl, "east", map[int]any{1000: "east"}, `[{"id":1},{"id":2}]`),
+		buildIDOnlyFile(t, tbl, "west", map[int]any{1000: "west"}, `[{"id":1},{"id":3}]`))
 }
 
 // A row filter must see the partition value of a column the file does not
@@ -300,23 +318,39 @@ func TestFilterOnIdentityPartitionColumnMissingFromDataFile(t *testing.T) {
 // Delete evaluates its filter per file: copy-on-write keeps the rows that do
 // not match, and merge-on-read writes position deletes for the rows that do.
 func TestDeleteOnIdentityPartitionColumnMissingFromDataFile(t *testing.T) {
-	for _, mode := range []string{WriteModeCopyOnWrite, WriteModeMergeOnRead} {
-		t.Run(mode, func(t *testing.T) {
-			tbl := regionTestTable(t, iceberg.Properties{
-				PropertyFormatVersion: "2",
-				WriteDeleteModeKey:    mode,
-			})
-			filter := iceberg.NewAnd(
-				iceberg.EqualTo(iceberg.Reference("region"), "west"),
-				iceberg.EqualTo(iceberg.Reference("id"), int64(1)))
+	region, id := iceberg.Reference("region"), iceberg.Reference("id")
+	filters := []struct {
+		name   string
+		filter iceberg.BooleanExpression
+		want   []string
+	}{
+		{
+			"west", iceberg.NewAnd(iceberg.EqualTo(region, "west"), iceberg.EqualTo(id, int64(1))),
+			[]string{"1:east", "2:east", "3:west"},
+		},
+		{
+			"east", iceberg.NewAnd(iceberg.EqualTo(region, "east"), iceberg.EqualTo(id, int64(1))),
+			[]string{"1:west", "2:east", "3:west"},
+		},
+	}
+	for _, version := range []string{"2", "3"} {
+		for _, mode := range []string{WriteModeCopyOnWrite, WriteModeMergeOnRead} {
+			for _, f := range filters {
+				t.Run("v"+version+"/"+mode+"/"+f.name, func(t *testing.T) {
+					tbl := regionTestTable(t, iceberg.Properties{
+						PropertyFormatVersion: version,
+						WriteDeleteModeKey:    mode,
+					})
 
-			txn := tbl.NewTransaction()
-			require.NoError(t, txn.Delete(t.Context(), filter, nil))
-			tbl, err := txn.Commit(t.Context())
-			require.NoError(t, err)
+					txn := tbl.NewTransaction()
+					require.NoError(t, txn.Delete(t.Context(), f.filter, nil))
+					tbl, err := txn.Commit(t.Context())
+					require.NoError(t, err)
 
-			require.Equal(t, []string{"1:east", "2:east", "3:west"}, scanIDAndColumn(t, tbl))
-		})
+					require.Equal(t, f.want, scanIDAndColumn(t, tbl))
+				})
+			}
+		}
 	}
 }
 
