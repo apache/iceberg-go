@@ -2829,6 +2829,31 @@ func TestTimestampTzDefaults(t *testing.T) {
 			Apply()
 		require.ErrorContains(t, err, "default value type mismatch")
 	})
+
+	t.Run("rejects a timestamp literal for a timestamptz_ns column", func(t *testing.T) {
+		_, err := NewUpdateSchema(tbl.NewTransaction(), true, false).
+			AddColumn([]string{"created_ns"}, iceberg.PrimitiveTypes.TimestampTzNs, "", false, iceberg.NewLiteral(ts)).
+			Apply()
+		require.ErrorContains(t, err, "default value type mismatch")
+	})
+
+	t.Run("UpdateColumn rejects a timestamp_ns literal for a timestamptz column", func(t *testing.T) {
+		_, err := NewUpdateSchema(tbl.NewTransaction(), true, false).
+			UpdateColumn([]string{"updated"}, ColumnUpdate{
+				WriteDefault: iceberg.Optional[iceberg.Literal]{Valid: true, Val: iceberg.NewLiteral(tsNs)},
+			}).
+			Apply()
+		require.ErrorContains(t, err, "value of type timestamp_ns does not match column type timestamptz")
+	})
+
+	t.Run("UpdateColumn rejects a timestamp literal for a timestamptz_ns column", func(t *testing.T) {
+		_, err := NewUpdateSchema(tbl.NewTransaction(), true, false).
+			UpdateColumn([]string{"updated_ns"}, ColumnUpdate{
+				WriteDefault: iceberg.Optional[iceberg.Literal]{Valid: true, Val: iceberg.NewLiteral(ts)},
+			}).
+			Apply()
+		require.ErrorContains(t, err, "value of type timestamp does not match column type timestamptz_ns")
+	})
 }
 
 func TestUnionByNamePromoteDecimalKeepsWiderWriteDefault(t *testing.T) {
