@@ -256,9 +256,8 @@ iceberg clean-orphan-files --location s3://old-warehouse/my_db/events my_db.even
 ```
 
 Orphan cleanup, including `--dry-run`, requires complete snapshot history and
-`gc.enabled=true`. The CLI uses the REST server's snapshot-loading settings.
-If the server uses `snapshot-loading-mode=refs`, configure it to use
-`snapshot-loading-mode=all` before running cleanup.
+`gc.enabled=true`. For REST catalogs, cleanup and `--dry-run` load full
+snapshot history, even with `snapshot-loading-mode=refs`.
 
 ## File maintenance
 

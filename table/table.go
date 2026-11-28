@@ -179,6 +179,9 @@ type Table struct {
 	// labels is transient catalog enrichment from the load response; nil when
 	// the catalog returned none. It is excluded from Equals.
 	labels *iceberg.Labels
+	// snapshotHistoryFull records a load known to include every snapshot, so
+	// Refresh keeps it complete. Both history flags are false when unknown.
+	snapshotHistoryFull bool
 }
 
 func (t Table) Equals(other Table) bool {
@@ -290,7 +293,13 @@ func (t *Table) Refresh(ctx context.Context) error {
 		return fmt.Errorf("%w: table is not associated with a catalog", ErrInvalidOperation)
 	}
 
-	fresh, err := t.cat.LoadTable(ctx, slices.Clone(t.identifier))
+	// Keep a full snapshot history load full; a refs-only reload could omit
+	// snapshots that callers such as orphan cleanup rely on.
+	load := t.cat.LoadTable
+	if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok && t.snapshotHistoryFull {
+		load = loader.LoadTableWithFullSnapshotHistory
+	}
+	fresh, err := load(ctx, slices.Clone(t.identifier))
 	if err != nil {
 		return err
 	}
@@ -312,6 +321,7 @@ func (t *Table) Refresh(ctx context.Context) error {
 	t.labels = fresh.labels
 	t.savedConfig = maps.Clone(fresh.savedConfig)
 	t.snapshotHistoryRefsOnly = fresh.snapshotHistoryRefsOnly
+	t.snapshotHistoryFull = fresh.snapshotHistoryFull
 	// Only inherit the catalog-derived reporter when the caller hasn't set one
 	// of their own. Refresh runs inside commit retry loops, so unconditionally
 	// copying fresh.reporter would silently revert a WithMetricsReporter-injected
@@ -1042,7 +1052,7 @@ func (t Table) withMetadata(meta Metadata, loc string) *Table {
 		WithScanPlanningDirective(t.scanPlanningDirective, t.hasScanPlanningDirective),
 		WithLabels(t.labels),
 		WithSavedConfig(t.savedConfig),
-		WithSnapshotHistoryLimitedToRefs(t.snapshotHistoryRefsOnly),
+		WithSnapshotHistoryLimitedToRefsFrom(&t),
 	)
 	next.manifestContentCache = reuseManifestContentCache(t.manifestContentCache, next.manifestContentCache)
 
@@ -1637,10 +1647,13 @@ func WithLabels(l *iceberg.Labels) Option {
 
 // WithSnapshotHistoryLimitedToRefs records a partial REST snapshot load.
 // When true, an incomplete ancestry walk cannot prove that an older snapshot
-// or WAP ID was never published. This is load state, not a table property.
+// or WAP ID was never published. When false, the load included all snapshots
+// and Refresh keeps it that way through [FullSnapshotHistoryLoader] when the
+// catalog supports it. This is load state, not a table property.
 func WithSnapshotHistoryLimitedToRefs(refsOnly bool) Option {
 	return func(t *Table) {
 		t.snapshotHistoryRefsOnly = refsOnly
+		t.snapshotHistoryFull = !refsOnly
 	}
 }
 
@@ -1652,7 +1665,10 @@ func WithSnapshotHistoryLimitedToRefsFrom(src *Table) Option {
 		return noopTableOption
 	}
 
-	return WithSnapshotHistoryLimitedToRefs(src.snapshotHistoryRefsOnly)
+	return func(t *Table) {
+		t.snapshotHistoryRefsOnly = src.snapshotHistoryRefsOnly
+		t.snapshotHistoryFull = src.snapshotHistoryFull
+	}
 }
 
 // WithSavedConfig supplies a set of properties used to create a *Table
