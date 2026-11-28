@@ -26,7 +26,9 @@ import (
 )
 
 // CheckUnique returns an error if two fields share an ID, including 0 and
-// negative IDs, walking struct, list and map children.
+// negative IDs, walking struct, list and map children. The root package
+// keeps the same walk in checkFieldIDs (allIDs=true) for Schema.UnmarshalJSON,
+// since it can't import this package; keep the two in step.
 func CheckUnique(fields []iceberg.NestedField) error {
 	return checkUnique(make(map[int]string), fields)
 }
