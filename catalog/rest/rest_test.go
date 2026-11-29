@@ -2192,7 +2192,7 @@ func (r *RestCatalogSuite) TestExpireSnapshotsRequestsFullHistoryOnDemand() {
 	r.Zero(fullLoads.Load())
 
 	tx := tbl.NewTransaction()
-	r.Require().NoError(tx.ExpireSnapshotsWithContext(ctx, table.WithOlderThan(0), table.WithRetainLast(1), table.WithPostCommit(false)))
+	r.Require().NoError(tx.ExpireSnapshots(ctx, table.WithOlderThan(0), table.WithRetainLast(1), table.WithPostCommit(false)))
 	commit, err := tx.TableCommit()
 	r.Require().NoError(err)
 	r.Len(commit.Updates, 1)
