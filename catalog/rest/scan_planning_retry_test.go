@@ -30,8 +30,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -58,7 +58,7 @@ func TestScanPlanningPOSTRetriesPreserveIdempotency(t *testing.T) {
 						if !assert.NoError(t, err) {
 							return
 						}
-						assert.Equal(t, uuid.Version(7), parsed.Version())
+						assert.Equal(t, byte(7), parsed[6]>>4)
 						if attempts.Add(1) == 1 {
 							firstKey, firstBody = key, string(body)
 							w.WriteHeader(status)

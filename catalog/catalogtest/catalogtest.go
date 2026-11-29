@@ -42,8 +42,8 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -53,7 +53,7 @@ import (
 // outlive a single test, so fixed names would collide between tests and
 // between runs.
 func newIdentifiers() (namespace, tbl table.Identifier) {
-	namespace = table.Identifier{"conformance_" + strings.ReplaceAll(uuid.NewString(), "-", "_")}
+	namespace = table.Identifier{"conformance_" + strings.ReplaceAll(uuid.New().String(), "-", "_")}
 
 	return namespace, table.Identifier{namespace[0], "tbl"}
 }
