@@ -92,6 +92,8 @@ func (m *MemFS) Remove(_ context.Context, name string) error {
 	return nil
 }
 
+// Create opens a writer for name. Write sequentially and finish writing before
+// closing. Multiple callers may close the writer concurrently.
 func (m *MemFS) Create(ctx context.Context, name string) (FileWriter, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -344,12 +346,13 @@ func (fi *memFileInfo) IsDir() bool        { return fi.isDir }
 func (fi *memFileInfo) Sys() any           { return nil }
 
 type memWriter struct {
-	fs       *MemFS
-	name     string
-	ctx      context.Context
-	buf      bytes.Buffer
-	closed   bool
-	closeErr error
+	fs        *MemFS
+	name      string
+	ctx       context.Context
+	buf       bytes.Buffer
+	closed    bool
+	closeOnce sync.Once
+	closeErr  error
 }
 
 func (w *memWriter) Write(p []byte) (int, error) {
@@ -369,18 +372,11 @@ func (w *memWriter) ReadFrom(r io.Reader) (int64, error) {
 }
 
 func (w *memWriter) Close() error {
-	if w.closed {
-		return w.closeErr
-	}
-	w.closed = true
-
-	if err := w.ctx.Err(); err != nil {
-		w.closeErr = err
-
-		return err
-	}
-
-	w.closeErr = w.fs.WriteFile(w.ctx, w.name, w.buf.Bytes())
+	w.closeOnce.Do(func() {
+		w.closed = true
+		w.closeErr = w.fs.WriteFile(w.ctx, w.name, w.buf.Bytes())
+		w.buf = bytes.Buffer{}
+	})
 
 	return w.closeErr
 }

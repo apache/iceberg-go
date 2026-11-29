@@ -22,6 +22,7 @@ import (
 	"io"
 	"io/fs"
 	"strings"
+	"sync"
 	"testing"
 
 	icebergio "github.com/apache/iceberg-go/io"
@@ -37,7 +38,22 @@ func TestMemFSWriterCloseDoesNotRepublish(t *testing.T) {
 	require.NoError(t, err)
 	_, err = writer.Write([]byte("old metadata"))
 	require.NoError(t, err)
-	require.NoError(t, writer.Close())
+
+	var callers sync.WaitGroup
+	start := make(chan struct{})
+	results := make(chan error, 8)
+	for range cap(results) {
+		callers.Go(func() {
+			<-start
+			results <- writer.Close()
+		})
+	}
+	close(start)
+	callers.Wait()
+	close(results)
+	for err := range results {
+		require.NoError(t, err)
+	}
 
 	// A newer writer can replace the file. Closing the old writer again
 	// must not bring its stale contents back.
