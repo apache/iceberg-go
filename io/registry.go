@@ -37,6 +37,8 @@ var (
 	ErrSchemeAlreadyRegistered = errors.New("io scheme already registered")
 	// ErrInvalidSchemeFactory indicates that an attempt was made to register a nil factory.
 	ErrInvalidSchemeFactory = errors.New("io scheme factory is nil")
+	// ErrNilFileIO indicates that a scheme factory returned nil without an error.
+	ErrNilFileIO = errors.New("io scheme factory returned nil FileIO")
 )
 
 // Registry manages FileIO factories for URI schemes. A registry may be used by
@@ -195,7 +197,7 @@ func (r *Registry) inferFileIOFromScheme(ctx context.Context, path string, props
 		return nil, err
 	}
 	if iofs == nil {
-		return nil, fmt.Errorf("io: factory for scheme %q returned nil FileIO", parsed.Scheme)
+		return nil, fmt.Errorf("%w for scheme %q", ErrNilFileIO, parsed.Scheme)
 	}
 
 	return iofs, nil

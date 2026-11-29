@@ -330,12 +330,13 @@ func TestRegistryRejectsNilFactoryResult(t *testing.T) {
 
 	loaded, err := reg.LoadFS(t.Context(), nil, scheme+"://bucket/path")
 	require.Nil(t, loaded)
-	require.ErrorContains(t, err, `factory for scheme "nil-io-result" returned nil FileIO`)
+	require.ErrorIs(t, err, io.ErrNilFileIO)
+	require.ErrorContains(t, err, `scheme "nil-io-result"`)
 
 	load := reg.LoadFSFunc(nil, scheme+"://bucket/path")
 	loaded, err = load(t.Context())
 	require.Nil(t, loaded)
-	require.ErrorContains(t, err, `factory for scheme "nil-io-result" returned nil FileIO`)
+	require.ErrorIs(t, err, io.ErrNilFileIO)
 
 	loaded, err = reg.LoadFS(t.Context(), nil, "file:///tmp/test")
 	require.NoError(t, err)
