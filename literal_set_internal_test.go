@@ -18,7 +18,9 @@
 package iceberg
 
 import (
+	"encoding/binary"
 	"encoding/json"
+	"hash/maphash"
 	"slices"
 	"testing"
 
@@ -83,17 +85,23 @@ func TestLiteralSetVariant(t *testing.T) {
 }
 
 func TestLiteralSetKeepsDifferentByteLiteralTypes(t *testing.T) {
-	// These four literals have identical payloads, but Equals distinguishes
-	// binary, fixed, geometry and geography values.
-	payload := []byte("1234567890abcdef")
+	value := scalarVariant(t, func(b *variant.Builder) error { return b.Append("variant key") })
+	variantLit := VariantLiteral(value)
+	// Use the variant's hash input as the payload so the kinds share a hash.
+	metadata := value.Metadata().Bytes()
+	payload := binary.AppendUvarint(nil, uint64(len(metadata)))
+	payload = append(payload, metadata...)
+	payload = append(payload, value.Bytes()...)
+	require.Equal(t, variantKey(variantLit), maphash.Bytes(lzseed, payload))
+
 	geometry, err := LiteralFromBytes(GeometryType{}, payload)
 	require.NoError(t, err)
 	geography, err := LiteralFromBytes(GeographyType{}, payload)
 	require.NoError(t, err)
 
-	binary := BinaryLiteral(payload)
-	fixed := FixedLiteral(payload)
-	literals := []Literal{binary, fixed, geometry, geography}
+	binaryLit := BinaryLiteral(payload)
+	fixedLit := FixedLiteral(payload)
+	literals := []Literal{binaryLit, fixedLit, geometry, geography, variantLit}
 
 	set := newLiteralSet(literals...)
 	require.Equal(t, len(literals), set.Len())
@@ -109,15 +117,16 @@ func TestLiteralSetKeepsDifferentByteLiteralTypes(t *testing.T) {
 		return true
 	}))
 	assert.ElementsMatch(t, literals, all)
-	assert.True(t, set.Equals(newLiteralSet(geography, geometry, fixed, binary)))
+	assert.True(t, set.Equals(newLiteralSet(variantLit, geography, geometry, fixedLit, binaryLit)))
 
 	// Appending another type with identical bytes must not overwrite the
 	// binary value or make an existing member disappear.
-	incremental := newLiteralSet(binary)
-	incremental.Add(fixed, geometry, geography)
+	incremental := newLiteralSet(binaryLit)
+	incremental.Add(literals[1:]...)
 	assert.Equal(t, len(literals), incremental.Len())
 	assert.True(t, incremental.Equals(set))
-	assert.False(t, newLiteralSet(binary).Contains(fixed))
+	assert.False(t, newLiteralSet(binaryLit).Contains(fixedLit))
+	assert.False(t, newLiteralSet(binaryLit).Contains(variantLit))
 	assert.False(t, newLiteralSet(geometry).Contains(geography))
 }
 

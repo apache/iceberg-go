@@ -140,6 +140,7 @@ type (
 
 func geoSetKey(v GeoLiteral) geoLiteralHash {
 	key := geoLiteralHash{hash: maphash.Bytes(lzseed, v.Value())}
+	// LiteralFromBytes constructs GeoLiteral with one of these two spatial types.
 	switch typ := v.Type().(type) {
 	case GeometryType:
 		key.crs = typ.CRS()
