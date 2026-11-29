@@ -131,16 +131,25 @@ type (
 	fixedLiteralHash   uint64
 	variantLiteralHash uint64
 	geoLiteralHash     struct {
-		typ  string
-		hash uint64
+		geography bool
+		crs       string
+		algorithm string
+		hash      uint64
 	}
 )
 
 func geoSetKey(v GeoLiteral) geoLiteralHash {
-	return geoLiteralHash{
-		typ:  v.Type().String(),
-		hash: maphash.Bytes(lzseed, v.Value()),
+	key := geoLiteralHash{hash: maphash.Bytes(lzseed, v.Value())}
+	switch typ := v.Type().(type) {
+	case GeometryType:
+		key.crs = typ.CRS()
+	case GeographyType:
+		key.geography = true
+		key.crs = typ.CRS()
+		key.algorithm = typ.Algorithm()
 	}
+
+	return key
 }
 
 // variantKey hashes the metadata and value bytes that VariantLiteral.Equals

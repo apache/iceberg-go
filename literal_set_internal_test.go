@@ -18,6 +18,7 @@
 package iceberg
 
 import (
+	"encoding/json"
 	"slices"
 	"testing"
 
@@ -118,4 +119,41 @@ func TestLiteralSetKeepsDifferentByteLiteralTypes(t *testing.T) {
 	assert.True(t, incremental.Equals(set))
 	assert.False(t, newLiteralSet(binary).Contains(fixed))
 	assert.False(t, newLiteralSet(geometry).Contains(geography))
+}
+
+func TestLiteralSetUsesSpatialTypeEquality(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		implicit Type
+		explicit string
+		equal    bool
+	}{
+		{"geometry default CRS", GeometryType{}, "geometry(OGC:CRS84)", true},
+		{"geography defaults", GeographyType{}, "geography(OGC:CRS84, spherical)", true},
+		{"different geometry CRS", GeometryType{}, "geometry(EPSG:3857)", false},
+		{"different geography algorithm", GeographyType{}, "geography(OGC:CRS84, karney)", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var field NestedField
+			require.NoError(t, json.Unmarshal(
+				[]byte(`{"id":1,"name":"location","type":"`+tc.explicit+`","required":false}`), &field))
+			payload := []byte("1234567890abcdef")
+			first, err := LiteralFromBytes(tc.implicit, payload)
+			require.NoError(t, err)
+			second, err := LiteralFromBytes(field.Type, payload)
+			require.NoError(t, err)
+			require.Equal(t, tc.equal, first.Equals(second))
+
+			set := newLiteralSet(first)
+			assert.Equal(t, tc.equal, set.Contains(second))
+			set.Add(second)
+			if tc.equal {
+				assert.Equal(t, 1, set.Len())
+			} else {
+				assert.Equal(t, 2, set.Len())
+			}
+			assert.True(t, set.Contains(first))
+			assert.True(t, set.Contains(second))
+		})
+	}
 }
