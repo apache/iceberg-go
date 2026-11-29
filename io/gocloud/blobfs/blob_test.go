@@ -1221,6 +1221,7 @@ func TestBlobFileIORenameSameMissingObject(t *testing.T) {
 	bfs := testBlobFileIO(ctx, "test-bucket", bucket)
 
 	name := "s3://test-bucket/data/missing.parquet"
+	// A same-key rename reports a missing source with the usual path error.
 	err := bfs.Rename(ctx, name, name)
 	require.ErrorIs(t, err, fs.ErrNotExist)
 
