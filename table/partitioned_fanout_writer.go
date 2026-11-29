@@ -1255,7 +1255,7 @@ func getArrowValueAsIcebergValue(column arrow.Array, row int, sourceType iceberg
 		return dec, nil
 	case *extensions.UUIDArray:
 
-		return arr.Value(row), nil
+		return iceberg.UUID(arr.Value(row)), nil
 
 	case *array.String:
 
