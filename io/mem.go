@@ -93,7 +93,9 @@ func (m *MemFS) Remove(_ context.Context, name string) error {
 }
 
 // Create opens a writer for name. Write sequentially and finish writing before
-// closing. Multiple callers may close the writer concurrently.
+// closing. Multiple callers may close the writer concurrently. Every Close
+// returns the first call's result. The first Close releases buffered data
+// whether publishing succeeds or fails.
 func (m *MemFS) Create(ctx context.Context, name string) (FileWriter, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
