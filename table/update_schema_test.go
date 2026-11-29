@@ -1090,6 +1090,73 @@ func TestMoveColumn(t *testing.T) {
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "field not found")
 	})
+
+	t.Run("move added nested column", func(t *testing.T) {
+		addressFieldNames := func(t *testing.T, sc *iceberg.Schema) []string {
+			t.Helper()
+			address, ok := sc.FindFieldByName("address")
+			require.True(t, ok)
+			fields := address.Type.(*iceberg.StructType).Fields()
+			names := make([]string, len(fields))
+			for i, f := range fields {
+				names[i] = f.Name
+			}
+
+			return names
+		}
+
+		tests := []struct {
+			name   string
+			update func(*UpdateSchema) *UpdateSchema
+			want   []string
+		}{
+			{
+				name: "first",
+				update: func(u *UpdateSchema) *UpdateSchema {
+					return u.AddColumn([]string{"address", "country"}, iceberg.PrimitiveTypes.String, "", false, nil).
+						MoveFirst([]string{"address", "country"})
+				},
+				want: []string{"country", "city", "zip"},
+			},
+			{
+				name: "before existing sibling",
+				update: func(u *UpdateSchema) *UpdateSchema {
+					return u.AddColumn([]string{"address", "country"}, iceberg.PrimitiveTypes.String, "", false, nil).
+						MoveBefore([]string{"address", "country"}, []string{"address", "zip"})
+				},
+				want: []string{"city", "country", "zip"},
+			},
+			{
+				name: "after another added column",
+				update: func(u *UpdateSchema) *UpdateSchema {
+					return u.AddColumn([]string{"address", "country"}, iceberg.PrimitiveTypes.String, "", false, nil).
+						AddColumn([]string{"address", "state"}, iceberg.PrimitiveTypes.String, "", false, nil).
+						MoveAfter([]string{"address", "country"}, []string{"address", "state"})
+				},
+				want: []string{"city", "zip", "state", "country"},
+			},
+			{
+				name: "union by name",
+				update: func(u *UpdateSchema) *UpdateSchema {
+					return u.UnionByNameWith(iceberg.NewSchema(0,
+						iceberg.NestedField{ID: 1, Name: "address", Type: iceberg.NewStructType(
+							iceberg.NestedField{ID: 2, Name: "country", Type: iceberg.PrimitiveTypes.String},
+						)},
+					)).MoveFirst([]string{"address", "country"})
+				},
+				want: []string{"country", "city", "zip"},
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				tbl := New([]string{"id"}, testMetadata, "", nil, nil)
+				newSchema, err := tt.update(NewUpdateSchema(tbl.NewTransaction(), true, true)).Apply()
+				require.NoError(t, err)
+				assert.Equal(t, tt.want, addressFieldNames(t, newSchema))
+			})
+		}
+	})
 }
 
 func TestMoveRelativeToDeletedColumnRejected(t *testing.T) {
