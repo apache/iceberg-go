@@ -30,6 +30,8 @@ import (
 )
 
 // SchemeFactory creates an IO implementation for a URI and its properties.
+// On success, return a non-nil IO implementation. [Registry.LoadFS] returns
+// [ErrNilFileIO] when a factory returns a nil interface and no error.
 type SchemeFactory func(ctx context.Context, parsed *url.URL, props map[string]string) (IO, error)
 
 var (
