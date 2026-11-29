@@ -96,6 +96,23 @@ func TestBuildSnapshotEntries(t *testing.T) {
 	assert.Nil(t, entries[1].ParentSnapshotID)
 }
 
+func TestSnapshotTimestampRoundTripsThroughRollback(t *testing.T) {
+	tbl := upgradeRollbackTestTable(t)
+	entry := buildSnapshotEntries(tbl)[0]
+	require.Equal(t, int64(200), entry.SnapshotID)
+
+	snapshotID, err := resolveRollbackSnapshotID(tbl, &RollbackCmd{
+		TableID:   "db.events",
+		Timestamp: entry.Timestamp,
+	})
+	require.NoError(t, err)
+	require.Equal(t, entry.SnapshotID, snapshotID)
+
+	timestamp, err := parseRollbackTimestamp(entry.Timestamp)
+	require.NoError(t, err)
+	require.Equal(t, tbl.Metadata().SnapshotByID(snapshotID).TimestampMs, timestamp.UnixMilli())
+}
+
 func TestBuildSnapshotEntriesNilSummary(t *testing.T) {
 	const metadata = `{
         "format-version": 2,

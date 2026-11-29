@@ -80,7 +80,7 @@ func buildSnapshotEntries(tbl *table.Table) []SnapshotEntry {
 
 		entries = append(entries, SnapshotEntry{
 			SnapshotID:       s.SnapshotID,
-			Timestamp:        time.UnixMilli(s.TimestampMs).UTC().Format(time.RFC3339),
+			Timestamp:        time.UnixMilli(s.TimestampMs).UTC().Format(time.RFC3339Nano),
 			ParentSnapshotID: s.ParentSnapshotID,
 			Operation:        op,
 			AddedDataFiles:   addedFiles,
