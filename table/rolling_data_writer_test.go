@@ -944,7 +944,20 @@ func (s *RollingDataWriterTestSuite) TestSortsRowsBeforeWriting() {
 func (s *RollingDataWriterTestSuite) sortedWriterFactory(
 	arrSchema *arrow.Schema, sortFields func(*iceberg.Schema) []SortField,
 ) (*writerFactory, error) {
-	icebergSchema, err := ArrowSchemaToIcebergWithFreshIDs(arrSchema, false)
+	return s.sortedWriterFactoryForInput(arrSchema, arrSchema, sortFields)
+}
+
+// sortedWriterFactoryForInput is sortedWriterFactory for input batches of
+// inputSchema, whose fields map to tableSchema by name as on the write path.
+func (s *RollingDataWriterTestSuite) sortedWriterFactoryForInput(
+	tableSchema, inputSchema *arrow.Schema, sortFields func(*iceberg.Schema) []SortField,
+) (*writerFactory, error) {
+	icebergSchema, err := ArrowSchemaToIcebergWithFreshIDs(tableSchema, false)
+	s.Require().NoError(err)
+	taskSchema, err := ArrowSchemaToIcebergWithOptions(inputSchema, ArrowToIcebergOptions{
+		NameMapping: icebergSchema.NameMapping(),
+		TableSchema: icebergSchema,
+	})
 	s.Require().NoError(err)
 	sortOrder, err := NewSortOrder(1, sortFields(icebergSchema))
 	s.Require().NoError(err)
@@ -960,7 +973,7 @@ func (s *RollingDataWriterTestSuite) sortedWriterFactory(
 
 	writeUUID := uuid.New()
 	args := recordWritingArgs{
-		sc:        arrSchema,
+		sc:        inputSchema,
 		fs:        iceio.LocalFS{},
 		writeUUID: &writeUUID,
 		counter: func(yield func(int) bool) {
@@ -972,7 +985,7 @@ func (s *RollingDataWriterTestSuite) sortedWriterFactory(
 		},
 	}
 
-	return newWriterFactory(loc, args, metaBuilder, icebergSchema, 1024*1024)
+	return newWriterFactory(loc, args, metaBuilder, taskSchema, 1024*1024)
 }
 
 // TestSortsRowsByNestedKeyBeforeWriting sorts on write by a struct child.
@@ -1048,6 +1061,110 @@ func (s *RollingDataWriterTestSuite) TestSortsRowsByNestedKeyBeforeWriting() {
 	}
 	// -0 < 10 < 30 < NaN, then the null struct last.
 	s.Equal([]int32{4, 1, 3, 2, 5}, got)
+}
+
+// TestSortsNestedKeysWhenInputOrderDiffersFromTable sorts on write by two
+// struct children when the input orders both the top-level fields and the
+// struct children differently from the table. Sort paths resolve against the
+// table's Arrow schema, so they apply only after the batch is projected to it.
+func (s *RollingDataWriterTestSuite) TestSortsNestedKeysWhenInputOrderDiffersFromTable() {
+	tableSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int32, Nullable: true},
+		{Name: "loc", Type: arrow.StructOf(
+			arrow.Field{Name: "lat", Type: arrow.PrimitiveTypes.Float64, Nullable: true},
+			arrow.Field{Name: "lon", Type: arrow.PrimitiveTypes.Float64, Nullable: true},
+			arrow.Field{Name: "name", Type: arrow.BinaryTypes.String, Nullable: true},
+		), Nullable: true},
+	}, nil)
+	// lon and lat each sit at a different child index than in the table.
+	inputSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "loc", Type: arrow.StructOf(
+			arrow.Field{Name: "lon", Type: arrow.PrimitiveTypes.Float64, Nullable: true},
+			arrow.Field{Name: "name", Type: arrow.BinaryTypes.String, Nullable: true},
+			arrow.Field{Name: "lat", Type: arrow.PrimitiveTypes.Float64, Nullable: true},
+		), Nullable: true},
+		{Name: "id", Type: arrow.PrimitiveTypes.Int32, Nullable: true},
+	}, nil)
+	factory, err := s.sortedWriterFactoryForInput(tableSchema, inputSchema, func(sc *iceberg.Schema) []SortField {
+		lon, ok := sc.FindFieldByName("loc.lon")
+		s.Require().True(ok)
+		lat, ok := sc.FindFieldByName("loc.lat")
+		s.Require().True(ok)
+
+		return []SortField{
+			{SourceIDs: []int{lon.ID}, Transform: iceberg.IdentityTransform{}, Direction: SortDESC, NullOrder: NullsFirst},
+			{SourceIDs: []int{lat.ID}, Transform: iceberg.IdentityTransform{}, Direction: SortASC, NullOrder: NullsLast},
+		}
+	})
+	s.Require().NoError(err)
+	defer factory.closeAll()
+	s.Require().Len(factory.nestedSortKeys.fields, 2)
+	s.Equal([]int{1, 1}, factory.nestedSortKeys.fields[0].path, "loc.lon resolves in table order")
+	s.Equal([]int{1, 0}, factory.nestedSortKeys.fields[1].path, "loc.lat resolves in table order")
+
+	bldr := array.NewRecordBuilder(s.mem, inputSchema)
+	defer bldr.Release()
+	locBldr := bldr.Field(0).(*array.StructBuilder)
+	lonBldr := locBldr.FieldBuilder(0).(*array.Float64Builder)
+	nameBldr := locBldr.FieldBuilder(1).(*array.StringBuilder)
+	latBldr := locBldr.FieldBuilder(2).(*array.Float64Builder)
+	appendOpt := func(b *array.Float64Builder, v *float64) {
+		if v == nil {
+			b.AppendNull()
+		} else {
+			b.Append(*v)
+		}
+	}
+	f := func(v float64) *float64 { return &v }
+	for _, r := range []struct {
+		id       int32
+		lon, lat *float64
+	}{
+		{id: 1, lon: f(5), lat: f(2)},
+		{id: 2, lon: nil, lat: f(1)},
+		{id: 3, lon: f(5), lat: f(1)},
+		{id: 4, lon: f(7), lat: f(9)},
+		{id: 5, lon: f(5), lat: nil},
+		{id: 6, lon: f(3), lat: f(0)},
+	} {
+		locBldr.Append(true)
+		appendOpt(lonBldr, r.lon)
+		nameBldr.Append("x")
+		appendOpt(latBldr, r.lat)
+		bldr.Field(1).(*array.Int32Builder).Append(r.id)
+	}
+	record := bldr.NewRecordBatch()
+	defer record.Release()
+
+	outputCh := make(chan iceberg.DataFile, 10)
+	writer := factory.newRollingDataWriter(s.ctx, "", nil, outputCh, factory.currentSpec)
+	s.Require().NoError(writer.Add(record))
+	s.Require().NoError(writer.closeAndWait())
+	close(outputCh)
+
+	var dataFiles []iceberg.DataFile
+	for df := range outputCh {
+		dataFiles = append(dataFiles, df)
+	}
+	s.Require().Len(dataFiles, 1)
+
+	rdr, err := file.OpenParquetFile(dataFiles[0].FilePath(), false)
+	s.Require().NoError(err)
+	defer rdr.Close()
+	arrowRdr, err := pqarrow.NewFileReader(rdr, pqarrow.ArrowReadProperties{}, memory.DefaultAllocator)
+	s.Require().NoError(err)
+	tbl, err := arrowRdr.ReadTable(s.ctx)
+	s.Require().NoError(err)
+	defer tbl.Release()
+
+	s.Equal("id", tbl.Schema().Field(0).Name, "file is written in table order")
+	var got []int32
+	for _, chunk := range tbl.Column(0).Data().Chunks() {
+		got = append(got, chunk.(*array.Int32).Int32Values()...)
+	}
+	// lon DESC NULLS FIRST: null, 7, 5, 5, 5, 3; the lon=5 tie breaks on
+	// lat ASC NULLS LAST: 1, 2, null.
+	s.Equal([]int32{2, 4, 3, 1, 5, 6}, got)
 }
 
 // TestRejectsSortKeyUnderList fails factory creation for a sort source
