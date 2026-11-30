@@ -26,6 +26,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"regexp"
 	"strings"
@@ -187,6 +188,8 @@ func keyedRetryError(ctx context.Context, err error) bool {
 // status that was not resent is returned as the error handleNon200 maps it to.
 func send(ctx context.Context, cl *http.Client, kc *keyedCall, cfg *reqConfig, override map[int]error, newReq func() (*http.Request, error)) (response *http.Response, finalErr error) {
 	resent := false
+	ambiguous := false
+	var lastErr error // the previous attempt's error
 	defer func() {
 		if !resent || !kc.commit || finalErr == nil || errors.Is(finalErr, ErrCommitStateUnknown) {
 			return
@@ -212,14 +215,25 @@ func send(ctx context.Context, cl *http.Client, kc *keyedCall, cfg *reqConfig, o
 		}
 		kc.prepare(req)
 		if err := ctx.Err(); err != nil {
-			if attempt > 0 && kc.commit {
+			if kc.commit && ambiguous {
 				return nil, fmt.Errorf("%w: cancelled after an ambiguous attempt: %w", ErrCommitStateUnknown, err)
+			}
+			if kc.commit && lastErr != nil {
+				return nil, errors.Join(lastErr, err)
 			}
 
 			return nil, err
 		}
-		resent = attempt > 0
+		resent = ambiguous // an earlier attempt may have reached the server
+		var connected atomic.Bool
+		req = req.WithContext(httptrace.WithClientTrace(req.Context(), &httptrace.ClientTrace{
+			GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+		}))
 		rsp, err := cl.Do(req)
+		opErr, isOpErr := errors.AsType[*net.OpError](err)
+		if connected.Load() || !isOpErr || opErr.Op != "dial" {
+			ambiguous = true
+		}
 		var retryAfter time.Duration
 		switch {
 		case err == nil && resent && kc.commit && rsp.StatusCode >= 400 && !keyedRetryStatus(rsp.StatusCode):
@@ -236,17 +250,21 @@ func send(ctx context.Context, cl *http.Client, kc *keyedCall, cfg *reqConfig, o
 			_, _ = io.Copy(io.Discard, rsp.Body)
 			_ = rsp.Body.Close()
 		case !keyedRetryError(ctx, err):
-			if kc.commit && ctx.Err() != nil {
+			if kc.commit && ambiguous && ctx.Err() != nil {
 				return nil, fmt.Errorf("%w: cancelled after an ambiguous attempt: %w: %w", ErrCommitStateUnknown, err, ctx.Err())
+			}
+			if kc.commit && ctx.Err() != nil {
+				return nil, errors.Join(err, ctx.Err())
 			}
 
 			return nil, err
 		}
 
+		lastErr = err
 		delay = nextScanPlanBackoff(delay, keyedMinDelay, keyedMaxDelay)
 		wait := applyRetryAfter(delay, retryAfter, keyedMinDelay, keyedMaxDelay, hasDeadline)
 		if attempt >= keyedMaxRetries || kc.lifetime <= 0 || kc.now().Sub(kc.start)+wait >= kc.lifetime {
-			if kc.commit && !errors.Is(err, ErrCommitStateUnknown) {
+			if kc.commit && ambiguous && !errors.Is(err, ErrCommitStateUnknown) {
 				err = fmt.Errorf("%w: not resent within idempotency-key-lifetime: %w", ErrCommitStateUnknown, err)
 			}
 
@@ -256,14 +274,17 @@ func send(ctx context.Context, cl *http.Client, kc *keyedCall, cfg *reqConfig, o
 		select {
 		case <-ctx.Done():
 			timer.Stop()
+			if kc.commit && ambiguous {
+				return nil, fmt.Errorf("%w: cancelled after an ambiguous attempt: %w: %w", ErrCommitStateUnknown, err, ctx.Err())
+			}
 			if kc.commit {
-				return nil, fmt.Errorf("%w: cancelled after an ambiguous attempt: %w", ErrCommitStateUnknown, ctx.Err())
+				return nil, errors.Join(err, ctx.Err())
 			}
 
 			return nil, ctx.Err()
 		case <-timer.C:
 			if !kc.open() {
-				if kc.commit && !errors.Is(err, ErrCommitStateUnknown) {
+				if kc.commit && ambiguous && !errors.Is(err, ErrCommitStateUnknown) {
 					err = fmt.Errorf("%w: not resent within idempotency-key-lifetime: %w", ErrCommitStateUnknown, err)
 				}
 

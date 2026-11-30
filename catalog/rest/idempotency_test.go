@@ -23,12 +23,14 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -871,4 +873,69 @@ func TestCommitCancellationPreservesTransportError(t *testing.T) {
 	require.ErrorIs(t, err, ErrCommitStateUnknown)
 	require.ErrorIs(t, err, context.Canceled)
 	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
+func TestCommitDialError(t *testing.T) {
+	for _, lifetime := range []string{"PT0S", "PT30M"} {
+		t.Run(lifetime, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+			server.Close()
+			duration, _ := parseKeyLifetime(lifetime)
+			kc := &keyedCall{policy: &idempotencyPolicy{}, commit: true, key: "key", start: time.Now(), lifetime: duration, now: time.Now}
+			_, err := send(t.Context(), server.Client(), kc, &reqConfig{}, nil, func() (*http.Request, error) {
+				return http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL, strings.NewReader("{}"))
+			})
+			require.ErrorIs(t, err, syscall.ECONNREFUSED)
+			require.NotErrorIs(t, err, ErrCommitStateUnknown)
+		})
+	}
+}
+
+func TestCommitConflictAfterDialErrorKeepsChain(t *testing.T) {
+	c, _ := newKeyedTestCatalog(t, lifetimeConfig("PT30M"), func(_ int, w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, `{"error":{"message":"requirement failed","type":"CommitFailedException","code":409}}`)
+	})
+	st := c.cl.Transport.(*sessionTransport)
+	tr := st.RoundTripper.(*http.Transport).Clone()
+	dial, dials := (&net.Dialer{}).DialContext, 0
+	tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		if dials++; dials == 1 {
+			return nil, &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}
+		}
+
+		return dial(ctx, network, addr)
+	}
+	st.RoundTripper = tr
+	_, _, err := c.CommitTable(t.Context(), table.Identifier{"ns", "name"}, nil, nil)
+	// the first dial never reached the server, so the 409 answers the first send
+	require.ErrorIs(t, err, table.ErrCommitFailed)
+	require.NotErrorIs(t, err, ErrCommitStateUnknown)
+}
+
+func TestCommitDialErrorThenCancel(t *testing.T) {
+	// cancel from inside the first refused dial, or from the retry hook before the second send
+	for _, name := range []string{"during dial", "on retry"} {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			cl := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+				if name == "during dial" {
+					cancel()
+				}
+
+				return nil, &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}
+			})}
+			kc := &keyedCall{policy: &idempotencyPolicy{}, commit: true, key: "key", start: time.Now(), lifetime: time.Hour, now: time.Now}
+			if name == "on retry" {
+				kc.policy.onRetry = cancel
+			}
+			_, err := send(ctx, cl, kc, &reqConfig{}, nil, func() (*http.Request, error) {
+				return http.NewRequestWithContext(ctx, http.MethodPost, "http://catalog.test", strings.NewReader("{}"))
+			})
+			require.ErrorIs(t, err, context.Canceled)
+			require.ErrorIs(t, err, syscall.ECONNREFUSED)
+			require.NotErrorIs(t, err, ErrCommitStateUnknown)
+		})
+	}
 }
