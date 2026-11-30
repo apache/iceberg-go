@@ -2051,8 +2051,9 @@ func (m *strictMetricsEval) VisitStartsWith(t iceberg.BoundTerm, lit iceberg.Lit
 		return rowsMightNotMatch
 	}
 
-	// values that start with the prefix form one contiguous range, so if both
-	// bounds are in it, every value between them is too
+	// Strings that start with the prefix sort next to each other. Every value
+	// lies between the bounds, so when both bounds start with the prefix,
+	// every value does too.
 	prefix := prefixOf(lit)
 	if strings.HasPrefix(string(lowerBound), prefix) && strings.HasPrefix(string(upperBound), prefix) {
 		return rowsMustMatch
@@ -2069,8 +2070,9 @@ func (m *strictMetricsEval) VisitNotStartsWith(t iceberg.BoundTerm, lit iceberg.
 
 	prefix := prefixOf(lit)
 
-	// if the lower bound, cut to the prefix length, is greater than the prefix,
-	// no value can start with it
+	// Compare each bound with only its first len(prefix) bytes. If even the
+	// lower bound sorts after the prefix, or even the upper bound sorts before
+	// it, no value in the file can start with the prefix.
 	if lowerBound := m.lowerBounds[fieldID]; lowerBound != nil {
 		if string(lowerBound[:min(len(lowerBound), len(prefix))]) > prefix {
 			return rowsMustMatch
@@ -2086,6 +2088,8 @@ func (m *strictMetricsEval) VisitNotStartsWith(t iceberg.BoundTerm, lit iceberg.
 	return rowsMightNotMatch
 }
 
+// prefixOf returns the prefix of a startsWith or notStartsWith literal, which
+// is a string or binary literal.
 func prefixOf(lit iceberg.Literal) string {
 	if val, ok := lit.(iceberg.TypedLiteral[string]); ok {
 		return val.Value()

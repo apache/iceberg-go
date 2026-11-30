@@ -238,9 +238,9 @@ func TestCopyOnWriteDeleteKeepsRowsOfFilesWithoutTheColumn(t *testing.T) {
 	}
 }
 
-// When a file's string bounds prove that every row matches a startsWith or
-// notStartsWith filter, a delete drops the file without reading it. The file
-// is removed from disk to check that.
+// A delete drops a data file without reading it when the file's bounds prove
+// that every row matches a startsWith or notStartsWith filter. The test
+// removes the file from disk first, so the delete fails if it reads the file.
 func TestCopyOnWriteDeleteDropsFileByPrefixBounds(t *testing.T) {
 	name := iceberg.Reference("name")
 
