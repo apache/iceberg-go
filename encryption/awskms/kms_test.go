@@ -23,7 +23,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
 
 	"github.com/apache/iceberg-go/awsconfig"
@@ -43,23 +42,6 @@ func newTestClient(t *testing.T, handler http.HandlerFunc) *Client {
 	cfg := aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""), RetryMaxAttempts: 1}
 
 	return NewClient(cfg, WithClientOptions(func(options *kms.Options) { options.BaseEndpoint = aws.String(server.URL) }))
-}
-
-func TestNewClientAppliesClientOptions(t *testing.T) {
-	var hits atomic.Int32
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		hits.Add(1)
-		assert.Equal(t, "TrentService.Encrypt", r.Header.Get("X-Amz-Target"))
-		w.Header().Set("Content-Type", "application/x-amz-json-1.1")
-		json.NewEncoder(w).Encode(map[string]any{"CiphertextBlob": []byte("wrapped")})
-	}))
-	t.Cleanup(server.Close)
-	cfg := aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""), RetryMaxAttempts: 1}
-
-	client := NewClient(cfg, WithClientOptions(func(o *kms.Options) { o.BaseEndpoint = aws.String(server.URL) }))
-	_, err := client.WrapKey(t.Context(), "alias/table", []byte("plain"))
-	require.NoError(t, err)
-	require.Positive(t, hits.Load())
 }
 
 func TestClientRequestsAndResponses(t *testing.T) {
