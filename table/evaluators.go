@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/metadata"
@@ -2039,12 +2040,58 @@ func (m *strictMetricsEval) VisitNotIn(t iceberg.BoundTerm, s iceberg.Set[iceber
 	return rowsMightNotMatch
 }
 
-func (m *strictMetricsEval) VisitStartsWith(iceberg.BoundTerm, iceberg.Literal) bool {
+func (m *strictMetricsEval) VisitStartsWith(t iceberg.BoundTerm, lit iceberg.Literal) bool {
+	field := t.Ref().Field()
+	if m.mayContainNulls(field) {
+		return rowsMightNotMatch
+	}
+
+	lowerBound, upperBound := m.lowerBounds[field.ID], m.upperBounds[field.ID]
+	if lowerBound == nil || upperBound == nil {
+		return rowsMightNotMatch
+	}
+
+	// values that start with the prefix form one contiguous range, so if both
+	// bounds are in it, every value between them is too
+	prefix := prefixOf(lit)
+	if strings.HasPrefix(string(lowerBound), prefix) && strings.HasPrefix(string(upperBound), prefix) {
+		return rowsMustMatch
+	}
+
 	return rowsMightNotMatch
 }
 
-func (m *strictMetricsEval) VisitNotStartsWith(iceberg.BoundTerm, iceberg.Literal) bool {
+func (m *strictMetricsEval) VisitNotStartsWith(t iceberg.BoundTerm, lit iceberg.Literal) bool {
+	fieldID := t.Ref().Field().ID
+	if m.containsNullsOnly(fieldID) {
+		return rowsMustMatch
+	}
+
+	prefix := prefixOf(lit)
+
+	// if the lower bound, cut to the prefix length, is greater than the prefix,
+	// no value can start with it
+	if lowerBound := m.lowerBounds[fieldID]; lowerBound != nil {
+		if string(lowerBound[:min(len(lowerBound), len(prefix))]) > prefix {
+			return rowsMustMatch
+		}
+	}
+
+	if upperBound := m.upperBounds[fieldID]; upperBound != nil {
+		if string(upperBound[:min(len(upperBound), len(prefix))]) < prefix {
+			return rowsMustMatch
+		}
+	}
+
 	return rowsMightNotMatch
+}
+
+func prefixOf(lit iceberg.Literal) string {
+	if val, ok := lit.(iceberg.TypedLiteral[string]); ok {
+		return val.Value()
+	}
+
+	return string(lit.(iceberg.TypedLiteral[[]byte]).Value())
 }
 
 // Strict evaluation asks whether every row must match. Bounds can prove a bbox
