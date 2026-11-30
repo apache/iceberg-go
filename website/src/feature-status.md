@@ -22,7 +22,7 @@
 This page tracks Apache Iceberg Go on `main` and mirrors the support tables in
 the project [README](https://github.com/apache/iceberg-go/blob/main/README.md).
 For released behavior, see the feature matrix in the corresponding Git tag,
-such as [v0.7.0](https://github.com/apache/iceberg-go/blob/v0.7.0/website/src/feature-status.md).
+such as [v0.8.0](https://github.com/apache/iceberg-go/blob/v0.8.0/website/src/feature-status.md).
 
 ## Spec format version coverage
 

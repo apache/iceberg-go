@@ -34,8 +34,8 @@ iceberg --version
 
 Go installs the binary in `GOBIN` or, by default, in `$(go env GOPATH)/bin`.
 Add that directory to `PATH` to use the examples below. From a source
-checkout, `go build ./cmd/iceberg` builds a local binary. For v0.7.0, see
-[the CLI guide at that tag](https://github.com/apache/iceberg-go/blob/v0.7.0/website/src/cli.md).
+checkout, `go build ./cmd/iceberg` builds a local binary. For v0.8.0, see
+[the CLI guide at that tag](https://github.com/apache/iceberg-go/blob/v0.8.0/website/src/cli.md).
 
 ## Connecting to a catalog
 
@@ -273,10 +273,8 @@ iceberg compact analyze --target-file-size 268435456 my_db.events
 iceberg compact run --target-file-size 268435456 my_db.events
 ```
 
-The next example uses flags added after v0.7.0. Install the
-[`@main` build](#cli) to try it. `--max-group-size` caps input bytes per group
-for either command. `compact run --sort` sorts each group by the table's
-default sort order.
+`--max-group-size` caps input bytes per group for either command.
+`compact run --sort` sorts each group by the table's default sort order.
 
 ```sh
 iceberg compact run --sort --max-group-size 536870912 my_db.events
