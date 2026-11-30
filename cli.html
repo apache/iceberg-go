@@ -242,8 +242,8 @@ iceberg --version
 </code></pre>
 <p>Go installs the binary in <code>GOBIN</code> or, by default, in <code>$(go env GOPATH)/bin</code>.
 Add that directory to <code>PATH</code> to use the examples below. From a source
-checkout, <code>go build ./cmd/iceberg</code> builds a local binary. For v0.7.0, see
-<a href="https://github.com/apache/iceberg-go/blob/v0.7.0/website/src/cli.md">the CLI guide at that tag</a>.</p>
+checkout, <code>go build ./cmd/iceberg</code> builds a local binary. For v0.8.0, see
+<a href="https://github.com/apache/iceberg-go/blob/v0.8.0/website/src/cli.md">the CLI guide at that tag</a>.</p>
 <h2 id="connecting-to-a-catalog"><a class="header" href="#connecting-to-a-catalog">Connecting to a catalog</a></h2>
 <p>Start a local REST catalog (the default <code>--catalog</code> type):</p>
 <pre><code>docker pull apache/iceberg-rest-fixture:latest
@@ -422,10 +422,8 @@ Both commands accept <code>--target-file-size</code> for output files.</p>
 <pre><code class="language-sh">iceberg compact analyze --target-file-size 268435456 my_db.events
 iceberg compact run --target-file-size 268435456 my_db.events
 </code></pre>
-<p>The next example uses flags added after v0.7.0. Install the
-<a href="#cli"><code>@main</code> build</a> to try it. <code>--max-group-size</code> caps input bytes per group
-for either command. <code>compact run --sort</code> sorts each group by the table's
-default sort order.</p>
+<p><code>--max-group-size</code> caps input bytes per group for either command.
+<code>compact run --sort</code> sorts each group by the table's default sort order.</p>
 <pre><code class="language-sh">iceberg compact run --sort --max-group-size 536870912 my_db.events
 </code></pre>
 <p>See <a href="./api.html#compaction-rewrite-data-files">compaction</a> for sort strategy

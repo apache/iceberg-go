@@ -305,12 +305,12 @@ Go requirement in that tag's <code>go.mod</code>.</p>
 and read the rows back. The program uses a fresh temporary catalog and warehouse
 on each run and removes them when it exits.</p>
 <h2 id="install-1"><a class="header" href="#install-1">Install</a></h2>
-<p>This walkthrough uses Iceberg Go v0.7.0 and requires Go 1.25.9 or later.
+<p>This walkthrough uses Iceberg Go v0.8.0 and requires Go 1.26.3 or later.
 Create a new directory and run:</p>
 <pre><code class="language-sh">go mod init iceberg-go-tutorial
-go get github.com/apache/iceberg-go@v0.7.0 \
-  github.com/apache/arrow-go/v18@v18.8.0 \
-  github.com/uptrace/bun/driver/sqliteshim@v1.2.18
+go get github.com/apache/iceberg-go@v0.8.0 \
+  github.com/apache/arrow-go/v18@v18.9.0 \
+  github.com/uptrace/bun/driver/sqliteshim@v1.3.0
 </code></pre>
 <h2 id="create-write-and-read-a-table"><a class="header" href="#create-write-and-read-a-table">Create, write, and read a table</a></h2>
 <p>Save the following as <code>main.go</code>. The SQL catalog stores table registrations in
@@ -320,7 +320,6 @@ SQLite. The Iceberg metadata and Parquet data files go in the local warehouse.</
 import (
 	&quot;context&quot;
 	&quot;fmt&quot;
-	&quot;io&quot;
 	&quot;log&quot;
 	&quot;os&quot;
 	&quot;path/filepath&quot;
@@ -351,9 +350,7 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if closer, ok := cat.(io.Closer); ok {
-		defer closer.Close()
-	}
+	defer cat.Close()
 
 	if err := cat.CreateNamespace(ctx, catalog.ToIdentifier(&quot;taxi&quot;), nil); err != nil {
 		return err
@@ -1074,8 +1071,8 @@ iceberg --version
 </code></pre>
 <p>Go installs the binary in <code>GOBIN</code> or, by default, in <code>$(go env GOPATH)/bin</code>.
 Add that directory to <code>PATH</code> to use the examples below. From a source
-checkout, <code>go build ./cmd/iceberg</code> builds a local binary. For v0.7.0, see
-<a href="https://github.com/apache/iceberg-go/blob/v0.7.0/website/src/cli.md">the CLI guide at that tag</a>.</p>
+checkout, <code>go build ./cmd/iceberg</code> builds a local binary. For v0.8.0, see
+<a href="https://github.com/apache/iceberg-go/blob/v0.8.0/website/src/cli.md">the CLI guide at that tag</a>.</p>
 <h2 id="connecting-to-a-catalog"><a class="header" href="#connecting-to-a-catalog">Connecting to a catalog</a></h2>
 <p>Start a local REST catalog (the default <code>--catalog</code> type):</p>
 <pre><code>docker pull apache/iceberg-rest-fixture:latest
@@ -1254,10 +1251,8 @@ Both commands accept <code>--target-file-size</code> for output files.</p>
 <pre><code class="language-sh">iceberg compact analyze --target-file-size 268435456 my_db.events
 iceberg compact run --target-file-size 268435456 my_db.events
 </code></pre>
-<p>The next example uses flags added after v0.7.0. Install the
-<a href="cli.html#cli"><code>@main</code> build</a> to try it. <code>--max-group-size</code> caps input bytes per group
-for either command. <code>compact run --sort</code> sorts each group by the table's
-default sort order.</p>
+<p><code>--max-group-size</code> caps input bytes per group for either command.
+<code>compact run --sort</code> sorts each group by the table's default sort order.</p>
 <pre><code class="language-sh">iceberg compact run --sort --max-group-size 536870912 my_db.events
 </code></pre>
 <p>See <a href="./api.html#compaction-rewrite-data-files">compaction</a> for sort strategy
@@ -2888,7 +2883,7 @@ instance to <code>table.WithReporter</code> or <code>table.WithMetricsReporter</
 <p>This page tracks Apache Iceberg Go on <code>main</code> and mirrors the support tables in
 the project <a href="https://github.com/apache/iceberg-go/blob/main/README.md">README</a>.
 For released behavior, see the feature matrix in the corresponding Git tag,
-such as <a href="https://github.com/apache/iceberg-go/blob/v0.7.0/website/src/feature-status.md">v0.7.0</a>.</p>
+such as <a href="https://github.com/apache/iceberg-go/blob/v0.8.0/website/src/feature-status.md">v0.8.0</a>.</p>
 <h2 id="spec-format-version-coverage"><a class="header" href="#spec-format-version-coverage">Spec format version coverage</a></h2>
 <p>Apache Iceberg Go reads and writes table format versions 1, 2, and 3. The maximum supported version is enforced at <a href="https://github.com/apache/iceberg-go/blob/main/table/metadata.go"><code>table/metadata.go</code></a> (<code>supportedTableFormatVersion = 3</code>). For active tracking, see issues <a href="https://github.com/apache/iceberg-go/issues/589">#589 (V3)</a> and <a href="https://github.com/apache/iceberg-go/issues/829">#829 (V2 completion)</a>.</p>
 <h3 id="v1"><a class="header" href="#v1">V1</a></h3>

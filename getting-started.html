@@ -237,12 +237,12 @@
 and read the rows back. The program uses a fresh temporary catalog and warehouse
 on each run and removes them when it exits.</p>
 <h2 id="install"><a class="header" href="#install">Install</a></h2>
-<p>This walkthrough uses Iceberg Go v0.7.0 and requires Go 1.25.9 or later.
+<p>This walkthrough uses Iceberg Go v0.8.0 and requires Go 1.26.3 or later.
 Create a new directory and run:</p>
 <pre><code class="language-sh">go mod init iceberg-go-tutorial
-go get github.com/apache/iceberg-go@v0.7.0 \
-  github.com/apache/arrow-go/v18@v18.8.0 \
-  github.com/uptrace/bun/driver/sqliteshim@v1.2.18
+go get github.com/apache/iceberg-go@v0.8.0 \
+  github.com/apache/arrow-go/v18@v18.9.0 \
+  github.com/uptrace/bun/driver/sqliteshim@v1.3.0
 </code></pre>
 <h2 id="create-write-and-read-a-table"><a class="header" href="#create-write-and-read-a-table">Create, write, and read a table</a></h2>
 <p>Save the following as <code>main.go</code>. The SQL catalog stores table registrations in
@@ -252,7 +252,6 @@ SQLite. The Iceberg metadata and Parquet data files go in the local warehouse.</
 import (
 	&quot;context&quot;
 	&quot;fmt&quot;
-	&quot;io&quot;
 	&quot;log&quot;
 	&quot;os&quot;
 	&quot;path/filepath&quot;
@@ -283,9 +282,7 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if closer, ok := cat.(io.Closer); ok {
-		defer closer.Close()
-	}
+	defer cat.Close()
 
 	if err := cat.CreateNamespace(ctx, catalog.ToIdentifier(&quot;taxi&quot;), nil); err != nil {
 		return err
