@@ -616,7 +616,23 @@ func (u *UpdateSchema) updateColumn(path []string, update ColumnUpdate) error {
 		updatedField.Name = update.Name.Val
 	}
 	if update.FieldType.Valid {
+		oldType := updatedField.Type
 		updatedField.Type = update.FieldType.Val
+		// As in Java's castDefault, a promotion converts the defaults to the
+		// new type. Other type changes, allowed by allowIncompatibleChanges,
+		// leave the defaults as they are. A write default set by this update
+		// replaces the converted one below.
+		if isPromotion(oldType, updatedField.Type) {
+			initial, err := convertDefault(updatedField.InitialDefault, updatedField.Type)
+			if err != nil {
+				return fmt.Errorf("cannot convert initial-default of %s to %s: %w", fullName, updatedField.Type, err)
+			}
+			write, err := convertDefault(updatedField.WriteDefault, updatedField.Type)
+			if err != nil {
+				return fmt.Errorf("cannot convert write-default of %s to %s: %w", fullName, updatedField.Type, err)
+			}
+			updatedField.InitialDefault, updatedField.WriteDefault = initial, write
+		}
 	}
 	if update.Required.Valid {
 		updatedField.Required = update.Required.Val
@@ -1098,6 +1114,40 @@ func nativeDefaultLiteral(v any) (iceberg.Literal, bool) {
 	return nil, false
 }
 
+// isPromotion reports whether changing a column from one type to another is
+// a type promotion (int to long, float to double, or widening a decimal).
+func isPromotion(from, to iceberg.Type) bool {
+	f, ok := from.(iceberg.PrimitiveType)
+	if !ok {
+		return false
+	}
+	t, ok := to.(iceberg.PrimitiveType)
+	if !ok {
+		return false
+	}
+
+	return !f.Equals(t) && iceberg.IsPromotionAllowed(f, t)
+}
+
+// convertDefault converts a stored default to the type of a promotion, as
+// Java's castDefault does. Decimal defaults are returned unchanged, because
+// widening the precision doesn't change their value.
+func convertDefault(v any, typ iceberg.Type) (any, error) {
+	if v == nil {
+		return nil, nil
+	}
+	lit, ok := nativeDefaultLiteral(v)
+	if !ok {
+		return v, nil
+	}
+	converted, err := lit.To(typ)
+	if err != nil {
+		return nil, err
+	}
+
+	return converted.Any(), nil
+}
+
 // defaultTypeMatches reports whether a default literal of type litType fits a
 // column of type colType. Timestamp literals carry no time zone, so a
 // timestamptz or timestamptz_ns default is a timestamp or timestamp_ns literal.
@@ -1457,18 +1507,24 @@ func (a *applyChanges) Struct(structType iceberg.StructType, fieldResults []iceb
 		name := field.Name
 		doc := field.Doc
 		required := field.Required
+		initialDefault := field.InitialDefault
 		writeDefault := field.WriteDefault
 
 		if update, ok := a.updates[field.ID]; ok {
 			name = update.Name
 			doc = update.Doc
 			required = update.Required
+			// updateColumn converts the defaults when it promotes the type.
+			initialDefault = update.InitialDefault
 			writeDefault = update.WriteDefault
 		}
 		if field.Name == name &&
 			field.Type.Equals(resultType) &&
 			field.Required == required &&
 			field.Doc == doc &&
+			// Defensive: defaults only change with the type today, which the
+			// Type check above already catches.
+			reflect.DeepEqual(field.InitialDefault, initialDefault) &&
 			reflect.DeepEqual(field.WriteDefault, writeDefault) {
 			newFields = append(newFields, field)
 		} else {
@@ -1479,7 +1535,7 @@ func (a *applyChanges) Struct(structType iceberg.StructType, fieldResults []iceb
 				Type:           resultType,
 				Required:       required,
 				Doc:            doc,
-				InitialDefault: field.InitialDefault,
+				InitialDefault: initialDefault,
 				WriteDefault:   writeDefault,
 			})
 		}
