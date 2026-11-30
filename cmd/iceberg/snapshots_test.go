@@ -100,6 +100,7 @@ func TestSnapshotTimestampRoundTripsThroughRollback(t *testing.T) {
 	tbl := upgradeRollbackTestTable(t)
 	entry := buildSnapshotEntries(tbl)[0]
 	require.Equal(t, int64(200), entry.SnapshotID)
+	require.Equal(t, "2019-04-12T20:29:15.770Z", entry.Timestamp)
 
 	snapshotID, err := resolveRollbackSnapshotID(tbl, &RollbackCmd{
 		TableID:   "db.events",
