@@ -22,7 +22,6 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -132,14 +131,6 @@ func BenchmarkAppendSorted(b *testing.B) {
 				_, err = tx.Commit(b.Context())
 
 				return err
-			}
-
-			// A revision whose writer rejects nested sort keys skips that case.
-			if err := appendOnce(-1); err != nil {
-				if strings.Contains(err.Error(), "not a top-level column") {
-					b.Skip(err)
-				}
-				b.Fatal(err)
 			}
 
 			b.ReportAllocs()
