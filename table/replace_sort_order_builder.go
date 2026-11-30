@@ -53,17 +53,26 @@ func NewReplaceSortOrderBuilder(t *Transaction, caseSensitive bool) *ReplaceSort
 }
 
 // Asc adds a column sorted in ascending order with the requested null ordering.
+// Go writers support sort columns nested in structs, but not under a list or
+// map. Such an order is valid and commits, but appending data to the table
+// fails until the order is replaced.
 func (u *ReplaceSortOrderBuilder) Asc(column string, nullOrder NullOrder) *ReplaceSortOrderBuilder {
 	return u.AddField(column, iceberg.IdentityTransform{}, SortASC, nullOrder)
 }
 
 // Desc adds a column sorted in descending order with the requested null ordering.
+// Go writers support sort columns nested in structs, but not under a list or
+// map. Such an order is valid and commits, but appending data to the table
+// fails until the order is replaced.
 func (u *ReplaceSortOrderBuilder) Desc(column string, nullOrder NullOrder) *ReplaceSortOrderBuilder {
 	return u.AddField(column, iceberg.IdentityTransform{}, SortDESC, nullOrder)
 }
 
 // AddField adds a transformed sort field. A nil or incompatible transform is
 // rejected when the replacement is applied or committed.
+// Go writers support sort columns nested in structs, but not under a list or
+// map. Such an order is valid and commits, but appending data to the table
+// fails until the order is replaced.
 func (u *ReplaceSortOrderBuilder) AddField(column string, transform iceberg.Transform, direction SortDirection, nullOrder NullOrder) *ReplaceSortOrderBuilder {
 	u.fields = append(u.fields, sortOrderColumn{
 		name: column, transform: transform,
