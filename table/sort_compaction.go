@@ -216,6 +216,9 @@ func (c rowComparator) bind(batches []arrow.RecordBatch) func(x, y rowRef) int {
 		compare    func(xb, xi, yb, yi int) int
 	}
 	isNull := func(chain []arrow.Array, row int) bool {
+		if len(chain) == 1 {
+			return chain[0].IsNull(row)
+		}
 		for _, col := range chain {
 			if col.IsNull(row) {
 				return true
