@@ -119,7 +119,7 @@ func sortFieldPath(schema *iceberg.Schema, fields []iceberg.NestedField, sourceI
 			iceberg.ErrInvalidArgument, orderID, sourceID)
 	}
 
-	return nil, fmt.Errorf("sort order %d: source id %d is not a column in schema", orderID, sourceID)
+	return nil, fmt.Errorf("%w: sort order %d: source id %d is not a column in schema", iceberg.ErrInvalidArgument, orderID, sourceID)
 }
 
 // structFieldPath returns the field-index path to sourceID, descending
