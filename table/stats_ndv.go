@@ -226,6 +226,8 @@ func addRecordToSketches(rec arrow.RecordBatch, targets map[int]*ndvTarget) erro
 				continue // null value: not counted
 			}
 			if b, ok := ndvValueBytes(scratch[:0], arr, row, tgt.field.Type); ok {
+				// b may alias scratch or the Arrow buffers; Sketch.Add hashes it
+				// and keeps nothing, so it is safe to reuse.
 				tgt.sketch.Add(b)
 
 				continue
@@ -296,6 +298,10 @@ func ndvValueBytes(scratch []byte, arr arrow.Array, row int, typ iceberg.Type) (
 		}
 
 		return binary.LittleEndian.AppendUint64(scratch, uint64(v)), true
+	case *array.Decimal32:
+		return appendDecimalBytes(scratch, decimal128.FromI64(int64(arr.Value(row)))), true
+	case *array.Decimal64:
+		return appendDecimalBytes(scratch, decimal128.FromI64(int64(arr.Value(row)))), true
 	case *array.Decimal128:
 		return appendDecimalBytes(scratch, arr.Value(row)), true
 	case *array.String:

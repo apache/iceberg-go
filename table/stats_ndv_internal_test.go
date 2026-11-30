@@ -88,6 +88,8 @@ func TestNDVValueBytesMatchesLiteral(t *testing.T) {
 		{"timestamp_us_to_ns", iceberg.PrimitiveTypes.TimestampNs, fromJSON(ts(arrow.Microsecond), tsJSON)},
 		{"timestamp_ns", iceberg.PrimitiveTypes.TimestampTzNs, fromJSON(ts(arrow.Nanosecond), tsJSON)},
 		{"decimal", dec, decArr},
+		{"decimal32", iceberg.MustDecimalTypeOf(9, 2), fromJSON(&arrow.Decimal32Type{Precision: 9, Scale: 2}, `["0", "-0.01", null, "1234567.89", "-9999999.99"]`)},
+		{"decimal64", iceberg.MustDecimalTypeOf(18, 2), fromJSON(&arrow.Decimal64Type{Precision: 18, Scale: 2}, `["0", "-0.01", null, "1234567890123456.78", "-9999999999999999.99"]`)},
 		{"string", iceberg.PrimitiveTypes.String, fromJSON(arrow.BinaryTypes.String, `["", "é", null, "value"]`)},
 		{"large_string", iceberg.PrimitiveTypes.String, fromJSON(arrow.BinaryTypes.LargeString, `["", "é", null, "value"]`)},
 		{"binary", iceberg.PrimitiveTypes.Binary, fromJSON(arrow.BinaryTypes.Binary, `["", "AAEC", null, "/w=="]`)},
@@ -130,6 +132,10 @@ func BenchmarkAddRecordToSketches(b *testing.B) {
 	strs := array.NewStringBuilder(mem)
 	decs := array.NewDecimal128Builder(mem, &arrow.Decimal128Type{Precision: 18, Scale: 2})
 	tss := array.NewTimestampBuilder(mem, &arrow.TimestampType{Unit: arrow.Microsecond})
+	defer longs.Release()
+	defer strs.Release()
+	defer decs.Release()
+	defer tss.Release()
 	for i := range rows {
 		longs.Append(int64(i) - rows/2)
 		strs.Append("value-" + strconv.Itoa(i))
@@ -146,6 +152,9 @@ func BenchmarkAddRecordToSketches(b *testing.B) {
 		{"string", iceberg.PrimitiveTypes.String, strs.NewArray()},
 		{"decimal", dec, decs.NewArray()},
 		{"timestamp", iceberg.PrimitiveTypes.Timestamp, tss.NewArray()},
+	}
+	for _, c := range cols {
+		defer c.arr.Release()
 	}
 	for _, c := range cols {
 		b.Run(c.name, func(b *testing.B) {
