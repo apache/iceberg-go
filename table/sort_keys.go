@@ -147,28 +147,42 @@ func structFieldPath(fields []iceberg.NestedField, sourceID int) ([]int, bool) {
 // because a scan may order struct children differently from the schema.
 func arrowColumnPath(fields []iceberg.NestedField, schemaPath []int, sc *arrow.Schema) ([]int, arrow.Field, error) {
 	path := make([]int, len(schemaPath))
-	names := make([]string, 0, len(schemaPath))
 	leaf := arrow.Field{Type: arrow.StructOf(sc.Fields()...)}
+	levelFields := fields
 	for depth, idx := range schemaPath {
-		f := fields[idx]
+		f := levelFields[idx]
 		st, ok := leaf.Type.(*arrow.StructType)
 		if !ok {
 			return nil, arrow.Field{}, fmt.Errorf("column %q is %s in the record schema, not a struct",
-				strings.Join(names, "."), leaf.Type)
+				columnPathName(fields, schemaPath[:depth]), leaf.Type)
 		}
-		names = append(names, f.Name)
 		candidates := st.FieldIndices(f.Name)
 		if len(candidates) != 1 {
-			return nil, arrow.Field{}, fmt.Errorf("column %q not found in the record schema", strings.Join(names, "."))
+			return nil, arrow.Field{}, fmt.Errorf("column %q not found in the record schema",
+				columnPathName(fields, schemaPath[:depth+1]))
 		}
 		path[depth] = candidates[0]
 		leaf = st.Field(candidates[0])
+		if st, ok := f.Type.(*iceberg.StructType); ok {
+			levelFields = st.FieldList
+		}
+	}
+
+	return path, leaf, nil
+}
+
+// columnPathName returns the dotted name (such as "loc.lat") of the schemaPath.
+func columnPathName(fields []iceberg.NestedField, schemaPath []int) string {
+	names := make([]string, len(schemaPath))
+	for depth, idx := range schemaPath {
+		f := fields[idx]
+		names[depth] = f.Name
 		if st, ok := f.Type.(*iceberg.StructType); ok {
 			fields = st.FieldList
 		}
 	}
 
-	return path, leaf, nil
+	return strings.Join(names, ".")
 }
 
 // nestedSortKey is one field of a nestedSortKeys.
