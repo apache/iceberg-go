@@ -285,8 +285,8 @@ func TestScanTimestampMillisRowFiltersAndProjection(t *testing.T) {
 			t.Run(tc.name+"/"+pc.name, func(t *testing.T) {
 				alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
 				if !pc.hasBloom {
-					// arrow-go's bloom filter reader allocates its bitset from the
-					// reader allocator with no Release method.
+					// TODO: re-enable once arrow-go's metadata.BloomFilter exposes a Release
+					// method (reader bitsets allocate from the reader allocator with no Release).
 					defer alloc.AssertSize(t, 0)
 				}
 				ctx := compute.WithAllocator(t.Context(), alloc)
@@ -926,6 +926,8 @@ func TestScanTimestampMillisRowGroupPruning(t *testing.T) {
 		t.Run("top-level/"+ic.name, func(t *testing.T) {
 			alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
 			if !ic.hasBloom {
+				// TODO: re-enable once arrow-go's metadata.BloomFilter exposes a Release
+				// method (reader bitsets allocate from the reader allocator with no Release).
 				defer alloc.AssertSize(t, 0)
 			}
 			ctx := compute.WithAllocator(t.Context(), alloc)
@@ -1003,6 +1005,8 @@ func TestScanTimestampMillisRowGroupPruning(t *testing.T) {
 		t.Run("nested struct/"+ic.name, func(t *testing.T) {
 			alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
 			if !ic.hasBloom {
+				// TODO: re-enable once arrow-go's metadata.BloomFilter exposes a Release
+				// method (reader bitsets allocate from the reader allocator with no Release).
 				defer alloc.AssertSize(t, 0)
 			}
 			ctx := compute.WithAllocator(t.Context(), alloc)

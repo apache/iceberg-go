@@ -2389,8 +2389,8 @@ type ParquetFileSource struct {
 // NONE of the bytes appear in the column's bloom filter.
 type RowGroupBloomPred struct {
 	FieldID int
-	// FieldType gates TIMESTAMP(MILLIS) literal conversion; nil conservatively
-	// skips pruning on TIMESTAMP(MILLIS) columns.
+	// FieldType gates TIMESTAMP(MILLIS) literal conversion; predicate collectors
+	// must always set it. Nil conservatively skips pruning on TIMESTAMP(MILLIS) columns.
 	FieldType iceberg.Type
 	PhysBytes [][]byte // one entry for EqualTo; one per value for In
 }
@@ -2402,8 +2402,8 @@ type RowGroupBloomPred struct {
 // literal encoding.
 type RowGroupDictionaryPred struct {
 	FieldID int
-	// FieldType gates TIMESTAMP(MILLIS) literal conversion; nil conservatively
-	// skips pruning on TIMESTAMP(MILLIS) columns.
+	// FieldType gates TIMESTAMP(MILLIS) literal conversion; predicate collectors
+	// must always set it. Nil conservatively skips pruning on TIMESTAMP(MILLIS) columns.
 	FieldType iceberg.Type
 	PhysBytes [][]byte // one entry for EqualTo; one per value for In
 }
@@ -2640,152 +2640,10 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 	if rowGroupTester != nil && (rangeSet ||
 		rowGroupTester.StatsFn != nil || len(rowGroupTester.DictionaryPreds) > 0 ||
 		len(rowGroupTester.BloomPreds) > 0) {
-		fileMeta := w.ParquetReader().MetaData()
-		numRg := w.ParquetReader().NumRowGroups()
-		planningOffsets := rowGroupTester.PlanningSplitOffsets
-		if !validParquetRowGroupOffsets(planningOffsets, numRg, w.SourceFileSize()) {
-			planningOffsets = nil
-		}
-
-		var (
-			fieldIDToColIdx  map[int]int
-			bfReader         *metadata.BloomFilterReader
-			dictionaryReader *file.Reader
-		)
-
-		if (rowGroupTester.StatsFn != nil && len(rowGroupTester.StatsFieldIDs) > 0) ||
-			len(rowGroupTester.BloomPreds) > 0 || len(rowGroupTester.DictionaryPreds) > 0 {
-			fieldIDToColIdx = buildFieldIDToColIdx(fileMeta)
-		}
-		dictPreds, dictUnsatisfiable := adaptTimestampMillisDictionaryPreds(
-			fileMeta, fieldIDToColIdx, rowGroupTester.DictionaryPreds)
-		var (
-			bloomPreds         []RowGroupBloomPred
-			bloomUnsatisfiable bool
-		)
-		if !dictUnsatisfiable {
-			bloomPreds, bloomUnsatisfiable = adaptTimestampMillisBloomPreds(
-				fileMeta, fieldIDToColIdx, rowGroupTester.BloomPreds)
-		}
-
-		if dictUnsatisfiable || bloomUnsatisfiable {
-			if rowGroupTester.Survivors != nil {
-				if numRg == 0 {
-					*rowGroupTester.Survivors = nil
-				} else {
-					*rowGroupTester.Survivors = (*rowGroupTester.Survivors)[:0]
-				}
-			}
-			rgList = make([]int, 0)
-		} else {
-			statsCols := cols
-			if rowGroupTester.StatsFn != nil && rowGroupTester.StatsFieldIDs != nil {
-				statsCols = make([]int, 0, len(rowGroupTester.StatsFieldIDs))
-				for _, fieldID := range rowGroupTester.StatsFieldIDs {
-					if colIdx, ok := fieldIDToColIdx[fieldID]; ok {
-						statsCols = append(statsCols, colIdx)
-					}
-				}
-			}
-			var dictionaryPredsByColumn map[int][]int
-			if len(dictPreds) > 0 {
-				dictionaryPredsByColumn = groupRowGroupDictionaryPredicates(
-					fieldIDToColIdx, dictPreds)
-				if len(dictionaryPredsByColumn) > 0 && w.dictionarySource != nil {
-					// Dictionary inspection is an optional optimisation. If the
-					// section-read reader cannot be created, use the main reader and
-					// keep the existing conservative behaviour.
-					dictionaryReader, _ = newParquetDictionaryReader(
-						w.dictionarySource, fileMeta, w.mem, w.dictionaryReadProps)
-					if dictionaryReader != nil {
-						// The temporary reader owns only its buffers. Its source is
-						// wrapped so this cannot close the main reader's input.
-						defer dictionaryReader.Close()
-					}
-				}
-				if len(dictionaryPredsByColumn) > 0 && dictionaryReader == nil {
-					dictionaryReader = w.ParquetReader()
-				}
-			}
-			if len(bloomPreds) > 0 {
-				bfReader = w.ParquetReader().GetBloomFilterReader()
-			}
-
-			if rowGroupTester.Survivors != nil {
-				*rowGroupTester.Survivors = (*rowGroupTester.Survivors)[:0]
-			}
-
-			rangeStart := rowGroupTester.Start
-			rangeEnd := rangeStart + rowGroupTester.Length
-			rgList = make([]int, 0)
-			var firstRowPos int64
-			for rg := range numRg {
-				pos := firstRowPos
-				var (
-					rgMeta  *metadata.RowGroupMetaData
-					numRows int64
-					offset  int64
-				)
-				if len(w.rowGroupInfos) == numRg {
-					info := w.rowGroupInfos[rg]
-					numRows = info.numRows
-					offset = info.splitOffset
-				} else {
-					rgMeta = fileMeta.RowGroup(rg)
-					numRows = rgMeta.NumRows()
-				}
-				firstRowPos += numRows
-
-				use := true
-				if rangeSet {
-					if planningOffsets != nil {
-						offset = planningOffsets[rg]
-					} else if len(w.rowGroupInfos) != numRg {
-						offset = parquetRowGroupSplitOffset(rgMeta)
-					}
-					use = offset >= rangeStart && offset < rangeEnd
-				}
-				if use && rowGroupTester.StatsFn != nil {
-					var err error
-					use, err = rowGroupTester.StatsFn(fileMeta, rg, statsCols)
-					if err != nil {
-						return nil, err
-					}
-				}
-
-				if use && len(dictionaryPredsByColumn) > 0 {
-					if rgMeta == nil {
-						rgMeta = fileMeta.RowGroup(rg)
-					}
-					use = checkRowGroupDictionaries(
-						dictionaryReader, fileMeta, rgMeta, rg,
-						dictionaryPredsByColumn, dictPreds)
-				}
-
-				if use && bfReader != nil {
-					var err error
-					use, err = checkRowGroupBloomFilters(bfReader, rg, fieldIDToColIdx, bloomPreds)
-					if err != nil {
-						return nil, err
-					}
-				}
-
-				if !use {
-					continue
-				}
-
-				rgList = append(rgList, rg)
-				if rowGroupTester.Survivors != nil {
-					*rowGroupTester.Survivors = append(*rowGroupTester.Survivors,
-						RowGroupSpan{FirstRowPos: pos, NumRows: numRows})
-				}
-			}
-
-			// No group was skipped: emitted rows are contiguous from zero, so drop
-			// the spans and let position cursors take their contiguous fast path.
-			if rowGroupTester.Survivors != nil && len(rgList) == numRg {
-				*rowGroupTester.Survivors = nil
-			}
+		var err error
+		rgList, err = w.selectRowGroups(cols, rowGroupTester)
+		if err != nil {
+			return nil, err
 		}
 	}
 
@@ -2805,6 +2663,164 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 	}
 
 	return newTimestampMillisRecordReader(rr, normSchema, alloc), nil
+}
+
+// selectRowGroups returns the row groups that survive range, stats, dictionary,
+// and bloom pruning, updating rowGroupTester.Survivors with the retained spans.
+func (w wrapPqArrowReader) selectRowGroups(
+	cols []int, rowGroupTester *ParquetRowGroupTester,
+) ([]int, error) {
+	rangeSet := rowGroupTester.RangeSet
+	fileMeta := w.ParquetReader().MetaData()
+	numRg := w.ParquetReader().NumRowGroups()
+	planningOffsets := rowGroupTester.PlanningSplitOffsets
+	if !validParquetRowGroupOffsets(planningOffsets, numRg, w.SourceFileSize()) {
+		planningOffsets = nil
+	}
+
+	var (
+		fieldIDToColIdx  map[int]int
+		bfReader         *metadata.BloomFilterReader
+		dictionaryReader *file.Reader
+	)
+
+	if (rowGroupTester.StatsFn != nil && len(rowGroupTester.StatsFieldIDs) > 0) ||
+		len(rowGroupTester.BloomPreds) > 0 || len(rowGroupTester.DictionaryPreds) > 0 {
+		fieldIDToColIdx = buildFieldIDToColIdx(fileMeta)
+	}
+	dictPreds, dictUnsatisfiable := adaptTimestampMillisDictionaryPreds(
+		fileMeta, fieldIDToColIdx, rowGroupTester.DictionaryPreds)
+	var (
+		bloomPreds         []RowGroupBloomPred
+		bloomUnsatisfiable bool
+	)
+	if !dictUnsatisfiable {
+		bloomPreds, bloomUnsatisfiable = adaptTimestampMillisBloomPreds(
+			fileMeta, fieldIDToColIdx, rowGroupTester.BloomPreds)
+	}
+
+	if dictUnsatisfiable || bloomUnsatisfiable {
+		if rowGroupTester.Survivors != nil {
+			if numRg == 0 {
+				*rowGroupTester.Survivors = nil
+			} else {
+				*rowGroupTester.Survivors = (*rowGroupTester.Survivors)[:0]
+			}
+		}
+
+		return make([]int, 0), nil
+	}
+
+	statsCols := cols
+	if rowGroupTester.StatsFn != nil && rowGroupTester.StatsFieldIDs != nil {
+		statsCols = make([]int, 0, len(rowGroupTester.StatsFieldIDs))
+		for _, fieldID := range rowGroupTester.StatsFieldIDs {
+			if colIdx, ok := fieldIDToColIdx[fieldID]; ok {
+				statsCols = append(statsCols, colIdx)
+			}
+		}
+	}
+	var dictionaryPredsByColumn map[int][]int
+	if len(dictPreds) > 0 {
+		dictionaryPredsByColumn = groupRowGroupDictionaryPredicates(
+			fieldIDToColIdx, dictPreds)
+		if len(dictionaryPredsByColumn) > 0 && w.dictionarySource != nil {
+			// Dictionary inspection is an optional optimisation. If the
+			// section-read reader cannot be created, use the main reader and
+			// keep the existing conservative behaviour.
+			dictionaryReader, _ = newParquetDictionaryReader(
+				w.dictionarySource, fileMeta, w.mem, w.dictionaryReadProps)
+			if dictionaryReader != nil {
+				// The temporary reader owns only its buffers. Its source is
+				// wrapped so this cannot close the main reader's input.
+				defer dictionaryReader.Close()
+			}
+		}
+		if len(dictionaryPredsByColumn) > 0 && dictionaryReader == nil {
+			dictionaryReader = w.ParquetReader()
+		}
+	}
+	if len(bloomPreds) > 0 {
+		bfReader = w.ParquetReader().GetBloomFilterReader()
+	}
+
+	if rowGroupTester.Survivors != nil {
+		*rowGroupTester.Survivors = (*rowGroupTester.Survivors)[:0]
+	}
+
+	rangeStart := rowGroupTester.Start
+	rangeEnd := rangeStart + rowGroupTester.Length
+	rgList := make([]int, 0)
+	var firstRowPos int64
+	for rg := range numRg {
+		pos := firstRowPos
+		var (
+			rgMeta  *metadata.RowGroupMetaData
+			numRows int64
+			offset  int64
+		)
+		if len(w.rowGroupInfos) == numRg {
+			info := w.rowGroupInfos[rg]
+			numRows = info.numRows
+			offset = info.splitOffset
+		} else {
+			rgMeta = fileMeta.RowGroup(rg)
+			numRows = rgMeta.NumRows()
+		}
+		firstRowPos += numRows
+
+		use := true
+		if rangeSet {
+			if planningOffsets != nil {
+				offset = planningOffsets[rg]
+			} else if len(w.rowGroupInfos) != numRg {
+				offset = parquetRowGroupSplitOffset(rgMeta)
+			}
+			use = offset >= rangeStart && offset < rangeEnd
+		}
+		if use && rowGroupTester.StatsFn != nil {
+			var err error
+			use, err = rowGroupTester.StatsFn(fileMeta, rg, statsCols)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		if use && len(dictionaryPredsByColumn) > 0 {
+			if rgMeta == nil {
+				rgMeta = fileMeta.RowGroup(rg)
+			}
+			use = checkRowGroupDictionaries(
+				dictionaryReader, fileMeta, rgMeta, rg,
+				dictionaryPredsByColumn, dictPreds)
+		}
+
+		if use && bfReader != nil {
+			var err error
+			use, err = checkRowGroupBloomFilters(bfReader, rg, fieldIDToColIdx, bloomPreds)
+			if err != nil {
+				return nil, err
+			}
+		}
+
+		if !use {
+			continue
+		}
+
+		rgList = append(rgList, rg)
+		if rowGroupTester.Survivors != nil {
+			*rowGroupTester.Survivors = append(*rowGroupTester.Survivors,
+				RowGroupSpan{FirstRowPos: pos, NumRows: numRows})
+		}
+	}
+
+	// No group was skipped: emitted rows are contiguous from zero, so drop
+	// the spans and let position cursors take their contiguous fast path.
+	if rowGroupTester.Survivors != nil && len(rgList) == numRg {
+		*rowGroupTester.Survivors = nil
+	}
+
+	return rgList, nil
 }
 
 // nonClosingReaderAtSeeker gives a temporary Parquet reader access to a shared
