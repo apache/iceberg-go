@@ -114,9 +114,11 @@ func sortFieldPath(schema *iceberg.Schema, fields []iceberg.NestedField, sourceI
 	if path, ok := structFieldPath(fields, sourceID); ok {
 		return path, nil
 	}
-	if _, ok := schema.FindFieldByID(sourceID); ok {
-		return nil, fmt.Errorf("%w: sort order %d: source id %d is nested under a list or map",
-			iceberg.ErrInvalidArgument, orderID, sourceID)
+	if name, ok := schema.FindColumnName(sourceID); ok {
+		// Valid per the spec, but these writers can only sort by fields
+		// reachable through structs.
+		return nil, fmt.Errorf("%w: sort order %d: cannot sort by %q (source id %d): sorting by a field nested under a list or map is not supported",
+			iceberg.ErrInvalidArgument, orderID, name, sourceID)
 	}
 
 	return nil, fmt.Errorf("%w: sort order %d: source id %d is not a column in schema", iceberg.ErrInvalidArgument, orderID, sourceID)
