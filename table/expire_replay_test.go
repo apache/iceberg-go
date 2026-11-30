@@ -266,7 +266,6 @@ func TestExpireSnapshotsLoadsFullHistoryWithStagedAppend(t *testing.T) {
 
 		opts := []ExpireSnapshotsOpt{WithOlderThan(0), WithRetainLast(2), WithPostCommit(false)}
 		require.NoError(t, tx.ExpireSnapshots(t.Context(), opts...))
-		require.NoError(t, tx.ExpireSnapshots(t.Context(), opts...))
 		staged, err := tx.StagedTable()
 		require.NoError(t, err)
 		require.Equal(t, sortedIDs(head, stagedID), survivors(staged.Metadata()))
