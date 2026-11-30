@@ -2021,9 +2021,9 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 		missingNulls     = make(map[int]struct{})
 		incompleteBounds = make(map[int]StatsAgg)
 		colAggs          = make(map[int]StatsAgg)
-		// Bounds of none and counts columns are kept only for partition inference.
+		// Bounds of none and counts partition sources, kept only for inference.
 		partitionBounds = make(map[int]StatsAgg)
-		// Null counts for every mode, used only to check partition inference.
+		// Null counts of partition sources in every mode, used only for inference.
 		sourceNullCounts = make(map[int]int64)
 	)
 
@@ -2056,6 +2056,11 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 			}
 
 			fieldID, statsCol := column.fieldID, column.statsCol
+			// Partition sources are read even when their metrics mode omits
+			// counts or bounds, so a partition value can be inferred.
+			if statsCol.Mode.Typ == MetricModeNone && !statsCol.PartitionSource {
+				continue
+			}
 			recordCounts := statsCol.Mode.Typ != MetricModeNone
 			colChunk, err = rowGroup.ColumnChunk(pos)
 			if err != nil {
@@ -2097,10 +2102,16 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 			if !hasNullCount {
 				missingNulls[fieldID] = struct{}{}
 			} else {
-				sourceNullCounts[fieldID] += stats.NullCount()
+				if statsCol.PartitionSource {
+					sourceNullCounts[fieldID] += stats.NullCount()
+				}
 				if recordCounts {
 					nullValueCounts[fieldID] += stats.NullCount()
 				}
+			}
+
+			if statsCol.Mode.Typ == MetricModeCounts && !statsCol.PartitionSource {
+				continue
 			}
 
 			// Geometry/Geography bounds are computed from raw WKB during the
@@ -2141,15 +2152,10 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 	}
 
 	slices.Sort(splitOffsets)
-	for fieldID := range invalidateCol {
-		delete(nullValueCounts, fieldID)
-		delete(sourceNullCounts, fieldID)
-		delete(colAggs, fieldID)
-		incompleteBounds[fieldID] = nil
-	}
+	// A null count known in any row group still proves the file has nulls, so
+	// sourceNullCounts keeps it when another row group omits its null count.
 	for fieldID := range missingNulls {
 		delete(nullValueCounts, fieldID)
-		delete(sourceNullCounts, fieldID)
 	}
 	// Keep observed bounds available to validate an explicit partition value.
 	for fieldID := range incompleteBounds {

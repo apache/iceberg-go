@@ -326,6 +326,55 @@ func TestPartitionInferenceRejectsNullAndNonNullValues(t *testing.T) {
 	}
 }
 
+func TestPartitionInferenceKeepsNullsWhenNullCountMissing(t *testing.T) {
+	value := int32(7)
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "amount", Type: iceberg.PrimitiveTypes.Int32})
+	spec := iceberg.NewPartitionSpecID(0, iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "amount", Transform: iceberg.IdentityTransform{}})
+	// The first row group reports one null; the second omits its null count.
+	path := writePartialMetricsParquet(t, schema, [][]*int32{{nil}, {&value}}, "null_count")
+	for _, mode := range []string{"full", "none", "counts"} {
+		t.Run(mode, func(t *testing.T) {
+			props := iceberg.Properties{table.MetricsModeColumnConfPrefix + ".amount": mode}
+			_, err := table.FileToDataFile(t.Context(), iceio.LocalFS{}, path, schema, spec, 0, props)
+			require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+			require.ErrorContains(t, err, "both null and non-null values")
+		})
+	}
+}
+
+func TestImportListOfHalfFloats(t *testing.T) {
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "values", Type: iceberg.NewListType(2, iceberg.PrimitiveTypes.Float32, false)})
+	elem := arrow.Field{
+		Name: "element", Type: arrow.FixedWidthTypes.Float16, Nullable: true,
+		Metadata: arrow.NewMetadata([]string{"PARQUET:field_id"}, []string{"2"}),
+	}
+	arrowSchema := arrow.NewSchema([]arrow.Field{{
+		Name: "values", Type: arrow.ListOfField(elem), Nullable: true,
+		Metadata: arrow.NewMetadata([]string{"PARQUET:field_id"}, []string{"1"}),
+	}}, nil)
+
+	var buf bytes.Buffer
+	writer, err := pqarrow.NewFileWriter(arrowSchema, &buf, parquet.NewWriterProperties(), pqarrow.DefaultWriterProps())
+	require.NoError(t, err)
+	builder := array.NewRecordBuilder(memory.DefaultAllocator, arrowSchema)
+	defer builder.Release()
+	list := builder.Field(0).(*array.ListBuilder)
+	list.Append(true)
+	require.NoError(t, list.ValueBuilder().AppendValueFromString("1.5"))
+	require.NoError(t, list.ValueBuilder().AppendValueFromString("2.5"))
+	batch := builder.NewRecordBatch()
+	require.NoError(t, writer.Write(batch))
+	batch.Release()
+	require.NoError(t, writer.Close())
+	path := filepath.Join(t.TempDir(), "half.parquet")
+	require.NoError(t, os.WriteFile(path, buf.Bytes(), 0o600))
+
+	dataFile, err := table.FileToDataFile(t.Context(), iceio.LocalFS{}, path, schema, *iceberg.UnpartitionedSpec, 0, nil)
+	require.NoError(t, err)
+	assert.EqualValues(t, 2, dataFile.ValueCounts()[2])
+	assert.NotContains(t, dataFile.LowerBoundValues(), 2)
+}
+
 func TestPartitionInferenceWithoutBoundMetricsRequiresFooterBounds(t *testing.T) {
 	value := int32(7)
 	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "amount", Type: iceberg.PrimitiveTypes.Int32})

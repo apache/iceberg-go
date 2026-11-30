@@ -223,7 +223,9 @@ type DataFileStatistics struct {
 	// partitionBounds holds complete bounds for columns whose metrics mode
 	// omits bounds. They infer partition values but are not written.
 	partitionBounds map[int]StatsAgg
-	// sourceNullCounts holds complete null counts regardless of metrics mode.
+	// sourceNullCounts holds the null counts the footer reports for partition
+	// sources, regardless of metrics mode. A row group without a null count
+	// adds nothing, so a positive count proves the file has nulls.
 	sourceNullCounts map[int]int64
 	SplitOffsets     []int64
 	EqualityFieldIDs []int
@@ -483,6 +485,9 @@ type StatisticsCollector struct {
 	IcebergTyp iceberg.PrimitiveType
 	Mode       MetricsMode
 	ColName    string
+	// PartitionSource marks a column that partition inference reads. Its
+	// footer bounds and null counts are read even when Mode omits them.
+	PartitionSource bool
 }
 
 type typedStat[T iceberg.LiteralType] interface {
