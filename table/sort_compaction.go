@@ -156,7 +156,8 @@ func newRowComparator(order SortOrder, schema *iceberg.Schema, sc *arrow.Schema)
 		}
 		values, err := newValueComparator(leaf.Type)
 		if err != nil {
-			return nil, fmt.Errorf("sort order %d: column %q: %w", order.OrderID(), leaf.Name, err)
+			return nil, fmt.Errorf("sort order %d: column %q: %w",
+				order.OrderID(), columnPathName(fields, schemaPath), err)
 		}
 		keys = append(keys, sortKeyColumn{
 			path:       path,
