@@ -135,7 +135,7 @@ func structFieldPath(fields []iceberg.NestedField, sourceID int) ([]int, bool) {
 		if !ok {
 			continue
 		}
-		if inner, ok := structFieldPath(st.FieldList, sourceID); ok {
+		if inner, ok := structFieldPath(st.Fields(), sourceID); ok {
 			return append([]int{i}, inner...), true
 		}
 	}
@@ -166,7 +166,7 @@ func arrowColumnPath(fields []iceberg.NestedField, schemaPath []int, sc *arrow.S
 		path[depth] = candidates[0]
 		leaf = st.Field(candidates[0])
 		if st, ok := f.Type.(*iceberg.StructType); ok {
-			levelFields = st.FieldList
+			levelFields = st.Fields()
 		}
 	}
 
@@ -180,7 +180,7 @@ func columnPathName(fields []iceberg.NestedField, schemaPath []int) string {
 		f := fields[idx]
 		names[depth] = f.Name
 		if st, ok := f.Type.(*iceberg.StructType); ok {
-			fields = st.FieldList
+			fields = st.Fields()
 		}
 	}
 

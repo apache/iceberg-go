@@ -208,9 +208,7 @@ func TestNewRowComparator_Resolve(t *testing.T) {
 		{
 			name: "list element rejected",
 			schema: iceberg.NewSchema(0,
-				iceberg.NestedField{ID: 1, Name: "ids", Required: true, Type: &iceberg.ListType{
-					ElementID: 2, Element: iceberg.PrimitiveTypes.Int64, ElementRequired: true,
-				}},
+				iceberg.NestedField{ID: 1, Name: "ids", Required: true, Type: iceberg.NewListType(2, iceberg.PrimitiveTypes.Int64, true)},
 			),
 			fields: []SortField{identSort(2, SortASC, NullsLast)},
 			errIs:  iceberg.ErrInvalidArgument,
@@ -218,10 +216,7 @@ func TestNewRowComparator_Resolve(t *testing.T) {
 		{
 			name: "map value rejected",
 			schema: iceberg.NewSchema(0,
-				iceberg.NestedField{ID: 1, Name: "props", Required: true, Type: &iceberg.MapType{
-					KeyID: 2, KeyType: iceberg.PrimitiveTypes.String,
-					ValueID: 3, ValueType: iceberg.PrimitiveTypes.Int64,
-				}},
+				iceberg.NestedField{ID: 1, Name: "props", Required: true, Type: iceberg.NewMapType(2, iceberg.PrimitiveTypes.String, 3, iceberg.PrimitiveTypes.Int64, false)},
 			),
 			fields: []SortField{identSort(3, SortASC, NullsLast)},
 			errIs:  iceberg.ErrInvalidArgument,
