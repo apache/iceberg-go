@@ -21,6 +21,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -130,7 +131,14 @@ func checkSchemaFixtureCase(c schemaFixtureCase) error {
 		diffs = append(diffs, fmt.Errorf("fields: got %d rows, want %d", len(got.Fields), len(want.Fields)))
 	}
 	for i := range min(len(got.Fields), len(want.Fields)) {
-		for _, key := range []string{"id", "name", "parent", "required", "type", "doc"} {
+		keys := slices.Collect(maps.Keys(got.Fields[i]))
+		for key := range want.Fields[i] {
+			if _, ok := got.Fields[i][key]; !ok {
+				keys = append(keys, key)
+			}
+		}
+		slices.Sort(keys)
+		for _, key := range keys {
 			if !reflect.DeepEqual(got.Fields[i][key], want.Fields[i][key]) {
 				diffs = append(diffs, fmt.Errorf("fields[%d].%s: got %v, want %v",
 					i, key, got.Fields[i][key], want.Fields[i][key]))
