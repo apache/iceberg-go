@@ -156,6 +156,45 @@ func TestHiveRenameViewSourceDroppedAfterLock(t *testing.T) {
 	client.AssertExpectations(t)
 }
 
+// TestHiveRenameViewSourceReplacedAfterLock covers a source that, by the read
+// under the lock, is no longer an Iceberg view but keeps the same metadata
+// location, so only the Iceberg view check stops the rename.
+func TestHiveRenameViewSourceReplacedAfterLock(t *testing.T) {
+	tests := []struct {
+		name    string
+		replace func(*hive_metastore.Table)
+	}{
+		{"iceberg table", func(tbl *hive_metastore.Table) {
+			tbl.TableType = TableTypeExternalTable
+			tbl.Parameters[TableTypeKey] = TableTypeIceberg
+		}},
+		{"non-iceberg view", func(tbl *hive_metastore.Table) {
+			delete(tbl.Parameters, TableTypeKey)
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cat, client, hiveView, created := newHiveViewUpdateTest(t)
+			replaced := copyHiveTable(hiveView)
+			tt.replace(replaced)
+			client.On("GetDatabase", mock.Anything, "db").Return(&hive_metastore.Database{Name: "db"}, nil).Once()
+			client.On("GetTable", mock.Anything, "db", "view").Return(copyHiveTable(hiveView), nil).Once()
+			expectImmediateTableLock(client, 1)
+			client.On("GetTable", mock.Anything, "db", "view").Return(replaced, nil).Once()
+			// Let a regression reach AlterTable and fail on AssertNotCalled
+			// rather than panic on an unexpected call.
+			client.On("GetTable", mock.Anything, "db", "renamed").Return(nil, errNoSuchObject).Maybe()
+			client.On("AlterTable", mock.Anything, "db", "view", mock.Anything).Return(nil).Maybe()
+
+			_, err := cat.RenameView(t.Context(), created.Identifier(), table.Identifier{"db", "renamed"})
+			require.ErrorIs(t, err, table.ErrCommitFailed)
+			require.ErrorIs(t, err, catalog.ErrNoSuchView)
+			client.AssertNotCalled(t, "AlterTable", mock.Anything, mock.Anything, mock.Anything, mock.Anything)
+			client.AssertExpectations(t)
+		})
+	}
+}
+
 func TestHiveRenameViewSourceIsNotAView(t *testing.T) {
 	sources := []struct {
 		name   string
@@ -207,10 +246,24 @@ func TestHiveRenameViewLockFailure(t *testing.T) {
 func TestHiveRenameViewInvalidIdentifiers(t *testing.T) {
 	cat := NewCatalogWithClient(&mockHiveClient{}, iceberg.Properties{})
 	valid := table.Identifier{"db", "view"}
-	for _, ident := range []table.Identifier{nil, {}, {"view"}, {"db", ""}, {"a", "b", "c"}} {
-		_, err := cat.RenameView(t.Context(), ident, valid)
-		require.Error(t, err)
-		_, err = cat.RenameView(t.Context(), valid, ident)
-		require.Error(t, err)
+	invalid := []struct {
+		name  string
+		ident table.Identifier
+	}{
+		{"nil", nil},
+		{"empty", table.Identifier{}},
+		{"no database", table.Identifier{"view"}},
+		{"empty name", table.Identifier{"db", ""}},
+		{"nested namespace", table.Identifier{"a", "b", "c"}},
+	}
+	for _, tt := range invalid {
+		t.Run("from "+tt.name, func(t *testing.T) {
+			_, err := cat.RenameView(t.Context(), tt.ident, valid)
+			require.ErrorIs(t, err, catalog.ErrNoSuchView)
+		})
+		t.Run("to "+tt.name, func(t *testing.T) {
+			_, err := cat.RenameView(t.Context(), valid, tt.ident)
+			require.ErrorIs(t, err, catalog.ErrNoSuchView)
+		})
 	}
 }

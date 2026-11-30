@@ -232,6 +232,8 @@ type UpdatableViewCatalog interface {
 
 // RenamableViewCatalog is an optional capability for renaming existing views.
 // REST, SQL and Hive catalogs implement it; discover support with As.
+// Renaming a view to itself is backend-specific: the SQL catalog returns the
+// view, while Hive rejects it with ErrViewAlreadyExists, as Java's HiveCatalog does.
 type RenamableViewCatalog interface {
 	// RenameView changes a view's identifier and returns the renamed view.
 	RenameView(ctx context.Context, from, to table.Identifier) (*view.View, error)
