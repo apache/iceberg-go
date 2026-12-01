@@ -803,7 +803,7 @@ name and preserves its snapshot and retention settings. Use
 <code>txn.RenameBranch(from, to)</code> to stage the rename alongside other updates.</p>
 <h3 id="expiration-and-rollback"><a class="header" href="#expiration-and-rollback">Expiration and rollback</a></h3>
 <pre><code class="language-go">// Expire snapshots older than the table's retention properties
-err := txn.ExpireSnapshots(/* options */)
+err := txn.ExpireSnapshots(ctx /*, options */)
 
 // Roll back to a previous snapshot
 err = txn.RollbackToSnapshot(targetSnapshotID)
@@ -975,7 +975,7 @@ result, err := txn.RewriteDataFiles(ctx, groups /* from plan.Groups */, table.Re
 )
 
 txn := tbl.NewTransaction()
-err := txn.ExpireSnapshots(
+err := txn.ExpireSnapshots(ctx,
     table.WithOlderThan(7*24*time.Hour),
     table.WithRetainLast(10),
 )
@@ -986,8 +986,8 @@ newTbl, err := txn.Commit(ctx)
 <p>Snapshot expiration needs complete ancestry to honor branch retention and snapshot
 references. When a REST table was loaded with <code>snapshot-loading-mode=refs</code>,
 expiration requests <code>snapshots=all</code> for the transaction's metadata revision
-and keeps any updates already staged in the transaction. Use
-<code>Transaction.ExpireSnapshotsWithContext(ctx, ...)</code> to control that request.</p>
+and keeps any updates already staged in the transaction. The context passed
+to <code>ExpireSnapshots</code> controls that request.</p>
 <p>If the catalog cannot supply complete history or the metadata revision has
 changed, staging returns an error matching <code>table.ErrInvalidOperation</code>.
 Reload the table and start a new transaction if the revision changed.
