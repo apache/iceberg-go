@@ -3323,6 +3323,9 @@ make integration-external-rest
 <h3 id="unreleased-compatibility-notes"><a class="header" href="#unreleased-compatibility-notes">Unreleased compatibility notes</a></h3>
 <ul>
 <li>
+<p><strong><code>dynamodb.NewCatalog</code> takes <code>...dynamodb.Option</code>.</strong> The trailing variadic used to be <code>...func(*dynamodb.Options)</code> from the AWS SDK; it now matches the other built-in catalogs, and <code>dynamodb.WithClientOptions</code> passes SDK client options through unchanged. Calls without a variadic still compile. To migrate, change <code>NewCatalog(ctx, n, cfg, props, fn)</code> to <code>NewCatalog(ctx, n, cfg, props, dynamodb.WithClientOptions(fn))</code>.</p>
+</li>
+<li>
 <p><strong><code>AddDataFiles</code> and <code>AddDataFilesByPath</code> no longer add a file twice on retry.</strong> When a commit retry finds that a concurrent commit already added one of the same paths, the commit now fails with <code>table.ErrDuplicateDataFiles</code>, which also matches <code>table.ErrTransactionUnusable</code>. Previously, the retry added the file a second time and scans returned its rows twice. With <code>WithoutDuplicateCheck</code> or <code>ignoreDuplicates=true</code>, the retry still adds the file again, as before.</p>
 </li>
 <li>
