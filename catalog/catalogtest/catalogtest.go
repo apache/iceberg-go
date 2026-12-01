@@ -107,6 +107,13 @@ type Config struct {
 	// flags it has no not-supported test: Hive and Glue reject nested
 	// namespaces with their own error, not iceberg.ErrNotImplemented.
 	SupportsNestedNamespaces bool
+
+	// SupportsCustomTableLocation reports whether the catalog honors a table
+	// location passed with catalog.WithLocation and writes the table's
+	// metadata under it, so a catalog configured with write.metadata.path
+	// should leave it false. It is false for the Hadoop catalog, whose table
+	// location is fixed by its path.
+	SupportsCustomTableLocation bool
 }
 
 // RunCatalogTests runs the conformance suite against the catalog described by
@@ -146,6 +153,9 @@ func RunCatalogTests(t *testing.T, cfg Config) {
 	t.Run("CommitToDroppedTable", func(t *testing.T) { testCommitToDroppedTable(t, cfg) })
 	t.Run("CreateTableWithPartitionSpec", func(t *testing.T) { testCreateTableWithPartitionSpec(t, cfg) })
 	t.Run("CreateTableWithSortOrder", func(t *testing.T) { testCreateTableWithSortOrder(t, cfg) })
+	if cfg.SupportsCustomTableLocation {
+		t.Run("CreateTableWithLocation", func(t *testing.T) { testCreateTableWithLocation(t, cfg) })
+	}
 	t.Run("UpdateTableSpec", func(t *testing.T) { testUpdateTableSpec(t, cfg) })
 	t.Run("UpdateTableSortOrder", func(t *testing.T) { testUpdateTableSortOrder(t, cfg) })
 
