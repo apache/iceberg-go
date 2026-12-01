@@ -175,7 +175,7 @@ jobs:
   go-ci-required:
     if: ${{ always() }}
     needs: [lint-and-test, cross-compile]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps:
     - name: Verify Go CI jobs succeeded
       env:

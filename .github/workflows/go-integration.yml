@@ -112,7 +112,7 @@ jobs:
   go-integration-required:
     if: ${{ always() }}
     needs: [integration-test]
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-slim
     steps:
       - name: Verify Go integration jobs succeeded
         env:
