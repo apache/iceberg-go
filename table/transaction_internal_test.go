@@ -572,7 +572,7 @@ func TestExpireSnapshotsWithOlderThanDoesNotExpireSnapshotRefs(t *testing.T) {
 	require.NoError(t, txn.meta.SetSnapshotRef("old-tag", 10, TagRef))
 	txn.meta.lastUpdatedMS = now
 
-	require.NoError(t, txn.ExpireSnapshots(WithOlderThan(7*24*time.Hour)))
+	require.NoError(t, txn.ExpireSnapshots(t.Context(), WithOlderThan(7*24*time.Hour)))
 
 	_, branchExists := txn.meta.refs["old-branch"]
 	_, tagExists := txn.meta.refs["old-tag"]
@@ -584,7 +584,7 @@ func TestExpireSnapshotsRejectsRefsOnlySnapshotHistory(t *testing.T) {
 	txn := newTransactionWithSnapshotRefs(t)
 	txn.tbl.snapshotHistoryRefsOnly = true
 
-	err := txn.ExpireSnapshots(
+	err := txn.ExpireSnapshots(t.Context(),
 		WithOlderThan(0),
 		WithRetainLast(1),
 		WithPostCommit(false),
@@ -610,7 +610,7 @@ func TestExpireSnapshotsMaterializesDeferredHistory(t *testing.T) {
 		reqs: []Requirement{},
 	}
 
-	require.NoError(t, txn.ExpireSnapshots(
+	require.NoError(t, txn.ExpireSnapshots(t.Context(),
 		WithOlderThan(0),
 		WithRetainLast(1),
 		WithPostCommit(false),
@@ -650,7 +650,7 @@ func TestExpireSnapshotsCleansUpSnapshotStagedInSameTransaction(t *testing.T) {
 	s1 := stageAppend("mem://default/table-location/data/s1.parquet", meta.LastUpdatedMillis()-30_000)
 	s2 := stageAppend("mem://default/table-location/data/s2.parquet", meta.LastUpdatedMillis()-20_000)
 
-	require.NoError(t, txn.ExpireSnapshots(WithOlderThan(0), WithRetainLast(1)))
+	require.NoError(t, txn.ExpireSnapshots(ctx, WithOlderThan(0), WithRetainLast(1)))
 
 	before := slices.Collect(maps.Keys(wfs.files))
 	committed, err := txn.Commit(ctx)
@@ -764,8 +764,8 @@ func TestExpireSnapshotsWithAndWithoutCleanupInTransaction(t *testing.T) {
 	}
 
 	txn := newThreeSnapshotTxn(t, tio, list1, list2, list3)
-	require.NoError(t, txn.ExpireSnapshots(WithOlderThan(0), WithRetainLast(2)))
-	require.NoError(t, txn.ExpireSnapshots(WithOlderThan(0), WithRetainLast(1), WithPostCommit(false)))
+	require.NoError(t, txn.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(2)))
+	require.NoError(t, txn.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(1), WithPostCommit(false)))
 	committed, err := txn.Commit(context.Background())
 	require.NoError(t, err)
 	require.Len(t, committed.Metadata().Snapshots(), 1)
@@ -798,7 +798,7 @@ func TestExpireSnapshotsCleansUpStatisticsStagedInSameTransaction(t *testing.T) 
 		NewSetStatisticsUpdate(StatisticsFile{SnapshotID: 1, StatisticsPath: statsPath}),
 		NewSetPartitionStatisticsUpdate(PartitionStatisticsFile{SnapshotID: 1, StatisticsPath: partStatsPath}),
 	}, nil))
-	require.NoError(t, txn.ExpireSnapshots(WithOlderThan(0), WithRetainLast(2)))
+	require.NoError(t, txn.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(2)))
 	committed, err := txn.Commit(context.Background())
 	require.NoError(t, err)
 	require.Nil(t, committed.Metadata().SnapshotByID(1))
@@ -810,8 +810,8 @@ func stageTwoExpirations(t *testing.T, fio iceio.IO, list1, list2, list3 string)
 	t.Helper()
 
 	txn := newThreeSnapshotTxn(t, fio, list1, list2, list3)
-	require.NoError(t, txn.ExpireSnapshots(WithOlderThan(0), WithRetainLast(2)))
-	require.NoError(t, txn.ExpireSnapshots(WithOlderThan(0), WithRetainLast(1)))
+	require.NoError(t, txn.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(2)))
+	require.NoError(t, txn.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(1)))
 
 	return txn
 }
@@ -896,7 +896,7 @@ func TestExpireSnapshotsUsesStandardRetentionPropertyNames(t *testing.T) {
 			txn.meta.snapshotList[0].TimestampMs = time.Now().Add(-time.Hour).UnixMilli()
 			require.NoError(t, txn.meta.SetSnapshotRef(MainBranch, 20, BranchRef))
 
-			require.NoError(t, txn.ExpireSnapshots())
+			require.NoError(t, txn.ExpireSnapshots(t.Context()))
 			_, err := txn.meta.SnapshotByID(10)
 			if tt.oldSnapshotKept {
 				require.NoError(t, err)
@@ -912,7 +912,7 @@ func TestExpireSnapshotsUsesStandardRetentionDefaults(t *testing.T) {
 	txn.meta.snapshotList[0].TimestampMs = time.Now().Add(-6 * 24 * time.Hour).UnixMilli()
 	require.NoError(t, txn.meta.SetSnapshotRef(MainBranch, 20, BranchRef))
 
-	require.NoError(t, txn.ExpireSnapshots())
+	require.NoError(t, txn.ExpireSnapshots(t.Context()))
 	_, err := txn.meta.SnapshotByID(10)
 	require.Error(t, err)
 }
@@ -953,7 +953,7 @@ func TestExpireSnapshotsUsesStandardMaxRefAgeProperty(t *testing.T) {
 			require.NoError(t, txn.meta.SetSnapshotRef("old-branch", 10, BranchRef))
 			txn.meta.snapshotList[0].TimestampMs = time.Now().Add(-time.Hour).UnixMilli()
 
-			require.NoError(t, txn.ExpireSnapshots())
+			require.NoError(t, txn.ExpireSnapshots(t.Context()))
 			_, refKept := txn.meta.refs["old-branch"]
 			if tt.refKept {
 				require.True(t, refKept)
@@ -998,7 +998,7 @@ func TestExpireSnapshotsRetainsYoungUnreferencedSnapshots(t *testing.T) {
 				}
 			}
 
-			require.NoError(t, txn.ExpireSnapshots())
+			require.NoError(t, txn.ExpireSnapshots(t.Context()))
 			_, refKept := txn.meta.refs["old-branch"]
 			require.False(t, refKept)
 			_, snapshotErr := txn.meta.SnapshotByID(30)
@@ -1036,7 +1036,7 @@ func TestExpireSnapshotsRetainsRefHeads(t *testing.T) {
 			}
 			expireSnapshotsSnapshot(t, txn, 20).TimestampMs = time.Now().Add(-8 * 24 * time.Hour).UnixMilli()
 
-			require.NoError(t, txn.ExpireSnapshots())
+			require.NoError(t, txn.ExpireSnapshots(t.Context()))
 
 			ref, refExists := txn.meta.refs[tt.refName]
 			require.True(t, refExists, "ref %q must survive expiry", tt.refName)
@@ -1073,7 +1073,7 @@ func TestExpireSnapshotsRetainsOnlyRefHeadsWhenMinSnapshotsToKeepIsZero(t *testi
 		expireSnapshotsSnapshot(t, txn, id).TimestampMs = old
 	}
 
-	require.NoError(t, txn.ExpireSnapshots())
+	require.NoError(t, txn.ExpireSnapshots(t.Context()))
 
 	_, err := txn.meta.SnapshotByID(30)
 	require.NoError(t, err, "feature head must be retained")
@@ -1091,7 +1091,7 @@ func TestExpireSnapshotsTerminatesOnParentCycle(t *testing.T) {
 	expireSnapshotsSnapshot(t, txn, 10).ParentSnapshotID = new(int64(20))
 
 	done := make(chan error, 1)
-	go func() { done <- txn.ExpireSnapshots() }()
+	go func() { done <- txn.ExpireSnapshots(t.Context()) }()
 
 	select {
 	case err := <-done:
@@ -1141,7 +1141,7 @@ func TestExpireSnapshotsRejectsWhenGCDisabled(t *testing.T) {
 			txn := newTransactionWithSnapshotRefs(t)
 			txn.meta.props = iceberg.Properties{GCEnabledKey: tt.gcValue}
 
-			err := txn.ExpireSnapshots(tt.opts...)
+			err := txn.ExpireSnapshots(t.Context(), tt.opts...)
 			require.ErrorContains(t, err, "GC is disabled")
 			require.Empty(t, txn.reqs)
 			_, err = txn.meta.SnapshotByID(10)
@@ -1394,7 +1394,7 @@ func TestTransactionEntryPointsRejectNilAndBrokenTransaction(t *testing.T) {
 		{"SetProperties", func(txn *Transaction) error { return txn.SetProperties(iceberg.Properties{"k": "v"}) }},
 		{"UpgradeFormatVersion", func(txn *Transaction) error { return txn.UpgradeFormatVersion(2) }},
 		{"RollbackToSnapshot", func(txn *Transaction) error { return txn.RollbackToSnapshot(1) }},
-		{"ExpireSnapshots", func(txn *Transaction) error { return txn.ExpireSnapshots() }},
+		{"ExpireSnapshots", func(txn *Transaction) error { return txn.ExpireSnapshots(ctx) }},
 		{"AppendTable", func(txn *Transaction) error { return txn.AppendTable(ctx, nil, 0, nil) }},
 		{"Append", func(txn *Transaction) error { return txn.Append(ctx, nil, nil) }},
 		{"AddDataFiles", func(txn *Transaction) error { return txn.AddDataFiles(ctx, []iceberg.DataFile{dataFile}, nil) }},
@@ -1729,7 +1729,7 @@ func TestTransactionExpireAfterProducerDoesNotConflict(t *testing.T) {
 	txn, _ := createTestTransactionWithMemIO(t, *iceberg.UnpartitionedSpec)
 
 	addOneTestDataFile(t, txn, "mem://default/table-location/data/f1.parquet")
-	require.NoError(t, txn.ExpireSnapshots(WithOlderThan(7*24*time.Hour)),
+	require.NoError(t, txn.ExpireSnapshots(t.Context(), WithOlderThan(7*24*time.Hour)),
 		"expire after a producer in the same transaction must not register a conflicting staged-head assertion")
 
 	requireSingleBaseMainAssertion(t, txn,
@@ -2515,7 +2515,7 @@ func TestTransactionStagedTableConcurrentWithExpireSnapshots(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		for range n {
-			assert.NoError(t, txn.ExpireSnapshots())
+			assert.NoError(t, txn.ExpireSnapshots(t.Context()))
 		}
 	})
 	wg.Go(func() {
