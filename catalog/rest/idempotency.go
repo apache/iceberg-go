@@ -142,6 +142,7 @@ func (kc *keyedCall) prepare(req *http.Request) {
 	if body := req.GetBody; body != nil {
 		sent := &atomic.Bool{}
 		redirect := &atomic.Bool{}
+		// Replacing *req with a shallow copy is safe only because prepare runs before cl.Do sends it.
 		*req = *req.WithContext(context.WithValue(req.Context(), redirectResponseKey{}, redirect))
 		req.Body = observedBody{ReadCloser: req.Body, sent: sent}
 		req.GetBody = func() (io.ReadCloser, error) {
