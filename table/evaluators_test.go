@@ -3318,7 +3318,7 @@ func (suite *StrictMetricsTestSuite) TestStartsWithAndNotStartsWith() {
 			upperBounds: map[int][]byte{3: []byte(upper)},
 		}
 	}
-	abcToAbd, aaToDC := stringFile("abc", "abd"), stringFile("aa", "dC")
+	abcToAbd, aaToDC, aaToAb := stringFile("abc", "abd"), stringFile("aa", "dC"), stringFile("aa", "ab")
 	bbbOnly := &mockDataFile{
 		path:        "bbb_file.parquet",
 		format:      iceberg.ParquetFile,
@@ -3349,6 +3349,8 @@ func (suite *StrictMetricsTestSuite) TestStartsWithAndNotStartsWith() {
 		{iceberg.StartsWith(required, "a"), suite.dataFiles[0], false, "should not match: no bounds available for column"},
 		{iceberg.StartsWith(allNulls, "a"), suite.dataFiles[0], false, "should not match: all null values do not satisfy startsWith"},
 		{iceberg.StartsWith(someNulls, "b"), suite.dataFiles[1], false, "should not match: some nulls means not all rows can satisfy startsWith"},
+		{iceberg.StartsWith(someNulls, "b"), bbbOnly, false, "should not match: both bounds start with the prefix, but the column has nulls"},
+		{iceberg.StartsWith(required, "ab"), aaToAb, false, "should not match: lower bound does not start with the prefix"},
 
 		{iceberg.NotStartsWith(allNulls, "a"), suite.dataFiles[0], true, "should match: all null values satisfy notStartsWith"},
 		{iceberg.NotStartsWith(required, "aaa"), abcToAbd, true, "should match: all values are above the prefix range"},
