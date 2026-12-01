@@ -147,3 +147,74 @@ func testCommitToDroppedTable(t *testing.T, cfg Config) {
 	require.NoError(t, err)
 	assert.False(t, exists, "a commit to a dropped table must not recreate it")
 }
+
+// testUpdateTableSpec asserts that a partition spec change committed through a
+// transaction becomes the current spec on a fresh load.
+func testUpdateTableSpec(t *testing.T, cfg Config) {
+	ctx := context.Background()
+	cat := cfg.NewCatalog(t)
+
+	ident, tbl := createTable(t, cat)
+	originalSpec := tbl.Spec()
+
+	txn := tbl.NewTransaction()
+	require.NoError(t, txn.UpdateSpec(true).
+		AddField("id", iceberg.BucketTransform{NumBuckets: 16}, "id_bucket").
+		Commit())
+	_, err := txn.Commit(ctx)
+	require.NoError(t, err)
+
+	loaded, err := cat.LoadTable(ctx, ident)
+	require.NoError(t, err)
+
+	spec := loaded.Spec()
+	assert.NotEqual(t, originalSpec.ID(), spec.ID(), "spec update should produce a new spec ID")
+	require.Equal(t, 1, spec.NumFields(), "loaded spec should have the added field")
+	field := spec.Field(0)
+	assert.Equal(t, iceberg.PartitionDataIDStart, field.FieldID)
+	assert.Equal(t, "id_bucket", field.Name)
+	assert.Equal(t, iceberg.BucketTransform{NumBuckets: 16}, field.Transform)
+	assert.Equal(t, "id", sourceName(t, loaded.Schema(), field.SourceIDs))
+}
+
+// testUpdateTableSortOrder asserts that a sort order committed through a
+// transaction becomes the current sort order on a fresh load.
+func testUpdateTableSortOrder(t *testing.T, cfg Config) {
+	ctx := context.Background()
+	cat := cfg.NewCatalog(t)
+
+	ident, tbl := createTable(t, cat)
+
+	sourceID := func(name string) int {
+		field, ok := tbl.Schema().FindFieldByName(name)
+		require.Truef(t, ok, "column %q should be in the schema", name)
+
+		return field.ID
+	}
+	order, err := table.NewSortOrder(table.InitialSortOrderID, []table.SortField{
+		{SourceIDs: []int{sourceID("data")}, Transform: iceberg.IdentityTransform{}, Direction: table.SortASC, NullOrder: table.NullsFirst},
+		{SourceIDs: []int{sourceID("id")}, Transform: iceberg.BucketTransform{NumBuckets: 16}, Direction: table.SortDESC, NullOrder: table.NullsLast},
+	})
+	require.NoError(t, err)
+
+	txn := tbl.NewTransaction()
+	require.NoError(t, txn.ReplaceSortOrder(order))
+	_, err = txn.Commit(ctx)
+	require.NoError(t, err)
+
+	loaded, err := cat.LoadTable(ctx, ident)
+	require.NoError(t, err)
+
+	got := loaded.SortOrder()
+	require.False(t, got.IsUnsorted(), "loaded table should be sorted")
+	assert.NotEqual(t, table.UnsortedSortOrderID, got.OrderID())
+	require.Equal(t, order.Len(), got.Len(), "loaded sort order should have the committed fields")
+
+	for i, gotField := range got.Fields() {
+		want := order.Field(i)
+		assert.Equal(t, want.Direction, gotField.Direction)
+		assert.Equal(t, want.NullOrder, gotField.NullOrder)
+		assert.Equal(t, want.Transform, gotField.Transform)
+		assert.Equal(t, sourceName(t, tbl.Schema(), want.SourceIDs), sourceName(t, loaded.Schema(), gotField.SourceIDs))
+	}
+}

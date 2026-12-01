@@ -146,6 +146,8 @@ func RunCatalogTests(t *testing.T, cfg Config) {
 	t.Run("CommitToDroppedTable", func(t *testing.T) { testCommitToDroppedTable(t, cfg) })
 	t.Run("CreateTableWithPartitionSpec", func(t *testing.T) { testCreateTableWithPartitionSpec(t, cfg) })
 	t.Run("CreateTableWithSortOrder", func(t *testing.T) { testCreateTableWithSortOrder(t, cfg) })
+	t.Run("UpdateTableSpec", func(t *testing.T) { testUpdateTableSpec(t, cfg) })
+	t.Run("UpdateTableSortOrder", func(t *testing.T) { testUpdateTableSortOrder(t, cfg) })
 
 	t.Run("CreateNamespace", func(t *testing.T) { testCreateNamespace(t, cfg) })
 	t.Run("CreateNamespaceThatAlreadyExists", func(t *testing.T) { testCreateNamespaceThatAlreadyExists(t, cfg) })

@@ -30,6 +30,8 @@ import (
 )
 
 // SchemeFactory creates an IO implementation for a URI and its properties.
+// On success, return a non-nil IO implementation. [Registry.LoadFS] returns
+// [ErrNilFileIO] when a factory returns a nil interface and no error.
 type SchemeFactory func(ctx context.Context, parsed *url.URL, props map[string]string) (IO, error)
 
 var (
@@ -37,6 +39,8 @@ var (
 	ErrSchemeAlreadyRegistered = errors.New("io scheme already registered")
 	// ErrInvalidSchemeFactory indicates that an attempt was made to register a nil factory.
 	ErrInvalidSchemeFactory = errors.New("io scheme factory is nil")
+	// ErrNilFileIO indicates that a scheme factory returned nil without an error.
+	ErrNilFileIO = errors.New("io scheme factory returned nil FileIO")
 )
 
 // Registry manages FileIO factories for URI schemes. A registry may be used by
@@ -190,5 +194,13 @@ func (r *Registry) inferFileIOFromScheme(ctx context.Context, path string, props
 		return nil, fmt.Errorf("%w for path %q (scheme: %s)", ErrIOSchemeNotFound, path, parsed.Scheme)
 	}
 
-	return factory(ctx, parsed, props)
+	iofs, err := factory(ctx, parsed, props)
+	if err != nil {
+		return nil, err
+	}
+	if iofs == nil {
+		return nil, fmt.Errorf("%w for scheme %q", ErrNilFileIO, parsed.Scheme)
+	}
+
+	return iofs, nil
 }
