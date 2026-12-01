@@ -184,7 +184,7 @@ func TestNoOpExpireSnapshotsDoesNotBlockRebase(t *testing.T) {
 
 	tx := tbl.NewTransaction()
 	require.NoError(t, tx.SetProperties(iceberg.Properties{"offsets": "42"}))
-	require.NoError(t, tx.ExpireSnapshots())
+	require.NoError(t, tx.ExpireSnapshots(t.Context()))
 	_, err := tx.Commit(t.Context())
 	require.NoError(t, err)
 	assert.Equal(t, int32(2), cat.attempts.Load())
@@ -199,11 +199,11 @@ func TestNoOpExpireSnapshotsRejectsFinishedTransaction(t *testing.T) {
 	committed := tbl.NewTransaction()
 	_, err := committed.Commit(t.Context())
 	require.NoError(t, err)
-	assert.ErrorContains(t, committed.ExpireSnapshots(), "already been committed")
+	assert.ErrorContains(t, committed.ExpireSnapshots(t.Context()), "already been committed")
 
 	unusable := tbl.NewTransaction()
 	unusable.unusable = true
-	assert.ErrorIs(t, unusable.ExpireSnapshots(), ErrTransactionUnusable)
+	assert.ErrorIs(t, unusable.ExpireSnapshots(t.Context()), ErrTransactionUnusable)
 }
 
 // Why: ref assertions are deduplicated by (type, ref), so assertions
