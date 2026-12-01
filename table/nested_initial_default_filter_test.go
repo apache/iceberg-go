@@ -108,3 +108,44 @@ func TestScanNestedInitialDefaultRespectsParentValidity(t *testing.T) {
 		})
 	}
 }
+
+func TestCopyOnWriteDeleteNestedInitialDefault(t *testing.T) {
+	oldSchema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{
+			ID: 2, Name: "loc",
+			Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 3, Name: "city", Type: iceberg.PrimitiveTypes.String},
+			),
+		},
+	)
+	tbl := newEqDeleteReadTestTableWithSchema(t, oldSchema, iceberg.Properties{
+		table.PropertyFormatVersion: "3",
+		table.WriteDeleteModeKey:    table.WriteModeCopyOnWrite,
+	})
+	fileSchema, err := table.SchemaToArrowSchema(oldSchema, nil, false, false)
+	require.NoError(t, err)
+	dataPath := tbl.Location() + "/data/copy-on-write-nested-default.parquet"
+	writeParquetFile(t, dataPath, fileSchema,
+		`[{"id":1,"loc":{"city":"Berlin"}},{"id":2,"loc":null}]`)
+
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.AddDataFilesByPath(t.Context(), []string{dataPath}, nil, false))
+	tbl, err = tx.Commit(t.Context())
+	require.NoError(t, err)
+	tx = tbl.NewTransaction()
+	require.NoError(t, tx.UpdateSchema(true, false).
+		AddColumn([]string{"loc", "country"}, iceberg.PrimitiveTypes.String, "", false, iceberg.StringLiteral("DE")).
+		Commit())
+	tbl, err = tx.Commit(t.Context())
+	require.NoError(t, err)
+
+	tbl, err = tbl.Delete(t.Context(), iceberg.EqualTo(iceberg.Reference("loc.country"), "DE"), nil)
+	require.NoError(t, err)
+	result, err := tbl.Scan(table.WithRowFilter(iceberg.AlwaysTrue{}), table.WithSelectedFields("id")).ToArrowTable(t.Context())
+	require.NoError(t, err)
+	defer result.Release()
+	require.EqualValues(t, 1, result.NumRows())
+	chunk := result.Column(0).Data().Chunks()[0].(*array.Int64)
+	require.EqualValues(t, 2, chunk.Value(0))
+}

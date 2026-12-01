@@ -1645,6 +1645,17 @@ type arrowScan struct {
 	added *addedDeleteState
 }
 
+func (as *arrowScan) logicalFilterSchema(fallback *iceberg.Schema) *iceberg.Schema {
+	if as.filterSchema != nil {
+		return as.filterSchema
+	}
+	if as.scanSchema != nil {
+		return as.scanSchema
+	}
+
+	return fallback
+}
+
 // preparedFileRead contains the physical schema projection shared by tasks
 // reading the same data file with the same equality-delete field IDs. The
 // actual FileReader is intentionally not shared: split tasks may run
@@ -1943,6 +1954,9 @@ func (as *arrowScan) emptyBatchSchema() (*arrow.Schema, error) {
 // filters. A pruned projection might omit every old child of the containing
 // struct, losing the parent's null bitmap. Reading the complete physical
 // schema preserves that validity so logical defaults can be applied correctly.
+// This path reads every physical column and skips cached Parquet filter plans,
+// including row-group statistics, bloom-filter, and dictionary pruning. Wide
+// files therefore read more column data and scan more row groups.
 func fullPhysicalReadSchema(rdr tblutils.FileReader, invariants *arrowScanInvariants) (*iceberg.Schema, error) {
 	physical, err := rdr.Schema()
 	if err != nil {
@@ -2686,10 +2700,7 @@ func (as *arrowScan) processRecordsWithPlans(
 				DictionaryPreds: plans.pruning.dictionaryPreds,
 			}
 		} else {
-			logicalSchema := as.filterSchema
-			if logicalSchema == nil {
-				logicalSchema = as.projectedSchema
-			}
+			logicalSchema := as.logicalFilterSchema(as.projectedSchema)
 
 			hasMissingDefault, err := pruningFilterHasMissingInitialDefault(
 				pruningFilter, logicalSchema, fileSchema)
@@ -3352,10 +3363,7 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 
 	var logicalDefaultSchema *iceberg.Schema
 	if needsLogicalDefaultFilter {
-		logicalDefaultSchema = as.filterSchema
-		if logicalDefaultSchema == nil {
-			logicalDefaultSchema = as.scanSchema
-		}
+		logicalDefaultSchema = as.logicalFilterSchema(nil)
 		if logicalDefaultSchema == nil {
 			return fmt.Errorf("%w: missing logical schema for nested initial-default filter", iceberg.ErrInvalidSchema)
 		}
@@ -3402,6 +3410,7 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 			defer r.Release()
 
 			return ToRequestedSchema(ctx, outputSchema, inputSchema, r, SchemaOptions{
+				IncludeFieldIDs: true,
 				UseLargeTypes:   as.useLargeTypes,
 				TableProperties: invariants.tableProperties,
 			})
