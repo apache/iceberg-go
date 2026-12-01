@@ -327,7 +327,7 @@ func (l Float32Literal) MarshalJSON() ([]byte, error) {
 		return nil, fmt.Errorf("%w: cannot serialize non-finite float %v", ErrInvalidArgument, f)
 	}
 
-	return json.Marshal(float32(l))
+	return marshalJSONFloat(float32(l))
 }
 
 func (l Float64Literal) MarshalJSON() ([]byte, error) {
@@ -335,7 +335,22 @@ func (l Float64Literal) MarshalJSON() ([]byte, error) {
 		return nil, fmt.Errorf("%w: cannot serialize non-finite float %v", ErrInvalidArgument, f)
 	}
 
-	return json.Marshal(float64(l))
+	return marshalJSONFloat(float64(l))
+}
+
+// marshalJSONFloat writes a float or double so it always has a fraction or an
+// exponent: 1.0 is written as 1.0, not 1. The spec allows any JSON number,
+// but Java's SingleValueParser rejects 1 for a float or double.
+func marshalJSONFloat[T float32 | float64](f T) ([]byte, error) {
+	b, err := json.Marshal(f)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.ContainsAny(b, ".eE") {
+		b = append(b, ".0"...)
+	}
+
+	return b, nil
 }
 
 func (l DateLiteral) MarshalJSON() ([]byte, error) {
