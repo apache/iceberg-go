@@ -15,14 +15,6 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// Package uuid wraps the UUID implementation so it can be swapped for the
-// standard library without touching callers, which should use this package
-// instead of naming the implementation. Only API that both
-// google/uuid and the standard library uuid package can provide
-// belongs here.
-//
-// uuid_google.go builds on google/uuid before Go 1.27 and
-// uuid_std.go on the standard library from Go 1.27 on.
 package uuid
 
 import "reflect"
@@ -34,6 +26,10 @@ func PassTo[T ~[16]byte](f func(T) error, u UUID) error { return f(T(u)) }
 // FromArray converts v, a value of any 16-byte UUID type such as the one
 // arrow-go's variant values hold, to UUID.
 func FromArray(v any) (UUID, bool) {
+	if u, ok := v.(UUID); ok {
+		return u, true
+	}
+
 	rv := reflect.ValueOf(v)
 	if rv.Kind() != reflect.Array || !rv.CanConvert(reflect.TypeFor[UUID]()) {
 		return UUID{}, false
