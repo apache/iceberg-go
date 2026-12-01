@@ -166,6 +166,7 @@ func metadataEagerFuzzSeed(data []byte) []byte {
 	seed = append(seed, bytes.Repeat([]byte{'x'}, padding)...)
 	seed = append(seed, suffix...)
 	seed = append(seed, data[1:]...)
+
 	return seed
 }
 
