@@ -2515,7 +2515,7 @@ func TestTransactionStagedTableConcurrentWithExpireSnapshots(t *testing.T) {
 	var wg sync.WaitGroup
 	wg.Go(func() {
 		for range n {
-			assert.NoError(t, txn.ExpireSnapshots())
+			assert.NoError(t, txn.ExpireSnapshots(t.Context()))
 		}
 	})
 	wg.Go(func() {
