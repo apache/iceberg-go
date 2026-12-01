@@ -632,6 +632,11 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 				TableProperties:   r.factory.tableProps,
 			}, r.factory.arrowSchema)
 		record.Release()
+		if err == nil {
+			if err = checkRequiredNulls(r.factory.fileSchema, converted); err != nil {
+				converted.Release()
+			}
+		}
 		if err != nil {
 			r.sendError(err)
 
