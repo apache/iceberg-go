@@ -249,9 +249,13 @@ func (t *Transaction) StageRewrittenDataFilesByPath(
 		return nil
 	})
 
-	return rewrite.commit(ctx, func(cfg *dataFileCfg) {
-		cfg.replacementPathValidator = &validator
-	})
+	rewrite.skipReplacementPathTracking = true
+	if err := rewrite.Commit(ctx); err != nil {
+		return err
+	}
+	t.addValidator(validator)
+
+	return nil
 }
 
 // completePathRewriteMetricTotals sums only columns reported by every file.

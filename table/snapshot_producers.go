@@ -1509,19 +1509,12 @@ func manifestPaths(ctx context.Context, fio iceio.IO, s *Snapshot) (map[string]s
 
 // trackReplacementPaths records the manifest paths already checked
 // while staging a replacement so a replay only scans new data manifests.
-func (sp *snapshotProducer) trackReplacementPaths(ctx context.Context, parent *Snapshot, paths map[string]struct{}) error {
+func (sp *snapshotProducer) trackReplacementPaths(paths, checkedManifests map[string]struct{}) {
 	if len(paths) == 0 {
-		return nil
+		return
 	}
-
-	checked, err := manifestPaths(ctx, sp.io, parent)
-	if err != nil {
-		return err
-	}
-	sp.duplicateCheckPaths = paths
-	sp.checkedManifests = checked
-
-	return nil
+	sp.duplicateCheckPaths = maps.Clone(paths)
+	sp.checkedManifests = checkedManifests
 }
 
 // checkDuplicatePaths fails if a data file live on parent has a path in

@@ -57,16 +57,17 @@ import (
 // Commit has been called, a second call returns an error regardless
 // of whether the first call succeeded.
 type RewriteFiles struct {
-	txn                     *Transaction
-	dataFilesToDelete       []iceberg.DataFile
-	dataFilesToAdd          []iceberg.DataFile
-	deleteFilesToAdd        []rewriteDeleteFileAddition
-	deleteFilesToRemove     []iceberg.DataFile
-	autoDeleteFilesToRemove []iceberg.DataFile
-	dataSequenceNumber      *int64
-	snapshotProps           iceberg.Properties
-	err                     error
-	committed               bool
+	txn                         *Transaction
+	dataFilesToDelete           []iceberg.DataFile
+	dataFilesToAdd              []iceberg.DataFile
+	deleteFilesToAdd            []rewriteDeleteFileAddition
+	deleteFilesToRemove         []iceberg.DataFile
+	autoDeleteFilesToRemove     []iceberg.DataFile
+	dataSequenceNumber          *int64
+	snapshotProps               iceberg.Properties
+	skipReplacementPathTracking bool
+	err                         error
+	committed                   bool
 }
 
 type rewriteDeleteFileAddition struct {
@@ -340,6 +341,9 @@ func (r *RewriteFiles) commit(ctx context.Context, extraOpts ...WriteOption) err
 	}
 
 	opts := []WriteOption{withRewriteSemantics()}
+	if r.skipReplacementPathTracking {
+		opts = append(opts, withSkipReplacementPathTracking())
+	}
 	if r.dataSequenceNumber != nil {
 		opts = append(opts, withDataSequenceNumber(*r.dataSequenceNumber))
 	}
