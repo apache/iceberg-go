@@ -241,3 +241,139 @@ func testDropNamespaceWithView(t *testing.T, cfg Config) {
 	require.NoError(t, err)
 	assert.True(t, exists, "view should still exist after a rejected namespace drop")
 }
+
+// newRenamableViewCatalog returns a fresh catalog from cfg and its view rename
+// capability. It skips the test when the catalog has no view support or
+// cannot rename views.
+func newRenamableViewCatalog(t *testing.T, cfg Config) (catalog.Catalog, catalog.ViewCatalog, catalog.RenamableViewCatalog) {
+	t.Helper()
+
+	cat, views := newViewCatalog(t, cfg)
+	renamer, ok := catalog.As[catalog.RenamableViewCatalog](cat)
+	if !ok {
+		t.Skip("catalog does not implement catalog.RenamableViewCatalog")
+	}
+
+	return cat, views, renamer
+}
+
+// testRenameView asserts that a renamed view is visible only under its new
+// identifier.
+func testRenameView(t *testing.T, cfg Config) {
+	ctx := context.Background()
+	cat, views, renamer := newRenamableViewCatalog(t, cfg)
+	namespace, from := newIdentifiers()
+	to := table.Identifier{namespace[0], "renamed"}
+
+	require.NoError(t, cat.CreateNamespace(ctx, namespace, nil))
+	t.Cleanup(func() { _ = cat.DropNamespace(ctx, namespace) })
+
+	createView(t, views, from)
+	t.Cleanup(func() { _ = views.DropView(ctx, to) })
+
+	_, err := renamer.RenameView(ctx, from, to)
+	require.NoError(t, err)
+
+	exists, err := views.CheckViewExists(ctx, from)
+	require.NoError(t, err)
+	assert.False(t, exists, "source view should not exist after rename")
+
+	_, err = views.LoadView(ctx, from)
+	require.ErrorIs(t, err, catalog.ErrNoSuchView)
+
+	v, err := views.LoadView(ctx, to)
+	require.NoError(t, err)
+	assertConformanceView(t, to, v)
+
+	assert.Equal(t, []table.Identifier{to}, listViews(t, views, namespace))
+}
+
+// testRenameViewAcrossNamespaces asserts that a view can be renamed into
+// another namespace.
+func testRenameViewAcrossNamespaces(t *testing.T, cfg Config) {
+	ctx := context.Background()
+	cat, views, renamer := newRenamableViewCatalog(t, cfg)
+	fromNamespace, from := newIdentifiers()
+	toNamespace, to := newIdentifiers()
+
+	require.NoError(t, cat.CreateNamespace(ctx, fromNamespace, nil))
+	t.Cleanup(func() { _ = cat.DropNamespace(ctx, fromNamespace) })
+	require.NoError(t, cat.CreateNamespace(ctx, toNamespace, nil))
+	t.Cleanup(func() { _ = cat.DropNamespace(ctx, toNamespace) })
+
+	createView(t, views, from)
+	t.Cleanup(func() { _ = views.DropView(ctx, to) })
+
+	_, err := renamer.RenameView(ctx, from, to)
+	require.NoError(t, err)
+
+	v, err := views.LoadView(ctx, to)
+	require.NoError(t, err)
+	assertConformanceView(t, to, v)
+
+	assert.Empty(t, listViews(t, views, fromNamespace), "source namespace should have no views after rename")
+	assert.Equal(t, []table.Identifier{to}, listViews(t, views, toNamespace))
+}
+
+// testRenameMissingView asserts that renaming a view that was never created
+// reports that the view does not exist.
+func testRenameMissingView(t *testing.T, cfg Config) {
+	ctx := context.Background()
+	cat, views, renamer := newRenamableViewCatalog(t, cfg)
+	namespace, from := newIdentifiers()
+	to := table.Identifier{namespace[0], "renamed"}
+
+	require.NoError(t, cat.CreateNamespace(ctx, namespace, nil))
+	t.Cleanup(func() { _ = cat.DropNamespace(ctx, namespace) })
+	t.Cleanup(func() { _ = views.DropView(ctx, to) })
+
+	_, err := renamer.RenameView(ctx, from, to)
+	require.ErrorIs(t, err, catalog.ErrNoSuchView)
+}
+
+// testRenameViewToMissingNamespace asserts that renaming a view into a
+// namespace that does not exist is rejected and leaves the source view in
+// place.
+func testRenameViewToMissingNamespace(t *testing.T, cfg Config) {
+	ctx := context.Background()
+	cat, views, renamer := newRenamableViewCatalog(t, cfg)
+	namespace, from := newIdentifiers()
+	_, to := newIdentifiers()
+
+	require.NoError(t, cat.CreateNamespace(ctx, namespace, nil))
+	t.Cleanup(func() { _ = cat.DropNamespace(ctx, namespace) })
+
+	createView(t, views, from)
+	t.Cleanup(func() { _ = views.DropView(ctx, to) })
+
+	_, err := renamer.RenameView(ctx, from, to)
+	require.ErrorIs(t, err, catalog.ErrNoSuchNamespace)
+
+	exists, err := views.CheckViewExists(ctx, from)
+	require.NoError(t, err)
+	assert.True(t, exists, "source view should still exist after a rejected rename")
+}
+
+// testRenameViewToExisting asserts that renaming onto an existing view is
+// rejected and leaves both views in place.
+func testRenameViewToExisting(t *testing.T, cfg Config) {
+	ctx := context.Background()
+	cat, views, renamer := newRenamableViewCatalog(t, cfg)
+	namespace, from := newIdentifiers()
+	to := table.Identifier{namespace[0], "other"}
+
+	require.NoError(t, cat.CreateNamespace(ctx, namespace, nil))
+	t.Cleanup(func() { _ = cat.DropNamespace(ctx, namespace) })
+
+	createView(t, views, from)
+	createView(t, views, to)
+
+	_, err := renamer.RenameView(ctx, from, to)
+	require.ErrorIs(t, err, catalog.ErrViewAlreadyExists)
+
+	for _, ident := range []table.Identifier{from, to} {
+		v, err := views.LoadView(ctx, ident)
+		require.NoError(t, err)
+		assertConformanceView(t, ident, v)
+	}
+}
