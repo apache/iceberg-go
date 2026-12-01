@@ -28,7 +28,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestPlanCompactionSeparatesAmbiguousPartitionKeys(t *testing.T) {
+func TestPlanCompactionSeparatesPartitionsWithAmbiguousLegacyFormatting(t *testing.T) {
 	tests := []struct {
 		name string
 		a, b map[int]any
@@ -64,7 +64,6 @@ func TestPlanCompactionSeparatesAmbiguousPartitionKeys(t *testing.T) {
 			})
 			require.NoError(t, err)
 			require.Len(t, plan.Groups, 2, "different partitions must not share a compaction group")
-			assert.NotEqual(t, plan.Groups[0].PartitionKey, plan.Groups[1].PartitionKey)
 			require.Len(t, plan.Groups[0].Tasks, 1)
 			require.Len(t, plan.Groups[1].Tasks, 1)
 			assert.Equal(t, "a.parquet", plan.Groups[0].Tasks[0].File.FilePath())

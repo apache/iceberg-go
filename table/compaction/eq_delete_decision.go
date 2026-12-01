@@ -30,9 +30,10 @@ import (
 // planned rewrite has logically removed its rewrite set. It is the input to
 // [DecideDeadEqualityDeletes] and [DecideDeadEqualityDeletesWithSpecs].
 //
-// EmptyPartMinSeq and PartMinSeq retain the original survey layout used by
-// DecideDeadEqualityDeletes. Spec-aware callers should populate the survey
-// with [SurvivorSurvey.AddSurvivorWithSpec].
+// EmptyPartMinSeq and PartMinSeq provide the conservative summary used by
+// DecideDeadEqualityDeletes. PartMinSeq keys are opaque canonical partition
+// identifiers; callers should not depend on their encoding. Spec-aware callers
+// should populate the survey with [SurvivorSurvey.AddSurvivorWithSpec].
 //
 // Sentinel "no survivor in this bucket" is math.MaxInt64.
 type SurvivorSurvey struct {

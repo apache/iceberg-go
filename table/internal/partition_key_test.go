@@ -15,7 +15,7 @@
 // specific language governing permissions and limitations
 // under the License.
 
-package compaction
+package internal
 
 import (
 	"bytes"
@@ -26,7 +26,6 @@ import (
 	"testing"
 
 	"github.com/apache/iceberg-go"
-	tblutils "github.com/apache/iceberg-go/table/internal"
 	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
@@ -55,9 +54,9 @@ func TestAppendPartitionTupleDeterministic(t *testing.T) {
 				reversed[id] = partition[id]
 			}
 			for _, prefix := range []string{"", "42:"} {
-				got, err := tblutils.AppendPartitionTuple([]byte(prefix), partition)
+				got, err := AppendPartitionTuple([]byte(prefix), partition)
 				require.NoError(t, err)
-				want, err := tblutils.AppendPartitionTuple([]byte(prefix), reversed)
+				want, err := AppendPartitionTuple([]byte(prefix), reversed)
 				require.NoError(t, err)
 				if !bytes.Equal(got, want) {
 					t.Fatalf("fields=%d seed=%d prefix=%q: got %q, want %q",
@@ -101,9 +100,9 @@ func TestAppendPartitionTupleCollisionResistance(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			a, err := tblutils.CanonicalPartitionKey(7, tt.a)
+			a, err := CanonicalPartitionKey(7, tt.a)
 			require.NoError(t, err)
-			b, err := tblutils.CanonicalPartitionKey(7, tt.b)
+			b, err := CanonicalPartitionKey(7, tt.b)
 			require.NoError(t, err)
 			require.NotEqual(t, a, b)
 		})
@@ -123,9 +122,9 @@ func TestAppendPartitionTupleNormalizesDecodedValues(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			a, err := tblutils.CanonicalPartitionKey(1, map[int]any{1000: tt.a})
+			a, err := CanonicalPartitionKey(1, map[int]any{1000: tt.a})
 			require.NoError(t, err)
-			b, err := tblutils.CanonicalPartitionKey(1, map[int]any{1000: tt.b})
+			b, err := CanonicalPartitionKey(1, map[int]any{1000: tt.b})
 			require.NoError(t, err)
 			if a != b {
 				t.Fatalf("equivalent partition values have different keys %q and %q", a, b)
@@ -137,7 +136,7 @@ func TestAppendPartitionTupleNormalizesDecodedValues(t *testing.T) {
 func TestCanonicalPartitionKeyKeepsSpecPrefix(t *testing.T) {
 	for _, specID := range []int32{math.MinInt32, -1, 0, 1, math.MaxInt32} {
 		for _, partition := range []map[int]any{nil, {1000: strings.Repeat("x", 128)}} {
-			got, err := tblutils.CanonicalPartitionKey(specID, partition)
+			got, err := CanonicalPartitionKey(specID, partition)
 			require.NoError(t, err)
 			require.True(t, strings.HasPrefix(got, fmt.Sprintf("%d:", specID)))
 		}
@@ -158,18 +157,18 @@ func TestCanonicalPartitionKeySeparatesEmptyAndDifferentFieldIDs(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			first, err := tblutils.CanonicalPartitionKey(3, tc.a)
+			first, err := CanonicalPartitionKey(3, tc.a)
 			require.NoError(t, err)
-			second, err := tblutils.CanonicalPartitionKey(3, tc.b)
+			second, err := CanonicalPartitionKey(3, tc.b)
 			require.NoError(t, err)
 			require.NotEqual(t, first, second)
 		})
 	}
 
 	partition := map[int]any{1000: "same"}
-	first, err := tblutils.CanonicalPartitionKey(1, partition)
+	first, err := CanonicalPartitionKey(1, partition)
 	require.NoError(t, err)
-	second, err := tblutils.CanonicalPartitionKey(2, partition)
+	second, err := CanonicalPartitionKey(2, partition)
 	require.NoError(t, err)
 	require.NotEqual(t, first, second, "the partition spec is part of the key")
 }
@@ -184,9 +183,9 @@ func TestCanonicalPartitionKeyNormalizesTemporalRepresentations(t *testing.T) {
 		{name: "timestamp nanos and integer", a: iceberg.TimestampNano(1234), b: int64(1234)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			first, err := tblutils.CanonicalPartitionKey(1, map[int]any{1000: tc.a})
+			first, err := CanonicalPartitionKey(1, map[int]any{1000: tc.a})
 			require.NoError(t, err)
-			second, err := tblutils.CanonicalPartitionKey(1, map[int]any{1000: tc.b})
+			second, err := CanonicalPartitionKey(1, map[int]any{1000: tc.b})
 			require.NoError(t, err)
 			require.Equal(t, first, second)
 		})
