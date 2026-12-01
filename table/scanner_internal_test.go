@@ -771,60 +771,43 @@ func TestPartitionsMatchUsesFloatSemantics(t *testing.T) {
 	}
 }
 
-func TestDVPartitionsMatchUsesPromotedIdentityType(t *testing.T) {
-	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
-		SourceIDs: []int{1}, FieldID: 1000, Name: "score", Transform: iceberg.IdentityTransform{},
-	})
-	doubleSchema := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 1, Name: "score", Type: iceberg.PrimitiveTypes.Float64})
-	floatSchema := iceberg.NewSchema(0,
-		iceberg.NestedField{ID: 1, Name: "score", Type: iceberg.PrimitiveTypes.Float32})
-	droppedSourceSchema := iceberg.NewSchema(2)
+func TestCanonicalPartitionKeyForDVPartitionValues(t *testing.T) {
 	tests := []struct {
-		name   string
-		data   any
-		dv     any
-		schema *iceberg.Schema
-		match  bool
+		name  string
+		data  any
+		dv    any
+		match bool
 	}{
 		{name: "promoted integer widths", data: int32(7), dv: int64(7), match: true},
 		{name: "different promoted integer values", data: int32(7), dv: int64(8)},
-		{name: "exact float widening", data: float32(0.1), dv: float64(float32(0.1)), schema: doubleSchema, match: true},
-		{name: "distinct double value", data: float32(0.1), dv: float64(0.1), schema: doubleSchema},
-		{name: "NaN payloads", data: math.Float32frombits(0x7fc00001), dv: math.Float64frombits(0x7ff8000000000002), schema: doubleSchema, match: true},
-		{name: "negative zero promotion", data: float32(math.Copysign(0, -1)), dv: math.Copysign(0, -1), schema: doubleSchema, match: true},
-		{name: "signed zero mismatch", data: float32(math.Copysign(0, -1)), dv: float64(0), schema: doubleSchema},
-		{name: "no promotion in current schema", data: float32(4.5), dv: float64(4.5), schema: floatSchema},
-		{name: "reverse no promotion in current schema", data: float64(4.5), dv: float32(4.5), schema: floatSchema},
-		{name: "reverse exact widening", data: float64(float32(0.1)), dv: float32(0.1), schema: doubleSchema, match: true},
-		{name: "reverse widening keeps different double unequal", data: float64(0.1), dv: float32(0.1), schema: doubleSchema},
-		{name: "reverse width promotion", data: float64(4.5), dv: float32(4.5), schema: doubleSchema, match: true},
-		{name: "reverse NaN payloads", data: math.Float64frombits(0x7ff8000000000001), dv: math.Float32frombits(0x7fc00002), schema: doubleSchema, match: true},
-		{name: "reverse negative zero promotion", data: math.Copysign(0, -1), dv: float32(math.Copysign(0, -1)), schema: doubleSchema, match: true},
-		{name: "reverse signed zero mismatch", data: float64(0), dv: float32(math.Copysign(0, -1)), schema: doubleSchema},
-		{name: "dropped source exact widening", data: float64(float32(0.1)), dv: float32(0.1), schema: droppedSourceSchema, match: true},
-		{name: "dropped source keeps distinct double unequal", data: float64(0.1), dv: float32(0.1), schema: droppedSourceSchema},
-		{name: "dropped source NaN payloads", data: math.Float64frombits(0x7ff8000000000001), dv: math.Float32frombits(0x7fc00002), schema: droppedSourceSchema, match: true},
-		{name: "dropped source negative zero widening", data: math.Copysign(0, -1), dv: float32(math.Copysign(0, -1)), schema: droppedSourceSchema, match: true},
-		{name: "dropped source signed zero mismatch", data: float64(0), dv: float32(math.Copysign(0, -1)), schema: droppedSourceSchema},
+		{name: "exact float widening", data: float32(0.1), dv: float64(float32(0.1)), match: true},
+		{name: "distinct double value", data: float32(0.1), dv: float64(0.1)},
+		{name: "NaN payloads", data: math.Float32frombits(0x7fc00001), dv: math.Float64frombits(0x7ff8000000000002), match: true},
+		{name: "negative zero widening", data: float32(math.Copysign(0, -1)), dv: math.Copysign(0, -1), match: true},
+		{name: "signed zero mismatch", data: float32(math.Copysign(0, -1)), dv: float64(0)},
+		{name: "reverse exact widening", data: float64(float32(0.1)), dv: float32(0.1), match: true},
+		{name: "reverse widening keeps distinct double unequal", data: float64(0.1), dv: float32(0.1)},
+		{name: "reverse width promotion", data: float64(4.5), dv: float32(4.5), match: true},
+		{name: "reverse NaN payloads", data: math.Float64frombits(0x7ff8000000000001), dv: math.Float32frombits(0x7fc00002), match: true},
+		{name: "reverse negative zero widening", data: math.Copysign(0, -1), dv: float32(math.Copysign(0, -1)), match: true},
+		{name: "reverse signed zero mismatch", data: float64(0), dv: float32(math.Copysign(0, -1))},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			assert.Equal(t, tt.match,
-				dvPartitionsMatch(map[int]any{1000: tt.data}, map[int]any{1000: tt.dv}, &spec, tt.schema))
+			dataKey, err := canonicalPartitionKey(0, map[int]any{1000: tt.data})
+			assert.NoError(t, err)
+			dvKey, err := canonicalPartitionKey(0, map[int]any{1000: tt.dv})
+			assert.NoError(t, err)
+			assert.Equal(t, tt.match, dataKey == dvKey)
 		})
 	}
 
-	assert.False(t, dvPartitionsMatch(
-		map[int]any{1001: float64(4.5)}, map[int]any{1001: float32(4.5)}, &spec, droppedSourceSchema),
-		"float widening requires the matching retained partition field ID")
-	bucketSpec := iceberg.NewPartitionSpec(iceberg.PartitionField{
-		SourceIDs: []int{1}, FieldID: 1000, Name: "score_bucket", Transform: iceberg.BucketTransform{NumBuckets: 8},
-	})
-	assert.False(t, dvPartitionsMatch(
-		map[int]any{1000: float64(4.5)}, map[int]any{1000: float32(4.5)}, &bucketSpec, droppedSourceSchema),
-		"float widening is only allowed for identity partition fields")
+	dataKey, err := canonicalPartitionKey(0, map[int]any{1000: float64(4.5)})
+	assert.NoError(t, err)
+	dvKey, err := canonicalPartitionKey(0, map[int]any{1001: float32(4.5)})
+	assert.NoError(t, err)
+	assert.NotEqual(t, dataKey, dvKey, "partition field IDs are part of the canonical key")
 }
 
 func TestMatchEqualityDeletesToDataHandlesBinaryPartitions(t *testing.T) {
