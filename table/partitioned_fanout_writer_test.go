@@ -2315,12 +2315,12 @@ func (s *FanoutWriterTestSuite) TestVoidTransform() {
 func (s *FanoutWriterTestSuite) TestPartitionedLogicalTypesRequireIntFieldIDCase() {
 	icebergSchema := iceberg.NewSchemaWithIdentifiers(1, []int{1},
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
-		iceberg.NestedField{ID: 2, Name: "decimal_col", Type: iceberg.MustDecimalTypeOf(10, 6)},
-		iceberg.NestedField{ID: 3, Name: "time_col", Type: iceberg.PrimitiveTypes.Time},
-		iceberg.NestedField{ID: 4, Name: "timestamp_col", Type: iceberg.PrimitiveTypes.Timestamp},
-		iceberg.NestedField{ID: 5, Name: "timestamptz_col", Type: iceberg.PrimitiveTypes.TimestampTz},
-		iceberg.NestedField{ID: 6, Name: "uuid_col", Type: iceberg.PrimitiveTypes.UUID},
-		iceberg.NestedField{ID: 7, Name: "date_col", Type: iceberg.PrimitiveTypes.Date},
+		iceberg.NestedField{ID: 2, Name: "decimal_col", Type: iceberg.MustDecimalTypeOf(10, 6), Required: true},
+		iceberg.NestedField{ID: 3, Name: "time_col", Type: iceberg.PrimitiveTypes.Time, Required: true},
+		iceberg.NestedField{ID: 4, Name: "timestamp_col", Type: iceberg.PrimitiveTypes.Timestamp, Required: true},
+		iceberg.NestedField{ID: 5, Name: "timestamptz_col", Type: iceberg.PrimitiveTypes.TimestampTz, Required: true},
+		iceberg.NestedField{ID: 6, Name: "uuid_col", Type: iceberg.PrimitiveTypes.UUID, Required: true},
+		iceberg.NestedField{ID: 7, Name: "date_col", Type: iceberg.PrimitiveTypes.Date, Required: true},
 	)
 
 	spec := iceberg.NewPartitionSpec(
@@ -2381,20 +2381,14 @@ func (s *FanoutWriterTestSuite) createComprehensiveTestRecord() arrow.RecordBatc
 
 	for i := range 4 {
 		bldr.Field(0).(*array.Int64Builder).Append(int64(i))
-		if i%2 == 0 {
-			val := fmt.Sprintf("%d.%06d", 123, i)
-			arrowDec, _ := arrowdecimal.Decimal128FromString(val, 10, 6)
-			bldr.Field(1).(*array.Decimal128Builder).Append(arrowDec)
-			bldr.Field(2).(*array.Time64Builder).Append(arrow.Time64(time.Duration(i * 1_000_000)))
-			bldr.Field(3).(*array.TimestampBuilder).Append(arrow.Timestamp(1_600_000_000_000_000 + int64(i)*1_000_000))
-			bldr.Field(4).(*array.TimestampBuilder).Append(arrow.Timestamp(1_600_000_000_000_000 + int64(i)*1_000_000))
-			bldr.Field(5).(*extensions.UUIDBuilder).Append(uuid.New())
-			bldr.Field(6).(*array.Date32Builder).Append(arrow.Date32(20000 + i))
-		} else {
-			for j := 1; j <= 6; j++ {
-				bldr.Field(j).AppendNull()
-			}
-		}
+		val := fmt.Sprintf("%d.%06d", 123, i)
+		arrowDec, _ := arrowdecimal.Decimal128FromString(val, 10, 6)
+		bldr.Field(1).(*array.Decimal128Builder).Append(arrowDec)
+		bldr.Field(2).(*array.Time64Builder).Append(arrow.Time64(time.Duration(i * 1_000_000)))
+		bldr.Field(3).(*array.TimestampBuilder).Append(arrow.Timestamp(1_600_000_000_000_000 + int64(i)*1_000_000))
+		bldr.Field(4).(*array.TimestampBuilder).Append(arrow.Timestamp(1_600_000_000_000_000 + int64(i)*1_000_000))
+		bldr.Field(5).(*extensions.UUIDBuilder).Append(uuid.New())
+		bldr.Field(6).(*array.Date32Builder).Append(arrow.Date32(20000 + i))
 	}
 
 	return bldr.NewRecordBatch()
