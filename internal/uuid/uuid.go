@@ -38,3 +38,7 @@ func MustParse(s string) UUID { return uuid.MustParse(s) }
 
 // FromBytes returns the UUID held in b, which must be exactly 16 bytes long.
 func FromBytes(b []byte) (UUID, error) { return uuid.FromBytes(b) }
+
+// NewV7 returns a time-ordered (version 7) UUID. It panics if the random
+// source fails, as New does.
+func NewV7() UUID { return uuid.Must(uuid.NewV7()) }

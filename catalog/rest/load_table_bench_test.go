@@ -22,8 +22,8 @@ import (
 	"fmt"
 	"testing"
 
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -111,7 +111,7 @@ func makeTableResponseWithSnapshots(snapshotCount int64) []byte {
 			ParentSnapshotID: parentID,
 			SequenceNumber:   i,
 			TimestampMs:      snapshotTimestamp,
-			ManifestList:     fmt.Sprintf("s3://warehouse/database/table/metadata/snap-%s.avro", uuid.NewString()),
+			ManifestList:     fmt.Sprintf("s3://warehouse/database/table/metadata/snap-%s.avro", uuid.New().String()),
 			Summary: &table.Summary{
 				Operation: "append",
 				Properties: map[string]string{

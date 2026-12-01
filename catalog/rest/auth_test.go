@@ -42,7 +42,7 @@ func TestOauth2AuthManager_AuthHeader_StaticToken(t *testing.T) {
 		}),
 	}
 
-	key, value, err := manager.AuthHeader()
+	key, value, err := manager.AuthHeader(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, "Authorization", key)
 	assert.Equal(t, "Bearer static_token", value)
@@ -82,7 +82,7 @@ func TestOauth2AuthManager_AuthHeader_FetchToken_Success(t *testing.T) {
 		tokenSource: cfg.TokenSource(ctx),
 	}
 
-	key, value, err := manager.AuthHeader()
+	key, value, err := manager.AuthHeader(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, "Authorization", key)
 	assert.Equal(t, "Bearer fetched_token", value)
@@ -114,14 +114,14 @@ func TestOauth2AuthManager_AuthHeader_FetchToken_ErrorResponse(t *testing.T) {
 		tokenSource: cfg.TokenSource(ctx),
 	}
 
-	_, _, err := manager.AuthHeader()
+	_, _, err := manager.AuthHeader(context.Background())
 	require.Error(t, err)
 	assert.True(t, errors.Is(err, ErrOAuthError), "error should wrap ErrOAuthError")
 	assert.Contains(t, err.Error(), "invalid_client")
 	assert.Contains(t, err.Error(), "Invalid client credentials")
 }
 
-func TestOauth2AuthManager_AuthHeaderWithContext_CallerDeadline(t *testing.T) {
+func TestOauth2AuthManager_AuthHeader_CallerDeadline(t *testing.T) {
 	mux := http.NewServeMux()
 	server := httptest.NewServer(mux)
 	defer server.Close()
@@ -148,7 +148,7 @@ func TestOauth2AuthManager_AuthHeaderWithContext_CallerDeadline(t *testing.T) {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 	defer cancel()
-	_, _, err := manager.AuthHeaderWithContext(ctx)
+	_, _, err := manager.AuthHeader(ctx)
 
 	require.ErrorIs(t, err, context.DeadlineExceeded)
 }
@@ -166,7 +166,7 @@ func (s *blockingTokenSource) Token() (*oauth2.Token, error) {
 	return &oauth2.Token{AccessToken: "shared_token", TokenType: "Bearer"}, nil
 }
 
-func TestOauth2AuthManager_AuthHeaderWithContext_SharesRefresh(t *testing.T) {
+func TestOauth2AuthManager_AuthHeader_SharesRefresh(t *testing.T) {
 	source := &blockingTokenSource{release: make(chan struct{})}
 	manager := &OAuth2AuthManager{tokenSource: source}
 
@@ -176,7 +176,7 @@ func TestOauth2AuthManager_AuthHeaderWithContext_SharesRefresh(t *testing.T) {
 		callers.Go(func() {
 			ctx, cancel := context.WithTimeout(context.Background(), 50*time.Millisecond)
 			defer cancel()
-			_, _, err := manager.AuthHeaderWithContext(ctx)
+			_, _, err := manager.AuthHeader(ctx)
 			assert.ErrorIs(t, err, context.DeadlineExceeded)
 		})
 	}
@@ -185,7 +185,7 @@ func TestOauth2AuthManager_AuthHeaderWithContext_SharesRefresh(t *testing.T) {
 
 	// The shared refresh completes in the background and serves later callers.
 	close(source.release)
-	key, value, err := manager.AuthHeader()
+	key, value, err := manager.AuthHeader(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, "Authorization", key)
 	assert.Equal(t, "Bearer shared_token", value)
@@ -216,7 +216,7 @@ func TestNewOauth2AuthManager_ReusesValidToken(t *testing.T) {
 	manager := NewOAuth2AuthManager(source)
 
 	for range 3 {
-		key, value, err := manager.AuthHeader()
+		key, value, err := manager.AuthHeader(context.Background())
 		require.NoError(t, err)
 		assert.Equal(t, "Authorization", key)
 		assert.Equal(t, "Bearer a", value)
@@ -232,7 +232,7 @@ func TestNewOauth2AuthManager_RefreshesExpiredToken(t *testing.T) {
 	manager := NewOAuth2AuthManager(source)
 
 	for _, want := range []string{"Bearer a", "Bearer b", "Bearer b"} {
-		_, value, err := manager.AuthHeaderWithContext(context.Background())
+		_, value, err := manager.AuthHeader(context.Background())
 		require.NoError(t, err)
 		assert.Equal(t, want, value)
 	}
@@ -245,7 +245,7 @@ func TestNewOauth2AuthManager_RetrieveErrorIsOAuthError(t *testing.T) {
 		ErrorDescription: "Token has been expired or revoked.",
 	}})
 
-	_, _, err := manager.AuthHeader()
+	_, _, err := manager.AuthHeader(context.Background())
 	require.ErrorIs(t, err, ErrOAuthError)
 	assert.Contains(t, err.Error(), "invalid_grant")
 	assert.Contains(t, err.Error(), "Token has been expired or revoked.")
@@ -257,7 +257,7 @@ func TestNewOauth2AuthManager_CanceledContextSkipsSource(t *testing.T) {
 
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	_, _, err := manager.AuthHeaderWithContext(ctx)
+	_, _, err := manager.AuthHeader(ctx)
 
 	require.ErrorIs(t, err, context.Canceled)
 	assert.Zero(t, source.calls.Load(), "a canceled caller must not trigger a refresh")

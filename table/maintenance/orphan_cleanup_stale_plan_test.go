@@ -26,9 +26,9 @@ import (
 	"testing"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -314,7 +314,7 @@ func TestExecuteOrphanCleanupChecksMetadataWhenV1TableHasNoUUID(t *testing.T) {
 		require.NoError(t, err)
 		parsed, err := table.ParseMetadataBytes(data)
 		require.NoError(t, err)
-		require.Equal(t, uuid.Nil, parsed.TableUUID())
+		require.Equal(t, uuid.UUID{}, parsed.TableUUID())
 
 		return parsed
 	}
