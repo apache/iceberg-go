@@ -3145,6 +3145,9 @@ func TestUnionByNameRejectsMistypedNativeDefault(t *testing.T) {
 func TestTimestampTzDefaults(t *testing.T) {
 	ts := iceberg.Timestamp(1510871468123456)
 	tsNs := iceberg.TimestampNano(1510871468123456789)
+	// Temporal defaults are stored as ISO-8601 strings, as in the JSON metadata.
+	tsStr := "2017-11-16T22:31:08.123456+00:00"
+	tsNsStr := "2017-11-16T22:31:08.123456789+00:00"
 	current := iceberg.NewSchema(1,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
 		iceberg.NestedField{ID: 2, Name: "updated", Type: iceberg.PrimitiveTypes.TimestampTz},
@@ -3164,12 +3167,12 @@ func TestTimestampTzDefaults(t *testing.T) {
 
 		created, ok := applied.FindFieldByName("created")
 		require.True(t, ok)
-		assert.Equal(t, ts, created.InitialDefault)
-		assert.Equal(t, ts, created.WriteDefault)
+		assert.Equal(t, tsStr, created.InitialDefault)
+		assert.Equal(t, tsStr, created.WriteDefault)
 		createdNs, ok := applied.FindFieldByName("created_ns")
 		require.True(t, ok)
-		assert.Equal(t, tsNs, createdNs.InitialDefault)
-		assert.Equal(t, tsNs, createdNs.WriteDefault)
+		assert.Equal(t, tsNsStr, createdNs.InitialDefault)
+		assert.Equal(t, tsNsStr, createdNs.WriteDefault)
 	})
 
 	t.Run("UpdateColumn", func(t *testing.T) {
@@ -3185,10 +3188,10 @@ func TestTimestampTzDefaults(t *testing.T) {
 
 		updated, ok := applied.FindFieldByName("updated")
 		require.True(t, ok)
-		assert.Equal(t, ts, updated.WriteDefault)
+		assert.Equal(t, tsStr, updated.WriteDefault)
 		updatedNs, ok := applied.FindFieldByName("updated_ns")
 		require.True(t, ok)
-		assert.Equal(t, tsNs, updatedNs.WriteDefault)
+		assert.Equal(t, tsNsStr, updatedNs.WriteDefault)
 	})
 
 	t.Run("UnionByName", func(t *testing.T) {
@@ -3207,13 +3210,13 @@ func TestTimestampTzDefaults(t *testing.T) {
 
 		updated, ok := applied.FindFieldByName("updated")
 		require.True(t, ok)
-		assert.Equal(t, ts, updated.WriteDefault)
+		assert.Equal(t, tsStr, updated.WriteDefault)
 		updatedNs, ok := applied.FindFieldByName("updated_ns")
 		require.True(t, ok)
-		assert.Equal(t, tsNs, updatedNs.WriteDefault)
+		assert.Equal(t, tsNsStr, updatedNs.WriteDefault)
 		created, ok := applied.FindFieldByName("created")
 		require.True(t, ok)
-		assert.Equal(t, ts, created.InitialDefault)
+		assert.Equal(t, tsStr, created.InitialDefault)
 	})
 
 	t.Run("rejects a timestamp_ns literal for a timestamptz column", func(t *testing.T) {
