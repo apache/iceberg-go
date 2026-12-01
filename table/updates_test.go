@@ -26,8 +26,8 @@ import (
 	"testing"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1061,7 +1061,7 @@ func TestAssignUUIDUpdate_ApplyRejectsNilUUID(t *testing.T) {
 	b := buildFromBase(t)
 	originalUUID := b.uuid
 
-	err := NewAssignUUIDUpdate(uuid.Nil).Apply(b)
+	err := NewAssignUUIDUpdate(uuid.UUID{}).Apply(b)
 	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
 	require.False(t, b.HasChanges())
 

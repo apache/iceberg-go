@@ -27,9 +27,8 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/internal/fieldids"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/view/internal"
-
-	"github.com/google/uuid"
 )
 
 type MetadataBuilder struct {
@@ -389,7 +388,7 @@ func (b *MetadataBuilder) SetUUID(newUUID uuid.UUID) *MetadataBuilder {
 		return b
 	}
 
-	if newUUID == uuid.Nil {
+	if newUUID == (uuid.UUID{}) {
 		b.err = errors.New("cannot set uuid to null")
 
 		return b
@@ -400,7 +399,7 @@ func (b *MetadataBuilder) SetUUID(newUUID uuid.UUID) *MetadataBuilder {
 		return b
 	}
 
-	if b.uuid != uuid.Nil {
+	if b.uuid != (uuid.UUID{}) {
 		b.err = errors.New("cannot reassign uuid")
 
 		return b
@@ -418,7 +417,7 @@ func (b *MetadataBuilder) Err() error {
 
 func (b *MetadataBuilder) buildMetadata(retainedVersions []*Version, retainedHistory []VersionLogEntry) (*metadata, error) {
 	uuid_ := b.uuid
-	if uuid_ == uuid.Nil {
+	if uuid_ == (uuid.UUID{}) {
 		uuid_ = uuid.New()
 	}
 

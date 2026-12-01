@@ -40,12 +40,12 @@ import (
 	"github.com/apache/iceberg-go/awsconfig"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/catalog/catalogtest"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	sdk "github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -58,7 +58,7 @@ func localCatalog(t *testing.T) *Catalog {
 	cfg := aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""), RetryMaxAttempts: 1}
 	c, err := NewCatalog(t.Context(), "test", cfg, iceberg.Properties{
 		"warehouse":  "file://" + filepath.ToSlash(t.TempDir()),
-		TableNameKey: "iceberg-go-" + uuid.NewString(), EndpointKey: endpoint,
+		TableNameKey: "iceberg-go-" + uuid.New().String(), EndpointKey: endpoint,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -106,7 +106,7 @@ func TestDynamoDBJavaFixtureAndRegistration(t *testing.T) {
 	fixtureID := table.Identifier{"db", "java_table"}
 	fixture := item{
 		"identifier": stringAttr("db.java_table"), "namespace": stringAttr("db"),
-		"v": stringAttr(uuid.NewString()), "p.table_type": stringAttr("ICEBERG"),
+		"v": stringAttr(uuid.New().String()), "p.table_type": stringAttr("ICEBERG"),
 		"p.metadata_location": stringAttr(tbl.MetadataLocation()),
 		"created_at":          &types.AttributeValueMemberN{Value: "123"},
 		"updated_at":          &types.AttributeValueMemberN{Value: "123"},
@@ -488,7 +488,7 @@ func TestDynamoDBNamespaceDropChildCreationRace(t *testing.T) {
 
 func TestDynamoDBRejectsNumericKeySchema(t *testing.T) {
 	c := localCatalog(t)
-	name := "incompatible-" + uuid.NewString()
+	name := "incompatible-" + uuid.New().String()
 	_, err := c.client.CreateTable(t.Context(), &sdk.CreateTableInput{
 		TableName: aws.String(name), BillingMode: types.BillingModePayPerRequest,
 		AttributeDefinitions: []types.AttributeDefinition{

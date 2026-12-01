@@ -43,11 +43,11 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/config"
 	"github.com/apache/iceberg-go/internal"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table/dv"
 	tblutils "github.com/apache/iceberg-go/table/internal"
 	"github.com/geoarrow/geoarrow-go"
-	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -2343,7 +2343,7 @@ func recordsToDataFiles(ctx context.Context, rootLocation string, meta *Metadata
 	}()
 
 	if args.writeUUID == nil {
-		u := uuid.Must(uuid.NewRandom())
+		u := uuid.New()
 		args.writeUUID = &u
 	}
 
@@ -2485,7 +2485,7 @@ func positionDeleteRecordsToDataFiles(ctx context.Context, rootLocation string, 
 	}
 
 	if args.writeUUID == nil {
-		u := uuid.Must(uuid.NewRandom())
+		u := uuid.New()
 		args.writeUUID = &u
 	}
 
@@ -2591,7 +2591,7 @@ func positionDeleteRecordsToDataFilesDV(ctx context.Context, rootLocation string
 		}
 
 		if args.writeUUID == nil {
-			u := uuid.Must(uuid.NewRandom())
+			u := uuid.New()
 			args.writeUUID = &u
 		}
 		location := rootLocation + "/data/" + fmt.Sprintf("00000-0-%s-deletes.puffin", *args.writeUUID)

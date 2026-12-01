@@ -27,8 +27,8 @@ import (
 
 	"github.com/apache/iceberg-go"
 	iceberginternal "github.com/apache/iceberg-go/internal"
+	"github.com/apache/iceberg-go/internal/uuid"
 	tblutils "github.com/apache/iceberg-go/table/internal"
-	"github.com/google/uuid"
 )
 
 // equalityDeleteIndex groups equality deletes by partition and sequence number.

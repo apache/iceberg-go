@@ -39,10 +39,10 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/internal"
+	"github.com/apache/iceberg-go/internal/uuid"
 	icebergio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/metrics"
 	tblutils "github.com/apache/iceberg-go/table/internal"
-	"github.com/google/uuid"
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/errgroup"
 )
@@ -326,7 +326,7 @@ func (t *Table) Refresh(ctx context.Context) error {
 }
 
 func validateTableUUID(identifier Identifier, expected, actual uuid.UUID) error {
-	if expected == uuid.Nil || actual == uuid.Nil || expected == actual {
+	if expected == (uuid.UUID{}) || actual == (uuid.UUID{}) || expected == actual {
 		return nil
 	}
 

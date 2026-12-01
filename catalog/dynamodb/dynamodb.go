@@ -31,6 +31,7 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/awsconfig"
 	"github.com/apache/iceberg-go/catalog"
+	"github.com/apache/iceberg-go/internal/uuid"
 	icebergio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/metrics"
 	"github.com/apache/iceberg-go/table"
@@ -38,7 +39,6 @@ import (
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
-	"github.com/google/uuid"
 )
 
 const (
@@ -267,7 +267,7 @@ func setEntryMetadata(entry item, fresh bool) {
 		entry["created_at"] = now
 	}
 	entry["updated_at"] = now
-	entry[versionCol] = stringAttr(uuid.NewString())
+	entry[versionCol] = stringAttr(uuid.New().String())
 }
 
 func properties(entry item) iceberg.Properties {
@@ -289,7 +289,7 @@ func (c *Catalog) fileSystem(props iceberg.Properties, location string) table.FS
 
 func (c *Catalog) transaction(ctx context.Context, writes []types.TransactWriteItem) error {
 	_, err := c.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
-		TransactItems: writes, ClientRequestToken: aws.String(uuid.NewString()),
+		TransactItems: writes, ClientRequestToken: aws.String(uuid.New().String()),
 	})
 
 	return err
