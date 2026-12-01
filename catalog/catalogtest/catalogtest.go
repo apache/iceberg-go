@@ -154,6 +154,8 @@ func RunCatalogTests(t *testing.T, cfg Config) {
 	if cfg.SupportsCustomTableLocation {
 		t.Run("CreateTableWithLocation", func(t *testing.T) { testCreateTableWithLocation(t, cfg) })
 	}
+	t.Run("UpdateTableSpec", func(t *testing.T) { testUpdateTableSpec(t, cfg) })
+	t.Run("UpdateTableSortOrder", func(t *testing.T) { testUpdateTableSortOrder(t, cfg) })
 
 	t.Run("CreateNamespace", func(t *testing.T) { testCreateNamespace(t, cfg) })
 	t.Run("CreateNamespaceThatAlreadyExists", func(t *testing.T) { testCreateNamespaceThatAlreadyExists(t, cfg) })
