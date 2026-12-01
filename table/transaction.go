@@ -1980,6 +1980,7 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 		// delete from applying.
 		t.validators = append(t.validators, rewriteValidator(markedForDeletion))
 	}
+
 	return nil
 }
 
@@ -2416,6 +2417,7 @@ func (t *Transaction) replaceFiles(ctx context.Context, dataFilesToDelete, dataF
 	if validator != nil {
 		t.validators = append(t.validators, validator)
 	}
+
 	return nil
 }
 
