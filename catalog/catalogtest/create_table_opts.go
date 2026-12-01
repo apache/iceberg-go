@@ -132,9 +132,10 @@ func testCreateTableWithLocation(t *testing.T, cfg Config) {
 	loc := strings.TrimSuffix(defaultTbl.Location(), "/") + "_custom_" + strings.ReplaceAll(uuid.NewString(), "-", "_")
 
 	ident := table.Identifier{defaultIdent[0], "tbl_with_location"}
-	_, err := cat.CreateTable(ctx, ident, Schema, catalog.WithLocation(loc))
+	created, err := cat.CreateTable(ctx, ident, Schema, catalog.WithLocation(loc))
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = cat.DropTable(ctx, ident) })
+	assert.Equal(t, loc, created.Location())
 
 	tbl, err := cat.LoadTable(ctx, ident)
 	require.NoError(t, err)

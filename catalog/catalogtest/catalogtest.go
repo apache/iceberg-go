@@ -109,8 +109,10 @@ type Config struct {
 	SupportsNestedNamespaces bool
 
 	// SupportsCustomTableLocation reports whether the catalog honors a table
-	// location passed with catalog.WithLocation. It is false for the Hadoop
-	// catalog, whose table location is fixed by its path.
+	// location passed with catalog.WithLocation and writes the table's
+	// metadata under it, so a catalog configured with write.metadata.path
+	// should leave it false. It is false for the Hadoop catalog, whose table
+	// location is fixed by its path.
 	SupportsCustomTableLocation bool
 }
 
