@@ -81,6 +81,35 @@ func TestEagerMetadataV2Parity(t *testing.T) {
 	}
 }
 
+func TestEagerMetadataV2FullyPopulatedSnapshotFastPath(t *testing.T) {
+	fixture := benchmarkMetadataJSON(1, 1, 1, 0, 0)
+	start := bytes.Index(fixture, []byte(`"snapshots":[{`))
+	if start < 0 {
+		t.Fatal("fixture has no snapshot history")
+	}
+	fixture = replaceSnapshotJSON(fixture, []byte(`"snapshot-id":1,`),
+		[]byte(`"parent-snapshot-id":0,"schema-id":0,"snapshot-id":1,`))
+	input := append([]byte(`{"future-annotation":"`), bytes.Repeat([]byte{'x'}, 4096)...)
+	input = append(input, '"', ',')
+	input = append(input, fixture[1:]...)
+
+	got, fast := parseEagerMetadataV2(input)
+	if !fast {
+		t.Fatal("fully populated v2 snapshot did not take the fast path")
+	}
+	if len(got.SnapshotList) != 1 {
+		t.Fatalf("got %d snapshots, want 1", len(got.SnapshotList))
+	}
+	snapshot := got.SnapshotList[0]
+	if snapshot.SnapshotID != 1 || snapshot.TimestampMs != 60_000 ||
+		snapshot.SequenceNumber != 1 || snapshot.ManifestList == "" ||
+		snapshot.ParentSnapshotID == nil || *snapshot.ParentSnapshotID != 0 ||
+		snapshot.SchemaID == nil || *snapshot.SchemaID != 0 ||
+		snapshot.Summary == nil || snapshot.Summary.Operation != OpAppend {
+		t.Fatalf("fast path did not retain the complete snapshot: %+v", snapshot)
+	}
+}
+
 func checkEagerMetadataEqual(t *testing.T, got, want Metadata) {
 	t.Helper()
 	if !got.Equals(want) {
@@ -100,18 +129,53 @@ func checkEagerMetadataEqual(t *testing.T, got, want Metadata) {
 }
 
 func FuzzEagerMetadataV2Parity(f *testing.F) {
-	f.Add(benchmarkMetadataJSON(1, 1, 64, 16, 0))
+	base := benchmarkMetadataJSON(1, 1, 1, 0, 0)
+	f.Add(metadataEagerFuzzSeed(base))
+	withEscapedKey := replaceSnapshotJSON(base, []byte(`"snapshot-id":1,`), []byte(`"snapshot\u002did":1,`))
+	f.Add(metadataEagerFuzzSeed(withEscapedKey))
+	withNullParent := replaceSnapshotJSON(base, []byte(`"snapshot-id":1,`),
+		[]byte(`"parent-snapshot-id":null,"snapshot-id":1,`))
+	f.Add(metadataEagerFuzzSeed(withNullParent))
+	withNestedField := replaceSnapshotJSON(base, []byte(`"timestamp-ms":60000`),
+		[]byte(`"timestamp-ms":60000,"future":{"nested":[null,{"flag":true}]}`))
+	f.Add(metadataEagerFuzzSeed(withNestedField))
+	withNonStringSummary := replaceSnapshotJSON(base, []byte(`"summary":{"operation":"append"}`),
+		[]byte(`"summary":{"operation":"append","metric":42}`))
+	f.Add(metadataEagerFuzzSeed(withNonStringSummary))
 	f.Fuzz(func(t *testing.T, input []byte) {
-		got, fast := parseEagerMetadataV2(input)
-		if !fast {
+		want, wantErr := parseMetadataBytes(input)
+		got, gotErr := ParseMetadataBytes(input)
+		if wantErr != nil || gotErr != nil {
+			if wantErr == nil || gotErr == nil || wantErr.Error() != gotErr.Error() {
+				t.Fatalf("got error %v, expected %v", gotErr, wantErr)
+			}
+
 			return
-		}
-		want, err := parseMetadataBytes(input)
-		if err != nil {
-			t.Fatalf("specialized decoder accepted input rejected by general decoder: %v", err)
 		}
 		checkEagerMetadataEqual(t, got, want)
 	})
+}
+
+func metadataEagerFuzzSeed(data []byte) []byte {
+	const minSeedSize = 4097
+	prefix := []byte(`{"future-annotation":"`)
+	const suffix = `",`
+	padding := max(0, minSeedSize-len(prefix)-len(suffix)-(len(data)-1))
+	seed := make([]byte, 0, len(prefix)+padding+len(suffix)+len(data)-1)
+	seed = append(seed, prefix...)
+	seed = append(seed, bytes.Repeat([]byte{'x'}, padding)...)
+	seed = append(seed, suffix...)
+	seed = append(seed, data[1:]...)
+	return seed
+}
+
+func replaceSnapshotJSON(data, old, new []byte) []byte {
+	start := bytes.Index(data, []byte(`"snapshots":[{`))
+	if start < 0 {
+		return data
+	}
+
+	return append(data[:start], bytes.Replace(data[start:], old, new, 1)...)
 }
 
 func TestEagerMetadataV2LargeDocumentOwnership(t *testing.T) {
@@ -134,37 +198,33 @@ func TestEagerMetadataV2LargeDocumentOwnership(t *testing.T) {
 
 func TestEagerMetadataV2HistoryDepth(t *testing.T) {
 	fixture := benchmarkMetadataJSON(1, 1, 64, 16, 0)
-	for _, field := range []string{"snapshots"} {
-		t.Run(field, func(t *testing.T) {
-			entryStart := []byte(`"` + field + `":[{`)
-			for _, depth := range []int{9997, 9998} {
-				annotated := append(bytes.Clone(entryStart), `"annotation":`...)
-				annotated = append(annotated, bytes.Repeat([]byte{'['}, depth)...)
-				annotated = append(annotated, '0')
-				annotated = append(annotated, bytes.Repeat([]byte{']'}, depth)...)
-				annotated = append(annotated, ',')
-				input := bytes.Replace(fixture, entryStart, annotated, 1)
-				if bytes.Equal(input, fixture) {
-					t.Fatal("missing history entry")
-				}
-				got, err := ParseMetadataBytes(input)
-				if depth == 9998 {
-					if _, ok := errors.AsType[*json.SyntaxError](err); !ok {
-						t.Fatalf("got %v, want a JSON syntax error at excess depth", err)
-					}
-
-					continue
-				}
-				if err != nil {
-					t.Fatalf("could not parse metadata at the depth limit: %v", err)
-				}
-				want, err := parseMetadataBytes(input)
-				if err != nil {
-					t.Fatal(err)
-				}
-				checkEagerMetadataEqual(t, got, want)
+	entryStart := []byte(`"snapshots":[{`)
+	for _, depth := range []int{9997, 9998} {
+		annotated := append(bytes.Clone(entryStart), `"annotation":`...)
+		annotated = append(annotated, bytes.Repeat([]byte{'['}, depth)...)
+		annotated = append(annotated, '0')
+		annotated = append(annotated, bytes.Repeat([]byte{']'}, depth)...)
+		annotated = append(annotated, ',')
+		input := bytes.Replace(fixture, entryStart, annotated, 1)
+		if bytes.Equal(input, fixture) {
+			t.Fatal("missing history entry")
+		}
+		got, err := ParseMetadataBytes(input)
+		if depth == 9998 {
+			if _, ok := errors.AsType[*json.SyntaxError](err); !ok {
+				t.Fatalf("got %v, want a JSON syntax error at excess depth", err)
 			}
-		})
+
+			continue
+		}
+		if err != nil {
+			t.Fatalf("could not parse metadata at the depth limit: %v", err)
+		}
+		want, err := parseMetadataBytes(input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		checkEagerMetadataEqual(t, got, want)
 	}
 }
 

@@ -26,9 +26,14 @@ import (
 	"unicode/utf8"
 )
 
-// parseEagerMetadataV2 recognizes the ordinary v2 snapshot histories.
-// Individual snapshots can fall back to the general decoder.
+// parseEagerMetadataV2 recognizes the strict subset of v2 metadata used by
+// ordinary snapshot histories. Unsupported JSON shapes cause this parser to
+// decline the metadata or use encoding/json for an individual snapshot, so
+// the specialized parser does not need to accept every valid JSON form.
 func parseEagerMetadataV2(data []byte) (*metadataV2, bool) {
+	// Keep small metadata documents on the general path. The benchmark's
+	// 10-snapshot fixture stays below this cutoff, while larger history fixtures
+	// take the eager path; this avoids adding parser setup to short histories.
 	if len(data) < 4096 {
 		return nil, false
 	}
