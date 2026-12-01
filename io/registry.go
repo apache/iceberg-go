@@ -183,7 +183,12 @@ func (r *Registry) inferFileIOFromScheme(ctx context.Context, path string, props
 	parsed := &url.URL{Path: path}
 	colon := strings.IndexByte(path, ':')
 	separator := strings.IndexAny(path, `/\`)
-	if filepath.VolumeName(path) == "" && colon >= 0 && (separator < 0 || colon < separator) {
+	hasURIScheme := colon >= 0 &&
+		(separator < 0 || colon < separator) &&
+		isValidURIScheme(path[:colon])
+	// A relative name such as `partition:2026/x` is ambiguous because its
+	// prefix is a valid URI scheme. Prefix it with `./` to select a local path.
+	if filepath.VolumeName(path) == "" && hasURIScheme {
 		var err error
 		parsed, err = url.Parse(path)
 		if err != nil {
@@ -213,4 +218,22 @@ func (r *Registry) inferFileIOFromScheme(ctx context.Context, path string, props
 	}
 
 	return iofs, nil
+}
+
+func isValidURIScheme(scheme string) bool {
+	if len(scheme) == 0 || !isASCIILetter(scheme[0]) {
+		return false
+	}
+	for i := 1; i < len(scheme); i++ {
+		c := scheme[i]
+		if !isASCIILetter(c) && !(c >= '0' && c <= '9') && c != '+' && c != '-' && c != '.' {
+			return false
+		}
+	}
+
+	return true
+}
+
+func isASCIILetter(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }
