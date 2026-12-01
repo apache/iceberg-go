@@ -783,7 +783,7 @@ func getRetentionInt64(props iceberg.Properties, standardKey, legacyKey string, 
 // cleanup to a separate maintenance job and avoid racing in-flight readers.
 //
 //	txn := tbl.NewTransaction()
-//	err := txn.ExpireSnapshots(
+//	err := txn.ExpireSnapshots(ctx,
 //		table.WithOlderThan(7*24*time.Hour),
 //		table.WithRetainLast(10),
 //	)
@@ -810,19 +810,12 @@ func getRetentionInt64(props iceberg.Properties, standardKey, legacyKey string, 
 // transaction's metadata revision. Staging fails with ErrInvalidOperation
 // if the catalog cannot supply that history or the table has advanced.
 // Retries also request full history before replaying the expiration.
-// Use [Transaction.ExpireSnapshotsWithContext] to control the staging request.
 //
 // The replay failures that make the transaction unusable are listed on
 // ErrTransactionUnusable.
 //
 // The "iceberg expire-snapshots" CLI command wraps the same operation.
-func (t *Transaction) ExpireSnapshots(opts ...ExpireSnapshotsOpt) error {
-	return t.ExpireSnapshotsWithContext(context.Background(), opts...)
-}
-
-// ExpireSnapshotsWithContext stages expiration like [Transaction.ExpireSnapshots],
-// using ctx to load complete snapshot history when the table was loaded refs-only.
-func (t *Transaction) ExpireSnapshotsWithContext(ctx context.Context, opts ...ExpireSnapshotsOpt) error {
+func (t *Transaction) ExpireSnapshots(ctx context.Context, opts ...ExpireSnapshotsOpt) error {
 	var (
 		cfg   = expireSnapshotsCfg{postCommit: true}
 		nowMs = time.Now().UnixMilli()
@@ -2745,7 +2738,19 @@ func (t *Transaction) Scan(opts ...ScanOption) (*Scan, error) {
 }
 
 func (t *Transaction) StagedTable() (*StagedTable, error) {
+	if err := t.checkNotNil(); err != nil {
+		return nil, err
+	}
+	// apply swaps t.meta and ExpireSnapshots swaps t.tbl under t.mx, so copy
+	// the builder and read the table under the lock, then build the staged
+	// view from those.
+	t.mx.Lock()
+	tbl := t.tbl
 	meta, err := t.txnMeta()
+	if err == nil {
+		meta = meta.clone()
+	}
+	t.mx.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -2756,17 +2761,17 @@ func (t *Transaction) StagedTable() (*StagedTable, error) {
 
 	return &StagedTable{
 		Table: New(
-			t.tbl.identifier,
+			tbl.identifier,
 			updatedMeta,
 			updatedMeta.Location(),
-			t.tbl.fsF,
-			t.tbl.cat,
-			withReporterState(t.tbl.reporter, t.tbl.reporterSet),
-			WithScanPlanningIOProperties(t.tbl.scanPlanningIOProps),
-			WithScanPlanningDirective(t.tbl.scanPlanningDirective, t.tbl.hasScanPlanningDirective),
-			WithLabels(t.tbl.labels),
-			WithSavedConfig(t.tbl.savedConfig),
-			WithSnapshotHistoryLimitedToRefsFrom(t.tbl),
+			tbl.fsF,
+			tbl.cat,
+			withReporterState(tbl.reporter, tbl.reporterSet),
+			WithScanPlanningIOProperties(tbl.scanPlanningIOProps),
+			WithScanPlanningDirective(tbl.scanPlanningDirective, tbl.hasScanPlanningDirective),
+			WithLabels(tbl.labels),
+			WithSavedConfig(tbl.savedConfig),
+			WithSnapshotHistoryLimitedToRefsFrom(tbl),
 		),
 	}, nil
 }

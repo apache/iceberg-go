@@ -768,7 +768,7 @@ name and preserves its snapshot and retention settings. Use
 
 ```go
 // Expire snapshots older than the table's retention properties
-err := txn.ExpireSnapshots(/* options */)
+err := txn.ExpireSnapshots(ctx /*, options */)
 
 // Roll back to a previous snapshot
 err = txn.RollbackToSnapshot(targetSnapshotID)
@@ -984,7 +984,7 @@ import (
 )
 
 txn := tbl.NewTransaction()
-err := txn.ExpireSnapshots(
+err := txn.ExpireSnapshots(ctx,
     table.WithOlderThan(7*24*time.Hour),
     table.WithRetainLast(10),
 )
@@ -996,8 +996,8 @@ newTbl, err := txn.Commit(ctx)
 Snapshot expiration needs complete ancestry to honor branch retention and snapshot
 references. When a REST table was loaded with `snapshot-loading-mode=refs`,
 expiration requests `snapshots=all` for the transaction's metadata revision
-and keeps any updates already staged in the transaction. Use
-`Transaction.ExpireSnapshotsWithContext(ctx, ...)` to control that request.
+and keeps any updates already staged in the transaction. The context passed
+to `ExpireSnapshots` controls that request.
 
 If the catalog cannot supply complete history or the metadata revision has
 changed, staging returns an error matching `table.ErrInvalidOperation`.
