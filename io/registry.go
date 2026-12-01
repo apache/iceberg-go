@@ -226,7 +226,7 @@ func isValidURIScheme(scheme string) bool {
 	}
 	for i := 1; i < len(scheme); i++ {
 		c := scheme[i]
-		if !isASCIILetter(c) && !(c >= '0' && c <= '9') && c != '+' && c != '-' && c != '.' {
+		if !(isASCIILetter(c) || (c >= '0' && c <= '9') || c == '+' || c == '-' || c == '.') {
 			return false
 		}
 	}
