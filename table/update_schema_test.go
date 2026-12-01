@@ -911,6 +911,15 @@ func TestAddColumnUnderDeletedParent(t *testing.T) {
 		{"add then delete", func(u *UpdateSchema) *UpdateSchema {
 			return u.AddColumn([]string{"address", "country"}, iceberg.PrimitiveTypes.String, "", false, nil).DeleteColumn([]string{"address"})
 		}, "field that has additions cannot be deleted: address"},
+		{"add and move then delete grandparent", func(u *UpdateSchema) *UpdateSchema {
+			return u.AddColumn([]string{"address", "geo", "lon"}, iceberg.PrimitiveTypes.Float64, "", false, nil).
+				MoveFirst([]string{"address", "geo", "lon"}).
+				DeleteColumn([]string{"address"})
+		}, "field that has additions cannot be deleted: address"},
+		{"move then delete parent", func(u *UpdateSchema) *UpdateSchema {
+			return u.MoveFirst([]string{"address", "geo"}).
+				DeleteColumn([]string{"address"})
+		}, "field that has moves cannot be deleted: address"},
 	}
 
 	for _, tt := range tests {
