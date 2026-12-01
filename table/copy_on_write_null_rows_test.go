@@ -81,10 +81,16 @@ func TestCopyOnWriteDeleteKeepsRowsWhereFilterIsNull(t *testing.T) {
 				require.Equal(t, c.want, ids)
 
 				// the NULL row keeps the file from being deleted whole, so
-				// the file must have been rewritten rather than dropped
+				// the file must have been rewritten rather than dropped,
+				// unless no row matched and the file was kept as it is
 				summary := tbl.CurrentSnapshot().Summary.Properties
-				require.Equal(t, "1", summary["deleted-data-files"])
-				require.Equal(t, "1", summary["added-data-files"])
+				if len(c.want) == 4 {
+					require.Empty(t, summary["deleted-data-files"])
+					require.Empty(t, summary["added-data-files"])
+				} else {
+					require.Equal(t, "1", summary["deleted-data-files"])
+					require.Equal(t, "1", summary["added-data-files"])
+				}
 			})
 		}
 	}

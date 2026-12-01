@@ -367,6 +367,111 @@ func TestCoWRewriteSkipsDeletesThatDoNotApply(t *testing.T) {
 	}
 }
 
+// TestCoWRewriteKeepsFilesWithoutMatchingRows deletes id=3 from a file holding ids 1, 3 and 5,
+// where id=3 is missing or already deleted. The file's bounds say id=3 might be there,
+// but no live row matches, so the file and its deletes must stay as they are.
+func TestCoWRewriteKeepsFilesWithoutMatchingRows(t *testing.T) {
+	matchID3 := iceberg.EqualTo(iceberg.Reference("id"), int64(3))
+	cases := []struct {
+		name          string
+		formatVersion string
+		ids           []int64
+		seed          func(*testing.T, *table.Table) *table.Table
+		seededDVs     int
+	}{
+		{name: "value inside bounds on v2", formatVersion: "2", ids: []int64{1, 2, 5}},
+		{name: "value inside bounds on v3", formatVersion: "3", ids: []int64{1, 2, 5}},
+		{
+			name: "position delete", formatVersion: "2", ids: []int64{1, 3, 5},
+			seed: func(t *testing.T, tbl *table.Table) *table.Table { return mergeOnReadDelete(t, tbl, 3) },
+		},
+		{
+			name: "deletion vector", formatVersion: "3", ids: []int64{1, 3, 5}, seededDVs: 1,
+			seed: func(t *testing.T, tbl *table.Table) *table.Table { return mergeOnReadDelete(t, tbl, 3) },
+		},
+		{
+			name: "equality delete", formatVersion: "2", ids: []int64{1, 3, 5},
+			seed: func(t *testing.T, tbl *table.Table) *table.Table {
+				return appendEqualityDelete(t, tbl, []int{1}, `[{"id": 3}]`)
+			},
+		},
+	}
+
+	operations := []struct {
+		name     string
+		run      func(*testing.T, *table.Table) *table.Table
+		addedIDs []int64
+	}{
+		{
+			name: "copy-on-write delete",
+			run:  func(t *testing.T, tbl *table.Table) *table.Table { return copyOnWriteDelete(t, tbl, matchID3) },
+		},
+		{
+			name: "filtered overwrite",
+			run: func(t *testing.T, tbl *table.Table) *table.Table {
+				return filteredOverwrite(t, tbl, matchID3, `[{"id": 6}]`)
+			},
+			addedIDs: []int64{6},
+		},
+	}
+
+	for _, tc := range cases {
+		for _, op := range operations {
+			t.Run(tc.name+"/"+op.name, func(t *testing.T) {
+				tbl := newMergeOnReadTestTableVersion(t, tc.formatVersion)
+				tbl = appendRowsOnRef(t, tbl, table.MainBranch, tc.ids...)
+				if tc.seed != nil {
+					tbl = tc.seed(t, tbl)
+				}
+				idsBefore := idsInTable(t, tbl)
+				require.NotContains(t, idsBefore, int64(3))
+				dataBefore, deletesBefore := liveFilesOnRef(t, tbl, table.MainBranch)
+				require.Len(t, dataBefore, 1)
+				require.Equal(t, tc.seededDVs, liveDVCount(t, tbl))
+
+				tbl = op.run(t, tbl)
+
+				assert.Equal(t, append(idsBefore, op.addedIDs...), idsInTable(t, tbl))
+				dataAfter, deletesAfter := liveFilesOnRef(t, tbl, table.MainBranch)
+				assert.Contains(t, dataAfter, dataBefore[0], "a file with no row matching the filter must not be rewritten")
+				assert.Len(t, dataAfter, 1+len(op.addedIDs))
+				assert.ElementsMatch(t, deletesBefore, deletesAfter, "the kept file's deletes must stay live")
+
+				summary := tbl.CurrentSnapshot().Summary.Properties
+				assert.Empty(t, summary["deleted-data-files"])
+				assert.Empty(t, summary["removed-delete-files"])
+			})
+		}
+	}
+}
+
+// TestCoWRewriteOnlyRewritesFilesWithMatchingRows deletes ids 2 and 5 from two files, (1, 3) and (4, 5).
+// Both files' bounds overlap the filter, but only the second holds a matching row, so only it is rewritten.
+func TestCoWRewriteOnlyRewritesFilesWithMatchingRows(t *testing.T) {
+	for _, version := range []string{"2", "3"} {
+		t.Run("v"+version, func(t *testing.T) {
+			tbl := newMergeOnReadTestTableVersion(t, version)
+			tbl = appendRowsOnRef(t, tbl, table.MainBranch, 1, 3)
+			untouched, _ := liveFilesOnRef(t, tbl, table.MainBranch)
+			require.Len(t, untouched, 1)
+			tbl = appendRowsOnRef(t, tbl, table.MainBranch, 4, 5)
+
+			tbl = copyOnWriteDelete(t, tbl, iceberg.IsIn(iceberg.Reference("id"), int64(2), int64(5)))
+
+			assert.Equal(t, []int64{1, 3, 4}, idsInTable(t, tbl))
+			dataAfter, _ := liveFilesOnRef(t, tbl, table.MainBranch)
+			assert.Len(t, dataAfter, 2)
+			assert.Contains(t, dataAfter, untouched[0])
+
+			summary := tbl.CurrentSnapshot().Summary.Properties
+			assert.Equal(t, "1", summary["deleted-data-files"])
+			assert.Equal(t, "1", summary["added-data-files"])
+			assert.Equal(t, "2", summary["deleted-records"])
+			assert.Equal(t, "1", summary["added-records"])
+		})
+	}
+}
+
 // mergeOnReadDelete deletes id on a table configured for merge-on-read deletes.
 func mergeOnReadDelete(t *testing.T, tbl *table.Table, id int64) *table.Table {
 	t.Helper()

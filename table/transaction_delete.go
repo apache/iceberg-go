@@ -144,8 +144,10 @@ func (t *Transaction) performCopyOnWriteDeletion(ctx context.Context, operation 
 		deletes.dvs.removeDataFile(updater, df)
 	}
 
+	var rewritten []iceberg.DataFile
 	if len(entriesToRewrite) > 0 {
-		if err := t.rewriteFilesWithFilter(ctx, fs, updater, builtMeta, deletes, entriesToRewrite, filter, caseSensitive, concurrency); err != nil {
+		rewritten, err = t.rewriteFilesWithFilter(ctx, fs, updater, builtMeta, deletes, entriesToRewrite, filter, caseSensitive, concurrency)
+		if err != nil {
 			return nil, nil, err
 		}
 	}
@@ -160,10 +162,7 @@ func (t *Transaction) performCopyOnWriteDeletion(ctx context.Context, operation 
 	// shared with RewriteDataFiles via rewriteValidator, so changes there
 	// apply here too. A concurrent removal of one of these files is caught
 	// earlier, by the retry rebuild's checkRemovedFiles (ErrCommitDiverged).
-	removed := slices.Clip(filesToDelete)
-	for _, entry := range entriesToRewrite {
-		removed = append(removed, entry.DataFile())
-	}
+	removed := append(slices.Clip(filesToDelete), rewritten...)
 	if len(removed) > 0 {
 		t.addValidator(rewriteValidator(removed))
 	}
@@ -645,16 +644,23 @@ func (t *Transaction) readLiveDeletionVectors(ctx context.Context, fs io.IO) (li
 
 // rewriteFilesWithFilter rewrites data files by preserving only rows that do NOT match the filter.
 // Rows already removed by a delete are dropped too, since those deletes stop applying once the file is replaced.
+// A file whose metrics only suggest a match but that holds no live row matching the filter is kept as it is.
+// It returns the data files it replaced.
 // The filter binding and substrait conversion are computed once here and reused across every file.
-func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, updater *snapshotProducer, builtMeta Metadata, deletes planningDeletes, entries []iceberg.ManifestEntry, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int) error {
+func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, updater *snapshotProducer, builtMeta Metadata, deletes planningDeletes, entries []iceberg.ManifestEntry, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int) ([]iceberg.DataFile, error) {
 	meta, err := t.txnMeta()
 	if err != nil {
-		return err
+		return nil, err
 	}
 
 	complementFilter, err := isNotTrueExpr(filter)
 	if err != nil {
-		return fmt.Errorf("failed to build complement filter: %w", err)
+		return nil, fmt.Errorf("failed to build complement filter: %w", err)
+	}
+
+	matchScan, err := newMatchingRowScan(fs, builtMeta, meta.CurrentSchema(), filter, caseSensitive, concurrency)
+	if err != nil {
+		return nil, err
 	}
 
 	// Bind + convert the complement filter once for the whole rewrite. The
@@ -663,13 +669,24 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 	// non-trivial so doing it inside the iterator loop wastes work.
 	postFilter, err := prepareBatchFilter(complementFilter, meta.CurrentSchema(), caseSensitive)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
+	var rewritten []iceberg.DataFile
 	for _, entry := range entries {
 		task, err := fileScanTaskForDataEntry(entry, deletes.positional, deletes.dvs, deletes.equality)
 		if err != nil {
-			return err
+			return nil, err
+		}
+
+		// The classifier only knows the filter might match from the file's metrics.
+		// Rewriting a file the filter matches no row of would copy it unchanged.
+		matched, err := hasMatchingRow(ctx, matchScan, task)
+		if err != nil {
+			return nil, fmt.Errorf("failed to check file %s for matching rows: %w", task.File.FilePath(), err)
+		}
+		if !matched {
+			continue
 		}
 
 		// Use a separate UUID for rewrite operations to avoid filename collisions with new data files
@@ -686,16 +703,71 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 		}
 		rewrittenFiles, err := t.rewriteSingleFile(ctx, args)
 		if err != nil {
-			return fmt.Errorf("failed to rewrite file %s: %w", task.File.FilePath(), err)
+			return nil, fmt.Errorf("failed to rewrite file %s: %w", task.File.FilePath(), err)
 		}
 
 		deletes.dvs.removeDataFile(updater, task.File)
+		rewritten = append(rewritten, task.File)
 		for _, rewrittenFile := range rewrittenFiles {
 			updater.appendDataFile(rewrittenFile)
 		}
 	}
 
-	return nil
+	return rewritten, nil
+}
+
+// newMatchingRowScan returns a scan that reads the rows filter is true for, after deletes, and only the columns it needs.
+// It selects the same rows a table scan with filter returns, which are the rows a copy-on-write rewrite drops.
+func newMatchingRowScan(fs io.IO, builtMeta Metadata, schema *iceberg.Schema, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int) (*arrowScan, error) {
+	boundFilter, err := iceberg.BindExpr(schema, filter, caseSensitive)
+	if err != nil {
+		return nil, fmt.Errorf("failed to bind filter: %w", err)
+	}
+
+	filterIDs, err := iceberg.ExtractFieldIDs(boundFilter)
+	if err != nil {
+		return nil, err
+	}
+	selected := make(map[int]iceberg.Void, len(filterIDs))
+	for _, id := range filterIDs {
+		selected[id] = iceberg.Void{}
+	}
+	projection, err := iceberg.PruneColumns(schema, selected, false)
+	if err != nil {
+		return nil, err
+	}
+
+	return &arrowScan{
+		metadata:        builtMeta,
+		fs:              fs,
+		scanSchema:      schema,
+		projectedSchema: projection,
+		boundRowFilter:  boundFilter,
+		caseSensitive:   caseSensitive,
+		rowLimit:        1,
+		concurrency:     concurrency,
+	}, nil
+}
+
+// hasMatchingRow reports whether scan returns any row of task's file.
+func hasMatchingRow(ctx context.Context, scan *arrowScan, task FileScanTask) (bool, error) {
+	_, records, err := scan.GetRecords(ctx, []FileScanTask{task})
+	if err != nil {
+		return false, err
+	}
+
+	for rec, err := range records {
+		if err != nil {
+			return false, err
+		}
+		found := rec.NumRows() > 0
+		rec.Release()
+		if found {
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
 
 // isNotTrueExpr returns an expression that holds exactly for the rows where
