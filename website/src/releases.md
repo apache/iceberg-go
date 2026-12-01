@@ -42,6 +42,7 @@ Per-release notes (highlights, breaking changes, contributors) are published on 
 
 ### Unreleased compatibility notes
 
+- **`dynamodb.NewCatalog` takes `...dynamodb.Option`.** The trailing variadic used to be `...func(*dynamodb.Options)` from the AWS SDK; it now matches the other built-in catalogs, and `dynamodb.WithClientOptions` passes SDK client options through unchanged. Calls without a variadic still compile. To migrate, change `NewCatalog(ctx, n, cfg, props, fn)` to `NewCatalog(ctx, n, cfg, props, dynamodb.WithClientOptions(fn))`.
 - **`AddDataFiles` and `AddDataFilesByPath` no longer add a file twice on retry.** When a commit retry finds that a concurrent commit already added one of the same paths, the commit now fails with `table.ErrDuplicateDataFiles`, which also matches `table.ErrTransactionUnusable`. Previously, the retry added the file a second time and scans returned its rows twice. With `WithoutDuplicateCheck` or `ignoreDuplicates=true`, the retry still adds the file again, as before.
 - **The minimum Go version is now 1.26.3.** v0.7.0 required Go 1.25.9. See the [installation guide](./install.md) for build requirements.
 - **OpenTelemetry commit totals are gauges.** Commit totals describe table state after each commit. Update dashboards and alerts to use the latest value for each attribute set. See [OpenTelemetry metrics](./metrics-reporting.md#opentelemetry) for the instrument names.
