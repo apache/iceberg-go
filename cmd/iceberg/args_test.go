@@ -403,7 +403,32 @@ func TestCLIRejectsUnknownOutput(t *testing.T) {
 	require.ErrorAs(t, err, &exitErr)
 	assert.Equal(t, 1, exitErr.ExitCode())
 	assert.Contains(t, string(exitErr.Stderr),
-		`unsupported --output value "yaml" (supported values: json, text)`)
+		`unsupported output value "yaml" (supported values: json, text)`)
+}
+
+func TestCLIRejectsUnknownOutputFromConfig(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns a subprocess")
+	}
+
+	path := filepath.Join(t.TempDir(), "config.yaml")
+	config := `catalog:
+  default:
+    type: rest
+    uri: http://catalog.example
+    output: yaml
+`
+	require.NoError(t, os.WriteFile(path, []byte(config), 0o600))
+
+	cmd := exec.Command(os.Args[0], "list", "--config", path)
+	cmd.Env = append(os.Environ(), icebergCLISubprocessEnv+"=1")
+	out, err := cmd.CombinedOutput()
+
+	var exitErr *exec.ExitError
+	require.ErrorAs(t, err, &exitErr, "expected non-zero exit; output: %s", out)
+	assert.Equal(t, 1, exitErr.ExitCode())
+	assert.Contains(t, string(out),
+		`unsupported output value "yaml" (supported values: json, text)`)
 }
 
 func TestCLIAcceptsMixedCaseCatalogType(t *testing.T) {
