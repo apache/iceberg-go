@@ -149,7 +149,7 @@ func diffSnapshots(before, after []table.Snapshot) []SnapshotEntry {
 
 		expired = append(expired, SnapshotEntry{
 			SnapshotID:       s.SnapshotID,
-			Timestamp:        time.UnixMilli(s.TimestampMs).UTC().Format(time.RFC3339),
+			Timestamp:        time.UnixMilli(s.TimestampMs).UTC().Format("2006-01-02T15:04:05.000Z07:00"),
 			ParentSnapshotID: s.ParentSnapshotID,
 			Operation:        op,
 			AddedDataFiles:   addedFiles,

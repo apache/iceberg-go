@@ -62,7 +62,7 @@ func tableIDString(tbl *table.Table) string {
 func buildTableInfo(tbl *table.Table) TableInfo {
 	meta := tbl.Metadata()
 
-	lastUpdated := time.UnixMilli(meta.LastUpdatedMillis()).UTC().Format(time.RFC3339)
+	lastUpdated := time.UnixMilli(meta.LastUpdatedMillis()).UTC().Format("2006-01-02T15:04:05.000Z07:00")
 
 	var currentSnapshotID *int64
 	if snap := meta.CurrentSnapshot(); snap != nil {

@@ -126,7 +126,9 @@ func TestBuildTableInfo(t *testing.T) {
 	assert.Equal(t, "9c12d441-03fe-4693-9a96-a0705ddf69c1", info.UUID)
 	assert.Equal(t, 2, info.FormatVersion)
 	assert.Equal(t, "s3://bucket/test/location", info.Location)
-	assert.Equal(t, "2020-10-14T01:22:53Z", info.LastUpdated)
+	// last-updated-ms 1602638573590 in infoTestMetadata is 2020-10-14T01:22:53.590Z.
+	// Issue 2775 requires three fractional digits, matching the PR 2761 snapshots layout.
+	assert.Equal(t, "2020-10-14T01:22:53.590Z", info.LastUpdated)
 	require.NotNil(t, info.CurrentSnapshotID)
 	assert.Equal(t, int64(3055729675574597004), *info.CurrentSnapshotID)
 	assert.Equal(t, 1, info.SchemaID)
@@ -186,6 +188,9 @@ func TestTextOutputInfo(t *testing.T) {
 	assert.Contains(t, output, "Schema ID:")
 	assert.Contains(t, output, "1 (3 fields)")
 	assert.Contains(t, output, "1 branch, 1 tag")
+	// Same last-updated-ms as TestBuildTableInfo; issue 2775 requires millisecond precision.
+	assert.Contains(t, output, "Last updated:")
+	assert.Contains(t, output, "2020-10-14T01:22:53.590Z")
 }
 
 func TestJSONOutputInfo(t *testing.T) {
@@ -213,4 +218,6 @@ func TestJSONOutputInfo(t *testing.T) {
 	assert.Contains(t, output, `"format_version":2`)
 	assert.Contains(t, output, `"current_snapshot_id":3055729675574597004`)
 	assert.Contains(t, output, `"snapshot_count":2`)
+	// Same last-updated-ms as TestBuildTableInfo; issue 2775 requires millisecond precision.
+	assert.Contains(t, output, `"last_updated":"2020-10-14T01:22:53.590Z"`)
 }
