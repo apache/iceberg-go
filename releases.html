@@ -255,6 +255,37 @@
 <p><strong><code>AddDataFiles</code> and <code>AddDataFilesByPath</code> no longer add a file twice on retry.</strong> When a commit retry finds that a concurrent commit already added one of the same paths, the commit now fails with <code>table.ErrDuplicateDataFiles</code>, which also matches <code>table.ErrTransactionUnusable</code>. Previously, the retry added the file a second time and scans returned its rows twice. With <code>WithoutDuplicateCheck</code> or <code>ignoreDuplicates=true</code>, the retry still adds the file again, as before.</p>
 </li>
 <li>
+<p><strong>Orphan cleanup requires complete snapshot history.</strong> <code>DeleteOrphanFiles</code>, <code>PlanOrphanFiles</code>, <code>ExecuteOrphanCleanup</code>, dry runs, and <code>iceberg clean-orphan-files</code> now reject tables loaded with REST <code>snapshot-loading-mode=refs</code>, returning an error wrapping <code>table.ErrInvalidOperation</code>. Configure the REST catalog with <code>snapshot-loading-mode=all</code> (or omit it) and reload the table; a server override that forces <code>refs</code> prevents cleanup through that catalog. <code>maintenance.PurgeFiles</code> is unaffected.</p>
+</li>
+<li>
+<p><strong>Schema updates rewrite the table's name mapping.</strong> When a table has <code>schema.name-mapping.default</code>, every <code>UpdateSchema</code> commit now updates it, as in Java and PyIceberg; before, it changed only when <code>WithNameMapping</code> was passed. Added columns are mapped by name and renamed columns keep their old names, so data files without field IDs resolve them. If a new column reuses a name freed by <code>DeleteColumn</code> or <code>RenameColumn</code>, that name now maps to the new column: in older files without field IDs, the new column reads the values stored under that name, and a renamed column no longer reads them. Tables without the property are unaffected.</p>
+</li>
+<li>
+<p><strong>Nested type fields are unexported.</strong> <code>StructType</code>, <code>ListType</code> and <code>MapType</code> can no longer be built with keyed struct literals, and their fields can no longer be assigned (see <a href="https://github.com/apache/iceberg-go/issues/2062">#2062</a>). Build them with <code>NewStructType</code>, <code>NewListType</code> and <code>NewMapType</code>, and to change one, build a new value. Read them through methods named after the old fields:</p>
+<ul>
+<li><code>StructType.FieldList</code> becomes <code>Fields()</code> (a copy), or <code>NumFields()</code> and <code>Field(i)</code> to read without copying.</li>
+<li><code>ListType.ElementID</code>, <code>Element</code> and <code>ElementRequired</code> become <code>ElementID()</code>, <code>Element()</code> and <code>ElementRequired()</code>.</li>
+<li><code>MapType.KeyID</code>, <code>KeyType</code>, <code>ValueID</code>, <code>ValueType</code> and <code>ValueRequired</code> become <code>KeyID()</code>, <code>KeyType()</code>, <code>ValueID()</code>, <code>ValueType()</code> and <code>ValueRequired()</code>.</li>
+<li><code>Schema.IdentifierFieldIDs</code> is unexported too and becomes <code>IdentifierFieldIDs()</code>, which returns a copy. Set the IDs with <code>NewSchemaWithIdentifiers</code>, which keeps its own copy of the slice it is given.</li>
+</ul>
+<p>Pointers to these types and <code>Schema</code> encode to the same JSON as before. Values of these types, such as the result of <code>Schema.AsStruct()</code>, now encode like pointers instead of a partial form without <code>&quot;type&quot;</code>, in which list and map values also dropped their element, key and value types.</p>
+</li>
+<li>
+<p><strong>The Hive catalog can rename views.</strong> <code>hive.Catalog</code> now implements <code>catalog.RenamableViewCatalog</code>. Renaming a view onto an existing object fails, including renaming it to itself.</p>
+</li>
+<li>
+<p><strong><code>utils</code> is now <code>awsconfig</code>.</strong> <code>utils.WithAWSConfig</code> and <code>utils.GetAWSConfig</code> become <code>awsconfig.NewContext</code> and <code>awsconfig.FromContext</code> in <code>github.com/apache/iceberg-go/awsconfig</code>, with the same behavior. The <code>utils</code> package is removed.</p>
+</li>
+<li>
+<p><strong>Year partition paths are zero-padded to four digits.</strong> <code>YearTransform.ToHumanString</code> now formats years below 1000 with leading zeros, as Java and PyIceberg do, so <code>0001-01-01</code> lands in <code>ts_year=0001/</code> instead of <code>ts_year=1/</code>. New files for such partitions are written to a different directory than earlier iceberg-go releases used. Reads are unaffected because partition values come from manifests, not paths. Tooling that matches on partition paths should use the padded form.</p>
+</li>
+<li>
+<p><strong>Third-party types in the exported API follow iceberg-go's major version.</strong> At v1, the exported API still uses arrow-go v18 (<code>table</code>, <code>table/inspect</code>, and the decimal and variant types), <code>aws.Config</code>, <code>oauth2.TokenSource</code>, the gocloud.dev <code>*blob.Bucket</code> in <code>blobfs.New</code>, the OpenTelemetry <code>metric.Meter</code>, and the gohive Thrift structs in <code>hive.HiveClient</code>. If any of them has to move to a new major version, iceberg-go moves to a new major version too. <code>golang.org/x/oauth2</code> and gocloud.dev are still pre-v1, and a breaking change there is treated the same way.</p>
+</li>
+</ul>
+<h3 id="v080-compatibility-notes"><a class="header" href="#v080-compatibility-notes">v0.8.0 compatibility notes</a></h3>
+<ul>
+<li>
 <p><strong>The minimum Go version is now 1.26.3.</strong> v0.7.0 required Go 1.25.9. See the <a href="./install.html">installation guide</a> for build requirements.</p>
 </li>
 <li>
@@ -283,9 +314,6 @@
 </li>
 <li>
 <p><strong>Orphan cleanup now rejects <code>gc.enabled=false</code>.</strong> <code>DeleteOrphanFiles</code>, <code>PlanOrphanFiles</code>, <code>ExecuteOrphanCleanup</code>, and dry runs now return an error before filesystem access. The <code>iceberg clean-orphan-files</code> command is also affected.</p>
-</li>
-<li>
-<p><strong>Orphan cleanup requires complete snapshot history.</strong> <code>DeleteOrphanFiles</code>, <code>PlanOrphanFiles</code>, <code>ExecuteOrphanCleanup</code>, dry runs, and <code>iceberg clean-orphan-files</code> now reject tables loaded with REST <code>snapshot-loading-mode=refs</code>, returning an error wrapping <code>table.ErrInvalidOperation</code>. Configure the REST catalog with <code>snapshot-loading-mode=all</code> (or omit it) and reload the table; a server override that forces <code>refs</code> prevents cleanup through that catalog. <code>maintenance.PurgeFiles</code> is unaffected.</p>
 </li>
 <li>
 <p><strong>Partition specs reject source types a transform cannot handle.</strong> Creating or updating a spec with an incompatible source, such as <code>day(string)</code>, now fails. Writes to existing incompatible specs return <code>ErrInvalidTransform</code> instead of writing null partition values.</p>
@@ -348,9 +376,6 @@
 <p><strong><code>UpdateSchema</code> rejects deleting an identifier field.</strong> <code>DeleteColumn</code> on an identifier column used to succeed and quietly drop the column from the table's identifier fields. Now <code>Apply</code> (and <code>Commit</code>) fails with <code>cannot delete identifier field …</code>, as in Java. Deleting a struct that contains one already failed, and now reports <code>cannot delete field … as it will delete nested identifier field …</code>. To delete the column anyway, also call <code>SetIdentifierField</code> with the identifier fields the schema should keep (for example <code>SetIdentifierField([][]string{})</code> to clear them). This also stops a new column that reuses a deleted identifier column's name from becoming the identifier.</p>
 </li>
 <li>
-<p><strong>Schema updates rewrite the table's name mapping.</strong> When a table has <code>schema.name-mapping.default</code>, every <code>UpdateSchema</code> commit now updates it, as in Java and PyIceberg; before, it changed only when <code>WithNameMapping</code> was passed. Added columns are mapped by name and renamed columns keep their old names, so data files without field IDs resolve them. If a new column reuses a name freed by <code>DeleteColumn</code> or <code>RenameColumn</code>, that name now maps to the new column: in older files without field IDs, the new column reads the values stored under that name, and a renamed column no longer reads them. Tables without the property are unaffected.</p>
-</li>
-<li>
 <p><strong>Schema JSON defaults preserve integer precision.</strong> <code>long</code> defaults now decode as <code>int64</code> instead of <code>float64</code>; non-integral, non-numeric, or out-of-range values now fail to parse. Numeric literals inside object and list defaults decode as <code>json.Number</code> rather than <code>float64</code>.</p>
 </li>
 <li>
@@ -366,17 +391,7 @@
 <p><strong>REST SigV4 signing uses an optional backend.</strong> Migrate <code>rest.WithAwsConfig</code> to <code>sigv4.WithAWSConfig</code>. For property-based signing, register the backend with a blank import of <code>catalog/rest/sigv4</code>. See <a href="./configuration.html#rest-catalogrest">REST catalog configuration</a>.</p>
 </li>
 <li>
-<p><strong><code>StructType.Fields()</code> returns a copy.</strong> Changing the returned slice no longer changes the struct, matching <code>ListType.Fields()</code> and <code>MapType.Fields()</code>. Build a new type with <code>NewStructType</code> instead. <code>NumFields()</code> and <code>Field(i)</code> read fields without copying, and <code>NewListType</code> and <code>NewMapType</code> are the constructors for the other nested types. The struct's field list is no longer exported; see the next note.</p>
-</li>
-<li>
-<p><strong>Nested type fields are unexported.</strong> <code>StructType</code>, <code>ListType</code> and <code>MapType</code> can no longer be built with keyed struct literals, and their fields can no longer be assigned (see <a href="https://github.com/apache/iceberg-go/issues/2062">#2062</a>). Build them with <code>NewStructType</code>, <code>NewListType</code> and <code>NewMapType</code>, and to change one, build a new value. Read them through methods named after the old fields:</p>
-<ul>
-<li><code>StructType.FieldList</code> becomes <code>Fields()</code> (a copy), or <code>NumFields()</code> and <code>Field(i)</code> to read without copying.</li>
-<li><code>ListType.ElementID</code>, <code>Element</code> and <code>ElementRequired</code> become <code>ElementID()</code>, <code>Element()</code> and <code>ElementRequired()</code>.</li>
-<li><code>MapType.KeyID</code>, <code>KeyType</code>, <code>ValueID</code>, <code>ValueType</code> and <code>ValueRequired</code> become <code>KeyID()</code>, <code>KeyType()</code>, <code>ValueID()</code>, <code>ValueType()</code> and <code>ValueRequired()</code>.</li>
-<li><code>Schema.IdentifierFieldIDs</code> is unexported too and becomes <code>IdentifierFieldIDs()</code>, which returns a copy. Set the IDs with <code>NewSchemaWithIdentifiers</code>, which keeps its own copy of the slice it is given.</li>
-</ul>
-<p>Pointers to these types and <code>Schema</code> encode to the same JSON as before. Values of these types, such as the result of <code>Schema.AsStruct()</code>, now encode like pointers instead of a partial form without <code>&quot;type&quot;</code>, in which list and map values also dropped their element, key and value types.</p>
+<p><strong><code>StructType.Fields()</code> returns a copy.</strong> Changing the returned slice no longer changes the struct, matching <code>ListType.Fields()</code> and <code>MapType.Fields()</code>. Build a new type with <code>NewStructType</code> instead. <code>NumFields()</code> and <code>Field(i)</code> read fields without copying, and <code>NewListType</code> and <code>NewMapType</code> are the constructors for the other nested types. The exported fields are unchanged for now; they become unexported before v1.0.0 (see <a href="https://github.com/apache/iceberg-go/issues/2062">#2062</a>).</p>
 </li>
 <li>
 <p><strong><code>io.StatIO.Stat</code> accepts a context.</strong> The method now takes a <code>context.Context</code> before the path, so custom <code>StatIO</code> implementations and callers must pass the operation context.</p>
@@ -424,7 +439,7 @@
 <p><strong>SQL catalog nested namespaces match the JDBC catalog.</strong> <code>sql.Catalog.ListNamespaces(ctx, parent)</code> returns only the direct children of <code>parent</code>, no longer <code>parent</code> itself or deeper descendants, and <code>ListNamespaces(ctx, nil)</code> returns the distinct first levels. A namespace that has no row of its own but has child namespaces, such as <code>a</code> after <code>CreateNamespace(a.b)</code>, now exists for listing, <code>CheckNamespaceExists</code>, <code>LoadNamespaceProperties</code>, <code>CreateTable</code>, <code>CreateView</code>, <code>CommitTable</code> creating a table with <code>AssertCreate</code>, and as the target of <code>RenameTable</code> and <code>RenameView</code>; only <code>CreateNamespace</code> and <code>UpdateNamespaceProperties</code> still need its own row. <code>DropNamespace</code> returns <code>catalog.ErrNamespaceNotEmpty</code> while child namespaces exist. Walk the hierarchy one level at a time, and drop children before their parent.</p>
 </li>
 <li>
-<p><strong>Catalog capabilities split into narrower interfaces.</strong> <code>catalog.Catalog</code> now embeds <code>TableCatalog</code> and <code>NamespaceCatalog</code> with unchanged table and namespace methods. <code>Name() string</code> is now required, breaking third-party catalogs and test fakes. <code>ViewCatalog</code> is optional (REST, Hive, and SQL), while REST, SQL, and Hive implement <code>UpdatableViewCatalog</code> for <code>UpdateView</code>. REST, SQL, and Hive implement <code>RenamableViewCatalog</code> for <code>RenameView</code>. Use <code>catalog.As[T](cat)</code> and the <code>Unwrap() Catalog</code> convention to discover optional capabilities through decorators. Future capabilities should use optional interfaces rather than extending <code>Catalog</code>.</p>
+<p><strong>Catalog capabilities split into narrower interfaces.</strong> <code>catalog.Catalog</code> now embeds <code>TableCatalog</code> and <code>NamespaceCatalog</code> with unchanged table and namespace methods. <code>Name() string</code> is now required, breaking third-party catalogs and test fakes. <code>ViewCatalog</code> is optional (REST, Hive, and SQL), while REST, SQL, and Hive implement <code>UpdatableViewCatalog</code> for <code>UpdateView</code>. REST and SQL implement <code>RenamableViewCatalog</code> for <code>RenameView</code>. Use <code>catalog.As[T](cat)</code> and the <code>Unwrap() Catalog</code> convention to discover optional capabilities through decorators. Future capabilities should use optional interfaces rather than extending <code>Catalog</code>.</p>
 </li>
 <li>
 <p><strong>Rename IO methods take a context.</strong> <code>RenameIO.Rename</code> and <code>RenameNoReplaceIO.RenameNoReplace</code> now take <code>context.Context</code> first, so custom implementations and callers must update.</p>
@@ -514,10 +529,7 @@
 <p><strong>Schema JSON constructor uses the Go initialism.</strong> Replace <code>iceberg.NewSchemaFromJsonFields</code> with <code>iceberg.NewSchemaFromJSONFields</code>.</p>
 </li>
 <li>
-<p><strong>AWS identifiers use the Go initialism.</strong> <code>glue.AwsProperties</code>, <code>glue.WithAwsConfig</code> and <code>glue.WithAwsProperties</code> become <code>glue.AWSProperties</code>, <code>glue.WithAWSConfig</code> and <code>glue.WithAWSProperties</code>; <code>sigv4.WithAwsConfig</code> becomes <code>sigv4.WithAWSConfig</code>; and <code>config.CatalogConfig.AwsProfile</code> becomes <code>AWSProfile</code>. The <code>aws-profile</code> YAML key is unchanged.</p>
-</li>
-<li>
-<p><strong><code>utils</code> is now <code>awsconfig</code>.</strong> <code>utils.WithAwsConfig</code> and <code>utils.GetAwsConfig</code> become <code>awsconfig.NewContext</code> and <code>awsconfig.FromContext</code> in <code>github.com/apache/iceberg-go/awsconfig</code>, with the same behavior. The <code>utils</code> package is removed.</p>
+<p><strong>AWS identifiers use the Go initialism.</strong> <code>glue.AwsProperties</code>, <code>glue.WithAwsConfig</code> and <code>glue.WithAwsProperties</code> become <code>glue.AWSProperties</code>, <code>glue.WithAWSConfig</code> and <code>glue.WithAWSProperties</code>; <code>sigv4.WithAwsConfig</code> becomes <code>sigv4.WithAWSConfig</code>; <code>utils.WithAwsConfig</code> and <code>utils.GetAwsConfig</code> become <code>utils.WithAWSConfig</code> and <code>utils.GetAWSConfig</code>; and <code>config.CatalogConfig.AwsProfile</code> becomes <code>AWSProfile</code>. The <code>aws-profile</code> YAML key is unchanged.</p>
 </li>
 <li>
 <p><strong>Remaining exported names use Go initialisms.</strong> <code>table.PropertyUuid</code> and <code>table.PropertyCurrentSnapshotId</code> become <code>table.PropertyUUID</code> and <code>table.PropertyCurrentSnapshotID</code>; <code>table.ReassignedIds</code> becomes <code>table.ReassignedIDs</code>; the <code>table.WriteTask.Uuid</code> field becomes <code>UUID</code>; <code>glue.CatalogIdKey</code> becomes <code>glue.CatalogIDKey</code>; <code>io.ADLSSasTokenPrefix</code> becomes <code>io.ADLSSASTokenPrefix</code>; and <code>rest.Oauth2AuthManager</code> and <code>rest.NewOauth2AuthManager</code> become <code>rest.OAuth2AuthManager</code> and <code>rest.NewOAuth2AuthManager</code>. The property and config key strings are unchanged.</p>
@@ -583,9 +595,6 @@
 <p><strong>Transform formatting requires the result type and uses the Java-aligned method name.</strong> <code>Transform.ToHumanStr(value)</code> and <code>Transform.ToHumanStrType(resultType, value)</code> are removed. Use <code>Transform.ToHumanString(resultType, value)</code> to format partition values, including timestamps with time zones.</p>
 </li>
 <li>
-<p><strong>Year partition paths are zero-padded to four digits.</strong> <code>YearTransform.ToHumanString</code> now formats years below 1000 with leading zeros, as Java and PyIceberg do, so <code>0001-01-01</code> lands in <code>ts_year=0001/</code> instead of <code>ts_year=1/</code>. New files for such partitions are written to a different directory than earlier iceberg-go releases used. Reads are unaffected because partition values come from manifests, not paths. Tooling that matches on partition paths should use the padded form.</p>
-</li>
-<li>
 <p><strong>Catalogs now require cleanup.</strong> The <code>catalog.Catalog</code> interface includes <code>Close() error</code>. Custom catalog implementations must provide <code>Close</code>, and callers should close catalog instances after use. <code>catalog.Closer</code> is removed. Replace <code>cat.(catalog.Closer)</code> checks with <code>defer cat.Close()</code>; <code>catalog.Catalog</code> already implements <code>io.Closer</code>, so no type assertion is needed.</p>
 </li>
 <li>
@@ -645,9 +654,6 @@
 </li>
 <li>
 <p><strong>Position deletes use the data file's partition spec.</strong> After partition spec evolution, <code>Delete</code> on a merge-on-read table wrote v2 position delete files with the current spec instead of the target data file's spec. Scans and re-running <code>Delete</code> on such a table can fail with <code>invalid metadata: position delete file ... uses partition spec N, but data file ... uses partition spec M</code>; some deletes are instead silently missed, so the rows stay visible, and re-running those deletes applies them. New deletes carry the data file's spec. For the mismatch error, remove the delete files whose spec ID differs from their data file's with <code>Transaction.NewRewrite</code> (<code>RewriteFiles.DeleteFile</code>), then re-run those deletes; until then the rows they deleted are visible again.</p>
-</li>
-<li>
-<p><strong>Third-party types in the exported API follow iceberg-go's major version.</strong> At v1, the exported API still uses arrow-go v18 (<code>table</code>, <code>table/inspect</code>, and the decimal and variant types), <code>aws.Config</code>, <code>oauth2.TokenSource</code>, the gocloud.dev <code>*blob.Bucket</code> in <code>blobfs.New</code>, the OpenTelemetry <code>metric.Meter</code>, and the gohive Thrift structs in <code>hive.HiveClient</code>. If any of them has to move to a new major version, iceberg-go moves to a new major version too. <code>golang.org/x/oauth2</code> and gocloud.dev are still pre-v1, and a breaking change there is treated the same way.</p>
 </li>
 </ul>
 <h2 id="verifying-and-producing-releases"><a class="header" href="#verifying-and-producing-releases">Verifying and producing releases</a></h2>
