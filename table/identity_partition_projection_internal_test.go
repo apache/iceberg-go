@@ -575,3 +575,10 @@ func TestFoldIdentityPartitionConstants(t *testing.T) {
 		})
 	}
 }
+
+func TestIdentityPartitionValueUUID(t *testing.T) {
+	want := iceberg.UUID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	got, err := identityPartitionValue(want, iceberg.PrimitiveTypes.UUID)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
+}
