@@ -1070,7 +1070,7 @@ func (sanitizeVisitor) VisitBound(pred BoundPredicate) sanitizedResult {
 	// Rebuild over the column name as an unbound reference: the sanitized form is
 	// only serialized or logged, and an unbound predicate with a masked string
 	// literal serializes without needing the field's type.
-	ref := Reference(pred.Term().Ref().Field().Name)
+	ref := Reference(boundRefName(pred.Term().Ref()))
 	term := unboundTermForBound(pred.Term(), ref)
 	switch p := pred.(type) {
 	case BoundUnaryPredicate:
