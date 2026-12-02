@@ -32,6 +32,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/stretchr/testify/require"
 )
@@ -574,4 +575,15 @@ func TestFoldIdentityPartitionConstants(t *testing.T) {
 			require.Truef(t, want.Equals(got), "want %s, got %s", want, got)
 		})
 	}
+}
+
+// A UUID partition value arrives as iceberg.UUID, whose underlying type
+// depends on the Go toolchain (github.com/google/uuid before go1.27, the
+// standard library after). The conversion must accept it on both.
+func TestIdentityPartitionValueUUID(t *testing.T) {
+	want := uuid.MustParse("f79c3e09-677c-4bbd-a479-3f349cb785e7")
+
+	got, err := identityPartitionValue(want, iceberg.PrimitiveTypes.UUID)
+	require.NoError(t, err)
+	require.Equal(t, want, got)
 }
