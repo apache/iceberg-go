@@ -103,7 +103,7 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: apache/iceberg-verification
-        ref: fb0be4d6cb2af5529a176b976b4a775dc87b778f
+        ref: a078c0f33d5beb828250c6b06ff6bab33eea7f55
         path: .iceberg-verification
         persist-credentials: false
     - name: Read iceberg-verification reference tables
@@ -117,7 +117,7 @@ jobs:
       if: ${{ !cancelled() && steps.verification-checkout.outcome == 'success' }}
       env:
         ICEBERG_VERIFICATION_DIR: ${{ github.workspace }}/.iceberg-verification
-      run: go test -v -run '^TestVerification(Types|Schema)$' .
+      run: go test -v -run '^TestVerification(Types|Schema|PartitionTransforms)$' .
     - name: Save Go module and build cache
       if: github.ref == 'refs/heads/main'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
