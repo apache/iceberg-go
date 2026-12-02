@@ -49,6 +49,10 @@ const ndvBlobProperty = "ndv"
 // on a best-effort basis. It is kept when the commit outcome is unknown, since
 // the catalog may have accepted it; orphan-file cleanup can remove it later if
 // it turns out to be unreferenced.
+//
+// Each call replaces the statistics file registered for the snapshot, so a
+// narrower column list drops the other columns' blobs. The previously
+// registered file is not deleted.
 func (t Table) WriteStatistics(ctx context.Context, snapshotID int64, columns ...string) (*Table, error) {
 	ndv, err := t.ComputeNDVs(ctx, snapshotID, columns...)
 	if err != nil {
