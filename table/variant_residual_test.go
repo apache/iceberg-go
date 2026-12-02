@@ -92,7 +92,7 @@ func arrowValueAt0(t *testing.T, arr arrow.Array) any {
 	case *array.FixedSizeBinary:
 		return a.Value(0)
 	case *extensions.UUIDArray:
-		return a.Value(0)
+		return uuid.UUID(a.Value(0))
 	case *array.Date32:
 		return a.Value(0)
 	case *array.Time64:

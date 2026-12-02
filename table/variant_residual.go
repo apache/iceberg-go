@@ -458,7 +458,7 @@ func appendExtractLiteral(bldr array.Builder, lit iceberg.Literal) error {
 		if !ok {
 			return wrongType()
 		}
-		b.Append(x)
+		b.AppendBytes(x)
 	case *array.Date32Builder:
 		x, ok := v.(iceberg.Date)
 		if !ok {

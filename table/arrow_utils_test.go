@@ -1836,7 +1836,7 @@ func TestToRequestedSchemaWriteDefaultsTypes(t *testing.T) {
 				uuidArr := col.(*extensions.UUIDArray)
 				expected := uuid.MustParse("f79c3e09-677c-4bbd-a479-512f87f77acf")
 				for i := range uuidArr.Len() {
-					assert.Equal(t, expected, uuidArr.Value(i), "row %d", i)
+					assert.Equal(t, expected, uuid.UUID(uuidArr.Value(i)), "row %d", i)
 				}
 			},
 		},
@@ -2065,7 +2065,7 @@ func TestToRequestedSchemaInitialDefaultTypes(t *testing.T) {
 				arr := col.(*extensions.UUIDArray)
 				expected := uuid.MustParse("f79c3e09-677c-4bbd-a479-512f87f77acf")
 				for i := range arr.Len() {
-					assert.Equal(t, expected, arr.Value(i), "row %d", i)
+					assert.Equal(t, expected, uuid.UUID(arr.Value(i)), "row %d", i)
 				}
 			},
 		},
@@ -2335,7 +2335,7 @@ func TestToRequestedSchemaInitialDefaultJSONRoundTrip(t *testing.T) {
 				arr := col.(*extensions.UUIDArray)
 				expected := uuid.MustParse("f79c3e09-677c-4bbd-a479-512f87f77acf")
 				for i := range arr.Len() {
-					assert.Equal(t, expected, arr.Value(i), "row %d", i)
+					assert.Equal(t, expected, uuid.UUID(arr.Value(i)), "row %d", i)
 				}
 			},
 		},
@@ -2639,7 +2639,7 @@ func TestToRequestedSchemaWriteDefaultJSONRoundTrip(t *testing.T) {
 				arr := col.(*extensions.UUIDArray)
 				expected := uuid.MustParse("f79c3e09-677c-4bbd-a479-512f87f77acf")
 				for i := range arr.Len() {
-					assert.Equal(t, expected, arr.Value(i), "row %d", i)
+					assert.Equal(t, expected, uuid.UUID(arr.Value(i)), "row %d", i)
 				}
 			},
 		},
