@@ -239,7 +239,7 @@ func TestConfig_Validate(t *testing.T) {
 		{
 			name: "packing lookback exceeds max int",
 			cfg:  compaction.Config{TargetFileSizeBytes: 100, MinFileSizeBytes: 10, MaxFileSizeBytes: 200, MinInputFiles: 1, DeleteFileThreshold: 1, PackingLookback: math.MaxInt + 1},
-			err:  "exceeds max int",
+			err:  fmt.Sprintf("packing lookback must be <= %d", math.MaxInt),
 		},
 		{
 			name: "minimum packing lookback",
@@ -277,7 +277,7 @@ func TestPlanCompaction_InvalidPackingLookback(t *testing.T) {
 	}
 	tasks := make([]table.FileScanTask, 0, 4)
 	for i := range 4 {
-		tasks = append(tasks, makeTask(newDataFile(fmt.Sprintf("file-%d.parquet", i), 10), 0, 0))
+		tasks = append(tasks, makeTask(newDataFile(fmt.Sprintf("file-%d.parquet", i), 40), 0, 0))
 	}
 
 	t.Run("zero lookback", func(t *testing.T) {
@@ -289,14 +289,15 @@ func TestPlanCompaction_InvalidPackingLookback(t *testing.T) {
 	t.Run("lookback above max int", func(t *testing.T) {
 		_, err := newCfg(math.MaxInt + 1).PlanCompaction(tasks)
 		require.Error(t, err)
-		assert.Contains(t, err.Error(), "exceeds max int")
+		assert.Contains(t, err.Error(), fmt.Sprintf("packing lookback must be <= %d", math.MaxInt))
 	})
 
-	t.Run("minimum lookback packs every candidate", func(t *testing.T) {
+	t.Run("minimum lookback packs and evicts bins", func(t *testing.T) {
 		plan, err := newCfg(1).PlanCompaction(tasks)
 		require.NoError(t, err)
-		require.Len(t, plan.Groups, 1)
-		assert.Len(t, plan.Groups[0].Tasks, 4)
+		require.Len(t, plan.Groups, 2)
+		assert.Len(t, plan.Groups[0].Tasks, 2)
+		assert.Len(t, plan.Groups[1].Tasks, 2)
 		assert.Equal(t, 0, plan.SkippedFiles)
 	})
 }

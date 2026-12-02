@@ -67,7 +67,7 @@ type Config struct {
 
 	// PackingLookback controls how many open bins the packer considers
 	// before evicting. Must be at least 1. Higher values produce better
-	// packing at the cost of memory. Default: DefaultPackingLookback.
+	// packing at the cost of memory. DefaultConfig sets DefaultPackingLookback.
 	PackingLookback uint
 
 	// PreserveDeadEqualityDeletes, when true, retains equality delete
@@ -176,7 +176,7 @@ func (cfg Config) Validate() error {
 		return fmt.Errorf("packing lookback must be >= 1, got %d", cfg.PackingLookback)
 	}
 	if cfg.PackingLookback > math.MaxInt {
-		return fmt.Errorf("packing lookback (%d) exceeds max int (%d)", cfg.PackingLookback, math.MaxInt)
+		return fmt.Errorf("packing lookback must be <= %d, got %d", math.MaxInt, cfg.PackingLookback)
 	}
 
 	return nil
