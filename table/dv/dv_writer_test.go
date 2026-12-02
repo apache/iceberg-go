@@ -588,8 +588,8 @@ func TestDVWriterMergesPreviousDeletes(t *testing.T) {
 	prev, err := ReadDV(t.Context(), fs, oldDV)
 	require.NoError(t, err)
 
-	w := NewDVWriter(fs, unpartitionedResolver(),
-		WithPreviousDeletes(staticLoader(dataPath, prev, []iceberg.DataFile{oldDV})))
+	w := NewDVWriterWithPreviousDeletes(fs, unpartitionedResolver(),
+		staticLoader(dataPath, prev, []iceberg.DataFile{oldDV}))
 	require.NoError(t, w.AddPosition(dataPath, 1, 0, nil))
 
 	dataFiles, err := w.Flush(t.Context(), "mem://test/new.puffin")
@@ -613,8 +613,8 @@ func TestDVWriterPreviousDeletesLoaderReturnsNothing(t *testing.T) {
 	fs := newTestFS()
 	dataPath := "s3://bucket/data/file-001.parquet"
 
-	w := NewDVWriter(fs, unpartitionedResolver(),
-		WithPreviousDeletes(staticLoader(dataPath, nil, nil)))
+	w := NewDVWriterWithPreviousDeletes(fs, unpartitionedResolver(),
+		staticLoader(dataPath, nil, nil))
 	require.NoError(t, w.AddPosition(dataPath, 1, 0, nil))
 
 	dataFiles, err := w.Flush(t.Context(), "mem://test/dv.puffin")
@@ -631,10 +631,10 @@ func TestDVWriterPreviousDeletesLoaderError(t *testing.T) {
 	fs := newTestFS()
 	loadErr := errors.New("load failed")
 
-	w := NewDVWriter(fs, unpartitionedResolver(), WithPreviousDeletes(
+	w := NewDVWriterWithPreviousDeletes(fs, unpartitionedResolver(),
 		func(context.Context, string) (*RoaringPositionBitmap, []iceberg.DataFile, error) {
 			return nil, nil, loadErr
-		}))
+		})
 	require.NoError(t, w.AddPosition("s3://bucket/data/file-001.parquet", 1, 0, nil))
 
 	location := "mem://test/dv.puffin"
@@ -654,8 +654,8 @@ func TestDVWriterRewrittenDeletesResetOnNextFlush(t *testing.T) {
 	prev := NewRoaringPositionBitmap()
 	prev.Set(0)
 
-	w := NewDVWriter(fs, unpartitionedResolver(),
-		WithPreviousDeletes(staticLoader(dataPath, prev, []iceberg.DataFile{oldDV})))
+	w := NewDVWriterWithPreviousDeletes(fs, unpartitionedResolver(),
+		staticLoader(dataPath, prev, []iceberg.DataFile{oldDV}))
 	require.NoError(t, w.AddPosition(dataPath, 1, 0, nil))
 
 	_, err := w.Flush(t.Context(), "mem://test/new.puffin")
@@ -674,8 +674,8 @@ func TestDVWriterPreviousDeletesLoaderFilesWithoutPositions(t *testing.T) {
 	dataPath := "s3://bucket/data/file-001.parquet"
 	oldDV := writePreviousDV(t, fs, "mem://test/old.puffin", dataPath, []int64{0})
 
-	w := NewDVWriter(fs, unpartitionedResolver(),
-		WithPreviousDeletes(staticLoader(dataPath, nil, []iceberg.DataFile{oldDV})))
+	w := NewDVWriterWithPreviousDeletes(fs, unpartitionedResolver(),
+		staticLoader(dataPath, nil, []iceberg.DataFile{oldDV}))
 	require.NoError(t, w.AddPosition(dataPath, 1, 0, nil))
 
 	location := "mem://test/new.puffin"

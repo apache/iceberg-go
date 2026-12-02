@@ -35,22 +35,12 @@ import (
 type SpecResolver func(specID int32) *iceberg.PartitionSpec
 
 // PreviousDeletesLoader returns the positions already deleted in a data file
-// and the delete files they came from. A nil bitmap means the file has no
+// and the delete files the new deletion vector replaces. Delete files that
+// readers stop applying once the data file has a deletion vector, such as v2
+// position deletes, may be left out. A nil bitmap means the file has no
 // previous deletes, and files must then be empty. The returned bitmap is
 // read-only; the writer copies it.
 type PreviousDeletesLoader func(ctx context.Context, dataFilePath string) (*RoaringPositionBitmap, []iceberg.DataFile, error)
-
-// DVWriterOption configures a DVWriter.
-type DVWriterOption func(*DVWriter)
-
-// WithPreviousDeletes makes Flush merge each data file's previous deletes,
-// returned by loader, into its new deletion vector. A deletion vector replaces
-// the data file's previous one, so it must carry the old positions forward.
-func WithPreviousDeletes(loader PreviousDeletesLoader) DVWriterOption {
-	return func(w *DVWriter) {
-		w.loadPrevious = loader
-	}
-}
 
 // dvEntry holds the per-data-file state a DV manifest entry needs. specID and
 // partitionData come from the data file's own manifest entry; the spec itself
@@ -79,17 +69,21 @@ type DVWriter struct {
 // caller passes Metadata.PartitionSpecByID directly (wrapped to convert
 // int → int32). The unpartitioned path can pass a resolver that returns
 // iceberg.UnpartitionedSpec for id 0.
-// Options such as WithPreviousDeletes are applied in order; with none, the
-// writer writes only the positions it is given.
-func NewDVWriter(fs iceio.WriteFileIO, specByID SpecResolver, opts ...DVWriterOption) *DVWriter {
-	w := &DVWriter{
+func NewDVWriter(fs iceio.WriteFileIO, specByID SpecResolver) *DVWriter {
+	return &DVWriter{
 		fs:       fs,
 		specByID: specByID,
 		entries:  make(map[string]*dvEntry),
 	}
-	for _, opt := range opts {
-		opt(w)
-	}
+}
+
+// NewDVWriterWithPreviousDeletes creates a DVWriter whose Flush merges each
+// data file's previous deletes, returned by loader, into its new deletion
+// vector. A deletion vector replaces the data file's previous one, so it must
+// carry the old positions forward.
+func NewDVWriterWithPreviousDeletes(fs iceio.WriteFileIO, specByID SpecResolver, loader PreviousDeletesLoader) *DVWriter {
+	w := NewDVWriter(fs, specByID)
+	w.loadPrevious = loader
 
 	return w
 }
@@ -336,9 +330,9 @@ func (w *DVWriter) Flush(ctx context.Context, location string) ([]iceberg.DataFi
 	return dataFiles, nil
 }
 
-// RewrittenDeletes returns the delete files whose positions the last Flush
-// merged from the previous-deletes loader. Pass them to RowDelta.RemoveDeletes
-// so the superseded deletion vectors are removed in the same commit.
+// RewrittenDeletes returns the delete files the previous-deletes loader
+// reported for the last Flush, which its deletion vectors replace. Pass them to
+// RowDelta.RemoveDeletes so they are removed in the same commit.
 func (w *DVWriter) RewrittenDeletes() []iceberg.DataFile {
 	return slices.Clone(w.rewritten)
 }

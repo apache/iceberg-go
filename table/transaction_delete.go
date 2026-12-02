@@ -599,31 +599,84 @@ func (t *Transaction) readLiveDeletionVectors(ctx context.Context, fs io.IO) (li
 	return buildDVIndex(classified.dvEntries)
 }
 
-// PreviousDeletionVectorLoader returns a loader for dv.WithPreviousDeletes that
-// supplies each data file's live deletion vector from this transaction's
-// planning snapshot. Create it on the transaction that commits the RowDelta.
-func (t *Transaction) PreviousDeletionVectorLoader(ctx context.Context) (dv.PreviousDeletesLoader, error) {
+// PreviousDeletesLoader returns a loader for dv.NewDVWriterWithPreviousDeletes that supplies the deletes
+// each data file already has in this transaction's planning snapshot. Create it on the transaction that
+// commits the RowDelta.
+//
+// A data file with a deletion vector gets that vector, which the new one replaces. A data file without one gets
+// the positions of the v2 position delete files that apply to it, since readers stop applying those once the
+// file has a deletion vector. The position delete files themselves are not returned for removal: RowDelta can
+// only remove deletion vectors, and leaving them is safe because readers ignore them for this file from now on.
+func (t *Transaction) PreviousDeletesLoader(ctx context.Context) (dv.PreviousDeletesLoader, error) {
 	fs, err := t.tbl.fsF(ctx)
 	if err != nil {
 		return nil, err
 	}
-	dvs, err := t.readLiveDeletionVectors(ctx, fs)
+	classified, err := t.classifyLiveDeletes(ctx, fs)
+	if err != nil {
+		return nil, err
+	}
+	dvs, err := buildDVIndex(classified.dvEntries)
 	if err != nil {
 		return nil, err
 	}
 
+	// Position deletes apply by sequence number and partition, so they are matched against the data file's
+	// manifest entry. Tables without position deletes skip reading the data manifests.
+	var (
+		positional  *positionalDeleteIndex
+		dataEntries map[string]iceberg.ManifestEntry
+	)
+	if len(classified.positionalDeleteEntries) > 0 {
+		if positional, err = buildPositionalDeleteIndex(classified.positionalDeleteEntries); err != nil {
+			return nil, err
+		}
+		if dataEntries, err = t.liveDataEntriesByPath(ctx, fs); err != nil {
+			return nil, err
+		}
+	}
+
 	return func(ctx context.Context, path string) (*dv.RoaringPositionBitmap, []iceberg.DataFile, error) {
-		entry, ok := dvs[path]
+		if entry, ok := dvs[path]; ok {
+			bitmap, err := dv.ReadDV(ctx, fs, entry.DataFile())
+			if err != nil {
+				return nil, nil, fmt.Errorf("read deletion vector: %w", err)
+			}
+
+			return bitmap, []iceberg.DataFile{entry.DataFile()}, nil
+		}
+
+		dataEntry, ok := dataEntries[path]
 		if !ok {
 			return nil, nil, nil
 		}
-		bitmap, err := dv.ReadDV(ctx, fs, entry.DataFile())
+		folded, err := foldIndexedPositionDeletes(ctx, fs, []iceberg.ManifestEntry{dataEntry}, positional, dvs)
 		if err != nil {
-			return nil, nil, fmt.Errorf("read deletion vector for %s: %w", path, err)
+			return nil, nil, fmt.Errorf("read position deletes: %w", err)
 		}
 
-		return bitmap, []iceberg.DataFile{entry.DataFile()}, nil
+		return folded.seeds[path], nil, nil
 	}, nil
+}
+
+// liveDataEntriesByPath maps each live data file of the planning snapshot to its manifest entry.
+func (t *Transaction) liveDataEntriesByPath(ctx context.Context, fs io.IO) (map[string]iceberg.ManifestEntry, error) {
+	meta, err := t.txnMeta()
+	if err != nil {
+		return nil, err
+	}
+
+	entries := make(map[string]iceberg.ManifestEntry)
+	if s := t.planningSnapshot(meta); s != nil {
+		for entry, err := range s.entries(ctx, fs, iceberg.ManifestContentData, true) {
+			if err != nil {
+				return nil, fmt.Errorf("failed to read data manifests: %w", err)
+			}
+			entries[entry.DataFile().FilePath()] = entry
+		}
+	}
+
+	return entries, nil
 }
 
 // rewriteFilesWithFilter rewrites data files by preserving only rows that do NOT match the filter.
@@ -1104,6 +1157,13 @@ func foldPositionDeletes(ctx context.Context, fs io.IO, partial []iceberg.Manife
 	if err != nil {
 		return folded, err
 	}
+
+	return foldIndexedPositionDeletes(ctx, fs, partial, idx, dvs)
+}
+
+// foldIndexedPositionDeletes is foldPositionDeletes for an already built position delete index.
+func foldIndexedPositionDeletes(ctx context.Context, fs io.IO, partial []iceberg.ManifestEntry, idx *positionalDeleteIndex, dvs liveDeletionVectors) (foldedPositionDeletes, error) {
+	var folded foldedPositionDeletes
 
 	// Gather each delete file's targets first, so a large partition-scoped file loads only the folded positions.
 	folded.seeds = make(map[string]*dv.RoaringPositionBitmap)
