@@ -338,7 +338,7 @@ func appendLiteralToVariant(b *variant.Builder, it iceberg.PrimitiveType, intWid
 	case iceberg.TimestampTzNsType:
 		return b.AppendTimestamp(arrow.Timestamp(lit.Any().(int64)), false, true)
 	case iceberg.UUIDType:
-		return b.AppendUUID(lit.Any().(uuid.UUID))
+		return uuid.PassTo(b.AppendUUID, lit.Any().(uuid.UUID))
 	case iceberg.DecimalType:
 		return appendDecimalToVariant(b, t, lit.Any())
 	}
