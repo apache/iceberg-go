@@ -824,8 +824,9 @@ func relativeToRoot(path, root string) string {
 }
 
 // urlPath returns the path of raw without its scheme and authority. It also
-// accepts Hadoop-style "file:/path" locations and collapses repeated slashes,
-// so it matches the bare paths that LocalFS yields while walking.
+// accepts Hadoop-style "file:/path" locations, collapses repeated slashes,
+// and unescapes and cleans the result, so it matches the cleaned and decoded
+// paths that LocalFS yields while walking (see io/local.go localPath).
 func urlPath(raw string) string {
 	switch {
 	case strings.Contains(raw, "://"):
@@ -841,8 +842,11 @@ func urlPath(raw string) string {
 	for strings.Contains(raw, "//") {
 		raw = strings.ReplaceAll(raw, "//", "/")
 	}
+	if unescaped, err := url.PathUnescape(raw); err == nil {
+		raw = unescaped
+	}
 
-	return raw
+	return pathpkg.Clean(raw)
 }
 
 func walkDirectory(ctx context.Context, fsys io.IO, root string, fn func(path string, info stdfs.FileInfo) error) error {
