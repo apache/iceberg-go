@@ -29,6 +29,7 @@ import (
 	"testing"
 
 	"github.com/apache/iceberg-go"
+	icebergio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/puffin"
 	"github.com/apache/iceberg-go/table"
 	"github.com/apache/iceberg-go/table/stats"
@@ -236,18 +237,29 @@ func statsFilesOnDisk(t *testing.T, tbl *table.Table) []string {
 func TestWriteStatisticsCommitFailureCleanup(t *testing.T) {
 	tests := []struct {
 		name      string
+		props     iceberg.Properties
 		commitErr error
 		wantFiles int
 	}{
 		// A rejected commit references nothing, so the file is removed.
 		{name: "rejected", commitErr: table.ErrCommitRejected, wantFiles: 0},
+		// Exhausted ErrCommitFailed retries are a definite failure, so the
+		// file is removed. With no retries the commit never refreshes through
+		// LoadTable, which failingCommitCatalog does not support.
+		{
+			name:      "retries exhausted",
+			props:     iceberg.Properties{table.CommitNumRetriesKey: "0"},
+			commitErr: table.ErrCommitFailed,
+			wantFiles: 0,
+		},
 		// After an unknown-state failure the catalog may have accepted the
 		// commit, so the file must be kept.
 		{name: "unknown state", commitErr: errors.New("500 internal server error"), wantFiles: 1},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tbl, ctx := ndvTestTable(t, "stats_write_cleanup")
+			tbl, ctx := newNDVTable(t, "stats_write_cleanup", ndvTestSchema, tt.props)
+			tbl = appendNDVRows(t, ctx, tbl, ndvRows(1, 100))
 			failing := table.New(tbl.Identifier(), tbl.Metadata(), tbl.MetadataLocation(),
 				tbl.FS, failingCommitCatalog{err: tt.commitErr})
 
@@ -256,4 +268,41 @@ func TestWriteStatisticsCommitFailureCleanup(t *testing.T) {
 			assert.Len(t, statsFilesOnDisk(t, tbl), tt.wantFiles)
 		})
 	}
+}
+
+// partialWriteIO writes half of every statistics file and then fails, leaving
+// a partial file behind.
+type partialWriteIO struct {
+	icebergio.WriteFileIO
+	err error
+}
+
+func (f partialWriteIO) WriteFile(ctx context.Context, name string, p []byte) error {
+	if !strings.HasSuffix(name, ".stats") {
+		return f.WriteFileIO.WriteFile(ctx, name, p)
+	}
+	if err := f.WriteFileIO.WriteFile(ctx, name, p[:len(p)/2]); err != nil {
+		return err
+	}
+
+	return f.err
+}
+
+func TestWriteStatisticsWriteFileFailureCleanup(t *testing.T) {
+	tbl, ctx := ndvTestTable(t, "stats_write_file_failure")
+	writeErr := errors.New("disk full")
+	fsF := func(ctx context.Context) (icebergio.IO, error) {
+		fs, err := tbl.FS(ctx)
+		if err != nil {
+			return nil, err
+		}
+
+		return partialWriteIO{WriteFileIO: fs.(icebergio.WriteFileIO), err: writeErr}, nil
+	}
+	failing := table.New(tbl.Identifier(), tbl.Metadata(), tbl.MetadataLocation(),
+		fsF, failingCommitCatalog{err: errors.New("unexpected CommitTable")})
+
+	_, err := failing.WriteStatistics(ctx, 0)
+	require.ErrorIs(t, err, writeErr)
+	assert.Empty(t, statsFilesOnDisk(t, tbl))
 }
