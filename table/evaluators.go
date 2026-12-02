@@ -1068,6 +1068,23 @@ func (m *inclusiveMetricsEval) TestRowGroup(meta *metadata.FileMetaData, rowGrou
 			return false, err
 		}
 
+		// GEOMETRY chunks carry their bbox in GeospatialStatistics, not in the
+		// min/max Statistics block, whose sort order is undefined for WKB. Feed it
+		// through the same bound maps VisitBBoxIntersects reads. Only a valid
+		// statistic with a bbox is used; anything else leaves the group unprunable.
+		// GeoStatistics is nil for GEOGRAPHY (no bbox is written), so geography
+		// never gets bounds here.
+		if gs := colMeta.GeoStatistics(); gs != nil && gs.Valid() && gs.HasBoundingBox() {
+			fieldID := int(meta.Schema.Column(c).SchemaNode().FieldID())
+			lower, upper := internal.EncodeGeoBoundsXY(gs.XMin(), gs.YMin(), gs.XMax(), gs.YMax())
+			if m.lowerBounds == nil {
+				m.lowerBounds = make(map[int][]byte, len(colIndices))
+				m.upperBounds = make(map[int][]byte, len(colIndices))
+			}
+			m.lowerBounds[fieldID] = lower
+			m.upperBounds[fieldID] = upper
+		}
+
 		if ok, err := colMeta.StatsSet(); !ok || err != nil {
 			continue
 		}
@@ -1635,6 +1652,8 @@ func (m *inclusiveMetricsEval) VisitBBoxIntersects(t iceberg.BoundTerm, bbox ice
 	// upper_x; spec Appendix D), which scalar XY intersection would mis-handle
 	// and wrongly prune. iceberg-go emits no geography bounds, but files written
 	// by other engines can, so guard on the column type rather than on presence.
+	// Row-group pruning reaches here too, with bounds taken from Parquet
+	// GeospatialStatistics (see TestRowGroup), which exist for geometry only currently.
 	if _, isGeography := t.Ref().Field().Type.(iceberg.GeographyType); isGeography {
 		return rowsMightMatch
 	}
