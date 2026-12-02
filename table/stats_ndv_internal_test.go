@@ -176,19 +176,55 @@ func BenchmarkAddRecordToSketches(b *testing.B) {
 // TestNDVValueBytesStringFallsBackForConvertedTypes checks that strings under a
 // uuid, binary or fixed column take the literal path, which converts them, so
 // the fast path never hashes the raw string bytes there.
-func TestNDVValueBytesStringFallsBackForConvertedTypes(t *testing.T) {
+// Why: ndvValueBytes must only hash an Arrow value directly when the column
+// type matches; otherwise the literal path converts or rejects it, and the
+// fast path would hash different bytes.
+// Condition: Arrow arrays under column types they don't match exactly.
+// Assertion: ndvValueBytes declines (ok=false) so the literal path runs.
+func TestNDVValueBytesFallsBackOnTypeMismatch(t *testing.T) {
+	mem := memory.DefaultAllocator
+	fixed4, err := iceberg.FixedTypeOf(4)
+	require.NoError(t, err)
 	fixed16, err := iceberg.FixedTypeOf(16)
 	require.NoError(t, err)
 
-	for _, dt := range []arrow.DataType{arrow.BinaryTypes.String, arrow.BinaryTypes.LargeString} {
-		arr, _, err := array.FromJSON(memory.DefaultAllocator, dt,
-			strings.NewReader(`["f79c3e09-677c-4bbd-a479-3f349cb785e7"]`))
+	fromJSON := func(dt arrow.DataType, js string) arrow.Array {
+		arr, _, err := array.FromJSON(mem, dt, strings.NewReader(js))
 		require.NoError(t, err)
-		defer arr.Release()
+		t.Cleanup(arr.Release)
 
-		for _, typ := range []iceberg.Type{iceberg.PrimitiveTypes.UUID, iceberg.PrimitiveTypes.Binary, fixed16} {
-			_, ok := ndvValueBytes(nil, arr, 0, typ)
-			assert.False(t, ok, "%s under %s", dt, typ)
+		return arr
+	}
+
+	uuidStr := `["f79c3e09-677c-4bbd-a479-3f349cb785e7"]`
+	tests := []struct {
+		arr   arrow.Array
+		types []iceberg.Type
+	}{
+		{fromJSON(arrow.BinaryTypes.String, uuidStr), []iceberg.Type{iceberg.PrimitiveTypes.UUID, iceberg.PrimitiveTypes.Binary, fixed16}},
+		{fromJSON(arrow.BinaryTypes.LargeString, uuidStr), []iceberg.Type{iceberg.PrimitiveTypes.UUID, iceberg.PrimitiveTypes.Binary, fixed16}},
+		{fromJSON(arrow.BinaryTypes.Binary, `["AAECAw=="]`), []iceberg.Type{fixed4, iceberg.PrimitiveTypes.UUID, iceberg.PrimitiveTypes.String}},
+		{fromJSON(arrow.BinaryTypes.LargeBinary, `["AAECAw=="]`), []iceberg.Type{fixed4, iceberg.PrimitiveTypes.UUID}},
+		{fromJSON(&arrow.FixedSizeBinaryType{ByteWidth: 8}, `["AAECAwQFBgc="]`), []iceberg.Type{fixed4, iceberg.PrimitiveTypes.Binary}},
+		{fromJSON(&arrow.FixedSizeBinaryType{ByteWidth: 16}, `["AAECAwQFBgcICQoLDA0ODw=="]`), []iceberg.Type{iceberg.PrimitiveTypes.UUID}},
+		{fromJSON(arrow.FixedWidthTypes.Boolean, `[true]`), []iceberg.Type{iceberg.PrimitiveTypes.Int32}},
+		{fromJSON(arrow.PrimitiveTypes.Int32, `[7]`), []iceberg.Type{iceberg.PrimitiveTypes.Binary, iceberg.PrimitiveTypes.UUID, iceberg.PrimitiveTypes.Int64, iceberg.PrimitiveTypes.Date}},
+		{fromJSON(arrow.PrimitiveTypes.Int64, `[7]`), []iceberg.Type{iceberg.PrimitiveTypes.Int32, iceberg.PrimitiveTypes.Binary}},
+		{fromJSON(arrow.PrimitiveTypes.Float32, `[1.5]`), []iceberg.Type{iceberg.PrimitiveTypes.Float64}},
+		{fromJSON(arrow.PrimitiveTypes.Float64, `[1.5]`), []iceberg.Type{iceberg.PrimitiveTypes.Float32}},
+		{fromJSON(arrow.FixedWidthTypes.Date32, `[1]`), []iceberg.Type{iceberg.PrimitiveTypes.Int32, iceberg.PrimitiveTypes.Timestamp}},
+		{fromJSON(arrow.FixedWidthTypes.Time64ns, `[1000]`), []iceberg.Type{iceberg.PrimitiveTypes.Time}},
+		{fromJSON(arrow.FixedWidthTypes.Time64us, `[1000]`), []iceberg.Type{iceberg.PrimitiveTypes.Int64}},
+		{fromJSON(&arrow.TimestampType{Unit: arrow.Microsecond}, `[1]`), []iceberg.Type{iceberg.PrimitiveTypes.Int64, iceberg.PrimitiveTypes.Date}},
+		{fromJSON(&arrow.Decimal128Type{Precision: 38, Scale: 4}, `["1.2345"]`), []iceberg.Type{iceberg.MustDecimalTypeOf(38, 2), iceberg.PrimitiveTypes.Int64}},
+		{fromJSON(&arrow.Decimal32Type{Precision: 9, Scale: 2}, `["1.23"]`), []iceberg.Type{iceberg.MustDecimalTypeOf(9, 3)}},
+		{fromJSON(&arrow.Decimal64Type{Precision: 18, Scale: 2}, `["1.23"]`), []iceberg.Type{iceberg.MustDecimalTypeOf(18, 0)}},
+	}
+
+	for _, tt := range tests {
+		for _, typ := range tt.types {
+			_, ok := ndvValueBytes(nil, tt.arr, 0, typ)
+			assert.False(t, ok, "%s under %s", tt.arr.DataType(), typ)
 		}
 	}
 }

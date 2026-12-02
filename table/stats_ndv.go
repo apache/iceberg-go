@@ -257,26 +257,67 @@ func addRecordToSketches(rec arrow.RecordBatch, targets map[int]*ndvTarget) erro
 // array's buffers, so it is only valid until the next call. ok is false for
 // arrays without a fast path or values that fail to convert; the caller then
 // falls back to the literal path, which also reports the error.
+// isType reports whether typ is the Iceberg type T. The fast path in
+// ndvValueBytes only applies when the column type matches the Arrow type
+// exactly; anything else goes through the literal path, which converts or
+// rejects the value.
+func isType[T iceberg.Type](typ iceberg.Type) bool {
+	_, ok := typ.(T)
+
+	return ok
+}
+
+// decimalScaleMatches reports whether typ is a decimal column with the same
+// scale as the Arrow decimal type, so the unscaled value can be hashed as is.
+func decimalScaleMatches(dt arrow.DataType, typ iceberg.Type) bool {
+	d, ok := typ.(iceberg.DecimalType)
+
+	return ok && d.Scale() == int(dt.(arrow.DecimalType).GetScale())
+}
+
 func ndvValueBytes(scratch []byte, arr arrow.Array, row int, typ iceberg.Type) (b []byte, ok bool) {
 	switch arr := arr.(type) {
 	case *array.Boolean:
+		if !isType[iceberg.BooleanType](typ) {
+			return nil, false
+		}
 		if arr.Value(row) {
 			return append(scratch, 1), true
 		}
 
 		return append(scratch, 0), true
 	case *array.Int32:
+		if !isType[iceberg.Int32Type](typ) {
+			return nil, false
+		}
+
 		return binary.LittleEndian.AppendUint32(scratch, uint32(arr.Value(row))), true
 	case *array.Int64:
+		if !isType[iceberg.Int64Type](typ) {
+			return nil, false
+		}
+
 		return binary.LittleEndian.AppendUint64(scratch, uint64(arr.Value(row))), true
 	case *array.Float32:
+		if !isType[iceberg.Float32Type](typ) {
+			return nil, false
+		}
+
 		return binary.LittleEndian.AppendUint32(scratch, math.Float32bits(arr.Value(row))), true
 	case *array.Float64:
+		if !isType[iceberg.Float64Type](typ) {
+			return nil, false
+		}
+
 		return binary.LittleEndian.AppendUint64(scratch, math.Float64bits(arr.Value(row))), true
 	case *array.Date32:
+		if !isType[iceberg.DateType](typ) {
+			return nil, false
+		}
+
 		return binary.LittleEndian.AppendUint32(scratch, uint32(arr.Value(row))), true
 	case *array.Time64:
-		if arr.DataType().(*arrow.Time64Type).Unit != arrow.Microsecond {
+		if !isType[iceberg.TimeType](typ) || arr.DataType().(*arrow.Time64Type).Unit != arrow.Microsecond {
 			return nil, false
 		}
 
@@ -299,10 +340,22 @@ func ndvValueBytes(scratch []byte, arr arrow.Array, row int, typ iceberg.Type) (
 
 		return binary.LittleEndian.AppendUint64(scratch, uint64(v)), true
 	case *array.Decimal32:
+		if !decimalScaleMatches(arr.DataType(), typ) {
+			return nil, false
+		}
+
 		return appendDecimalBytes(scratch, decimal128.FromI64(int64(arr.Value(row)))), true
 	case *array.Decimal64:
+		if !decimalScaleMatches(arr.DataType(), typ) {
+			return nil, false
+		}
+
 		return appendDecimalBytes(scratch, decimal128.FromI64(int64(arr.Value(row)))), true
 	case *array.Decimal128:
+		if !decimalScaleMatches(arr.DataType(), typ) {
+			return nil, false
+		}
+
 		return appendDecimalBytes(scratch, arr.Value(row)), true
 	case *array.String:
 		// The literal path converts strings for binary, fixed and uuid columns.
