@@ -34,8 +34,8 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -388,7 +388,7 @@ func TestPlanTableScanGeneratesIdempotencyKeyAndUsesDefaultAccessDelegation(t *t
 				return
 			}
 			// The spec pins the generated key to UUIDv7.
-			assert.Equal(t, 7, int(parsed.Version()))
+			assert.Equal(t, byte(7), parsed[6]>>4)
 			assert.Equal(t, []string{defaultAccessDelegation}, req.Header.Values(headerIcebergAccessDelegation))
 
 			_, err = w.Write([]byte(`{"status":"completed","plan-id":"plan-1"}`))

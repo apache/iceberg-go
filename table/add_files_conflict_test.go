@@ -306,7 +306,7 @@ func TestAddDataFilesByPath_ConcurrentExpiryCommits(t *testing.T) {
 	}
 
 	expire := loadCurrent(t, cat).NewTransaction()
-	require.NoError(t, expire.ExpireSnapshots(table.WithOlderThan(0), table.WithRetainLast(1)))
+	require.NoError(t, expire.ExpireSnapshots(ctx, table.WithOlderThan(0), table.WithRetainLast(1)))
 	_, err = expire.Commit(ctx)
 	require.NoError(t, err)
 	require.Len(t, loadCurrent(t, cat).Metadata().Snapshots(), 1)
@@ -333,7 +333,7 @@ func TestAddDataFilesByPath_ConcurrentDuplicateRejectedAfterExpiry(t *testing.T)
 	require.NoError(t, err)
 
 	expire := loadCurrent(t, cat).NewTransaction()
-	require.NoError(t, expire.ExpireSnapshots(table.WithOlderThan(0), table.WithRetainLast(1)))
+	require.NoError(t, expire.ExpireSnapshots(ctx, table.WithOlderThan(0), table.WithRetainLast(1)))
 	_, err = expire.Commit(ctx)
 	require.NoError(t, err)
 	require.Nil(t, loadCurrent(t, cat).SnapshotByID(plannedID))

@@ -30,8 +30,8 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -108,7 +108,7 @@ func TestScanPlanningPOSTRetriesPreserveIdempotency(t *testing.T) {
 				require.Len(t, got, 2)
 				parsed, err := uuid.Parse(got[0].key)
 				require.NoError(t, err)
-				assert.Equal(t, uuid.Version(7), parsed.Version())
+				assert.Equal(t, byte(7), parsed[6]>>4)
 				assert.Equal(t, got[0], got[1])
 			})
 		}

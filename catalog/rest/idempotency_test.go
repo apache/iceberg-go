@@ -35,9 +35,9 @@ import (
 	"time"
 
 	iceberg "github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table"
 	"github.com/apache/iceberg-go/view"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -123,8 +123,8 @@ func TestMutationIdempotencyHeaders(t *testing.T) {
 						}
 						key, err := uuid.Parse(keyValue)
 						require.NoError(t, err)
-						require.Equal(t, uuid.Version(7), key.Version())
-						require.Equal(t, uuid.RFC4122, key.Variant())
+						require.Equal(t, byte(7), key[6]>>4)
+						require.Equal(t, byte(0x80), key[8]&0xc0)
 						require.Equal(t, strings.ToLower(key.String()), keyValue)
 						require.False(t, seen[keyValue], "key reused across operations")
 						seen[keyValue] = true
@@ -176,7 +176,7 @@ func TestDefaultIdempotencyHeader(t *testing.T) {
 				require.Empty(t, readKey)
 				key, err := uuid.Parse(mutationKey)
 				require.NoError(t, err)
-				require.Equal(t, uuid.Version(7), key.Version())
+				require.Equal(t, byte(7), key[6]>>4)
 			} else {
 				require.Equal(t, "static", readKey)
 				require.Equal(t, "static", mutationKey)

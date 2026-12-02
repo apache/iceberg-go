@@ -39,9 +39,9 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/internal/scanmetrics"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
-	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 )
@@ -1059,12 +1059,7 @@ func idempotencyHeaderValue(idempotencyKey *string) (string, error) {
 		// the embedded timestamp, matching Java's UUIDUtil.generateUuidV7(). A
 		// v4 key would be treated as undefined by such servers. All automatic
 		// retries within this call reuse the generated key.
-		key, err := uuid.NewV7()
-		if err != nil {
-			return "", fmt.Errorf("generating idempotency key: %w", err)
-		}
-
-		return key.String(), nil
+		return uuid.NewV7().String(), nil
 	}
 
 	parsed, err := uuid.Parse(*idempotencyKey)
@@ -1084,9 +1079,11 @@ func idempotencyHeaderValue(idempotencyKey *string) (string, error) {
 	// forward a key a timestamp-keyed server would treat as undefined. RFC 9562
 	// UUIDv7 also uses the RFC 4122 variant, so require that too: a canonical
 	// string can carry the version-7 nibble while setting non-RFC variant bits.
-	if parsed.Version() != 7 || parsed.Variant() != uuid.RFC4122 {
-		return "", fmt.Errorf("%w: idempotency key %q must be an RFC 4122 UUIDv7 (got v%d, variant %v)",
-			iceberg.ErrInvalidArgument, *idempotencyKey, int(parsed.Version()), parsed.Variant())
+	// The version is the high nibble of byte 6; the variant is the top two bits
+	// of byte 8, which are 0b10 for RFC 4122.
+	if parsed[6]>>4 != 7 || parsed[8]&0xc0 != 0x80 {
+		return "", fmt.Errorf("%w: idempotency key %q must be an RFC 4122 UUIDv7 (got v%d, variant bits %02b)",
+			iceberg.ErrInvalidArgument, *idempotencyKey, parsed[6]>>4, parsed[8]>>6)
 	}
 
 	return *idempotencyKey, nil

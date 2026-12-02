@@ -356,18 +356,7 @@ func (s *sessionTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 	// Authorization header by supplying its own. Do not reorder this before the
 	// default-header loop.
 	if s.authManager != nil && toCatalog && r.Context().Value(skipOAuth) == nil {
-		var (
-			k, v string
-			err  error
-		)
-		// Prefer the context-aware path so the request deadline also bounds auth,
-		// falling back to the context-free method for managers that do not
-		// implement ContextAuthManager.
-		if cm, ok := s.authManager.(ContextAuthManager); ok {
-			k, v, err = cm.AuthHeaderWithContext(r.Context())
-		} else {
-			k, v, err = s.authManager.AuthHeader()
-		}
+		k, v, err := s.authManager.AuthHeader(r.Context())
 		if err != nil {
 			return nil, err
 		}

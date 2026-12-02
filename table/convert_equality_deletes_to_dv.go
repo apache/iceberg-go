@@ -24,9 +24,9 @@ import (
 	"sync"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table/dv"
 	tblutils "github.com/apache/iceberg-go/table/internal"
-	"github.com/google/uuid"
 )
 
 // equalityDeletePositionBuffer accumulates matched positions for one data file.
