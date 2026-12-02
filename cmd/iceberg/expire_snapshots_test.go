@@ -83,7 +83,7 @@ func TestExpireSnapshotsDryRunPreviewsFullHistory(t *testing.T) {
 
 func TestDiffSnapshots(t *testing.T) {
 	before := []table.Snapshot{
-		{SnapshotID: 1, TimestampMs: 1000000000000, Summary: &table.Summary{Operation: table.OpAppend}},
+		{SnapshotID: 1, TimestampMs: 1000000000770, Summary: &table.Summary{Operation: table.OpAppend}},
 		{SnapshotID: 2, TimestampMs: 2000000000000, Summary: &table.Summary{Operation: table.OpOverwrite}},
 		{SnapshotID: 3, TimestampMs: 3000000000000, Summary: &table.Summary{Operation: table.OpAppend}},
 	}
@@ -95,8 +95,10 @@ func TestDiffSnapshots(t *testing.T) {
 
 	require.Len(t, expired, 2)
 	assert.Equal(t, int64(1), expired[0].SnapshotID)
+	assert.Equal(t, "2001-09-09T01:46:40.770Z", expired[0].Timestamp)
 	assert.Equal(t, "append", expired[0].Operation)
 	assert.Equal(t, int64(2), expired[1].SnapshotID)
+	assert.Equal(t, "2033-05-18T03:33:20.000Z", expired[1].Timestamp)
 	assert.Equal(t, "overwrite", expired[1].Operation)
 }
 

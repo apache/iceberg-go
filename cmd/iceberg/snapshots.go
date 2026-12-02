@@ -58,6 +58,10 @@ func validateRefType(refType string) error {
 	}
 }
 
+func formatTimestampMillis(timestampMs int64) string {
+	return time.UnixMilli(timestampMs).UTC().Format("2006-01-02T15:04:05.000Z07:00")
+}
+
 func buildSnapshotEntries(tbl *table.Table) []SnapshotEntry {
 	snapshots := tbl.Metadata().Snapshots()
 	entries := make([]SnapshotEntry, 0, len(snapshots))
@@ -80,7 +84,7 @@ func buildSnapshotEntries(tbl *table.Table) []SnapshotEntry {
 
 		entries = append(entries, SnapshotEntry{
 			SnapshotID:       s.SnapshotID,
-			Timestamp:        time.UnixMilli(s.TimestampMs).UTC().Format("2006-01-02T15:04:05.000Z07:00"),
+			Timestamp:        formatTimestampMillis(s.TimestampMs),
 			ParentSnapshotID: s.ParentSnapshotID,
 			Operation:        op,
 			AddedDataFiles:   addedFiles,
