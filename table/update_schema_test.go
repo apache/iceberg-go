@@ -26,6 +26,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/apache/iceberg-go"
@@ -662,6 +663,181 @@ func TestUpdateColumnAddedInSameUpdate(t *testing.T) {
 			Apply()
 		require.NoError(t, err)
 		assert.Equal(t, "gender", sc.Fields()[0].Name)
+	})
+}
+
+func TestUpdateColumnPromotionConvertsDefaults(t *testing.T) {
+	// A v3 table whose columns have defaults, so a promotion has defaults to
+	// convert, as Java's castDefault does when a field's type is promoted.
+	dec := iceberg.Decimal{Val: decimal128.FromI64(12345), Scale: 2}
+	newTxn := func(t *testing.T) *Transaction {
+		t.Helper()
+		md, err := NewMetadata(iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "i", Type: iceberg.PrimitiveTypes.Int32, InitialDefault: int32(1), WriteDefault: int32(2)},
+			iceberg.NestedField{ID: 2, Name: "f", Type: iceberg.PrimitiveTypes.Float32, InitialDefault: float32(1.1), WriteDefault: float32(2.5)},
+			iceberg.NestedField{ID: 3, Name: "plain", Type: iceberg.PrimitiveTypes.Int32},
+			iceberg.NestedField{ID: 4, Name: "big", Type: iceberg.PrimitiveTypes.Int64, InitialDefault: int64(1) << 40},
+			iceberg.NestedField{ID: 5, Name: "d", Type: iceberg.MustDecimalTypeOf(9, 2), InitialDefault: dec},
+			iceberg.NestedField{ID: 6, Name: "s", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 7, Name: "n", Type: iceberg.PrimitiveTypes.Int32, InitialDefault: int32(3), WriteDefault: int32(3)},
+			)},
+		), iceberg.UnpartitionedSpec, UnsortedSortOrder, "s3://bucket/table",
+			iceberg.Properties{PropertyFormatVersion: "3"})
+		require.NoError(t, err)
+
+		return New([]string{"table"}, md, "", nil, nil).NewTransaction()
+	}
+	newUpdate := func(t *testing.T, allowIncompatibleChanges bool) *UpdateSchema {
+		t.Helper()
+
+		return NewUpdateSchema(newTxn(t), true, allowIncompatibleChanges)
+	}
+	toType := func(typ iceberg.Type) ColumnUpdate {
+		return ColumnUpdate{FieldType: iceberg.Optional[iceberg.Type]{Valid: true, Val: typ}}
+	}
+	field := func(t *testing.T, sc *iceberg.Schema, name string) iceberg.NestedField {
+		t.Helper()
+		f, ok := sc.FindFieldByName(name)
+		require.True(t, ok)
+
+		return f
+	}
+
+	t.Run("int to long", func(t *testing.T) {
+		sc, err := newUpdate(t, false).UpdateColumn([]string{"i"}, toType(iceberg.PrimitiveTypes.Int64)).Apply()
+		require.NoError(t, err)
+
+		f := field(t, sc, "i")
+		assert.Equal(t, int64(1), f.InitialDefault)
+		assert.Equal(t, int64(2), f.WriteDefault)
+	})
+
+	t.Run("float to double", func(t *testing.T) {
+		sc, err := newUpdate(t, false).UpdateColumn([]string{"f"}, toType(iceberg.PrimitiveTypes.Float64)).Apply()
+		require.NoError(t, err)
+
+		// The widened float32 value, as existing float data reads after the
+		// promotion, not the decimal 1.1.
+		f := field(t, sc, "f")
+		assert.Equal(t, float64(float32(1.1)), f.InitialDefault)
+		assert.Equal(t, float64(2.5), f.WriteDefault)
+	})
+
+	t.Run("decimal widening keeps the default", func(t *testing.T) {
+		sc, err := newUpdate(t, false).UpdateColumn([]string{"d"}, toType(iceberg.MustDecimalTypeOf(18, 2))).Apply()
+		require.NoError(t, err)
+
+		assert.Equal(t, dec, field(t, sc, "d").InitialDefault)
+	})
+
+	t.Run("nested field", func(t *testing.T) {
+		sc, err := newUpdate(t, false).UpdateColumn([]string{"s", "n"}, toType(iceberg.PrimitiveTypes.Int64)).Apply()
+		require.NoError(t, err)
+
+		f := field(t, sc, "s.n")
+		assert.Equal(t, int64(3), f.InitialDefault)
+		assert.Equal(t, int64(3), f.WriteDefault)
+	})
+
+	t.Run("column added in the same update", func(t *testing.T) {
+		sc, err := newUpdate(t, false).
+			AddColumn([]string{"added"}, iceberg.PrimitiveTypes.Int32, "", false, iceberg.Int32Literal(3)).
+			UpdateColumn([]string{"added"}, toType(iceberg.PrimitiveTypes.Int64)).
+			Apply()
+		require.NoError(t, err)
+
+		f := field(t, sc, "added")
+		assert.Equal(t, int64(3), f.InitialDefault)
+		assert.Equal(t, int64(3), f.WriteDefault)
+	})
+
+	t.Run("later update keeps the converted defaults", func(t *testing.T) {
+		sc, err := newUpdate(t, false).
+			UpdateColumn([]string{"i"}, toType(iceberg.PrimitiveTypes.Int64)).
+			UpdateColumn([]string{"i"}, ColumnUpdate{Doc: iceberg.Optional[string]{Valid: true, Val: "an int"}}).
+			Apply()
+		require.NoError(t, err)
+
+		f := field(t, sc, "i")
+		assert.Equal(t, "an int", f.Doc)
+		assert.Equal(t, int64(1), f.InitialDefault)
+		assert.Equal(t, int64(2), f.WriteDefault)
+	})
+
+	t.Run("new write default in the same update", func(t *testing.T) {
+		update := toType(iceberg.PrimitiveTypes.Int64)
+		update.WriteDefault = iceberg.Optional[iceberg.Literal]{Valid: true, Val: iceberg.Int64Literal(7)}
+		sc, err := newUpdate(t, false).UpdateColumn([]string{"i"}, update).Apply()
+		require.NoError(t, err)
+
+		f := field(t, sc, "i")
+		assert.Equal(t, int64(1), f.InitialDefault)
+		assert.Equal(t, int64(7), f.WriteDefault)
+	})
+
+	t.Run("column without defaults", func(t *testing.T) {
+		sc, err := newUpdate(t, false).UpdateColumn([]string{"plain"}, toType(iceberg.PrimitiveTypes.Int64)).Apply()
+		require.NoError(t, err)
+
+		f := field(t, sc, "plain")
+		assert.Nil(t, f.InitialDefault)
+		assert.Nil(t, f.WriteDefault)
+	})
+
+	t.Run("promotion through UnionByNameWith", func(t *testing.T) {
+		sc, err := newUpdate(t, false).UnionByNameWith(iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "i", Type: iceberg.PrimitiveTypes.Int64},
+		)).Apply()
+		require.NoError(t, err)
+
+		f := field(t, sc, "i")
+		assert.Equal(t, iceberg.PrimitiveTypes.Int64, f.Type)
+		assert.Equal(t, int64(1), f.InitialDefault)
+		assert.Equal(t, int64(2), f.WriteDefault)
+	})
+
+	// Changes that aren't promotions are only allowed with
+	// allowIncompatibleChanges, and leave the defaults as they are.
+	t.Run("incompatible change keeps the defaults", func(t *testing.T) {
+		sc, err := newUpdate(t, true).UpdateColumn([]string{"i"}, toType(iceberg.PrimitiveTypes.String)).Apply()
+		require.NoError(t, err)
+
+		f := field(t, sc, "i")
+		assert.Equal(t, int32(1), f.InitialDefault)
+		assert.Equal(t, int32(2), f.WriteDefault)
+	})
+
+	t.Run("narrowing keeps the default", func(t *testing.T) {
+		sc, err := newUpdate(t, true).UpdateColumn([]string{"big"}, toType(iceberg.PrimitiveTypes.Int32)).Apply()
+		require.NoError(t, err)
+
+		assert.Equal(t, int64(1)<<40, field(t, sc, "big").InitialDefault)
+	})
+
+	t.Run("converted defaults round trip through metadata", func(t *testing.T) {
+		txn := newTxn(t)
+		require.NoError(t, txn.UpdateSchema(true, false).
+			UpdateColumn([]string{"i"}, toType(iceberg.PrimitiveTypes.Int64)).
+			UpdateColumn([]string{"f"}, toType(iceberg.PrimitiveTypes.Float64)).
+			Commit())
+		staged, err := txn.StagedTable()
+		require.NoError(t, err)
+
+		// The committed in-memory schema, before any JSON round trip.
+		inMem := field(t, staged.Metadata().CurrentSchema(), "i")
+		assert.Equal(t, int64(1), inMem.InitialDefault)
+		assert.Equal(t, int64(2), inMem.WriteDefault)
+
+		data, err := json.Marshal(staged.Metadata())
+		require.NoError(t, err)
+		reloaded, err := ParseMetadataBytes(data)
+		require.NoError(t, err)
+
+		i := field(t, reloaded.CurrentSchema(), "i")
+		assert.Equal(t, int64(1), i.InitialDefault)
+		assert.Equal(t, int64(2), i.WriteDefault)
+		f := field(t, reloaded.CurrentSchema(), "f")
+		assert.Equal(t, float64(float32(1.1)), f.InitialDefault)
 	})
 }
 
