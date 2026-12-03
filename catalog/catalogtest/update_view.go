@@ -19,6 +19,7 @@ package catalogtest
 
 import (
 	"context"
+	"errors"
 	"testing"
 
 	"github.com/apache/iceberg-go"
@@ -41,6 +42,14 @@ func newUpdatableViewCatalog(t *testing.T, cfg Config) (catalog.Catalog, catalog
 	updater, ok := catalog.As[catalog.UpdatableViewCatalog](cat)
 	if !ok {
 		t.Skip("catalog does not implement catalog.UpdatableViewCatalog")
+	}
+
+	// The namespace does not exist, so this updates nothing.
+	_, ident := newIdentifiers()
+	if _, err := updater.UpdateView(context.Background(), ident, nil, []view.Update{
+		view.NewSetPropertiesUpdate(iceberg.Properties{updateViewPropertyKey: "probe"}),
+	}); errors.Is(err, iceberg.ErrNotImplemented) {
+		t.Skipf("catalog does not support view updates: %v", err)
 	}
 
 	return cat, views, updater

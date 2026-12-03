@@ -31,7 +31,8 @@
 //
 // Each test gets its own catalog from Config.NewCatalog, so tests never share
 // state and may run in any order. The view tests are skipped for catalogs that
-// do not implement [catalog.ViewCatalog] or whose view calls return
+// do not implement [catalog.ViewCatalog], and the view update tests for those
+// that do not implement [catalog.UpdatableViewCatalog], or whose calls return
 // [iceberg.ErrNotImplemented].
 package catalogtest
 
