@@ -243,8 +243,9 @@ func testDropNamespaceWithView(t *testing.T, cfg Config) {
 }
 
 // newRenamableViewCatalog returns a fresh catalog from cfg and its view rename
-// capability. It skips the test when the catalog has no view support or
-// cannot rename views.
+// capability. It skips the test when the catalog has no view support, cannot
+// rename views, or reports rename as not implemented, as a REST server that
+// does not advertise the endpoint does.
 func newRenamableViewCatalog(t *testing.T, cfg Config) (catalog.Catalog, catalog.ViewCatalog, catalog.RenamableViewCatalog) {
 	t.Helper()
 
@@ -252,6 +253,13 @@ func newRenamableViewCatalog(t *testing.T, cfg Config) (catalog.Catalog, catalog
 	renamer, ok := catalog.As[catalog.RenamableViewCatalog](cat)
 	if !ok {
 		t.Skip("catalog does not implement catalog.RenamableViewCatalog")
+	}
+
+	// The namespace does not exist, so this renames nothing.
+	_, from := newIdentifiers()
+	_, to := newIdentifiers()
+	if _, err := renamer.RenameView(context.Background(), from, to); errors.Is(err, iceberg.ErrNotImplemented) {
+		t.Skipf("catalog does not support view rename: %v", err)
 	}
 
 	return cat, views, renamer

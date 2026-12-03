@@ -32,7 +32,8 @@
 // Each test gets its own catalog from Config.NewCatalog, so tests never share
 // state and may run in any order. The view tests are skipped for catalogs that
 // do not implement [catalog.ViewCatalog] or whose view calls return
-// [iceberg.ErrNotImplemented].
+// [iceberg.ErrNotImplemented], and the view rename tests likewise for
+// [catalog.RenamableViewCatalog].
 package catalogtest
 
 import (
