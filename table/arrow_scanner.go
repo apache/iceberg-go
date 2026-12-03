@@ -2874,7 +2874,7 @@ func identityPartitionValue(value any, typ iceberg.Type) (any, error) {
 		lit = iceberg.NewLiteral(v)
 	case []byte:
 		lit = iceberg.NewLiteral(v)
-	case uuid.UUID:
+	case iceberg.UUID:
 		lit = iceberg.NewLiteral(v)
 	case iceberg.Decimal:
 		lit = iceberg.NewLiteral(v)
