@@ -190,6 +190,11 @@ func RunCatalogTests(t *testing.T, cfg Config) {
 	t.Run("DropView", func(t *testing.T) { testDropView(t, cfg) })
 	t.Run("DropMissingView", func(t *testing.T) { testDropMissingView(t, cfg) })
 	t.Run("DropNamespaceWithView", func(t *testing.T) { testDropNamespaceWithView(t, cfg) })
+	t.Run("CreateViewOverExistingTable", func(t *testing.T) { testCreateViewOverExistingTable(t, cfg) })
+	t.Run("CreateTableOverExistingView", func(t *testing.T) { testCreateTableOverExistingView(t, cfg) })
+	if cfg.SupportsRenameTable {
+		t.Run("RenameTableOntoExistingView", func(t *testing.T) { testRenameTableOntoExistingView(t, cfg) })
+	}
 }
 
 // testBasicCreateTable asserts that a newly created table is visible to the
