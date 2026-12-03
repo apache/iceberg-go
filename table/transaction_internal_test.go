@@ -2536,18 +2536,22 @@ func TestTransactionScanConcurrentWithSetProperties(t *testing.T) {
 	txn := createTestTransaction(t, iceio.LocalFS{}, *iceberg.UnpartitionedSpec)
 
 	const n = 50
+	start := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() {
+		<-start
 		for i := range n {
 			assert.NoError(t, txn.SetProperties(iceberg.Properties{fmt.Sprintf("k%d", i): "v"}))
 		}
 	})
 	wg.Go(func() {
+		<-start
 		for range n {
 			_, err := txn.Scan()
 			assert.NoError(t, err)
 		}
 	})
+	close(start)
 	wg.Wait()
 
 	scan, err := txn.Scan()
@@ -2565,17 +2569,67 @@ func TestTransactionScanConcurrentWithExpireSnapshots(t *testing.T) {
 	txn := createTestTransaction(t, iceio.LocalFS{}, *iceberg.UnpartitionedSpec)
 
 	const n = 3000
+	start := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Go(func() {
+		<-start
 		for range n {
 			assert.NoError(t, txn.ExpireSnapshots(t.Context()))
 		}
 	})
 	wg.Go(func() {
+		<-start
 		for range n {
 			_, err := txn.Scan()
 			assert.NoError(t, err)
 		}
 	})
+	close(start)
 	wg.Wait()
+}
+
+// Why: with refs-only snapshot history, ExpireSnapshots loads full history and
+// replaces t.tbl with a different table, which Scan must not read unlocked.
+// Condition: Scan runs concurrently with the ExpireSnapshots call that swaps
+// a refs-only t.tbl for its full-history reload.
+// Assertion: both succeed with no race reported, and each transaction ends
+// up on the full-history table.
+func TestTransactionScanConcurrentWithRefsOnlyExpireSnapshots(t *testing.T) {
+	meta, err := NewMetadata(simpleSchema(), iceberg.UnpartitionedSpec, UnsortedSortOrder, "table-location", nil)
+	require.NoError(t, err)
+	cat := &fullHistoryReloadCatalog{
+		refsOnlyReloadCatalog: &refsOnlyReloadCatalog{reqValidatingCatalog: &reqValidatingCatalog{metadata: meta}},
+		location:              "metadata.json",
+	}
+
+	// ExpireSnapshots swaps t.tbl only once per transaction, so race a fresh
+	// transaction each round.
+	const rounds = 200
+	for range rounds {
+		tbl := New(Identifier{"db", "tbl"}, meta, "metadata.json", func(context.Context) (iceio.IO, error) {
+			return iceio.LocalFS{}, nil
+		}, cat, WithSnapshotHistoryLimitedToRefs(true))
+		txn := tbl.NewTransaction()
+		refsOnly := txn.tbl
+
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			<-start
+			assert.NoError(t, txn.ExpireSnapshots(t.Context()))
+		})
+		wg.Go(func() {
+			<-start
+			for range 20 {
+				_, err := txn.Scan()
+				assert.NoError(t, err)
+			}
+		})
+		close(start)
+		wg.Wait()
+
+		require.NotSame(t, refsOnly, txn.tbl, "ExpireSnapshots must swap in the full-history table")
+		require.False(t, txn.tbl.snapshotHistoryRefsOnly)
+	}
+	assert.Equal(t, rounds, cat.fullLoads)
 }
