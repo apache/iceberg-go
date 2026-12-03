@@ -34,6 +34,10 @@ import (
 // SchemeFactory creates an IO implementation for a URI and its properties.
 // On success, return a non-nil IO implementation. [Registry.LoadFS] returns
 // [ErrNilFileIO] when a factory returns a nil interface and no error.
+
+// Factories registered for the empty scheme receive the original location in
+// parsed.Path; host, query, and fragment fields remain unset, and percent
+// escapes remain literal.
 type SchemeFactory func(ctx context.Context, parsed *url.URL, props map[string]string) (IO, error)
 
 var (
@@ -188,6 +192,8 @@ func (r *Registry) inferFileIOFromScheme(ctx context.Context, path string, props
 		isValidURIScheme(path[:colon])
 	// A relative name such as `partition:2026/x` is ambiguous because its
 	// prefix is a valid URI scheme. Prefix it with `./` to select a local path.
+	// On Windows, a drive prefix is also valid URI scheme text. Keep volume
+	// paths on the native-path branch.
 	if filepath.VolumeName(path) == "" && hasURIScheme {
 		var err error
 		parsed, err = url.Parse(path)

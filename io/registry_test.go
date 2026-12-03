@@ -407,17 +407,35 @@ func TestRegistryPreservesNativePathCharacters(t *testing.T) {
 		return io.LocalFS{}, nil
 	}))
 
-	for _, path := range []string{
-		filepath.Join(t.TempDir(), "100% complete", "metadata.json"),
-		filepath.Join(t.TempDir(), "literal%20table", "metadata#1.json"),
-		filepath.Join(t.TempDir(), "table?query", "metadata.json"),
-		"100% done: v2/x",
-		"./partition:2026/data.parquet",
+	for _, tt := range []struct {
+		name string
+		path string
+	}{
+		{
+			name: "percent and space",
+			path: filepath.Join(t.TempDir(), "100% complete", "metadata.json"),
+		},
+		{
+			name: "literal percent escape and fragment marker",
+			path: filepath.Join(t.TempDir(), "literal%20table", "metadata#1.json"),
+		},
+		{
+			name: "question mark path component",
+			path: filepath.Join(t.TempDir(), "table?query", "metadata.json"),
+		},
+		{
+			name: "invalid URI scheme prefix",
+			path: "100% done: v2/x",
+		},
+		{
+			name: "relative path with URI scheme prefix",
+			path: "./partition:2026/data.parquet",
+		},
 	} {
-		t.Run(path, func(t *testing.T) {
-			_, err := reg.LoadFS(t.Context(), nil, path)
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := reg.LoadFS(t.Context(), nil, tt.path)
 			require.NoError(t, err)
-			require.Equal(t, path, receivedPath)
+			require.Equal(t, tt.path, receivedPath)
 		})
 	}
 }
