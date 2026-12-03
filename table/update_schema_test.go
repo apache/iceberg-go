@@ -817,52 +817,6 @@ func TestDeleteColumn(t *testing.T) {
 		require.True(t, ok, "age column should remain")
 		assert.Equal(t, "the age", ageField.Doc, "unrelated update should still apply")
 	})
-
-	t.Run("test delete nested moved column fails", func(t *testing.T) {
-		table := New([]string{"id"}, testMetadata, "", nil, nil)
-		txn := table.NewTransaction()
-
-		_, err := NewUpdateSchema(txn, true, true).
-			MoveFirst([]string{"address", "zip"}).
-			DeleteColumn([]string{"address", "zip"}).
-			Apply()
-		require.ErrorContains(t, err, "field that is being moved cannot be deleted: address.zip")
-	})
-
-	t.Run("test delete column added in same update fails", func(t *testing.T) {
-		table := New([]string{"id"}, testMetadata, "", nil, nil)
-		txn := table.NewTransaction()
-
-		_, err := NewUpdateSchema(txn, true, true).
-			AddColumn([]string{"email"}, iceberg.PrimitiveTypes.String, "", false, nil).
-			DeleteColumn([]string{"email"}).
-			Apply()
-		require.ErrorContains(t, err, "cannot delete a column added in the same update: email")
-	})
-
-	t.Run("test delete moved nested column added in same update fails", func(t *testing.T) {
-		table := New([]string{"id"}, testMetadata, "", nil, nil)
-		txn := table.NewTransaction()
-
-		_, err := NewUpdateSchema(txn, true, true).
-			AddColumn([]string{"address", "country"}, iceberg.PrimitiveTypes.String, "", false, nil).
-			MoveFirst([]string{"address", "country"}).
-			DeleteColumn([]string{"address", "country"}).
-			Apply()
-		require.ErrorContains(t, err, "cannot delete a column added in the same update: address.country")
-	})
-
-	t.Run("test delete re-added column fails", func(t *testing.T) {
-		table := New([]string{"id"}, testMetadata, "", nil, nil)
-		txn := table.NewTransaction()
-
-		_, err := NewUpdateSchema(txn, true, true).
-			DeleteColumn([]string{"name"}).
-			AddColumn([]string{"name"}, iceberg.PrimitiveTypes.String, "", false, nil).
-			DeleteColumn([]string{"name"}).
-			Apply()
-		require.ErrorContains(t, err, "cannot delete a column added in the same update: name")
-	})
 }
 
 func TestAddColumnUnderDeletedParent(t *testing.T) {
@@ -916,10 +870,16 @@ func TestAddColumnUnderDeletedParent(t *testing.T) {
 				MoveFirst([]string{"address", "geo", "lon"}).
 				DeleteColumn([]string{"address"})
 		}, "field that has additions cannot be deleted: address"},
-		{"move then delete parent", func(u *UpdateSchema) *UpdateSchema {
-			return u.MoveFirst([]string{"address", "geo"}).
+		{"add and move in list then delete list", func(u *UpdateSchema) *UpdateSchema {
+			return u.AddColumn([]string{"points", "y"}, iceberg.PrimitiveTypes.Int32, "", false, nil).
+				MoveFirst([]string{"points", "y"}).
+				DeleteColumn([]string{"points"})
+		}, "field that has additions cannot be deleted: points"},
+		{"add then move another column before it then delete parent", func(u *UpdateSchema) *UpdateSchema {
+			return u.AddColumn([]string{"address", "geo", "lon"}, iceberg.PrimitiveTypes.Float64, "", false, nil).
+				MoveBefore([]string{"address", "geo", "lat"}, []string{"address", "geo", "lon"}).
 				DeleteColumn([]string{"address"})
-		}, "field that has moves cannot be deleted: address"},
+		}, "field that has additions cannot be deleted: address"},
 	}
 
 	for _, tt := range tests {
@@ -929,6 +889,17 @@ func TestAddColumnUnderDeletedParent(t *testing.T) {
 			require.ErrorContains(t, err, tt.wantErr)
 		})
 	}
+
+	t.Run("move existing column then delete parent", func(t *testing.T) {
+		txn := New([]string{"t"}, meta, "", nil, nil).NewTransaction()
+		s, err := NewUpdateSchema(txn, true, false).
+			MoveFirst([]string{"address", "geo"}).
+			DeleteColumn([]string{"address"}).
+			Apply()
+		require.NoError(t, err)
+		_, ok := s.FindFieldByName("address")
+		assert.False(t, ok)
+	})
 
 	t.Run("sibling deleted", func(t *testing.T) {
 		txn := New([]string{"t"}, meta, "", nil, nil).NewTransaction()
@@ -1432,7 +1403,7 @@ func TestMoveRelativeToDeletedColumnRejected(t *testing.T) {
 			MoveBefore([]string{"age"}, []string{"name"}).
 			DeleteColumn([]string{"age"}).
 			Apply()
-		require.ErrorContains(t, err, "field that is being moved cannot be deleted: age")
+		require.ErrorContains(t, err, "cannot move field 3: field not found")
 	})
 
 	t.Run("delete with unrelated move", func(t *testing.T) {

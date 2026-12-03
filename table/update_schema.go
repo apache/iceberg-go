@@ -253,6 +253,19 @@ func (u *UpdateSchema) findField(name string) (iceberg.NestedField, bool) {
 	}
 }
 
+// isAdded reports whether the field with the given ID is added in this update.
+func (u *UpdateSchema) isAdded(fieldID int) bool {
+	for _, adds := range u.adds {
+		for _, f := range adds {
+			if f.ID == fieldID {
+				return true
+			}
+		}
+	}
+
+	return false
+}
+
 func (u *UpdateSchema) isDeleted(fieldID int) bool {
 	_, ok := u.deletes[fieldID]
 
@@ -481,24 +494,23 @@ func (u *UpdateSchema) DeleteColumn(path []string) *UpdateSchema {
 
 func (u *UpdateSchema) deleteColumn(path []string) error {
 	fullName := strings.Join(path, ".")
-	if _, added := u.addedNameToID[fullName]; added {
-		return fmt.Errorf("cannot delete a column added in the same update: %s", fullName)
-	}
-
 	field, ok := u.findField(fullName)
 	if !ok {
 		return fmt.Errorf("field not found: %s", fullName)
 	}
 
-	for parentID := range u.adds {
-		if u.isInside(parentID, field.ID) {
-			return fmt.Errorf("field that has additions cannot be deleted: %s", fullName)
-		}
+	if _, ok := u.adds[field.ID]; ok {
+		return fmt.Errorf("field that has additions cannot be deleted: %s", fullName)
 	}
 
-	for parentID := range u.moves {
-		if u.isInside(parentID, field.ID) {
-			return fmt.Errorf("field that has moves cannot be deleted: %s", fullName)
+	for parentID, moves := range u.moves {
+		if !u.isInside(parentID, field.ID) {
+			continue
+		}
+		for _, m := range moves {
+			if u.isAdded(m.FieldID) || u.isAdded(m.RelativeTo) {
+				return fmt.Errorf("field that has additions cannot be deleted: %s", fullName)
+			}
 		}
 	}
 
@@ -511,9 +523,6 @@ func (u *UpdateSchema) deleteColumn(path []string) error {
 		}
 	}
 	for _, move := range u.moves[parentID] {
-		if move.FieldID == field.ID {
-			return fmt.Errorf("field that is being moved cannot be deleted: %s", fullName)
-		}
 		if move.RelativeTo == field.ID {
 			return fmt.Errorf("field that is used as a move target cannot be deleted: %s", fullName)
 		}
