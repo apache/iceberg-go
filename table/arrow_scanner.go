@@ -44,7 +44,6 @@ import (
 	"github.com/apache/iceberg-go/table/dv"
 	tblutils "github.com/apache/iceberg-go/table/internal"
 	"github.com/apache/iceberg-go/table/internal/substrait"
-	"github.com/google/uuid"
 	"github.com/substrait-io/substrait-go/v8/expr"
 	"golang.org/x/sync/errgroup"
 )
@@ -2874,7 +2873,7 @@ func identityPartitionValue(value any, typ iceberg.Type) (any, error) {
 		lit = iceberg.NewLiteral(v)
 	case []byte:
 		lit = iceberg.NewLiteral(v)
-	case uuid.UUID:
+	case iceberg.UUID:
 		lit = iceberg.NewLiteral(v)
 	case iceberg.Decimal:
 		lit = iceberg.NewLiteral(v)
