@@ -173,9 +173,8 @@ func BenchmarkAddRecordToSketches(b *testing.B) {
 	}
 }
 
-// TestNDVValueBytesStringFallsBackForConvertedTypes checks that strings under a
-// uuid, binary or fixed column take the literal path, which converts them, so
-// the fast path never hashes the raw string bytes there.
+// TestNDVValueBytesFallsBackOnTypeMismatch checks that every fast-path arm
+// declines when the column type doesn't match the Arrow type exactly.
 // Why: ndvValueBytes must only hash an Arrow value directly when the column
 // type matches; otherwise the literal path converts or rejects it, and the
 // fast path would hash different bytes.

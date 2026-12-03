@@ -250,13 +250,6 @@ func addRecordToSketches(rec arrow.RecordBatch, targets map[int]*ndvTarget) erro
 	return nil
 }
 
-// ndvValueBytes returns the Iceberg single-value serialization of the non-null
-// value at row, read straight from the Arrow buffers. It produces the same
-// bytes as getArrowValueAsIcebergLiteral followed by MarshalBinary, without the
-// per-value literal and allocation. The result may alias scratch or the
-// array's buffers, so it is only valid until the next call. ok is false for
-// arrays without a fast path or values that fail to convert; the caller then
-// falls back to the literal path, which also reports the error.
 // isType reports whether typ is the Iceberg type T. The fast path in
 // ndvValueBytes only applies when the column type matches the Arrow type
 // exactly; anything else goes through the literal path, which converts or
@@ -275,6 +268,13 @@ func decimalScaleMatches(dt arrow.DataType, typ iceberg.Type) bool {
 	return ok && d.Scale() == int(dt.(arrow.DecimalType).GetScale())
 }
 
+// ndvValueBytes returns the Iceberg single-value serialization of the non-null
+// value at row, read straight from the Arrow buffers. It produces the same
+// bytes as getArrowValueAsIcebergLiteral followed by MarshalBinary, without the
+// per-value literal and allocation. The result may alias scratch or the
+// array's buffers, so it is only valid until the next call. ok is false for
+// arrays without a fast path or values that fail to convert; the caller then
+// falls back to the literal path, which also reports the error.
 func ndvValueBytes(scratch []byte, arr arrow.Array, row int, typ iceberg.Type) (b []byte, ok bool) {
 	switch arr := arr.(type) {
 	case *array.Boolean:
