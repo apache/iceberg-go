@@ -24,7 +24,6 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
-	"maps"
 	"runtime"
 	"slices"
 	"strconv"
@@ -1144,6 +1143,13 @@ func (t *Transaction) ReplaceDataFilesByPath(ctx context.Context, filesToDelete,
 
 	commitUUID := uuid.New()
 	updater := t.updateSnapshot(wfs, snapshotProps, OpOverwrite).mergeOverwrite(&commitUUID, nil)
+	if len(setToAdd) > 0 {
+		checkedManifests, err := manifestPaths(ctx, fs, s)
+		if err != nil {
+			return err
+		}
+		updater.trackReplacementPaths(setToAdd, checkedManifests)
+	}
 
 	for _, df := range markedForDeletion {
 		dvs.removeDataFile(updater, df)
@@ -1611,6 +1617,7 @@ type WriteOption func(*dataFileCfg)
 type dataFileCfg struct {
 	skipAutoNameMapping          bool
 	skipDuplicateCheck           bool
+	skipReplacementPathTracking  bool
 	rewriteSemantics             bool
 	equalityDeleteToDVConversion bool
 	dataSequenceNumber           *int64
@@ -1629,6 +1636,12 @@ type dataFileCfg struct {
 func withRewriteSemantics() WriteOption {
 	return func(cfg *dataFileCfg) {
 		cfg.rewriteSemantics = true
+	}
+}
+
+func withSkipReplacementPathTracking() WriteOption {
+	return func(cfg *dataFileCfg) {
+		cfg.skipReplacementPathTracking = true
 	}
 }
 
@@ -1786,8 +1799,7 @@ func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.Data
 
 	appendFiles := t.appendSnapshotProducer(meta, wfs, snapshotProps)
 	if !cfg.skipDuplicateCheck {
-		appendFiles.duplicateCheckPaths = maps.Clone(setToAdd)
-		appendFiles.checkedManifests = checkedManifests
+		appendFiles.trackReplacementPaths(setToAdd, checkedManifests)
 	}
 	for _, df := range dataFiles {
 		appendFiles.appendDataFile(df)
@@ -1920,6 +1932,13 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 
 	commitUUID := uuid.New()
 	updater := t.updateSnapshot(wfs, snapshotProps, op).mergeOverwrite(&commitUUID, nil)
+	if !cfg.skipReplacementPathTracking && len(setToAdd) > 0 {
+		checkedManifests, err := manifestPaths(ctx, fs, s)
+		if err != nil {
+			return err
+		}
+		updater.trackReplacementPaths(setToAdd, checkedManifests)
+	}
 	if cfg.rewriteSemantics {
 		updater.setSkipDefaultValidator(true)
 	}
@@ -2329,6 +2348,13 @@ func (t *Transaction) replaceFiles(ctx context.Context, dataFilesToDelete, dataF
 
 	commitUUID := uuid.New()
 	updater := t.updateSnapshot(wfs, snapshotProps, op).mergeOverwrite(&commitUUID, nil)
+	if !cfg.skipReplacementPathTracking && len(setToAdd) > 0 {
+		checkedManifests, err := manifestPaths(ctx, fs, s)
+		if err != nil {
+			return err
+		}
+		updater.trackReplacementPaths(setToAdd, checkedManifests)
+	}
 	if cfg.rewriteSemantics {
 		updater.setSkipDefaultValidator(true)
 	}
@@ -2513,8 +2539,7 @@ func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string
 	}
 	updater := t.appendSnapshotProducer(meta, wfs, snapshotProps)
 	if !ignoreDuplicates {
-		updater.duplicateCheckPaths = maps.Clone(set)
-		updater.checkedManifests = checkedManifests
+		updater.trackReplacementPaths(set, checkedManifests)
 	}
 
 	dataFiles, err := filesToDataFiles(ctx, fs, meta, filePaths, addFilesOp.concurrency, partitionValues)
