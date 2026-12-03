@@ -382,24 +382,12 @@ func defaultValueToJSON(typ Type, value any) any {
 	// Gate on the type: an int default also decodes to float64.
 	switch typ.(type) {
 	case Float32Type, Float64Type:
-		var (
-			b   []byte
-			err error
-		)
 		switch v := value.(type) {
 		case float32:
-			b, err = marshalJSONFloat(v)
+			return Float32Literal(v)
 		case float64:
-			b, err = marshalJSONFloat(v)
-		default:
-			return value
+			return Float64Literal(v)
 		}
-		if err != nil {
-			// Non-finite: keep the value so json.Marshal reports the error.
-			return value
-		}
-
-		return json.RawMessage(b)
 	}
 
 	return value
