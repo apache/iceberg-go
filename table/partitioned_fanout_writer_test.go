@@ -584,6 +584,25 @@ func (s *FanoutWriterTestSuite) TestTruncateTransform() {
 	s.testTransformPartition(iceberg.TruncateTransform{Width: 3}, "large_name", "truncate_large_string", testRecord, 4)
 }
 
+func (s *FanoutWriterTestSuite) TestNullAndValuesPrintedAsNullGetSeparateFiles() {
+	arrSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "name", Type: arrow.BinaryTypes.String, Nullable: true},
+		{Name: "data", Type: arrow.BinaryTypes.Binary, Nullable: true},
+	}, nil)
+	// A null value prints as null in a partition path, and so do "null",
+	// truncate[4] of "nullable", and the bytes 9e e9 65 (base64 null).
+	testRecord := s.createCustomTestRecord(arrSchema, [][]any{
+		{nil, nil},
+		{"null", []byte{0x9e, 0xe9, 0x65}},
+		{"nullable", []byte{0x9e, 0xe9, 0x65}},
+	})
+	defer testRecord.Release()
+
+	s.testTransformPartition(iceberg.IdentityTransform{}, "name", "identity", testRecord, 3)
+	s.testTransformPartition(iceberg.TruncateTransform{Width: 4}, "name", "truncate", testRecord, 2)
+	s.testTransformPartition(iceberg.IdentityTransform{}, "data", "identity_binary", testRecord, 2)
+}
+
 func (s *FanoutWriterTestSuite) TestYearTransform() {
 	arrSchema := arrow.NewSchema([]arrow.Field{
 		{Name: "id", Type: arrow.PrimitiveTypes.Int32, Nullable: true},
