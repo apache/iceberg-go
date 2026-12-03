@@ -3339,6 +3339,9 @@ make integration-external-rest
 <h3 id="unreleased-compatibility-notes"><a class="header" href="#unreleased-compatibility-notes">Unreleased compatibility notes</a></h3>
 <ul>
 <li>
+<p><strong><code>compaction.Config.Validate</code> requires a valid <code>PackingLookback</code>.</strong> <code>PackingLookback</code> values of <code>0</code> or above <code>math.MaxInt</code> now fail <code>Config.Validate</code>, <code>Config.PlanCompaction</code>, and <code>compaction.Analyze</code>. Previously, omitting <code>PackingLookback</code> in a <code>compaction.Config</code> struct literal passed validation with lookback <code>0</code>, evicted every candidate into a bin of length 1, and silently dropped all candidates into <code>SkippedFiles</code> when <code>MinInputFiles</code> was at least 2. Start from <code>compaction.DefaultConfig()</code> or set <code>PackingLookback</code> to at least <code>1</code> (for example, <code>compaction.DefaultPackingLookback</code>).</p>
+</li>
+<li>
 <p><strong><code>dynamodb.NewCatalog</code> takes <code>...dynamodb.Option</code>.</strong> The trailing variadic used to be <code>...func(*dynamodb.Options)</code> from the AWS SDK; it now matches the other built-in catalogs, and <code>dynamodb.WithClientOptions</code> passes SDK client options through unchanged. Calls without a variadic still compile. To migrate, change <code>NewCatalog(ctx, n, cfg, props, fn)</code> to <code>NewCatalog(ctx, n, cfg, props, dynamodb.WithClientOptions(fn))</code>.</p>
 </li>
 <li>
