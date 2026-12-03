@@ -40,10 +40,10 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/schema"
 	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 	"github.com/geoarrow/geoarrow-go"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1836,7 +1836,7 @@ func TestToRequestedSchemaWriteDefaultsTypes(t *testing.T) {
 				uuidArr := col.(*extensions.UUIDArray)
 				expected := uuid.MustParse("f79c3e09-677c-4bbd-a479-512f87f77acf")
 				for i := range uuidArr.Len() {
-					assert.Equal(t, expected, uuidArr.Value(i), "row %d", i)
+					assert.Equal(t, expected, uuid.UUID(uuidArr.Value(i)), "row %d", i)
 				}
 			},
 		},
@@ -2065,7 +2065,7 @@ func TestToRequestedSchemaInitialDefaultTypes(t *testing.T) {
 				arr := col.(*extensions.UUIDArray)
 				expected := uuid.MustParse("f79c3e09-677c-4bbd-a479-512f87f77acf")
 				for i := range arr.Len() {
-					assert.Equal(t, expected, arr.Value(i), "row %d", i)
+					assert.Equal(t, expected, uuid.UUID(arr.Value(i)), "row %d", i)
 				}
 			},
 		},
@@ -2409,7 +2409,7 @@ func TestToRequestedSchemaInitialDefaultJSONRoundTrip(t *testing.T) {
 				arr := col.(*extensions.UUIDArray)
 				expected := uuid.MustParse("f79c3e09-677c-4bbd-a479-512f87f77acf")
 				for i := range arr.Len() {
-					assert.Equal(t, expected, arr.Value(i), "row %d", i)
+					assert.Equal(t, expected, uuid.UUID(arr.Value(i)), "row %d", i)
 				}
 			},
 		},
@@ -2713,7 +2713,7 @@ func TestToRequestedSchemaWriteDefaultJSONRoundTrip(t *testing.T) {
 				arr := col.(*extensions.UUIDArray)
 				expected := uuid.MustParse("f79c3e09-677c-4bbd-a479-512f87f77acf")
 				for i := range arr.Len() {
-					assert.Equal(t, expected, arr.Value(i), "row %d", i)
+					assert.Equal(t, expected, uuid.UUID(arr.Value(i)), "row %d", i)
 				}
 			},
 		},

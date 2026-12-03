@@ -30,11 +30,11 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/catalog/internal"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
-	"github.com/google/uuid"
 )
 
 func (c *Catalog) loadNamespace(ctx context.Context, ns table.Identifier) (item, error) {
@@ -267,6 +267,6 @@ func (c *Catalog) touchNamespace(ns table.Identifier, current item) types.Transa
 		TableName: aws.String(c.tableName), Key: namespaceKey(ns),
 		ConditionExpression: aws.String("#v = :base"), UpdateExpression: aws.String("SET #v = :next, #updated = :now"),
 		ExpressionAttributeNames:  map[string]string{"#v": versionCol, "#updated": "updated_at"},
-		ExpressionAttributeValues: item{":base": current[versionCol], ":next": stringAttr(uuid.NewString()), ":now": &types.AttributeValueMemberN{Value: strconv.FormatInt(time.Now().UnixMilli(), 10)}},
+		ExpressionAttributeValues: item{":base": current[versionCol], ":next": stringAttr(uuid.New().String()), ":now": &types.AttributeValueMemberN{Value: strconv.FormatInt(time.Now().UnixMilli(), 10)}},
 	}}
 }

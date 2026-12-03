@@ -48,11 +48,11 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/internal/iomock"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 	"github.com/apache/iceberg-go/table/internal"
 	"github.com/geoarrow/geoarrow-go"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/twpayne/go-geom/encoding/wkb"
@@ -216,7 +216,7 @@ func constructTestTablePrimitiveTypes(t *testing.T) (*metadata.FileMetaData, tab
 			"timestamps": "2022-01-02T17:30:34.399",
 			"timestamptzs": "2022-01-02T17:30:34.399Z",
 			"strings": "hello",
-			"uuids": "`+uuid.NewMD5(uuid.NameSpaceDNS, []byte("foo")).String()+`",
+			"uuids": "3f46ae03-c654-36b0-a55d-cd0aa042c9f2",
 			"binaries": "aGVsbG8=",
 			"small_dec": "123456.78",
 			"med_dec": "12345678901234.56",
@@ -233,7 +233,7 @@ func constructTestTablePrimitiveTypes(t *testing.T) (*metadata.FileMetaData, tab
 			"timestamps": "2023-02-04T13:21:04.354",
 			"timestamptzs": "2023-02-04T13:21:04.354Z",
 			"strings": "world",
-			"uuids": "`+uuid.NewMD5(uuid.NameSpaceDNS, []byte("bar")).String()+`",
+			"uuids": "b4a1f07b-64b1-3112-b69c-d89a0185c7c6",
 			"binaries": "d29ybGQ=",
 			"small_dec": "876543.21",
 			"med_dec": "65432109876543.21",
@@ -587,7 +587,7 @@ func TestMetricsPrimitiveTypes(t *testing.T) {
 		iceberg.Timestamp(time.Date(2022, time.January, 2, 17, 30, 34, 399000000, time.UTC).UnixMicro()))
 	assertBounds(t, df.LowerBoundValues()[10], iceberg.PrimitiveTypes.String, "he")
 	assertBounds(t, df.LowerBoundValues()[11], iceberg.PrimitiveTypes.UUID,
-		uuid.NewMD5(uuid.NameSpaceDNS, []byte("foo")))
+		uuid.MustParse("3f46ae03-c654-36b0-a55d-cd0aa042c9f2"))
 	assertBounds(t, df.LowerBoundValues()[12], iceberg.PrimitiveTypes.Binary, []byte("he"))
 	assertBounds(t, df.LowerBoundValues()[13], iceberg.MustDecimalTypeOf(8, 2), iceberg.Decimal{
 		Val:   decimal128.FromI64(12345678),
@@ -619,7 +619,7 @@ func TestMetricsPrimitiveTypes(t *testing.T) {
 		iceberg.Timestamp(time.Date(2023, time.February, 4, 13, 21, 4, 354000000, time.UTC).UnixMicro()))
 	assertBounds(t, df.UpperBoundValues()[10], iceberg.PrimitiveTypes.String, "wp")
 	assertBounds(t, df.UpperBoundValues()[11], iceberg.PrimitiveTypes.UUID,
-		uuid.NewMD5(uuid.NameSpaceDNS, []byte("bar")))
+		uuid.MustParse("b4a1f07b-64b1-3112-b69c-d89a0185c7c6"))
 	assertBounds(t, df.UpperBoundValues()[12], iceberg.PrimitiveTypes.Binary, []byte("wp"))
 	assertBounds(t, df.UpperBoundValues()[13], iceberg.MustDecimalTypeOf(8, 2), iceberg.Decimal{
 		Val:   decimal128.FromI64(87654321),

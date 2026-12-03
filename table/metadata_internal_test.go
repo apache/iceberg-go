@@ -30,10 +30,10 @@ import (
 	"testing"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/puffin"
 	"github.com/davecgh/go-spew/spew"
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/uuid"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -631,7 +631,7 @@ func TestMetadataRequiredFields(t *testing.T) {
 		{name: "empty-location", key: "location", value: "", errorMatch: "location is required"},
 		{name: "missing-table-uuid", key: "table-uuid", remove: true, errorMatch: "table-uuid is required"},
 		{name: "null-table-uuid", key: "table-uuid", value: nil, errorMatch: "table-uuid is required"},
-		{name: "zero-table-uuid", key: "table-uuid", value: uuid.Nil.String(), errorMatch: "table-uuid is required"},
+		{name: "zero-table-uuid", key: "table-uuid", value: uuid.UUID{}.String(), errorMatch: "table-uuid is required"},
 	}
 
 	for _, version := range versions {
@@ -662,7 +662,7 @@ func TestMetadataRequiredFields(t *testing.T) {
 				}
 
 				require.NoError(t, err)
-				assert.Equal(t, uuid.Nil, parsed.TableUUID())
+				assert.Equal(t, uuid.UUID{}, parsed.TableUUID())
 			})
 		}
 	}
@@ -1588,7 +1588,7 @@ func TestV1WriteMetadataToV2(t *testing.T) {
 	require.NoError(t, json.Unmarshal(metaV2Json, &rawData))
 
 	assert.EqualValues(t, 0, rawData["last-sequence-number"])
-	assert.NotEqual(t, uuid.Nil.String(), rawData["table-uuid"])
+	assert.NotEqual(t, uuid.UUID{}.String(), rawData["table-uuid"])
 	assert.EqualValues(t, 0, rawData["current-schema-id"])
 	assert.Equal(t, []any{map[string]any{
 		"fields": []any{

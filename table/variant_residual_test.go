@@ -26,7 +26,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
-	"github.com/google/uuid"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -92,7 +92,7 @@ func arrowValueAt0(t *testing.T, arr arrow.Array) any {
 	case *array.FixedSizeBinary:
 		return a.Value(0)
 	case *extensions.UUIDArray:
-		return a.Value(0)
+		return uuid.UUID(a.Value(0))
 	case *array.Date32:
 		return a.Value(0)
 	case *array.Time64:
