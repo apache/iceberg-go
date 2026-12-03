@@ -24,7 +24,6 @@ import (
 	"os"
 	"slices"
 	"strconv"
-	"time"
 
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/table"
@@ -56,10 +55,6 @@ func validateRefType(refType string) error {
 		return fmt.Errorf("invalid --type %q: expected %q or %q",
 			refType, table.BranchRef, table.TagRef)
 	}
-}
-
-func formatTimestampMillis(timestampMs int64) string {
-	return time.UnixMilli(timestampMs).UTC().Format("2006-01-02T15:04:05.000Z07:00")
 }
 
 func buildSnapshotEntries(tbl *table.Table) []SnapshotEntry {

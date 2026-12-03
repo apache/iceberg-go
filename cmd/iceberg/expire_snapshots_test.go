@@ -121,8 +121,8 @@ func TestTextOutputExpireSnapshotsResultDryRun(t *testing.T) {
 		Table:                "db.events",
 		ExpiredSnapshotCount: 2,
 		ExpiredSnapshots: []SnapshotEntry{
-			{SnapshotID: 100, Timestamp: "2024-01-01T00:00:00Z", Operation: "append"},
-			{SnapshotID: 200, Timestamp: "2024-01-02T00:00:00Z", Operation: "overwrite"},
+			{SnapshotID: 100, Timestamp: "2024-01-01T00:00:00.000Z", Operation: "append"},
+			{SnapshotID: 200, Timestamp: "2024-01-02T00:00:00.000Z", Operation: "overwrite"},
 		},
 	}
 
@@ -146,7 +146,7 @@ func TestTextOutputExpireSnapshotsResultCommitted(t *testing.T) {
 		Table:                "db.events",
 		ExpiredSnapshotCount: 1,
 		ExpiredSnapshots: []SnapshotEntry{
-			{SnapshotID: 100, Timestamp: "2024-01-01T00:00:00Z", Operation: "append"},
+			{SnapshotID: 100, Timestamp: "2024-01-01T00:00:00.000Z", Operation: "append"},
 		},
 	}
 
@@ -187,7 +187,7 @@ func TestJSONOutputExpireSnapshotsResult(t *testing.T) {
 		Table:                "db.events",
 		ExpiredSnapshotCount: 1,
 		ExpiredSnapshots: []SnapshotEntry{
-			{SnapshotID: 100, Timestamp: "2024-01-01T00:00:00Z", Operation: "append"},
+			{SnapshotID: 100, Timestamp: "2024-01-01T00:00:00.000Z", Operation: "append"},
 		},
 	}
 
