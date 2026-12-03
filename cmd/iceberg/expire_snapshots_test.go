@@ -110,11 +110,8 @@ func TestDiffSnapshotsNoneExpired(t *testing.T) {
 }
 
 func TestDiffSnapshotsPreservesMillisecondPrecision(t *testing.T) {
-	// Expected values come from issue 2775 and match the iceberg snapshots
-	// layout introduced in PR 2761: exactly three fractional digits, including
-	// .000Z when the timestamp falls on a whole second.
-	// 1555100955770 is the issue example 2019-04-12T20:29:15.770Z;
-	// 1000000000000 is a whole-second timestamp-ms.
+	// Timestamps must include exactly three fractional digits, including .000Z
+	// when a timestamp falls on a whole second.
 	before := []table.Snapshot{
 		{SnapshotID: 100, TimestampMs: 1555100955770, Summary: &table.Summary{Operation: table.OpAppend}},
 		{SnapshotID: 200, TimestampMs: 1000000000000, Summary: &table.Summary{Operation: table.OpAppend}},

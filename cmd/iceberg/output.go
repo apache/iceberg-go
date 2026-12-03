@@ -33,6 +33,10 @@ import (
 	"github.com/pterm/pterm/putils"
 )
 
+// timestampLayout formats UTC timestamps as RFC3339 with fixed millisecond
+// precision (three fractional digits, including .000Z on whole seconds).
+const timestampLayout = "2006-01-02T15:04:05.000Z07:00"
+
 type Output interface {
 	Identifiers([]table.Identifier)
 	DescribeTable(*table.Table)
