@@ -24,7 +24,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/apache/iceberg-go"
-	"github.com/google/uuid"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -50,7 +50,7 @@ func TestCompareBoundLiteralsMatchesGetCmpLiteral(t *testing.T) {
 		{"binary", iceberg.NewLiteral([]byte("a")), iceberg.NewLiteral([]byte("b"))},
 		{"fixed", iceberg.FixedLiteral("a"), iceberg.FixedLiteral("b")},
 		{"string", iceberg.NewLiteral("a"), iceberg.NewLiteral("b")},
-		{"uuid", iceberg.NewLiteral(uuid.Nil), iceberg.NewLiteral(uuid.MustParse("00000000-0000-0000-0000-000000000001"))},
+		{"uuid", iceberg.NewLiteral(uuid.UUID{}), iceberg.NewLiteral(uuid.MustParse("00000000-0000-0000-0000-000000000001"))},
 		{"decimal", iceberg.NewLiteral(decimal(100)), iceberg.NewLiteral(decimal(200))},
 	}
 

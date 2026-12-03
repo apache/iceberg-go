@@ -401,16 +401,7 @@ func (r *Registry) LoadFS(ctx context.Context, props map[string]string, location
 		location = props["warehouse"]
 	}
 
-	iofs, err := r.inferFileIOFromScheme(ctx, location, props)
-	if err != nil {
-		return nil, err
-	}
-
-	if iofs == nil {
-		iofs = LocalFS{}
-	}
-
-	return iofs, nil
+	return r.inferFileIOFromScheme(ctx, location, props)
 }
 
 // LoadFSFunc constructs a lazy factory backed by the global scheme registry.

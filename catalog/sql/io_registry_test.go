@@ -28,10 +28,10 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	sqlcat "github.com/apache/iceberg-go/catalog/sql"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 	"github.com/apache/iceberg-go/view"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/uptrace/bun/driver/sqliteshim"
 )
@@ -73,7 +73,7 @@ func TestSQLCatalogIORegistriesAreIsolated(t *testing.T) {
 		ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true,
 	})
 	for i, tc := range cases {
-		ident := []string{"db", "table_" + uuid.NewString()}
+		ident := []string{"db", "table_" + uuid.New().String()}
 		require.NoError(t, tc.cat.CreateNamespace(t.Context(), []string{"db"}, nil))
 
 		created, err := tc.cat.CreateTable(t.Context(), ident, schema)

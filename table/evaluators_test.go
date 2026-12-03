@@ -2177,6 +2177,73 @@ func (suite *InclusiveMetricsTestSuite) TestNotInMetrics() {
 	}
 }
 
+func (suite *InclusiveMetricsTestSuite) TestNotEqualAndNotInSingleValue() {
+	bound := func(lit iceberg.Literal) []byte {
+		b, err := lit.MarshalBinary()
+		suite.Require().NoError(err)
+
+		return b
+	}
+	singleValue := func(id int, value []byte, nulls int64, nans map[int]int64) iceberg.DataFile {
+		return &mockDataFile{
+			path:        "single_value.parquet",
+			format:      iceberg.ParquetFile,
+			count:       10,
+			valueCounts: map[int]int64{id: 10},
+			nullCounts:  map[int]int64{id: nulls},
+			nanCounts:   nans,
+			lowerBounds: map[int][]byte{id: value},
+			upperBounds: map[int][]byte{id: value},
+		}
+	}
+
+	abc := bound(iceberg.StringLiteral("abc"))
+	rangeOfValues := &mockDataFile{
+		path:        "range_of_values.parquet",
+		format:      iceberg.ParquetFile,
+		count:       10,
+		valueCounts: map[int]int64{3: 10},
+		nullCounts:  map[int]int64{3: 0},
+		lowerBounds: map[int][]byte{3: bound(iceberg.StringLiteral("aaa"))},
+		upperBounds: map[int][]byte{3: abc},
+	}
+	one := bound(iceberg.Float32Literal(1))
+	zero := bound(iceberg.Float32Literal(0))
+	nan := bound(iceberg.Float32Literal(float32(math.NaN())))
+
+	tests := []struct {
+		expr     iceberg.BooleanExpression
+		file     iceberg.DataFile
+		expected bool
+		msg      string
+	}{
+		{iceberg.NotEqualTo(iceberg.Reference("required"), "aaa"), rangeOfValues, true, "should read: range of values"},
+		{iceberg.NotEqualTo(iceberg.Reference("required"), "abc"), singleValue(3, abc, 0, nil), false, "should skip: single value equals literal"},
+		{iceberg.NotEqualTo(iceberg.Reference("required"), "def"), singleValue(3, abc, 0, nil), true, "should read: single value differs from literal"},
+		{iceberg.NotEqualTo(iceberg.Reference("some_empty"), "abc"), singleValue(14, abc, 2, nil), true, "should read: nulls match !="},
+		{iceberg.NotEqualTo(iceberg.Reference("no_nans"), float32(1)), singleValue(9, one, 0, map[int]int64{9: 0}), false, "should skip: single float equals literal"},
+		{iceberg.NotEqualTo(iceberg.Reference("no_nans"), float32(1)), singleValue(9, one, 0, map[int]int64{9: 3}), true, "should read: NaNs match !="},
+		{iceberg.NotEqualTo(iceberg.Reference("no_nans"), float32(1)), singleValue(9, one, 0, nil), true, "should read: unknown NaN count"},
+		{iceberg.NotEqualTo(iceberg.Reference("no_nans"), float32(0)), singleValue(9, zero, 0, map[int]int64{9: 0}), true, "should read: zero may be signed"},
+		{iceberg.NotEqualTo(iceberg.Reference("no_nans"), float32(1)), singleValue(9, nan, 0, map[int]int64{9: 0}), true, "should read: NaN bounds"},
+		{iceberg.NotIn(iceberg.Reference("required"), "aaa", "abc"), rangeOfValues, true, "should read: range of values"},
+		{iceberg.NotIn(iceberg.Reference("required"), "abc", "def"), singleValue(3, abc, 0, nil), false, "should skip: single value in exclusion list"},
+		{iceberg.NotIn(iceberg.Reference("required"), "def", "ghi"), singleValue(3, abc, 0, nil), true, "should read: single value not in exclusion list"},
+		{iceberg.NotIn(iceberg.Reference("some_empty"), "abc", "def"), singleValue(14, abc, 2, nil), true, "should read: nulls match NOT IN"},
+		{iceberg.NotIn(iceberg.Reference("no_nans"), float32(1), float32(5)), singleValue(9, one, 0, map[int]int64{9: 3}), true, "should read: NaNs match NOT IN"},
+	}
+
+	for _, tt := range tests {
+		suite.Run(tt.msg, func() {
+			eval, err := newInclusiveMetricsEvaluator(suite.schemaDataFile, tt.expr, true, true)
+			suite.Require().NoError(err)
+			shouldRead, err := eval(tt.file)
+			suite.Require().NoError(err)
+			suite.Equal(tt.expected, shouldRead, tt.msg)
+		})
+	}
+}
+
 func (suite *InclusiveMetricsTestSuite) TestLessAndLessEqualNans() {
 	type Op func(iceberg.UnboundTerm, int32) iceberg.UnboundPredicate
 	for _, operator := range []Op{iceberg.LessThan[int32], iceberg.LessThanEqual[int32]} {
@@ -3360,6 +3427,10 @@ func TestBloomPredicateCollector(t *testing.T) {
 	sc := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
 		iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false},
+		iceberg.NestedField{ID: 3, Name: "ts", Type: iceberg.PrimitiveTypes.Timestamp, Required: false},
+		iceberg.NestedField{ID: 4, Name: "tstz", Type: iceberg.PrimitiveTypes.TimestampTz, Required: false},
+		iceberg.NestedField{ID: 5, Name: "ts_ns", Type: iceberg.PrimitiveTypes.TimestampNs, Required: false},
+		iceberg.NestedField{ID: 6, Name: "tstz_ns", Type: iceberg.PrimitiveTypes.TimestampTzNs, Required: false},
 	)
 
 	bind := func(expr iceberg.BooleanExpression) iceberg.BooleanExpression {
@@ -3375,6 +3446,7 @@ func TestBloomPredicateCollector(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, preds, 1)
 		assert.Equal(t, 1, preds[0].FieldID)
+		assert.Equal(t, iceberg.PrimitiveTypes.Int64, preds[0].FieldType)
 		assert.Len(t, preds[0].PhysBytes, 1)
 	})
 
@@ -3384,7 +3456,64 @@ func TestBloomPredicateCollector(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, preds, 1)
 		assert.Equal(t, 1, preds[0].FieldID)
+		assert.Equal(t, iceberg.PrimitiveTypes.Int64, preds[0].FieldType)
 		assert.Len(t, preds[0].PhysBytes, 3)
+	})
+
+	t.Run("populates FieldType for timestamp bloom and dictionary predicates", func(t *testing.T) {
+		for _, tt := range []struct {
+			name     string
+			expr     iceberg.BooleanExpression
+			fieldID  int
+			wantType iceberg.Type
+			wantLen  int
+		}{
+			{
+				name:     "EqualTo timestamp",
+				expr:     iceberg.EqualTo(iceberg.Reference("ts"), iceberg.Timestamp(1_500_000)),
+				fieldID:  3,
+				wantType: iceberg.PrimitiveTypes.Timestamp,
+				wantLen:  1,
+			},
+			{
+				name:     "In timestamptz",
+				expr:     iceberg.IsIn(iceberg.Reference("tstz"), iceberg.Timestamp(1_500_000), iceberg.Timestamp(2_500_000)),
+				fieldID:  4,
+				wantType: iceberg.PrimitiveTypes.TimestampTz,
+				wantLen:  2,
+			},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				bound := bind(tt.expr)
+
+				bloomPreds, err := newBloomFilterPredicates(bound)
+				require.NoError(t, err)
+				require.Len(t, bloomPreds, 1)
+				assert.Equal(t, tt.fieldID, bloomPreds[0].FieldID)
+				assert.Equal(t, tt.wantType, bloomPreds[0].FieldType)
+				assert.Len(t, bloomPreds[0].PhysBytes, tt.wantLen)
+
+				dictPreds, err := newDictionaryPredicates(bound)
+				require.NoError(t, err)
+				require.Len(t, dictPreds, 1)
+				assert.Equal(t, tt.fieldID, dictPreds[0].FieldID)
+				assert.Equal(t, tt.wantType, dictPreds[0].FieldType)
+				assert.Len(t, dictPreds[0].PhysBytes, tt.wantLen)
+			})
+		}
+	})
+
+	t.Run("nanosecond timestamps are not collected", func(t *testing.T) {
+		for _, col := range []string{"ts_ns", "tstz_ns"} {
+			expr := bind(iceberg.EqualTo(iceberg.Reference(col), int64(1_500_000_000)))
+			bloomPreds, err := newBloomFilterPredicates(expr)
+			require.NoError(t, err)
+			assert.Empty(t, bloomPreds)
+
+			dictPreds, err := newDictionaryPredicates(expr)
+			require.NoError(t, err)
+			assert.Empty(t, dictPreds)
+		}
 	})
 
 	t.Run("And merges predicates from both sides", func(t *testing.T) {

@@ -2674,7 +2674,7 @@ func TestGetReferencedFiles_OverwriteThenExpireExcludesTombstones(t *testing.T) 
 	// WithPostCommit(false) keeps fileA on disk so the test only exercises
 	// metadata reachability, not the side-effect of file removal.
 	tx := tbl.NewTransaction()
-	require.NoError(t, tx.ExpireSnapshots(
+	require.NoError(t, tx.ExpireSnapshots(ctx,
 		table.WithRetainLast(1),
 		table.WithOlderThan(0),
 		table.WithPostCommit(false),

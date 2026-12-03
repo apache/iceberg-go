@@ -362,7 +362,9 @@ func (us *UpdateSpec) addField(sourceColName string, transform iceberg.Transform
 
 		// If name matches an existing field, rename it if it's VOID transform
 		existingPartitionField, exists = us.nameToField[newField.Name]
-		if _, inDelete := us.deletes[existingPartitionField.FieldID]; exists && !inDelete {
+		_, inDelete := us.deletes[existingPartitionField.FieldID]
+		switch {
+		case exists && !inDelete:
 			if _, isVoidTransform := existingPartitionField.Transform.(iceberg.VoidTransform); isVoidTransform {
 				if err := us.renameField(
 					existingPartitionField.Name,
@@ -373,6 +375,12 @@ func (us *UpdateSpec) addField(sourceColName string, transform iceberg.Transform
 			} else {
 				return fmt.Errorf("cannot add duplicate partition field name: %s", existingPartitionField.Name)
 			}
+		case exists && inDelete:
+			// The new field reuses the name of a field removed in this update.
+			// A v1 spec keeps the removed field as a void transform, so move it
+			// out of the way, as Java's BaseUpdatePartitionSpec.addField does.
+			us.renames[existingPartitionField.Name] = fmt.Sprintf("%s_%d",
+				existingPartitionField.Name, existingPartitionField.FieldID)
 		}
 
 		// Register the new field
