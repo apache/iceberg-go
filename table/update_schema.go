@@ -379,19 +379,20 @@ func (u *UpdateSchema) addColumn(path []string, fieldType iceberg.Type, doc stri
 	fullName := strings.Join(path, ".")
 
 	switch t := fieldType.(type) {
-	case *iceberg.ListType, *iceberg.MapType, *iceberg.StructType:
+	case *iceberg.ListType, *iceberg.MapType, *iceberg.StructType, iceberg.VariantType:
 		if defaultValue != nil {
 			return fmt.Errorf("default values are not supported for %s", t.String())
 		}
 	case iceberg.PrimitiveType:
-		if required && defaultValue == nil && !u.allowIncompatibleChanges {
-			return fmt.Errorf("required field %s has no default value", fullName)
-		}
 		if defaultValue != nil && !defaultTypeMatches(defaultValue.Type(), t) {
 			return fmt.Errorf("default value type mismatch: %s != %s", defaultValue.Type(), t)
 		}
 	default:
 		return fmt.Errorf("invalid field type: %T", t)
+	}
+
+	if required && defaultValue == nil && !u.allowIncompatibleChanges {
+		return fmt.Errorf("required field %s has no default value", fullName)
 	}
 
 	parent := path[:len(path)-1]
