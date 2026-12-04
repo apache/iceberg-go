@@ -223,3 +223,44 @@ func TestAppendRejectsUnknownNullCountInRequiredListElement(t *testing.T) {
 	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
 	require.ErrorContains(t, err, "cannot write null values to required field l.element")
 }
+
+// TestAppendKeepsRequiredNullErrorAcrossBatches checks that the error survives
+// when more batches follow the bad one. Once the writer stops, later Add calls
+// used to return ErrWriterClosed or context.Canceled instead.
+func TestAppendKeepsRequiredNullErrorAcrossBatches(t *testing.T) {
+	specs := map[string]iceberg.PartitionSpec{
+		"unpartitioned": *iceberg.UnpartitionedSpec,
+		"partitioned": iceberg.NewPartitionSpec(iceberg.PartitionField{
+			SourceIDs: []int{1}, FieldID: 1000, Name: "id_bucket", Transform: iceberg.BucketTransform{NumBuckets: 4},
+		}),
+	}
+
+	sc := requiredNullsArrowSchema(true)
+	bad, _, err := array.RecordFromJSON(memory.DefaultAllocator, sc,
+		strings.NewReader(`[{"id": 1, "s": {"x": null}, "l": [1]}]`))
+	require.NoError(t, err)
+	defer bad.Release()
+	good, _, err := array.RecordFromJSON(memory.DefaultAllocator, sc,
+		strings.NewReader(`[{"id": 1, "s": {"x": 1}, "l": [1]}]`))
+	require.NoError(t, err)
+	defer good.Release()
+
+	batches := []arrow.RecordBatch{bad}
+	for range 200 {
+		batches = append(batches, good)
+	}
+
+	for name, spec := range specs {
+		t.Run(name, func(t *testing.T) {
+			for range 20 {
+				rdr, err := array.NewRecordReader(sc, batches)
+				require.NoError(t, err)
+
+				err = newRequiredNullsTestTable(t, spec).NewTransaction().Append(t.Context(), rdr, nil)
+				rdr.Release()
+				require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+				require.ErrorContains(t, err, "cannot write null values to required field s.x")
+			}
+		})
+	}
+}
