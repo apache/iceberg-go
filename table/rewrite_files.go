@@ -25,6 +25,43 @@ import (
 	"github.com/apache/iceberg-go"
 )
 
+type compactionPlanningSnapshots struct {
+	id      *int64
+	missing bool
+}
+
+func (s *compactionPlanningSnapshots) add(id *int64) error {
+	if id == nil {
+		s.missing = true
+
+		return nil
+	}
+	if s.id == nil {
+		snapshotID := *id
+		s.id = &snapshotID
+	} else if *s.id != *id {
+		return fmt.Errorf("%w: compaction mixes planning snapshots %d and %d", ErrInvalidOperation, *s.id, *id)
+	}
+
+	return nil
+}
+
+func (s compactionPlanningSnapshots) resolve(explicitID *int64) (*int64, error) {
+	if explicitID != nil {
+		if s.id != nil && *s.id != *explicitID {
+			return nil, fmt.Errorf("%w: worker planning snapshot %d differs from validation snapshot %d",
+				ErrInvalidOperation, *s.id, *explicitID)
+		}
+
+		return explicitID, nil
+	}
+	if s.id != nil && s.missing {
+		return nil, fmt.Errorf("%w: compaction mixes inputs with and without a planning snapshot ID", ErrInvalidOperation)
+	}
+
+	return s.id, nil
+}
+
 // RewriteFiles is the snapshot-operation builder for rewrite
 // (compaction) commits. It is the snapshot-level sibling of [RowDelta]
 // and mirrors Java's org.apache.iceberg.RewriteFiles interface

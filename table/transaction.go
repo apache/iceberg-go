@@ -407,6 +407,105 @@ func (t *Transaction) rewritePlanningTransaction() (*MetadataBuilder, *Transacti
 	return meta, &Transaction{tbl: t.tbl, meta: meta.clone(), branch: t.branch}, nil
 }
 
+// rewriteStartSnapshotID uses the transaction's base for plans without provenance.
+func (t *Transaction) rewriteStartSnapshotID(planned *int64) *int64 {
+	if planned != nil {
+		return planned
+	}
+	if base := latestSnapshotForBranch(t.tbl.metadata, t.branch); base != nil {
+		return &base.SnapshotID
+	}
+
+	return nil
+}
+
+// commitRewrite writes manifests against the private planning transaction and
+// publishes its updates and conflict checks together if staging is still valid.
+func (t *Transaction) commitRewrite(ctx context.Context, base *MetadataBuilder, parent *Snapshot, updater *snapshotProducer, rewritesData bool, validator conflictValidatorFunc) (err error) {
+	planning := updater.txn
+
+	updates, reqs, pins, err := planning.prepareRewriteCommit(ctx, updater, rewritesData)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			cleanupCtx := context.WithoutCancel(ctx)
+			for path := range updater.written.staged {
+				if removeErr := updater.io.Remove(cleanupCtx, path); removeErr != nil {
+					err = errors.Join(err, fmt.Errorf("remove unstaged rewrite manifest %s: %w", path, removeErr))
+				}
+			}
+			if removeErr := updater.io.Remove(cleanupCtx, updater.written.stagedList); removeErr != nil {
+				err = errors.Join(err, fmt.Errorf("remove unstaged rewrite manifest list: %w", removeErr))
+			}
+		}
+	}()
+
+	t.mx.Lock()
+	defer t.mx.Unlock()
+	if err := t.checkRewriteParentLocked(parent); err != nil {
+		return err
+	}
+	if t.meta != base {
+		return fmt.Errorf("%w: transaction metadata changed while staging the rewrite; replan the replacement", ErrCommitFailed)
+	}
+
+	updates = slices.Concat(planning.meta.updates[len(base.updates):], updates)
+	if err := t.applyLocked(updates, reqs); err != nil {
+		return err
+	}
+	t.recordPinnedRefsLocked(pins)
+	t.validators = append(t.validators, planning.validators...)
+	if validator != nil {
+		t.validators = append(t.validators, validator)
+		t.rewriteNeedsFullHistory = true
+	}
+	t.noReplay = t.noReplay || planning.noReplay
+
+	return nil
+}
+
+// prepareRewriteCommit adds the parent requirement when a new branch inherits main.
+func (t *Transaction) prepareRewriteCommit(ctx context.Context, updater *snapshotProducer, rewritesData bool) ([]Update, []Requirement, []string, error) {
+	updates, reqs, err := updater.commit(ctx)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if !rewritesData || t.branch == "" || t.branch == MainBranch || t.baseRefSnapshotID(t.branch) != nil ||
+		!t.rewriteNeedsMainRequirement() {
+		return updates, reqs, nil, nil
+	}
+
+	reqs = append(reqs, AssertRefSnapshotID(MainBranch, t.baseRefSnapshotID(MainBranch)))
+
+	return updates, reqs, []string{t.branch, MainBranch}, nil
+}
+
+// A new branch inherits main when a snapshot is staged before its ref is set.
+// An explicit ref assignment tells replay where to start the branch.
+func (t *Transaction) rewriteNeedsMainRequirement() bool {
+	var branchExists bool
+	for _, update := range t.meta.updates {
+		switch u := update.(type) {
+		case *addSnapshotUpdate:
+			if !branchExists {
+				return true
+			}
+		case *setSnapshotRefUpdate:
+			if u.RefName == t.branch {
+				branchExists = true
+			}
+		case *removeSnapshotRefUpdate:
+			if u.RefName == t.branch {
+				branchExists = false
+			}
+		}
+	}
+
+	return !branchExists
+}
+
 // transactionRequirements returns the requirements a commit on branch must carry.
 // The result is always a fresh allocation, never aliasing reqs, so callers may append to it
 // while holding the transaction lock.
@@ -1942,7 +2041,7 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 	if s == nil {
 		return fmt.Errorf("%w: cannot replace files in a table without an existing snapshot", ErrInvalidOperation)
 	}
-	if err := planning.validateRewriteFromSnapshot(ctx, meta, s, cfg.rewriteFromSnapshotID, filesToDelete); err != nil {
+	if err := planning.validateRewriteFromSnapshot(ctx, s, cfg.rewriteFromSnapshotID, filesToDelete); err != nil {
 		return err
 	}
 
@@ -2159,7 +2258,7 @@ func (t *Transaction) replaceFiles(ctx context.Context, dataFilesToDelete, dataF
 	if s == nil {
 		return fmt.Errorf("%w: cannot replace files in a table without an existing snapshot", ErrInvalidOperation)
 	}
-	if err := planning.validateRewriteFromSnapshot(ctx, meta, s, cfg.rewriteFromSnapshotID, dataFilesToDelete); err != nil {
+	if err := planning.validateRewriteFromSnapshot(ctx, s, cfg.rewriteFromSnapshotID, dataFilesToDelete); err != nil {
 		return err
 	}
 

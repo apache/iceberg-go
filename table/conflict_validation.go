@@ -67,6 +67,77 @@ import (
 	"github.com/apache/iceberg-go/table/internal"
 )
 
+var errRewriteSourceRemoved = fmt.Errorf("%w: rewrite source file removed", ErrCommitFailed)
+
+func rewriteSourceRemoved(snapshotID int64, path string) error {
+	return fmt.Errorf("%w: snapshot %d removed %q after planning", errRewriteSourceRemoved, snapshotID, path)
+}
+
+func rewriteSourcePaths(files []iceberg.DataFile) map[string]struct{} {
+	paths := make(map[string]struct{}, len(files))
+	for _, df := range files {
+		paths[df.FilePath()] = struct{}{}
+	}
+
+	return paths
+}
+
+func validateRewriteConflicts(cc *conflictContext, files []iceberg.DataFile) error {
+	if len(files) == 0 || len(cc.concurrent) == 0 {
+		return nil
+	}
+	paths := rewriteSourcePaths(files)
+	if err := cc.forEachRemovedDataFile(func(snapshotID int64, path string) error {
+		if _, ok := paths[path]; ok {
+			return rewriteSourceRemoved(snapshotID, path)
+		}
+
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	return validateNoNewDeletesForRewrittenFiles(cc, files)
+}
+
+var errSnapshotHistoryIncompleteForRewrite = errors.New(
+	"cannot validate compaction: history may be incomplete under REST snapshot-loading-mode=refs; reload with snapshot-loading-mode=all",
+)
+
+// validateRewriteFromSnapshot covers changes already visible when the rewrite
+// is staged. The transaction's existing validators cover subsequent changes
+// discovered during commit retries.
+func (t *Transaction) validateRewriteFromSnapshot(ctx context.Context, head *Snapshot, snapshotID *int64, rewrittenFiles []iceberg.DataFile) error {
+	if snapshotID == nil || (head != nil && head.SnapshotID == *snapshotID) {
+		return nil
+	}
+	current, err := t.meta.Build()
+	if err != nil {
+		return err
+	}
+	fs, err := t.tbl.fsF(ctx)
+	if err != nil {
+		return err
+	}
+	cc, err := newConflictContextAt(ctx, current, t.branch, head, snapshotID, fs, true)
+	if errors.Is(err, ErrCommitDiverged) && t.tbl.snapshotHistoryRefsOnly && head != nil {
+		_, full, loadErr := loadStagedSnapshotHistory(ctx, t.tbl, t.meta, errSnapshotHistoryIncompleteForRewrite, ErrCommitFailed)
+		if loadErr != nil {
+			return loadErr
+		}
+		current, err = full.Build()
+		if err != nil {
+			return err
+		}
+		cc, err = newConflictContextAt(ctx, current, t.branch, current.SnapshotByID(head.SnapshotID), snapshotID, fs, true)
+	}
+	if err != nil {
+		return err
+	}
+
+	return validateRewriteConflicts(cc, rewrittenFiles)
+}
+
 // IsolationLevel controls how strictly a commit rejects concurrent
 // writes on the same branch. It mirrors
 // org.apache.iceberg.IsolationLevel from the Java reference.

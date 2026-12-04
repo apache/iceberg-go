@@ -968,6 +968,49 @@ func TestCompactionRejectsDeletesCommittedBeforeTransaction(t *testing.T) {
 	}
 }
 
+func TestRewriteFilesRejectsDeleteAddedAfterPlanningWhileRemovingPlannedDelete(t *testing.T) {
+	ctx := t.Context()
+	tbl := appendRows(t, newRewriteTestTable(t), `[{"id":1},{"id":2}]`)
+	tasks, err := tbl.Scan().PlanFiles(ctx)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+
+	plannedDelete := writeRowDeltaPositionDelete(t, tbl.Location(), "planned-pos-delete.parquet",
+		tasks[0].File.FilePath(), []int64{0})
+	stage := tbl.NewTransaction()
+	require.NoError(t, stage.NewRowDelta(nil).AddDeletes(plannedDelete).Commit(ctx))
+	tbl, err = stage.Commit(ctx)
+	require.NoError(t, err)
+
+	tasks, err = tbl.Scan().PlanFiles(ctx)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	require.Len(t, tasks[0].DeleteFiles, 1)
+	require.NotNil(t, tasks[0].PlanningSnapshotID)
+	planningSnapshotID := *tasks[0].PlanningSnapshotID
+
+	worker, err := table.ExecuteCompactionGroup(ctx, tbl, table.CompactionTaskGroup{Tasks: tasks})
+	require.NoError(t, err)
+	require.Len(t, worker.SafePosDeletes, 1)
+	require.Equal(t, []string{plannedDelete.FilePath()}, []string{worker.SafePosDeletes[0].FilePath()})
+
+	concurrentDelete := writeRowDeltaPositionDelete(t, tbl.Location(), "concurrent-pos-delete.parquet",
+		tasks[0].File.FilePath(), []int64{1})
+	peer := tbl.NewTransaction()
+	require.NoError(t, peer.NewRowDelta(nil).AddDeletes(concurrentDelete).Commit(ctx))
+	latest, err := peer.Commit(ctx)
+	require.NoError(t, err)
+
+	metadataBefore := metadataFileCount(t, latest)
+	rewrite := latest.NewTransaction().NewRewrite(nil).
+		ValidateFromSnapshot(planningSnapshotID).
+		ApplyResult(worker)
+	err = rewrite.Commit(ctx)
+	require.ErrorIs(t, err, table.ErrConflictingDeleteFiles)
+	require.Equal(t, metadataBefore, metadataFileCount(t, latest),
+		"a rejected rewrite must not write manifests")
+}
+
 func TestAtomicCompactionCanRewriteAfterUnrelatedAppend(t *testing.T) {
 	ctx := t.Context()
 	tbl, _ := newConcurrentRewriteTestTable(t)

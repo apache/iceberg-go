@@ -33,6 +33,122 @@ import (
 	tblutils "github.com/apache/iceberg-go/table/internal"
 )
 
+func compactionPlanningSnapshotID(groups []CompactionTaskGroup) (*int64, error) {
+	var snapshots compactionPlanningSnapshots
+	for _, group := range groups {
+		for _, task := range group.Tasks {
+			if err := snapshots.add(task.PlanningSnapshotID); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	return snapshots.resolve(nil)
+}
+
+func compactionSourceFiles(groups []CompactionTaskGroup) ([]iceberg.DataFile, error) {
+	var files []iceberg.DataFile
+	for _, group := range groups {
+		for _, task := range group.Tasks {
+			if task.File == nil {
+				return nil, fmt.Errorf("%w: compaction task has no data file", ErrInvalidOperation)
+			}
+			files = append(files, task.File)
+		}
+	}
+
+	return files, nil
+}
+
+// rewriteConflictsSincePlanning records added deletes and removed data paths
+// since planning. Each validation checks only the snapshots committed since
+// the previous check, then applies accumulated changes to the current batch.
+type rewriteConflictsSincePlanning struct {
+	checkedSnapshotID *int64
+	branch            string
+	deletes           []addedDelete
+	sourcePaths       map[string]struct{}
+	removedPaths      map[string]int64
+}
+
+func (d *rewriteConflictsSincePlanning) validate(ctx context.Context, current *Table, fs iceio.IO, groups []CompactionTaskGroup) error {
+	if err := d.advance(ctx, current, fs); err != nil {
+		return err
+	}
+	if len(d.deletes) == 0 && len(d.removedPaths) == 0 {
+		return nil
+	}
+
+	files, err := compactionSourceFiles(groups)
+	if err != nil {
+		return err
+	}
+	for _, file := range files {
+		if snapshotID, ok := d.removedPaths[file.FilePath()]; ok {
+			return rewriteSourceRemoved(snapshotID, file.FilePath())
+		}
+	}
+	if len(d.deletes) == 0 {
+		return nil
+	}
+	rewritten, err := newRewrittenFileSet(files)
+	if err != nil {
+		return err
+	}
+	for _, added := range d.deletes {
+		if err := rewritten.conflict(added); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// advance records changes up to the branch head before checking a batch.
+func (d *rewriteConflictsSincePlanning) advance(ctx context.Context, current *Table, fs iceio.IO) error {
+	// The rewrite validator binds no filters, so case sensitivity is moot.
+	head := latestSnapshotForBranch(current.metadata, d.branch)
+	cc, err := newConflictContextAt(ctx, current.metadata, d.branch, head, d.checkedSnapshotID, fs, true)
+	if errors.Is(err, ErrCommitDiverged) && current.snapshotHistoryRefsOnly && head != nil {
+		full, loadErr := current.loadFullSnapshotHistory(ctx, errSnapshotHistoryIncompleteForRewrite, ErrCommitFailed)
+		if loadErr != nil {
+			return loadErr
+		}
+		cc, err = newConflictContextAt(ctx, full.metadata, d.branch, head, d.checkedSnapshotID, fs, true)
+	}
+	if err != nil {
+		return err
+	}
+	deletes := d.deletes
+	err = cc.forEachAddedEntry(iceberg.ManifestContentDeletes, func(snap Snapshot, e iceberg.ManifestEntry) error {
+		added, err := newAddedDelete(snap, e.DataFile())
+		if err != nil {
+			return err
+		}
+		deletes = append(deletes, added)
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := cc.forEachRemovedDataFile(func(snapshotID int64, path string) error {
+		if _, ok := d.sourcePaths[path]; ok {
+			if d.removedPaths == nil {
+				d.removedPaths = make(map[string]int64)
+			}
+			d.removedPaths[path] = snapshotID
+		}
+
+		return nil
+	}); err != nil {
+		return err
+	}
+	d.checkedSnapshotID, d.deletes = &head.SnapshotID, deletes
+
+	return nil
+}
+
 // RewriteResult summarizes a completed compaction.
 type RewriteResult struct {
 	// Table is the latest committed table when PartialProgress is enabled.
@@ -510,7 +626,7 @@ func (t *Transaction) RewriteDataFiles(ctx context.Context, groups []CompactionT
 		if err != nil {
 			return nil, err
 		}
-		if err := planning.validateRewriteFromSnapshot(ctx, planning.meta, checkedHead, snapshotID, files); err != nil {
+		if err := planning.validateRewriteFromSnapshot(ctx, checkedHead, snapshotID, files); err != nil {
 			return nil, fmt.Errorf("validate compaction from planning snapshot: %w", err)
 		}
 	}
