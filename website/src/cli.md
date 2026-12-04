@@ -292,6 +292,26 @@ table's target size in bytes.
 iceberg rewrite-manifests --spec-id 0 my_db.events
 ```
 
+### `remove-dangling-deletes`
+
+Remove position and equality delete files, and deletion vectors, that no
+longer apply to any data file, for example after compaction rewrote the data
+files they pointed at. The command commits one snapshot that drops their
+manifest references. It does not delete physical files, which older snapshots
+may still reference; `expire-snapshots` and `clean-orphan-files` reclaim them.
+Install the [`@main` build](#cli) to try it.
+
+| Flag | Description |
+| ---- | ----------- |
+| `--branch NAME` | Clean a branch other than `main` |
+| `--dry-run` | List dangling delete files without committing |
+| `--yes` | Skip the confirmation prompt |
+
+```sh
+iceberg remove-dangling-deletes --dry-run my_db.events
+iceberg remove-dangling-deletes --branch audit my_db.events
+```
+
 ## Rollback
 
 Reset the current snapshot pointer to a previous snapshot. The target must be an ancestor of the current snapshot.
