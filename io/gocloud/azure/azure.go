@@ -177,6 +177,17 @@ func createAzureBucketWithOptions(
 
 	sharedKeyAccountName := props[io.ADLSSharedKeyAccountName]
 	endpoint := props[io.ADLSEndpoint]
+	if endpoint == "" {
+		// The host comes from table metadata, so credentials only follow it to
+		// known Azure storage domains.
+		_, domain, _ := strings.Cut(strings.ToLower(location.hostname), ".")
+		if d, ok := strings.CutPrefix(domain, "dfs."); ok {
+			domain = "blob." + d
+		}
+		if azureblob.AllowedStorageDomains[domain] || domain == "blob.fabric.microsoft.com" {
+			endpoint = domain
+		}
+	}
 	protocol := props[io.ADLSProtocol]
 
 	var client *container.Client
