@@ -42,8 +42,8 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -53,7 +53,7 @@ import (
 // outlive a single test, so fixed names would collide between tests and
 // between runs.
 func newIdentifiers() (namespace, tbl table.Identifier) {
-	namespace = table.Identifier{"conformance_" + strings.ReplaceAll(uuid.NewString(), "-", "_")}
+	namespace = table.Identifier{"conformance_" + strings.ReplaceAll(uuid.New().String(), "-", "_")}
 
 	return namespace, table.Identifier{namespace[0], "tbl"}
 }
@@ -107,6 +107,13 @@ type Config struct {
 	// flags it has no not-supported test: Hive and Glue reject nested
 	// namespaces with their own error, not iceberg.ErrNotImplemented.
 	SupportsNestedNamespaces bool
+
+	// SupportsCustomTableLocation reports whether the catalog honors a table
+	// location passed with catalog.WithLocation and writes the table's
+	// metadata under it, so a catalog configured with write.metadata.path
+	// should leave it false. It is false for the Hadoop catalog, whose table
+	// location is fixed by its path.
+	SupportsCustomTableLocation bool
 }
 
 // RunCatalogTests runs the conformance suite against the catalog described by
@@ -133,12 +140,24 @@ func RunCatalogTests(t *testing.T, cfg Config) {
 	} else {
 		t.Run("RenameTableNotSupported", func(t *testing.T) { testRenameTableNotSupported(t, cfg) })
 	}
+	t.Run("RegisterTable", func(t *testing.T) { testRegisterTable(t, cfg) })
+	t.Run("RegisterExistingTable", func(t *testing.T) { testRegisterExistingTable(t, cfg) })
+	t.Run("RegisterTableInMissingNamespace", func(t *testing.T) { testRegisterTableInMissingNamespace(t, cfg) })
+	t.Run("PurgeTable", func(t *testing.T) { testPurgeTable(t, cfg) })
+	t.Run("PurgeMissingTable", func(t *testing.T) { testPurgeMissingTable(t, cfg) })
 
 	t.Run("CreateTableWithProperties", func(t *testing.T) { testCreateTableWithProperties(t, cfg) })
 	t.Run("UpdateTableProperties", func(t *testing.T) { testUpdateTableProperties(t, cfg) })
 	t.Run("UpdateTableSchema", func(t *testing.T) { testUpdateTableSchema(t, cfg) })
 	t.Run("CommitWithStaleRequirement", func(t *testing.T) { testCommitWithStaleRequirement(t, cfg) })
 	t.Run("CommitToDroppedTable", func(t *testing.T) { testCommitToDroppedTable(t, cfg) })
+	t.Run("CreateTableWithPartitionSpec", func(t *testing.T) { testCreateTableWithPartitionSpec(t, cfg) })
+	t.Run("CreateTableWithSortOrder", func(t *testing.T) { testCreateTableWithSortOrder(t, cfg) })
+	if cfg.SupportsCustomTableLocation {
+		t.Run("CreateTableWithLocation", func(t *testing.T) { testCreateTableWithLocation(t, cfg) })
+	}
+	t.Run("UpdateTableSpec", func(t *testing.T) { testUpdateTableSpec(t, cfg) })
+	t.Run("UpdateTableSortOrder", func(t *testing.T) { testUpdateTableSortOrder(t, cfg) })
 
 	t.Run("CreateNamespace", func(t *testing.T) { testCreateNamespace(t, cfg) })
 	t.Run("CreateNamespaceThatAlreadyExists", func(t *testing.T) { testCreateNamespaceThatAlreadyExists(t, cfg) })

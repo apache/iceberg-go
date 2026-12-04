@@ -36,12 +36,12 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/catalog/rest"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/metrics"
 	"github.com/apache/iceberg-go/table"
 	"github.com/apache/iceberg-go/table/maintenance"
 	"github.com/apache/iceberg-go/view"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -2192,7 +2192,7 @@ func (r *RestCatalogSuite) TestExpireSnapshotsRequestsFullHistoryOnDemand() {
 	r.Zero(fullLoads.Load())
 
 	tx := tbl.NewTransaction()
-	r.Require().NoError(tx.ExpireSnapshotsWithContext(ctx, table.WithOlderThan(0), table.WithRetainLast(1), table.WithPostCommit(false)))
+	r.Require().NoError(tx.ExpireSnapshots(ctx, table.WithOlderThan(0), table.WithRetainLast(1), table.WithPostCommit(false)))
 	commit, err := tx.TableCommit()
 	r.Require().NoError(err)
 	r.Len(commit.Updates, 1)

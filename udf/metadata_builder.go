@@ -26,8 +26,7 @@ import (
 	"time"
 
 	"github.com/apache/iceberg-go"
-
-	"github.com/google/uuid"
+	"github.com/apache/iceberg-go/internal/uuid"
 )
 
 // DefinitionOpt configures optional fields of a new Definition.
@@ -219,7 +218,7 @@ func (b *MetadataBuilder) SetUUID(newUUID uuid.UUID) *MetadataBuilder {
 		return b
 	}
 
-	if newUUID == uuid.Nil {
+	if newUUID == (uuid.UUID{}) {
 		b.err = errors.New("cannot set uuid to null")
 
 		return b
@@ -229,7 +228,7 @@ func (b *MetadataBuilder) SetUUID(newUUID uuid.UUID) *MetadataBuilder {
 		return b
 	}
 
-	if b.uuid != uuid.Nil {
+	if b.uuid != (uuid.UUID{}) {
 		b.err = errors.New("cannot reassign uuid")
 
 		return b
@@ -486,7 +485,7 @@ func (b *MetadataBuilder) Build() (Metadata, error) {
 	}
 
 	uuid_ := b.uuid
-	if uuid_ == uuid.Nil {
+	if uuid_ == (uuid.UUID{}) {
 		uuid_ = uuid.New()
 	}
 

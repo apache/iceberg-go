@@ -760,7 +760,10 @@ func (bfs *fileIO) Stat(ctx context.Context, path string) (fs.FileInfo, error) {
 	return nil, &fs.PathError{Op: "Stat", Path: path, Err: fs.ErrNotExist}
 }
 
-// Rename renames one file from oldpath to newpath, replacing newpath if it already exists.
+// Rename renames one file from oldpath to newpath, replacing newpath if it
+// already exists. When both paths resolve to the same object key, Rename
+// keeps the object in place. A missing source returns an error matching
+// [fs.ErrNotExist].
 func (bfs *fileIO) Rename(ctx context.Context, oldpath, newpath string) error {
 	if err := ctx.Err(); err != nil {
 		return &fs.PathError{Op: "Rename", Path: oldpath, Err: err}
@@ -774,6 +777,16 @@ func (bfs *fileIO) Rename(ctx context.Context, oldpath, newpath string) error {
 	newKey, err := bfs.preprocess(newpath)
 	if err != nil {
 		return &fs.PathError{Op: "Rename", Path: newpath, Err: err}
+	}
+
+	// Two different URIs can resolve to the same object. Copying and then
+	// deleting that key would remove the object instead of renaming it.
+	if oldKey == newKey {
+		if _, err := bfs.Attributes(ctx, oldKey); err != nil {
+			return blobErrToFsErr("Rename", oldpath, err)
+		}
+
+		return nil
 	}
 
 	if err := bfs.Copy(ctx, newKey, oldKey, nil); err != nil {

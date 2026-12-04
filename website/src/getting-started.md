@@ -25,14 +25,14 @@ on each run and removes them when it exits.
 
 ## Install
 
-This walkthrough uses Iceberg Go v0.7.0 and requires Go 1.25.9 or later.
+This walkthrough uses Iceberg Go v0.8.0 and requires Go 1.26.3 or later.
 Create a new directory and run:
 
 ```sh
 go mod init iceberg-go-tutorial
-go get github.com/apache/iceberg-go@v0.7.0 \
-  github.com/apache/arrow-go/v18@v18.8.0 \
-  github.com/uptrace/bun/driver/sqliteshim@v1.2.18
+go get github.com/apache/iceberg-go@v0.8.0 \
+  github.com/apache/arrow-go/v18@v18.9.0 \
+  github.com/uptrace/bun/driver/sqliteshim@v1.3.0
 ```
 
 ## Create, write, and read a table
@@ -46,7 +46,6 @@ package main
 import (
 	"context"
 	"fmt"
-	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -77,9 +76,7 @@ func run(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	if closer, ok := cat.(io.Closer); ok {
-		defer closer.Close()
-	}
+	defer cat.Close()
 
 	if err := cat.CreateNamespace(ctx, catalog.ToIdentifier("taxi"), nil); err != nil {
 		return err

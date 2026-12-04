@@ -21,12 +21,14 @@ package compaction
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/table"
+	tblutils "github.com/apache/iceberg-go/table/internal"
 )
 
 // Config holds tunable thresholds for bin-pack compaction.
@@ -65,8 +67,8 @@ type Config struct {
 	DeleteRatioThreshold float64
 
 	// PackingLookback controls how many open bins the packer considers
-	// before evicting. Higher values produce better packing at the cost
-	// of memory. Default: DefaultPackingLookback.
+	// before evicting. Must be at least 1. Higher values produce better
+	// packing at the cost of memory. DefaultConfig sets DefaultPackingLookback.
 	PackingLookback uint
 
 	// PreserveDeadEqualityDeletes, when true, retains equality delete
@@ -170,6 +172,12 @@ func (cfg Config) Validate() error {
 	if cfg.MaxGroupSizeBytes != 0 && cfg.MaxGroupSizeBytes < cfg.TargetFileSizeBytes {
 		return fmt.Errorf("max group size (%d) must be zero or at least the target file size (%d)",
 			cfg.MaxGroupSizeBytes, cfg.TargetFileSizeBytes)
+	}
+	if cfg.PackingLookback == 0 {
+		return fmt.Errorf("packing lookback must be >= 1, got %d", cfg.PackingLookback)
+	}
+	if cfg.PackingLookback > math.MaxInt {
+		return fmt.Errorf("packing lookback must be <= %d, got %d", math.MaxInt, cfg.PackingLookback)
 	}
 
 	return nil
@@ -289,7 +297,11 @@ func (cfg Config) PlanCompaction(tasks []table.FileScanTask) (Plan, error) {
 			continue
 		}
 
-		key := partitionBucketKey(t.File.SpecID(), internal.BorrowedDataFilePartition(t.File))
+		key, err := tblutils.CanonicalPartitionKey(t.File.SpecID(), internal.BorrowedDataFilePartition(t.File))
+		if err != nil {
+			return Plan{}, fmt.Errorf("%w: invalid partition for compaction data file %q: %v",
+				table.ErrInvalidOperation, t.File.FilePath(), err)
+		}
 		index, ok := partitionIndices[key]
 		if !ok {
 			index = len(partitionBuckets)
