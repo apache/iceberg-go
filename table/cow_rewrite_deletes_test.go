@@ -472,6 +472,106 @@ func TestCoWRewriteOnlyRewritesFilesWithMatchingRows(t *testing.T) {
 	}
 }
 
+// TestCoWRewriteChecksRowsLikeTheRewrite checks files that the check for matching rows must still rewrite.
+// It must judge the rows of a file as the rewrite does: after type promotion and initial defaults for a rewrite
+// that preserves row lineage, and for a filter that binds to a constant on a nullable column.
+func TestCoWRewriteChecksRowsLikeTheRewrite(t *testing.T) {
+	cases := []struct {
+		name          string
+		formatVersion string
+		setup         func(*testing.T, *table.Table) *table.Table
+		filter        iceberg.BooleanExpression
+		wantIDs       []int64
+	}{
+		{
+			// i < 2^40 binds to true, but the NULL row must stay, so the file is rewritten.
+			name: "literal above an int column's range on v2", formatVersion: "2",
+			setup:   withNullableIntColumn,
+			filter:  iceberg.LessThan(iceberg.Reference("i"), int64(1<<40)),
+			wantIDs: []int64{2},
+		},
+		{
+			name: "literal above an int column's range on v3", formatVersion: "3",
+			setup:   withNullableIntColumn,
+			filter:  iceberg.LessThan(iceberg.Reference("i"), int64(1<<40)),
+			wantIDs: []int64{2},
+		},
+		{
+			// 1.1 written as a float reads as 1.100000023841858 once promoted, which is greater than 1.1.
+			name: "float promoted to double", formatVersion: "3",
+			setup: func(t *testing.T, tbl *table.Table) *table.Table {
+				t.Helper()
+				tbl = evolveSchema(t, tbl, func(u *table.UpdateSchema) *table.UpdateSchema {
+					return u.AddColumn([]string{"f"}, iceberg.PrimitiveTypes.Float32, "", false, nil)
+				})
+				tbl = appendRows(t, tbl, `[{"id": 1, "f": 1.1}, {"id": 2, "f": 0.5}, {"id": 3, "f": 0.7}]`)
+
+				return evolveSchema(t, tbl, func(u *table.UpdateSchema) *table.UpdateSchema {
+					return u.UpdateColumn([]string{"f"}, table.ColumnUpdate{
+						FieldType: iceberg.Optional[iceberg.Type]{Valid: true, Val: iceberg.PrimitiveTypes.Float64},
+					})
+				})
+			},
+			filter:  iceberg.GreaterThan(iceberg.Reference("f"), 1.1),
+			wantIDs: []int64{2, 3},
+		},
+		{
+			// loc.country is added after the file is written, so present loc structs read its default.
+			name: "nested initial default", formatVersion: "3",
+			setup: func(t *testing.T, tbl *table.Table) *table.Table {
+				t.Helper()
+				tbl = evolveSchema(t, tbl, func(u *table.UpdateSchema) *table.UpdateSchema {
+					return u.AddColumn([]string{"loc"}, iceberg.NewStructType(
+						iceberg.NestedField{ID: 100, Name: "city", Type: iceberg.PrimitiveTypes.String}), "", false, nil)
+				})
+				tbl = appendRows(t, tbl, `[{"id": 1, "loc": {"city": "Berlin"}}, {"id": 2, "loc": null}, {"id": 3, "loc": {"city": "Seoul"}}]`)
+
+				return evolveSchema(t, tbl, func(u *table.UpdateSchema) *table.UpdateSchema {
+					return u.AddColumn([]string{"loc", "country"}, iceberg.PrimitiveTypes.String, "", false, iceberg.StringLiteral("DE"))
+				})
+			},
+			filter:  iceberg.EqualTo(iceberg.Reference("loc.country"), "DE"),
+			wantIDs: []int64{2},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			tbl := tc.setup(t, newMergeOnReadTestTableVersion(t, tc.formatVersion))
+
+			tbl = copyOnWriteDelete(t, tbl, tc.filter)
+
+			assert.Equal(t, tc.wantIDs, idsInTable(t, tbl))
+			summary := tbl.CurrentSnapshot().Summary.Properties
+			assert.Equal(t, "1", summary["deleted-data-files"])
+			assert.Equal(t, "1", summary["added-data-files"])
+		})
+	}
+}
+
+// withNullableIntColumn adds an optional int column i and appends ids 1 to 3, where id 2 has a NULL i.
+func withNullableIntColumn(t *testing.T, tbl *table.Table) *table.Table {
+	t.Helper()
+
+	tbl = evolveSchema(t, tbl, func(u *table.UpdateSchema) *table.UpdateSchema {
+		return u.AddColumn([]string{"i"}, iceberg.PrimitiveTypes.Int32, "", false, nil)
+	})
+
+	return appendRows(t, tbl, `[{"id": 1, "i": 5}, {"id": 2, "i": null}, {"id": 3, "i": 7}]`)
+}
+
+// evolveSchema commits the schema change that update makes.
+func evolveSchema(t *testing.T, tbl *table.Table, update func(*table.UpdateSchema) *table.UpdateSchema) *table.Table {
+	t.Helper()
+
+	tx := tbl.NewTransaction()
+	require.NoError(t, update(tx.UpdateSchema(true, false)).Commit())
+	tbl, err := tx.Commit(t.Context())
+	require.NoError(t, err)
+
+	return tbl
+}
+
 // mergeOnReadDelete deletes id on a table configured for merge-on-read deletes.
 func mergeOnReadDelete(t *testing.T, tbl *table.Table, id int64) *table.Table {
 	t.Helper()

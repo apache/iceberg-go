@@ -322,7 +322,7 @@ func WithDeleteCaseInsensitive() DeleteOption {
 // The filter uses both inclusive and strict metrics evaluators on file statistics to classify files:
 //   - Inclusive evaluator identifies candidate files that may contain matching rows
 //   - Strict evaluator determines if all rows in a file must match the filter
-//   - Files that pass inclusive but not strict evaluation are rewritten with filtered data
+//   - Files that pass inclusive but not strict evaluation are rewritten with filtered data if any of their rows match the filter
 //
 // On a v3 table, every data file the delete removes or rewrites takes its deletion vector with it.
 // A merge-on-read delete replaces the existing deletion vector of a file it deletes rows from.
@@ -658,16 +658,16 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 		return nil, fmt.Errorf("failed to build complement filter: %w", err)
 	}
 
-	matchScan, err := newMatchingRowScan(fs, builtMeta, meta.CurrentSchema(), filter, caseSensitive, concurrency)
-	if err != nil {
-		return nil, err
-	}
-
 	// Bind + convert the complement filter once for the whole rewrite. The
 	// per-batch filter function is reused across every record batch from
 	// every file in this rewrite — substrait conversion in particular is
 	// non-trivial so doing it inside the iterator loop wastes work.
 	postFilter, err := prepareBatchFilter(complementFilter, meta.CurrentSchema(), caseSensitive)
+	if err != nil {
+		return nil, err
+	}
+
+	dropCheck, err := newRewriteDropCheck(fs, builtMeta, meta, complementFilter, postFilter, caseSensitive, concurrency)
 	if err != nil {
 		return nil, err
 	}
@@ -680,12 +680,12 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 		}
 
 		// The classifier only knows the filter might match from the file's metrics.
-		// Rewriting a file the filter matches no row of would copy it unchanged.
-		matched, err := hasMatchingRow(ctx, matchScan, task)
+		// Rewriting a file that would lose no row would copy it unchanged.
+		drops, err := dropCheck.dropsRows(ctx, task)
 		if err != nil {
 			return nil, fmt.Errorf("failed to check file %s for matching rows: %w", task.File.FilePath(), err)
 		}
-		if !matched {
+		if !drops {
 			continue
 		}
 
@@ -716,15 +716,33 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 	return rewritten, nil
 }
 
-// newMatchingRowScan returns a scan that reads the rows filter is true for, after deletes, and only the columns it needs.
-// It selects the same rows a table scan with filter returns, which are the rows a copy-on-write rewrite drops.
-func newMatchingRowScan(fs io.IO, builtMeta Metadata, schema *iceberg.Schema, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int) (*arrowScan, error) {
-	boundFilter, err := iceberg.BindExpr(schema, filter, caseSensitive)
+// rewriteDropCheck tells whether rewriting a file would drop any of its rows.
+// It evaluates the filter the way [Transaction.rewriteSingleFile] does for that file, so both agree on the rows that go.
+type rewriteDropCheck struct {
+	fs            io.IO
+	builtMeta     Metadata
+	formatVersion int
+	schema        *iceberg.Schema
+	caseSensitive bool
+	concurrency   int
+	// postFilter keeps the rows that survive, evaluated after projection to schema.
+	// It is the filter a rewrite that preserves row lineage applies.
+	postFilter func(context.Context, arrow.RecordBatch) (arrow.RecordBatch, error)
+	// dropFilter is the bound negation of the survivor filter, for the scanner.
+	// Other rewrites apply the survivor filter in the scanner, so this selects the rows they drop.
+	dropFilter     iceberg.BooleanExpression
+	dropProjection *iceberg.Schema
+}
+
+func newRewriteDropCheck(fs io.IO, builtMeta Metadata, meta *MetadataBuilder, complementFilter iceberg.BooleanExpression, postFilter func(context.Context, arrow.RecordBatch) (arrow.RecordBatch, error), caseSensitive bool, concurrency int) (*rewriteDropCheck, error) {
+	schema := meta.CurrentSchema()
+	// The survivor filter is never NULL for a row, so its negation selects exactly the rows it rejects.
+	dropFilter, err := iceberg.BindExpr(schema, iceberg.NewNot(complementFilter), caseSensitive)
 	if err != nil {
-		return nil, fmt.Errorf("failed to bind filter: %w", err)
+		return nil, fmt.Errorf("failed to bind drop filter: %w", err)
 	}
 
-	filterIDs, err := iceberg.ExtractFieldIDs(boundFilter)
+	filterIDs, err := iceberg.ExtractFieldIDs(dropFilter)
 	if err != nil {
 		return nil, err
 	}
@@ -732,30 +750,53 @@ func newMatchingRowScan(fs io.IO, builtMeta Metadata, schema *iceberg.Schema, fi
 	for _, id := range filterIDs {
 		selected[id] = iceberg.Void{}
 	}
-	projection, err := iceberg.PruneColumns(schema, selected, false)
+	dropProjection, err := iceberg.PruneColumns(schema, selected, false)
 	if err != nil {
 		return nil, err
 	}
 
-	return &arrowScan{
-		metadata:        builtMeta,
-		fs:              fs,
-		scanSchema:      schema,
-		projectedSchema: projection,
-		boundRowFilter:  boundFilter,
-		caseSensitive:   caseSensitive,
-		rowLimit:        1,
-		concurrency:     concurrency,
+	return &rewriteDropCheck{
+		fs:             fs,
+		builtMeta:      builtMeta,
+		formatVersion:  meta.formatVersion,
+		schema:         schema,
+		caseSensitive:  caseSensitive,
+		concurrency:    concurrency,
+		postFilter:     postFilter,
+		dropFilter:     dropFilter,
+		dropProjection: dropProjection,
 	}, nil
 }
 
-// hasMatchingRow reports whether scan returns any row of task's file.
-func hasMatchingRow(ctx context.Context, scan *arrowScan, task FileScanTask) (bool, error) {
-	_, records, err := scan.GetRecords(ctx, []FileScanTask{task})
+// dropsRows reports whether rewriting task's file would drop any row that its deletes leave live.
+func (c *rewriteDropCheck) dropsRows(ctx context.Context, task FileScanTask) (bool, error) {
+	if preservesRowLineage(c.formatVersion, task.File) {
+		return c.postFilterDropsRows(ctx, task)
+	}
+
+	switch {
+	case c.dropFilter.Equals(iceberg.AlwaysFalse{}):
+		return false, nil
+	case c.dropFilter.Equals(iceberg.AlwaysTrue{}):
+		// The filter references no column, so there is nothing to read; rewrite as before.
+		return true, nil
+	}
+
+	scanner := &arrowScan{
+		metadata:        c.builtMeta,
+		fs:              c.fs,
+		scanSchema:      c.schema,
+		projectedSchema: c.dropProjection,
+		boundRowFilter:  c.dropFilter,
+		caseSensitive:   c.caseSensitive,
+		rowLimit:        1,
+		concurrency:     c.concurrency,
+	}
+
+	_, records, err := scanner.GetRecords(ctx, []FileScanTask{task})
 	if err != nil {
 		return false, err
 	}
-
 	for rec, err := range records {
 		if err != nil {
 			return false, err
@@ -768,6 +809,52 @@ func hasMatchingRow(ctx context.Context, scan *arrowScan, task FileScanTask) (bo
 	}
 
 	return false, nil
+}
+
+// postFilterDropsRows reads the file projected to the table schema, as a rewrite that preserves row lineage does,
+// so type promotion and initial defaults apply before the survivor filter.
+func (c *rewriteDropCheck) postFilterDropsRows(ctx context.Context, task FileScanTask) (bool, error) {
+	scanner := &arrowScan{
+		metadata:        c.builtMeta,
+		fs:              c.fs,
+		scanSchema:      c.schema,
+		projectedSchema: c.schema,
+		boundRowFilter:  iceberg.AlwaysTrue{},
+		caseSensitive:   c.caseSensitive,
+		rowLimit:        -1,
+		concurrency:     c.concurrency,
+	}
+
+	_, records, err := scanner.GetRecords(ctx, []FileScanTask{task})
+	if err != nil {
+		return false, err
+	}
+	for rec, err := range records {
+		if err != nil {
+			return false, err
+		}
+		read := rec.NumRows()
+		// postFilter releases rec.
+		kept, err := c.postFilter(ctx, rec)
+		if err != nil {
+			return false, err
+		}
+		dropped := kept.NumRows() < read
+		kept.Release()
+		if dropped {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// preservesRowLineage reports whether a rewrite of df keeps the row lineage of its rows.
+// Such a rewrite evaluates the filter after the scan, since _row_id synthesis depends on each row's original position.
+func preservesRowLineage(formatVersion int, df iceberg.DataFile) bool {
+	_, firstRowID, _, _, _ := iceberginternal.BorrowedDataFilePointers(df)
+
+	return formatVersion >= 3 && firstRowID != nil
 }
 
 // isNotTrueExpr returns an expression that holds exactly for the rows where
@@ -900,8 +987,7 @@ func (t *Transaction) rewriteSingleFile(ctx context.Context, args rewriteSingleF
 	// scanner's row filter stays AlwaysTrue. Pruning happens before rows are
 	// materialized, so _row_id synthesis still sees the original positions of
 	// every surviving row group and the post-synthesis filter remains correct.
-	_, originalFirstRowID, _, _, _ := iceberginternal.BorrowedDataFilePointers(args.task.File)
-	preserveRowLineage := meta.formatVersion >= 3 && originalFirstRowID != nil
+	preserveRowLineage := preservesRowLineage(meta.formatVersion, args.task.File)
 	projectedSchema := meta.CurrentSchema()
 	var factoryOpts []writerFactoryOption
 	var rowGroupFilter iceberg.BooleanExpression
