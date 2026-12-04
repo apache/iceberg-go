@@ -258,10 +258,9 @@ func WithCompactionTargetFileSize(size int64) CompactionGroupOption {
 // WithCompactionScanConcurrency sets the scan concurrency used when
 // reading the group's tasks. Forwarded to [Table.Scan] as
 // [WithMaxConcurrency]. Zero (the default) means runtime.GOMAXPROCS.
-// The scan runs min(n, number of tasks) workers, and each worker holds
-// the decoded batches of at most one task until the writer has taken
-// them, so the worker count multiplies the read-side term of the
-// memory bound stated on [WithCompactionArrowBatchSize].
+// The scan runs min(n, number of tasks) workers, so the worker count
+// multiplies the read-side term of the memory bound stated on
+// [WithCompactionArrowBatchSize].
 func WithCompactionScanConcurrency(n int) CompactionGroupOption {
 	return func(c *compactionGroupConfig) {
 		c.scanConcurrency = n
@@ -270,20 +269,24 @@ func WithCompactionScanConcurrency(n int) CompactionGroupOption {
 
 // WithCompactionArrowBatchSize caps the number of rows decoded per
 // Arrow record batch while reading the group's tasks, forwarded to the
-// scan as [WithArrowBatchSize]. The record pipeline holds at most
+// scan as [WithArrowBatchSize]. For unpartitioned and current-spec
+// (clustered) bin-pack compaction groups, the record pipeline holds at
+// most
 //
-//	workers x (rows in the largest task + n) + (recordBatchBufferSize + 2) x n
+//	(2 x workers + recordBatchBufferSize + 2) x n
 //
-// rows, where workers is the scan's worker count (see
-// [WithCompactionScanConcurrency]) and recordBatchBufferSize is the
-// [WithCompactionRecordBatchBufferSize] value. Each scan worker holds
-// the batches of at most one task at a time, in its hands, in the
-// records channel, in the reorder heap or in the sequenced channel,
-// and does not start its next task until the last batch of the
-// previous one has been consumed; a task's batches total at most its
-// row count rounded up to a multiple of n. The clustered writer holds
-// one batch while routing it, recordBatchBufferSize batches in its
-// input channel and one batch while encoding. Not covered: the Parquet
+// rows, independent of input file size, where workers is the scan's
+// worker count (see [WithCompactionScanConcurrency]) and
+// recordBatchBufferSize is the [WithCompactionRecordBatchBufferSize]
+// value. Each scan worker holds at most one decoded batch in hand, the
+// records channel buffers at most workers batches, and the clustered
+// writer holds one batch while routing it, recordBatchBufferSize
+// batches in its input channel and one batch while encoding. Prior-spec
+// bin-pack groups use the fanout writer instead, which adds fanout
+// worker queuing and a buffered rolling writer per active output
+// partition. Sort and Hilbert strategies have their own memory bounds
+// documented on [WithCompactionSortOrder] and
+// [WithCompactionGeometryHilbertOrder]. Not covered: the Parquet
 // reader's own buffers, including the raw batch it last returned, and
 // delete-side memory, since positional deletes and deletion-vector
 // bitmaps for the group's tasks are materialized up front and sized by
@@ -435,11 +438,12 @@ func (c compactionGroupConfig) rewriteStrategy(tbl *Table) (rewriteStrategy, err
 	return newSortStrategy(tbl, *c.sortOrder, max(batchRows, 1))
 }
 
-// binPackStrategy writes the group's rows in the order they are read.
+// binPackStrategy streams the group's rows in worker completion order
+// without task-order buffering.
 type binPackStrategy struct{}
 
 func (binPackStrategy) records(ctx context.Context, scan *Scan, tasks []FileScanTask) (*arrow.Schema, iter.Seq2[arrow.RecordBatch, error], error) {
-	return scan.ReadTasks(ctx, tasks)
+	return scan.readTasksUnordered(ctx, tasks)
 }
 
 func (binPackStrategy) writeOptions() []WriteRecordOption { return nil }
