@@ -1345,6 +1345,91 @@ func TestSanitizeExpression(t *testing.T) {
 	}
 }
 
+func TestSanitizeExpressionBoundNestedField(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "status", Type: iceberg.PrimitiveTypes.String},
+		iceberg.NestedField{
+			ID:   2,
+			Name: "user",
+			Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 3, Name: "email", Type: iceberg.PrimitiveTypes.String},
+				iceberg.NestedField{ID: 4, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+			),
+		},
+	)
+
+	tests := []struct {
+		name          string
+		expr          iceberg.BooleanExpression
+		caseSensitive bool
+		wantJSON      string
+		forbidden     string
+	}{
+		{
+			name:          "bound top-level literal control",
+			expr:          iceberg.EqualTo(iceberg.Reference("status"), "secret"),
+			caseSensitive: true,
+			wantJSON:      `{"type":"eq","term":"status","value":"(redacted)"}`,
+			forbidden:     "secret",
+		},
+		{
+			name:          "bound nested literal",
+			expr:          iceberg.EqualTo(iceberg.Reference("user.email"), "alice@example.com"),
+			caseSensitive: true,
+			wantJSON:      `{"type":"eq","term":"user.email","value":"(redacted)"}`,
+			forbidden:     "alice@example.com",
+		},
+		{
+			name:          "bound nested set",
+			expr:          iceberg.IsIn(iceberg.Reference("user.id"), int64(10), int64(20)),
+			caseSensitive: true,
+			wantJSON:      `{"type":"in","term":"user.id","values":["(redacted)-1","(redacted)-2"]}`,
+		},
+		{
+			name:          "bound nested unary",
+			expr:          iceberg.IsNull(iceberg.Reference("user.email")),
+			caseSensitive: true,
+			wantJSON:      `{"type":"is-null","term":"user.email"}`,
+		},
+		{
+			name: "bound nested transform",
+			expr: iceberg.EqualTo(
+				iceberg.NewUnboundTransform(iceberg.BucketTransform{NumBuckets: 16}, iceberg.Reference("user.id")),
+				int32(5),
+			),
+			caseSensitive: true,
+			wantJSON:      `{"type":"eq","term":{"type":"transform","transform":"bucket[16]","term":"user.id"},"value":"(redacted)"}`,
+		},
+		{
+			// Unlike Iceberg Java (which preserves the caller's spelling such as "USER.EMAIL"
+			// across NamedReference.bind and ExpressionUtil.sanitize), iceberg-go emits
+			// the canonical schema path ("user.email") for case-insensitive bound refs.
+			name:          "bound nested case-insensitive canonical path",
+			expr:          iceberg.EqualTo(iceberg.Reference("USER.EMAIL"), "bob@example.com"),
+			caseSensitive: false,
+			wantJSON:      `{"type":"eq","term":"user.email","value":"(redacted)"}`,
+			forbidden:     "bob@example.com",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			bound, err := iceberg.BindExpr(schema, tc.expr, tc.caseSensitive)
+			require.NoError(t, err)
+
+			sanitized, err := iceberg.SanitizeExpression(bound)
+			require.NoError(t, err)
+
+			raw, err := json.Marshal(sanitized)
+			require.NoError(t, err)
+			assert.JSONEq(t, tc.wantJSON, string(raw))
+			if tc.forbidden != "" {
+				assert.NotContains(t, string(raw), tc.forbidden)
+			}
+		})
+	}
+}
+
 func TestEvaluatorSignedZeroPredicates(t *testing.T) {
 	for _, typ := range []iceberg.Type{iceberg.PrimitiveTypes.Float32, iceberg.PrimitiveTypes.Float64} {
 		schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "x", Type: typ})
