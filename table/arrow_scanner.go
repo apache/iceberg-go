@@ -2565,7 +2565,12 @@ func (as *arrowScan) processRecords(
 	posSource *rowPositionSource,
 	sink *recordSink,
 ) error {
-	return as.processRecordsWithPlans(ctx, task, fileSchema, rowFilter, rdr, columns, pipeline, posSource, sink, nil)
+	filters, err := as.foldTaskFilters(task.Value.File, fileSchema, rowFilter)
+	if err != nil {
+		return err
+	}
+
+	return as.processRecordsWithPlans(ctx, task, fileSchema, filters.rowFilter, filters.pruningFilter, rdr, columns, pipeline, posSource, sink, nil)
 }
 
 // adjustParquetTaskRange keeps a planned range within the physical file when
@@ -2590,6 +2595,7 @@ func (as *arrowScan) processRecordsWithPlans(
 	task tblutils.Enumerated[FileScanTask],
 	fileSchema *iceberg.Schema,
 	rowFilter iceberg.BooleanExpression,
+	rowGroupFilter iceberg.BooleanExpression,
 	rdr tblutils.FileReader,
 	columns []int,
 	pipeline []recProcessFn,
@@ -2601,9 +2607,10 @@ func (as *arrowScan) processRecordsWithPlans(
 		testRowGroups any
 		recRdr        array.RecordReader
 	)
+	// Both filters arrive folded with the file's identity partition values; see foldTaskFilters.
 	pruningFilter := rowFilter
-	if as.rowGroupFilter != nil {
-		pruningFilter = as.rowGroupFilter
+	if rowGroupFilter != nil {
+		pruningFilter = rowGroupFilter
 	}
 	if pruningFilter == nil {
 		pruningFilter = iceberg.AlwaysTrue{}
@@ -2637,13 +2644,6 @@ func (as *arrowScan) processRecordsWithPlans(
 			logicalSchema := as.filterSchema
 			if logicalSchema == nil {
 				logicalSchema = as.projectedSchema
-			}
-
-			// rowFilter arrives folded; a separate row-group filter does not.
-			pruningFilter, _, err = foldIdentityPartitionConstants(
-				pruningFilter, fileSchema, identityPartitionConstants(as.metadata, task.Value.File))
-			if err != nil {
-				return err
 			}
 
 			hasMissingDefault, err := pruningFilterHasMissingInitialDefault(
@@ -2889,6 +2889,48 @@ func identityPartitionValue(value any, typ iceberg.Type) (any, error) {
 	return converted.Any(), nil
 }
 
+// taskFilters holds what a file task derives from the file's identity partition
+// values, computed once per task by foldTaskFilters: the values themselves,
+// keyed by source field ID, and the row and row-group filters folded with them.
+type taskFilters struct {
+	partitionConstants map[int]any
+	rowFilter          iceberg.BooleanExpression
+	// pruningFilter is the folded row-group filter, nil when the scan has none.
+	pruningFilter iceberg.BooleanExpression
+	// folded reports whether either filter changed, so it holds for this file
+	// only and the task cannot use the plans cached by file schema.
+	folded bool
+}
+
+func (as *arrowScan) foldTaskFilters(file iceberg.DataFile, fileSchema *iceberg.Schema, rowFilter iceberg.BooleanExpression) (taskFilters, error) {
+	constants := identityPartitionConstants(as.metadata, file)
+	rowFilter, foldedRow, err := foldIdentityPartitionConstants(rowFilter, fileSchema, constants)
+	if err != nil {
+		return taskFilters{}, err
+	}
+	pruningFilter, foldedPruning, err := foldIdentityPartitionConstants(as.rowGroupFilter, fileSchema, constants)
+	if err != nil {
+		return taskFilters{}, err
+	}
+
+	return taskFilters{
+		partitionConstants: constants,
+		rowFilter:          rowFilter,
+		pruningFilter:      pruningFilter,
+		folded:             foldedRow || foldedPruning,
+	}, nil
+}
+
+// cachedFilterPlansForTask returns the filter plans cached by file schema, or
+// nil when the task's filters hold for this file only and must be compiled for it.
+func (as *arrowScan) cachedFilterPlansForTask(file iceberg.DataFile, fileSchema *iceberg.Schema, fileOnly bool) (*compiledFileFilterPlans, error) {
+	if fileOnly {
+		return nil, nil
+	}
+
+	return as.cachedFileFilterPlans(fileSchema, file.FileFormat() == iceberg.ParquetFile)
+}
+
 // foldIdentityPartitionConstants rewrites a bound filter for one data file.
 // A predicate on a field the file does not store, but whose value an identity
 // partition gives, is replaced by its result for that value. Left alone, the
@@ -3090,24 +3132,15 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 	}
 	defer iceinternal.CheckedClose(rdr, &err)
 
-	// A filter that reads a field the file leaves to its identity partition is
-	// folded with that file's value, so it cannot share the plans cached by
-	// file schema.
-	partitionConstants := identityPartitionConstants(as.metadata, task.Value.File)
-	rowFilter, foldedRowFilter, err := foldIdentityPartitionConstants(rowFilter, iceSchema, partitionConstants)
+	filters, err := as.foldTaskFilters(task.Value.File, iceSchema, rowFilter)
 	if err != nil {
 		return err
 	}
-	_, foldedPruningFilter, err := foldIdentityPartitionConstants(as.rowGroupFilter, iceSchema, partitionConstants)
+	rowFilter = filters.rowFilter
+	// A task with its own residual filter cannot share the plans cached by file schema either.
+	filterPlans, err = as.cachedFilterPlansForTask(task.Value.File, iceSchema, filters.folded || task.Value.Residual != nil)
 	if err != nil {
 		return err
-	}
-	if task.Value.Residual == nil && !foldedRowFilter && !foldedPruningFilter {
-		filterPlans, err = as.cachedFileFilterPlans(
-			iceSchema, task.Value.File.FileFormat() == iceberg.ParquetFile)
-		if err != nil {
-			return err
-		}
 	}
 
 	pipeline := make([]recProcessFn, 0, 4)
@@ -3177,6 +3210,10 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		if equalitySchema != readSchema {
 			inputSchema := readSchema
 			outputSchema := equalitySchema
+			equalityConstants, convErr := convertPartitionConstants(outputSchema, filters.partitionConstants)
+			if convErr != nil {
+				return convErr
+			}
 			pipeline = append(pipeline, func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
 				defer r.Release()
 
@@ -3186,7 +3223,7 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 					IncludeFieldIDs: true,
 					UseLargeTypes:   as.useLargeTypes,
 					TableProperties: invariants.tableProperties,
-				}, nil, partitionConstants)
+				}, nil, equalityConstants)
 			})
 			readSchema = equalitySchema
 		}
@@ -3247,6 +3284,10 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		pipeline = append(pipeline, filterFunc)
 	}
 
+	projectedConstants, err := convertPartitionConstants(as.projectedSchema, filters.partitionConstants)
+	if err != nil {
+		return err
+	}
 	var lastInputSchema *arrow.Schema
 	var reuseFlatProjection bool
 	pipeline = append(pipeline, func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
@@ -3267,10 +3308,10 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 			UseLargeTypes:      as.useLargeTypes,
 			TableProperties:    invariants.tableProperties,
 			dictionaryFieldIDs: as.dictionaryFieldIDs,
-		}, nil, partitionConstants)
+		}, nil, projectedConstants)
 	})
 
-	err = as.processRecordsWithPlans(ctx, task, iceSchema, rowFilter, rdr, colIndices, pipeline, posSource, sink, filterPlans)
+	err = as.processRecordsWithPlans(ctx, task, iceSchema, rowFilter, filters.pruningFilter, rdr, colIndices, pipeline, posSource, sink, filterPlans)
 
 	return err
 }
@@ -3303,23 +3344,14 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 		}
 	}
 
-	// As in recordsFromTask, a filter folded with this file's identity
-	// partition values cannot use the plans cached by file schema.
-	partitionConstants := identityPartitionConstants(as.metadata, task.Value.File)
-	rowFilter, foldedRowFilter, err := foldIdentityPartitionConstants(as.boundRowFilter, iceSchema, partitionConstants)
+	filters, err := as.foldTaskFilters(task.Value.File, iceSchema, as.boundRowFilter)
 	if err != nil {
 		return err
 	}
-	_, foldedPruningFilter, err := foldIdentityPartitionConstants(as.rowGroupFilter, iceSchema, partitionConstants)
+	rowFilter := filters.rowFilter
+	filterPlans, err = as.cachedFilterPlansForTask(task.Value.File, iceSchema, filters.folded)
 	if err != nil {
 		return err
-	}
-	if !foldedRowFilter && !foldedPruningFilter {
-		filterPlans, err = as.cachedFileFilterPlans(
-			iceSchema, task.Value.File.FileFormat() == iceberg.ParquetFile)
-		if err != nil {
-			return err
-		}
 	}
 
 	fields := append(iceSchema.Fields(), iceberg.PositionalDeleteSchema.Fields()...)
@@ -3374,7 +3406,7 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 		return ToRequestedSchema(ctx, iceberg.PositionalDeleteSchema, enrichedIcebergSchema, r, SchemaOptions{IncludeFieldIDs: true, UseLargeTypes: as.useLargeTypes})
 	})
 
-	err = as.processRecordsWithPlans(ctx, task, iceSchema, rowFilter, rdr, colIndices, pipeline, posSource, sink, filterPlans)
+	err = as.processRecordsWithPlans(ctx, task, iceSchema, rowFilter, filters.pruningFilter, rdr, colIndices, pipeline, posSource, sink, filterPlans)
 
 	return err
 }
