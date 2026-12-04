@@ -28,9 +28,8 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// assertAlreadyExists asserts that err reports a name collision. Either
-// sentinel is accepted because catalogs disagree: SQL and Hive return the one
-// for the object that exists, while REST maps a 409 to the one for the call.
+// assertAlreadyExists asserts that err reports a name collision. The sentinel
+// varies by catalog and operation, so either is accepted.
 func assertAlreadyExists(t *testing.T, err error) {
 	t.Helper()
 
@@ -99,6 +98,9 @@ func testRenameTableOntoExistingView(t *testing.T, cfg Config) {
 
 	_, err = cat.RenameTable(ctx, from, to)
 	assertAlreadyExists(t, err)
+
+	_, err = cat.LoadTable(ctx, from)
+	require.NoError(t, err, "the source table should survive a rejected rename")
 
 	v, err := views.LoadView(ctx, to)
 	require.NoError(t, err)
