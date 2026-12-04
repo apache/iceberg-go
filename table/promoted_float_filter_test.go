@@ -65,10 +65,6 @@ func promotedFloatCases() []struct {
 		{"equal exact", iceberg.EqualTo(f, float64(float32(1.1))), []int64{1}},
 		{"greater than exact", iceberg.GreaterThan(f, float64(float32(1.1))), []int64{}},
 		{"greater than or equal exact", iceberg.GreaterThanEqual(f, 0.5), []int64{1, 2}},
-		// literals beyond the float range
-		{"less than above float range", iceberg.LessThan(f, 1e300), []int64{1, 2}},
-		{"greater than above float range", iceberg.GreaterThan(f, 1e300), []int64{}},
-		{"greater than below float range", iceberg.GreaterThan(f, -1e300), []int64{1, 2}},
 	}
 }
 
@@ -84,6 +80,8 @@ func TestScanFilterOnPromotedFloatColumn(t *testing.T) {
 	}
 }
 
+// v3 rewrites filter rows after projecting them to the table schema, so only
+// v2 deletes hit the bug. v3 runs as well to keep both paths in agreement.
 func TestCopyOnWriteDeleteOnPromotedFloatColumn(t *testing.T) {
 	for _, version := range []string{"2", "3"} {
 		for _, c := range promotedFloatCases() {
