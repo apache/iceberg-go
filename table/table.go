@@ -256,7 +256,10 @@ func (t Table) newBrokenTransaction(branch string, err error) *Transaction {
 // NewTransactionOnBranch creates a transaction that commits to the named
 // branch. Initialization failures and attempts to target a tag are returned
 // immediately instead of being stored in a broken transaction.
-// A missing branch is allowed; its absence is checked at commit time.
+// A missing branch is allowed; its absence is checked at commit time. Unless
+// the transaction first sets it, for example with ReplaceBranchFromRef, the
+// first write starts it from main's head and is checked against concurrent
+// main commits, as on main.
 // Use [NewTransaction] to target the default "main" branch.
 func (t Table) NewTransactionOnBranch(branch string) (*Transaction, error) {
 	for name, ref := range t.metadata.Refs() {
@@ -799,6 +802,8 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 		pinned[co.branch] = struct{}{}
 	}
 
+	fromMain := createsBranchFromMain(t.metadata, co.branch, updates)
+
 	// commitStart brackets the commit loop itself (not FS resolution above or
 	// metadata cleanup below) so TotalDuration times only the CommitTable
 	// submission loop, matching Java's CommitReport.
@@ -919,16 +924,19 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 		// validateDataFilesExist still reads the branch head. Real
 		// divergence detection fires on attempts > 0 once `current` is the post-conflict state.
 		//
-		// Skipped when the branch does not exist on `current` — that
-		// always means "the committer is creating this branch" (e.g.
-		// first commit on a fresh table). There are no concurrent
-		// snapshots on a branch that does not yet exist, and
-		// newConflictContext would otherwise return ErrCommitDiverged.
-		if co.branch != "" && len(co.validators) > 0 && current.SnapshotByName(co.branch) != nil {
+		// A branch missing on `current` is checked against main when this
+		// commit creates it from main, because replay rebuilds it on main's
+		// new head. Otherwise nothing can conflict on a branch that does not
+		// exist yet, and newConflictContext would return ErrCommitDiverged.
+		validated := co.branch
+		if fromMain && current.SnapshotByName(co.branch) == nil {
+			validated = MainBranch
+		}
+		if co.branch != "" && len(co.validators) > 0 && current.SnapshotByName(validated) != nil {
 			// Most validators use case-sensitive name binding. Filtered
 			// overwrite producers retain their own setting because Delete
 			// and Overwrite allow case-insensitive binding.
-			cc, ccErr := newConflictContext(ctx, t.metadata, current, co.branch, fs, true)
+			cc, ccErr := newConflictContext(ctx, t.metadata, current, validated, fs, true)
 			if ccErr != nil {
 				// ErrCommitDiverged — terminal, do not retry. The
 				// sentinel deliberately does not wrap ErrCommitFailed.
@@ -1185,6 +1193,35 @@ func latestSnapshotForBranch(meta Metadata, branch string) *Snapshot {
 	}
 
 	return meta.CurrentSnapshot()
+}
+
+// createsBranchFromMain reports whether updates stage a snapshot on branch
+// while the branch is missing
+//
+// MetadataBuilder.currentSnapshotForRef then parents it on main's head
+// on every replay as well
+func createsBranchFromMain(base Metadata, branch string, updates []Update) bool {
+	if branch == "" || branch == MainBranch {
+		return false
+	}
+
+	exists := base.SnapshotByName(branch) != nil
+	for _, u := range updates {
+		switch u := u.(type) {
+		case *addSnapshotUpdate:
+			return !exists
+		case *setSnapshotRefUpdate:
+			if u.RefName == branch {
+				exists = true
+			}
+		case *removeSnapshotRefUpdate:
+			if u.RefName == branch {
+				exists = false
+			}
+		}
+	}
+
+	return false
 }
 
 // stagedSnapshotStillValid reports whether a snapshot built on an earlier

@@ -327,6 +327,24 @@ func TestOverwriteCreatingBranchPlansAgainstMainHead(t *testing.T) {
 	assert.Equal(t, []int64{1, 2}, idsOnRef(t, tbl, table.MainBranch))
 }
 
+// Without a main head there is nothing for a new branch to start from, so its
+// first write commits with no conflict check against main.
+func TestOverwriteCreatingBranchOnTableWithoutMainHead(t *testing.T) {
+	tbl := newBranchPlanningTable(t, nil)
+
+	txn, err := tbl.NewTransactionOnBranch(branchPlanningRef)
+	require.NoError(t, err)
+
+	rdr := idRecordReader(t, tbl, 9)
+	defer rdr.Release()
+	require.NoError(t, txn.Overwrite(t.Context(), rdr, nil))
+	tbl, err = txn.Commit(t.Context())
+	require.NoError(t, err)
+
+	assert.Equal(t, []int64{9}, idsOnRef(t, tbl, branchPlanningRef))
+	assert.Nil(t, tbl.SnapshotByName(table.MainBranch), "a write to the branch must not create main")
+}
+
 // A losing attempt replays the plan it already built, and must rebase on the
 // branch's own fresh head: a peer advancing main between attempts may neither
 // reparent the snapshot nor leak its file onto the branch.
