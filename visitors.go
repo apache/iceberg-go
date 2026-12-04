@@ -969,6 +969,8 @@ func (t *scanTranslator) VisitBound(pred BoundPredicate) BooleanExpression {
 		}
 		ref = Reference(fileColName)
 
+		// A file written before the column was promoted from float to double
+		// still holds floats. Compare them without narrowing the literal.
 		if fileField, ok := t.fileSchema.FindFieldByID(pred.Ref().Field().ID); ok &&
 			fileField.Type.Equals(PrimitiveTypes.Float32) &&
 			pred.Ref().Type().Equals(PrimitiveTypes.Float64) {
@@ -980,8 +982,8 @@ func (t *scanTranslator) VisitBound(pred BoundPredicate) BooleanExpression {
 }
 
 // floatNeighbors returns the largest float below and the smallest float above
-// v when v has no exact float value. It returns ok false when v is a float
-// value, infinite or NaN.
+// v when v has no exact float value. It returns ok false when v has an exact
+// float value, or is infinite or NaN.
 func floatNeighbors(v float64) (below, above float32, ok bool) {
 	switch {
 	case math.IsInf(v, 0):
@@ -1011,8 +1013,8 @@ func floatNeighbors(v float64) (below, above float32, ok bool) {
 func promotedFloatPredicate(pred BoundPredicate, ref Reference) BooleanExpression {
 	// x = v and x != v for a v with no exact float value. x equals at most one
 	// of the two floats around v, so equalsBoth is false and differsFromOne is
-	// true for every value. Both stay NULL for a NULL row, as the double
-	// comparison does, also when the predicate is negated.
+	// true for every non-NULL value, NaN included. Both stay NULL for a NULL
+	// row, as the double comparison does, also when the predicate is negated.
 	equalsBoth := func(below, above float32) BooleanExpression {
 		return NewAnd(EqualTo(ref, below), EqualTo(ref, above))
 	}
