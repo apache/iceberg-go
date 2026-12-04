@@ -1282,6 +1282,22 @@ to select a partition spec and <code>--target-manifest-size</code> to override t
 table's target size in bytes.</p>
 <pre><code class="language-sh">iceberg rewrite-manifests --spec-id 0 my_db.events
 </code></pre>
+<h3 id="remove-dangling-deletes"><a class="header" href="#remove-dangling-deletes"><code>remove-dangling-deletes</code></a></h3>
+<p>Remove position and equality delete files, and deletion vectors, that no
+longer apply to any data file, for example after compaction rewrote the data
+files they pointed at. The command commits one snapshot that drops their
+manifest references. It does not delete physical files, which older snapshots
+may still reference; <code>expire-snapshots</code> and <code>clean-orphan-files</code> reclaim them.
+Install the <a href="cli.html#cli"><code>@main</code> build</a> to try it.</p>
+<div class="table-wrapper"><table><thead><tr><th>Flag</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>--branch NAME</code></td><td>Clean a branch other than <code>main</code></td></tr>
+<tr><td><code>--dry-run</code></td><td>List dangling delete files without committing</td></tr>
+<tr><td><code>--yes</code></td><td>Skip the confirmation prompt</td></tr>
+</tbody></table>
+</div>
+<pre><code class="language-sh">iceberg remove-dangling-deletes --dry-run my_db.events
+iceberg remove-dangling-deletes --branch audit my_db.events
+</code></pre>
 <h2 id="rollback"><a class="header" href="#rollback">Rollback</a></h2>
 <p>Reset the current snapshot pointer to a previous snapshot. The target must be an ancestor of the current snapshot.</p>
 <div class="table-wrapper"><table><thead><tr><th>Flag</th><th>Description</th></tr></thead><tbody>
@@ -3343,6 +3359,9 @@ make integration-external-rest
 <h3 id="unreleased-compatibility-notes"><a class="header" href="#unreleased-compatibility-notes">Unreleased compatibility notes</a></h3>
 <ul>
 <li>
+<p><strong>CLI timestamps now include milliseconds.</strong> <code>iceberg snapshots</code> (<code>TIMESTAMP</code>, <code>.snapshots[].timestamp</code>), <code>iceberg expire-snapshots</code> (<code>TIMESTAMP</code>, <code>.expired_snapshots[].timestamp</code>), and <code>iceberg info</code> (<code>Last updated:</code>, <code>.last_updated</code>) now format UTC timestamps with three fractional digits (<code>2006-01-02T15:04:05.000Z</code>, including <code>.000Z</code> on whole seconds) instead of whole-second RFC 3339 (<code>2006-01-02T15:04:05Z</code>). Scripts using whole-second parsers now fail, notably <code>jq</code>'s <code>fromdate</code> and <code>fromdateiso8601</code> (which only accept <code>%Y-%m-%dT%H:%M:%SZ</code>). To migrate in <code>jq</code>, strip fractional seconds first with <code>sub(&quot;\\.[0-9]+Z$&quot;; &quot;Z&quot;) | fromdate</code> (or <code>fromdateiso8601</code>), which truncates milliseconds and still accepts older whole-second output. <code>iceberg rollback --timestamp</code> and <code>iceberg describe</code> are unaffected.</p>
+</li>
+<li>
 <p><strong>Catalog loaders accept a scoped FileIO registry.</strong> <code>catalog.Load</code> and <code>(*catalog.Registry).Load</code> now take a trailing <code>...LoadOption</code> and accept <code>catalog.WithIORegistry</code>. Existing calls still compile. Function values and interfaces with the old signature need a wrapper that calls the loader without options. Custom factories that implement only <code>catalog.Registrar</code> continue to work without a scoped registry. When <code>catalog.WithIORegistry</code> supplies a non-nil registry to such a factory, loading returns an error wrapping <code>iceberg.ErrNotImplemented</code>.</p>
 </li>
 <li>
@@ -3350,6 +3369,18 @@ make integration-external-rest
 </li>
 <li>
 <p><strong><code>dynamodb.NewCatalog</code> takes <code>...dynamodb.Option</code>.</strong> The trailing variadic used to be <code>...func(*dynamodb.Options)</code> from the AWS SDK; it now matches the other built-in catalogs, and <code>dynamodb.WithClientOptions</code> passes SDK client options through unchanged. Calls without a variadic still compile. To migrate, change <code>NewCatalog(ctx, n, cfg, props, fn)</code> to <code>NewCatalog(ctx, n, cfg, props, dynamodb.WithClientOptions(fn))</code>.</p>
+</li>
+<li>
+<p><strong>On Go 1.27 and later, <code>iceberg.UUID</code> is the standard library <code>uuid.UUID</code>.</strong> Every exported API that uses it, such as <code>UUIDLiteral</code>, now takes the standard type, which has none of the other <code>github.com/google/uuid</code> methods such as <code>Version</code>, <code>Variant</code>, <code>MarshalBinary</code>, <code>UnmarshalBinary</code>, <code>URN</code>, <code>Time</code>, <code>Scan</code> and <code>Value</code>. Convert a <code>google/uuid</code> value with <code>iceberg.UUID(v)</code>; on Go 1.26 nothing changes.</p>
+</li>
+<li>
+<p><strong><code>Transaction.ExpireSnapshots</code> takes a context.</strong> Pass a <code>context.Context</code> as the first argument. Rename calls to <code>ExpireSnapshotsWithContext</code> to <code>ExpireSnapshots</code>.</p>
+</li>
+<li>
+<p><strong><code>AuthManager.AuthHeader</code> takes a context.</strong> Custom <code>rest.AuthManager</code> implementations change <code>AuthHeader()</code> to <code>AuthHeader(ctx context.Context)</code>; the REST client passes the request context. <code>rest.ContextAuthManager</code> and <code>OAuth2AuthManager.AuthHeaderWithContext</code> are removed. Call <code>AuthHeader(ctx)</code> instead.</p>
+</li>
+<li>
+<p><strong><code>awskms.NewClient</code> takes client options.</strong> <code>awskms.NewClient</code> now accepts <code>...awskms.Option</code> instead of <code>...func(*kms.Options)</code>. Calls without options still compile. Replace <code>awskms.NewClient(cfg, fn)</code> with <code>awskms.NewClient(cfg, awskms.WithClientOptions(fn))</code>.</p>
 </li>
 <li>
 <p><strong><code>AddDataFiles</code> and <code>AddDataFilesByPath</code> no longer add a file twice on retry.</strong> When a commit retry finds that a concurrent commit already added one of the same paths, the commit now fails with <code>table.ErrDuplicateDataFiles</code>, which also matches <code>table.ErrTransactionUnusable</code>. Previously, the retry added the file a second time and scans returned its rows twice. With <code>WithoutDuplicateCheck</code> or <code>ignoreDuplicates=true</code>, the retry still adds the file again, as before.</p>
@@ -3390,9 +3421,6 @@ make integration-external-rest
 <ul>
 <li>
 <p><strong>The minimum Go version is now 1.26.3.</strong> v0.7.0 required Go 1.25.9. See the <a href="./install.html">installation guide</a> for build requirements.</p>
-</li>
-<li>
-<p><strong>On Go 1.27 and later, <code>iceberg.UUID</code> is the standard library <code>uuid.UUID</code>.</strong> Every exported API that uses it, such as <code>UUIDLiteral</code>, now takes the standard type, which has none of the other <code>github.com/google/uuid</code> methods such as <code>Version</code>, <code>Variant</code>, <code>MarshalBinary</code>, <code>UnmarshalBinary</code>, <code>URN</code>, <code>Time</code>, <code>Scan</code> and <code>Value</code>. Convert a <code>google/uuid</code> value with <code>iceberg.UUID(v)</code>; on Go 1.26 nothing changes.</p>
 </li>
 <li>
 <p><strong>OpenTelemetry commit totals are gauges.</strong> Commit totals describe table state after each commit. Update dashboards and alerts to use the latest value for each attribute set. See <a href="./metrics-reporting.html#opentelemetry">OpenTelemetry metrics</a> for the instrument names.</p>
@@ -3608,9 +3636,6 @@ make integration-external-rest
 <p><strong>SQL and Hive catalog construction takes a context.</strong> <code>sql.NewCatalog(name, db, dialect, props)</code> becomes <code>sql.NewCatalog(ctx, name, db, dialect, props)</code>, and <code>hive.NewCatalog(props, opts...)</code> becomes <code>hive.NewCatalog(ctx, props, opts...)</code>. The context bounds the SQL table setup queries and is checked before the Hive metastore connect.</p>
 </li>
 <li>
-<p><strong><code>Transaction.ExpireSnapshots</code> takes a context.</strong> Pass a <code>context.Context</code> as the first argument. Rename calls to <code>ExpireSnapshotsWithContext</code> to <code>ExpireSnapshots</code>.</p>
-</li>
-<li>
 <p><strong><code>hive.NewCatalogWithClient</code> and <code>view.New</code> take variadic options.</strong> Existing direct calls work. Wrap the constructor if you assign it to a function type with its old signature.</p>
 </li>
 <li>
@@ -3629,7 +3654,7 @@ make integration-external-rest
 <p><strong>Snapshot expiration now tolerates concurrent ref changes.</strong> If a concurrent commit moves a ref that the expiry read, a retry or later <code>Commit</code> replans instead of failing with <code>table.ErrCommitFailed</code>. The committed expiry can differ from <code>Transaction.StagedTable</code>. See <a href="./concurrent-writes.html#snapshot-expiration">Snapshot expiration</a> for cases that now fail with <code>table.ErrTransactionUnusable</code>.</p>
 </li>
 <li>
-<p><strong>Snapshot expiration loads full REST history on demand.</strong> Expiration requests <code>snapshots=all</code> when a REST table was loaded in refs mode, including on commit retries. The context passed to <code>Transaction.ExpireSnapshots</code> controls the staging request. Catalogs that only supply refs-only history cannot safely expire snapshots.</p>
+<p><strong>Snapshot expiration loads full REST history on demand.</strong> Expiration requests <code>snapshots=all</code> when a REST table was loaded in refs mode, including on commit retries. Use <code>Transaction.ExpireSnapshotsWithContext</code> to control the staging request. Catalogs that only supply refs-only history cannot safely expire snapshots.</p>
 </li>
 <li>
 <p><strong>RowDelta reports a concurrent deletion vector as a commit conflict.</strong> If a concurrent commit adds a deletion vector for a data file that a <code>RowDelta</code> also adds one for, <code>Transaction.Commit</code> now fails with an error matching <code>table.ErrConflictingDeleteFiles</code>, <code>table.ErrCommitFailed</code> and <code>table.ErrTransactionUnusable</code>, and the transaction cannot be committed again. Previously, the error matched none of them and the transaction stayed usable. To resolve the conflict, reload the table and commit a <code>RowDelta</code> that adds one deletion vector merging the positions of both vectors and removes the concurrent one with <code>RemoveDeletes</code>.</p>
@@ -3644,16 +3669,10 @@ make integration-external-rest
 <p><strong>Remaining exported names use Go initialisms.</strong> <code>table.PropertyUuid</code> and <code>table.PropertyCurrentSnapshotId</code> become <code>table.PropertyUUID</code> and <code>table.PropertyCurrentSnapshotID</code>; <code>table.ReassignedIds</code> becomes <code>table.ReassignedIDs</code>; the <code>table.WriteTask.Uuid</code> field becomes <code>UUID</code>; <code>glue.CatalogIdKey</code> becomes <code>glue.CatalogIDKey</code>; <code>io.ADLSSasTokenPrefix</code> becomes <code>io.ADLSSASTokenPrefix</code>; and <code>rest.Oauth2AuthManager</code> and <code>rest.NewOauth2AuthManager</code> become <code>rest.OAuth2AuthManager</code> and <code>rest.NewOAuth2AuthManager</code>. The property and config key strings are unchanged.</p>
 </li>
 <li>
-<p><strong><code>AuthManager.AuthHeader</code> takes a context.</strong> Custom <code>rest.AuthManager</code> implementations change <code>AuthHeader()</code> to <code>AuthHeader(ctx context.Context)</code>; the REST client passes the request context. <code>rest.ContextAuthManager</code> and <code>OAuth2AuthManager.AuthHeaderWithContext</code> are removed. Call <code>AuthHeader(ctx)</code> instead.</p>
-</li>
-<li>
-<p><strong>OAuth2 token refresh honors the waiting caller's context.</strong> <code>OAuth2AuthManager.AuthHeader</code> returns when the caller's context ends, and any shared refresh can continue for other callers. <code>rest.OAuth2AuthManager</code> now contains non-comparable state. Use a pointer if you compare manager identity or use it as a map key.</p>
+<p><strong>OAuth2 token refresh honors the waiting caller's context.</strong> <code>AuthHeaderWithContext</code> returns when the caller's context ends, and any shared refresh can continue for other callers. <code>rest.OAuth2AuthManager</code> now contains non-comparable state. Use a pointer if you compare manager identity or use it as a map key.</p>
 </li>
 <li>
 <p><strong>KMS factory registration now takes a context.</strong> Change <code>encryption.KMSFactory</code> implementations to accept <code>(context.Context, map[string]string)</code> instead of only properties, and call <code>encryption.LoadKeyManagementClient(ctx, props)</code> instead of <code>LoadKeyManagementClient(props)</code>. The existing global <code>RegisterKMS</code>, <code>UnregisterKMS</code>, and <code>GetRegisteredKMSNames</code> functions still use the default registry; <code>RegisterKMS</code> still panics for invalid registrations. Use <code>encryption.MustRegisterKMS</code> for provider initialization. For isolated registrations, create <code>registry := encryption.NewKMSRegistry()</code> after importing any KMS providers and call <code>registry.Register</code>, <code>registry.Load(ctx, props)</code>, <code>registry.Names</code>, or <code>registry.Unregister</code>. New registries snapshot the global registrations; subsequent changes do not propagate.</p>
-</li>
-<li>
-<p><strong><code>awskms.NewClient</code> takes client options.</strong> <code>awskms.NewClient</code> now accepts <code>...awskms.Option</code> instead of <code>...func(*kms.Options)</code>. Calls without options still compile. Replace <code>awskms.NewClient(cfg, fn)</code> with <code>awskms.NewClient(cfg, awskms.WithClientOptions(fn))</code>.</p>
 </li>
 <li>
 <p><strong>Name-mapping child lookup renamed.</strong> Replace <code>MappedField.GetField(name)</code> with <code>MappedField.FindFieldByName(name)</code>, which returns <code>(*MappedField, bool)</code>. The new method returns a pointer to the actual child field rather than a copy, and reports a missing name with <code>false</code>.</p>

@@ -433,6 +433,22 @@ to select a partition spec and <code>--target-manifest-size</code> to override t
 table's target size in bytes.</p>
 <pre><code class="language-sh">iceberg rewrite-manifests --spec-id 0 my_db.events
 </code></pre>
+<h3 id="remove-dangling-deletes"><a class="header" href="#remove-dangling-deletes"><code>remove-dangling-deletes</code></a></h3>
+<p>Remove position and equality delete files, and deletion vectors, that no
+longer apply to any data file, for example after compaction rewrote the data
+files they pointed at. The command commits one snapshot that drops their
+manifest references. It does not delete physical files, which older snapshots
+may still reference; <code>expire-snapshots</code> and <code>clean-orphan-files</code> reclaim them.
+Install the <a href="#cli"><code>@main</code> build</a> to try it.</p>
+<div class="table-wrapper"><table><thead><tr><th>Flag</th><th>Description</th></tr></thead><tbody>
+<tr><td><code>--branch NAME</code></td><td>Clean a branch other than <code>main</code></td></tr>
+<tr><td><code>--dry-run</code></td><td>List dangling delete files without committing</td></tr>
+<tr><td><code>--yes</code></td><td>Skip the confirmation prompt</td></tr>
+</tbody></table>
+</div>
+<pre><code class="language-sh">iceberg remove-dangling-deletes --dry-run my_db.events
+iceberg remove-dangling-deletes --branch audit my_db.events
+</code></pre>
 <h2 id="rollback"><a class="header" href="#rollback">Rollback</a></h2>
 <p>Reset the current snapshot pointer to a previous snapshot. The target must be an ancestor of the current snapshot.</p>
 <div class="table-wrapper"><table><thead><tr><th>Flag</th><th>Description</th></tr></thead><tbody>
