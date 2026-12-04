@@ -29,9 +29,9 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/compress"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/config"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/io"
 	tblutils "github.com/apache/iceberg-go/table/internal"
-	"github.com/google/uuid"
 )
 
 // WriteTask writes all its Batches into one file. The rolling writer bypasses

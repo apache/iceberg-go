@@ -50,10 +50,30 @@ type Client struct {
 
 var _ encryption.KeyManagementClient = (*Client)(nil)
 
+type options struct {
+	clientOptions []func(*kms.Options)
+}
+
+// Option configures a KMS client.
+type Option func(*options)
+
+// WithClientOptions passes optFns to the KMS SDK service client, for example
+// to set a custom endpoint.
+func WithClientOptions(optFns ...func(*kms.Options)) Option {
+	return func(o *options) {
+		o.clientOptions = append(o.clientOptions, optFns...)
+	}
+}
+
 // NewClient constructs a KMS client using cfg's credentials, region, and transport.
-// Options can configure service-specific settings such as a custom endpoint.
-func NewClient(cfg aws.Config, optFns ...func(*kms.Options)) *Client {
-	return &Client{client: kms.NewFromConfig(cfg, optFns...)}
+// Use WithClientOptions to configure the SDK service client.
+func NewClient(cfg aws.Config, opts ...Option) *Client {
+	var o options
+	for _, opt := range opts {
+		opt(&o)
+	}
+
+	return &Client{client: kms.NewFromConfig(cfg, o.clientOptions...)}
 }
 
 func init() {
@@ -73,9 +93,9 @@ func init() {
 		}
 
 		if endpoint := props["kms.endpoint"]; endpoint != "" {
-			return NewClient(cfg, func(options *kms.Options) {
+			return NewClient(cfg, WithClientOptions(func(options *kms.Options) {
 				options.BaseEndpoint = aws.String(endpoint)
-			}), nil
+			})), nil
 		}
 
 		return NewClient(cfg), nil

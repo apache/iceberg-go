@@ -35,9 +35,9 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/compute/exprs"
 	"github.com/apache/iceberg-go"
 	iceberginternal "github.com/apache/iceberg-go/internal"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table/internal/substrait"
-	"github.com/google/uuid"
 )
 
 type snapshotUpdate struct {
@@ -850,7 +850,7 @@ func getRetentionInt64(props iceberg.Properties, standardKey, legacyKey string, 
 // cleanup to a separate maintenance job and avoid racing in-flight readers.
 //
 //	txn := tbl.NewTransaction()
-//	err := txn.ExpireSnapshots(
+//	err := txn.ExpireSnapshots(ctx,
 //		table.WithOlderThan(7*24*time.Hour),
 //		table.WithRetainLast(10),
 //	)
@@ -877,19 +877,12 @@ func getRetentionInt64(props iceberg.Properties, standardKey, legacyKey string, 
 // transaction's metadata revision. Staging fails with ErrInvalidOperation
 // if the catalog cannot supply that history or the table has advanced.
 // Retries also request full history before replaying the expiration.
-// Use [Transaction.ExpireSnapshotsWithContext] to control the staging request.
 //
 // The replay failures that make the transaction unusable are listed on
 // ErrTransactionUnusable.
 //
 // The "iceberg expire-snapshots" CLI command wraps the same operation.
-func (t *Transaction) ExpireSnapshots(opts ...ExpireSnapshotsOpt) error {
-	return t.ExpireSnapshotsWithContext(context.Background(), opts...)
-}
-
-// ExpireSnapshotsWithContext stages expiration like [Transaction.ExpireSnapshots],
-// using ctx to load complete snapshot history when the table was loaded refs-only.
-func (t *Transaction) ExpireSnapshotsWithContext(ctx context.Context, opts ...ExpireSnapshotsOpt) error {
+func (t *Transaction) ExpireSnapshots(ctx context.Context, opts ...ExpireSnapshotsOpt) error {
 	var (
 		cfg   = expireSnapshotsCfg{postCommit: true}
 		nowMs = time.Now().UnixMilli()
@@ -1218,6 +1211,13 @@ func (t *Transaction) ReplaceDataFilesByPath(ctx context.Context, filesToDelete,
 
 	commitUUID := uuid.New()
 	updater := t.updateSnapshot(wfs, snapshotProps, OpOverwrite).mergeOverwrite(&commitUUID, nil)
+	if len(setToAdd) > 0 {
+		checkedManifests, err := manifestPaths(ctx, fs, s)
+		if err != nil {
+			return err
+		}
+		updater.trackReplacementPaths(setToAdd, checkedManifests)
+	}
 
 	for _, df := range markedForDeletion {
 		dvs.removeDataFile(updater, df)
@@ -1685,6 +1685,7 @@ type WriteOption func(*dataFileCfg)
 type dataFileCfg struct {
 	skipAutoNameMapping          bool
 	skipDuplicateCheck           bool
+	skipReplacementPathTracking  bool
 	rewriteSemantics             bool
 	equalityDeleteToDVConversion bool
 	dataSequenceNumber           *int64
@@ -1703,6 +1704,12 @@ type dataFileCfg struct {
 func withRewriteSemantics() WriteOption {
 	return func(cfg *dataFileCfg) {
 		cfg.rewriteSemantics = true
+	}
+}
+
+func withSkipReplacementPathTracking() WriteOption {
+	return func(cfg *dataFileCfg) {
+		cfg.skipReplacementPathTracking = true
 	}
 }
 
@@ -1740,6 +1747,8 @@ func WithoutAutoNameMapping() WriteOption {
 // table. For tables with many manifests this scan can be expensive because
 // each manifest must be read from storage. Use this option when the caller
 // can guarantee that the files being added are not already in the table.
+// It also disables the commit-time check against files that concurrent
+// commits added.
 func WithoutDuplicateCheck() WriteOption {
 	return func(cfg *dataFileCfg) {
 		cfg.skipDuplicateCheck = true
@@ -1786,6 +1795,10 @@ func (t *Transaction) ensureNameMapping() error {
 // disable this behavior, for example when working with catalogs that reject
 // the name mapping property.
 //
+// Unless [WithoutDuplicateCheck] is passed, it fails if a file path is already
+// in the table, and the commit fails with ErrDuplicateDataFiles if a
+// concurrent commit added one of the same paths first.
+//
 // Callers are responsible for ensuring each DataFile is valid and consistent with the table.
 // Supplying incorrect DataFile metadata can produce an invalid snapshot and break reads.
 func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.DataFile, snapshotProps iceberg.Properties, opts ...WriteOption) error {
@@ -1829,6 +1842,7 @@ func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.Data
 		return err
 	}
 
+	var checkedManifests map[string]struct{}
 	if !cfg.skipDuplicateCheck {
 		if s := t.planningSnapshot(meta); s != nil {
 			referenced := make([]string, 0)
@@ -1845,10 +1859,16 @@ func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.Data
 			if len(referenced) > 0 {
 				return fmt.Errorf("cannot add files that are already referenced by table, files: %v", referenced)
 			}
+			if checkedManifests, err = manifestPaths(ctx, fs, s); err != nil {
+				return err
+			}
 		}
 	}
 
 	appendFiles := t.appendSnapshotProducer(meta, wfs, snapshotProps)
+	if !cfg.skipDuplicateCheck {
+		appendFiles.trackReplacementPaths(setToAdd, checkedManifests)
+	}
 	for _, df := range dataFiles {
 		appendFiles.appendDataFile(df)
 	}
@@ -1980,6 +2000,13 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 
 	commitUUID := uuid.New()
 	updater := t.updateSnapshot(wfs, snapshotProps, op).mergeOverwrite(&commitUUID, nil)
+	if !cfg.skipReplacementPathTracking && len(setToAdd) > 0 {
+		checkedManifests, err := manifestPaths(ctx, fs, s)
+		if err != nil {
+			return err
+		}
+		updater.trackReplacementPaths(setToAdd, checkedManifests)
+	}
 	if cfg.rewriteSemantics {
 		updater.setSkipDefaultValidator(true)
 	}
@@ -2404,6 +2431,13 @@ func (t *Transaction) replaceFiles(
 
 	commitUUID := uuid.New()
 	updater := planning.updateSnapshot(wfs, snapshotProps, op).mergeOverwrite(&commitUUID, nil)
+	if !cfg.skipReplacementPathTracking && len(setToAdd) > 0 {
+		checkedManifests, err := manifestPaths(ctx, fs, s)
+		if err != nil {
+			return err
+		}
+		updater.trackReplacementPaths(setToAdd, checkedManifests)
+	}
 	if cfg.rewriteSemantics {
 		updater.setSkipDefaultValidator(true)
 	}
@@ -2530,6 +2564,10 @@ func WithAddDataFilesByPathPartitionValues(values map[string]map[int]any) AddDat
 // Unlike AddDataFiles, it opens each file to read its schema and statistics.
 // Use WithAddDataFilesByPathPartitionValues for partition transforms whose
 // values cannot be inferred from column statistics (for example, bucket[N]).
+//
+// Unless ignoreDuplicates is set, it fails if a path is already in the table,
+// and the commit fails with ErrDuplicateDataFiles if a concurrent commit
+// added one of the same paths first.
 func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string, snapshotProps iceberg.Properties, ignoreDuplicates bool, opts ...AddDataFilesByPathOption) error {
 	meta, err := t.txnMeta()
 	if err != nil {
@@ -2568,6 +2606,7 @@ func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string
 		return err
 	}
 
+	var checkedManifests map[string]struct{}
 	if !ignoreDuplicates {
 		if s := t.planningSnapshot(meta); s != nil {
 			referenced := make([]string, 0)
@@ -2582,6 +2621,9 @@ func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string
 			}
 			if len(referenced) > 0 {
 				return fmt.Errorf("cannot add files that are already referenced by table, files: %v", referenced)
+			}
+			if checkedManifests, err = manifestPaths(ctx, fs, s); err != nil {
+				return err
 			}
 		}
 	}
@@ -2603,6 +2645,9 @@ func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string
 		return err
 	}
 	updater := t.appendSnapshotProducer(meta, wfs, snapshotProps)
+	if !ignoreDuplicates {
+		updater.trackReplacementPaths(set, checkedManifests)
+	}
 
 	dataFiles, err := filesToDataFiles(ctx, fs, meta, filePaths, addFilesOp.concurrency, partitionValues)
 	if err != nil {
@@ -2825,7 +2870,19 @@ func (t *Transaction) Scan(opts ...ScanOption) (*Scan, error) {
 }
 
 func (t *Transaction) StagedTable() (*StagedTable, error) {
+	if err := t.checkNotNil(); err != nil {
+		return nil, err
+	}
+	// apply swaps t.meta and ExpireSnapshots swaps t.tbl under t.mx, so copy
+	// the builder and read the table under the lock, then build the staged
+	// view from those.
+	t.mx.Lock()
+	tbl := t.tbl
 	meta, err := t.txnMeta()
+	if err == nil {
+		meta = meta.clone()
+	}
+	t.mx.Unlock()
 	if err != nil {
 		return nil, err
 	}
@@ -2836,17 +2893,17 @@ func (t *Transaction) StagedTable() (*StagedTable, error) {
 
 	return &StagedTable{
 		Table: New(
-			t.tbl.identifier,
+			tbl.identifier,
 			updatedMeta,
 			updatedMeta.Location(),
-			t.tbl.fsF,
-			t.tbl.cat,
-			withReporterState(t.tbl.reporter, t.tbl.reporterSet),
-			WithScanPlanningIOProperties(t.tbl.scanPlanningIOProps),
-			WithScanPlanningDirective(t.tbl.scanPlanningDirective, t.tbl.hasScanPlanningDirective),
-			WithLabels(t.tbl.labels),
-			WithSavedConfig(t.tbl.savedConfig),
-			WithSnapshotHistoryLimitedToRefsFrom(t.tbl),
+			tbl.fsF,
+			tbl.cat,
+			withReporterState(tbl.reporter, tbl.reporterSet),
+			WithScanPlanningIOProperties(tbl.scanPlanningIOProps),
+			WithScanPlanningDirective(tbl.scanPlanningDirective, tbl.hasScanPlanningDirective),
+			WithLabels(tbl.labels),
+			WithSavedConfig(tbl.savedConfig),
+			WithSnapshotHistoryLimitedToRefsFrom(tbl),
 		),
 	}, nil
 }

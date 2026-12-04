@@ -23,7 +23,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/apache/iceberg-go/internal"
-	"github.com/google/uuid"
+	"github.com/apache/iceberg-go/internal/uuid"
 )
 
 const (
@@ -157,7 +157,7 @@ func exactVariantMatch(pt variant.Type, raw any, typ PrimitiveType) (any, bool) 
 		}
 	case UUIDType:
 		if pt == variant.UUID {
-			return raw.(uuid.UUID), true
+			return uuid.FromArray(raw)
 		}
 	case StringType:
 		if pt == variant.String {
@@ -270,7 +270,7 @@ func literalFromCastValue(result any) Literal {
 		return NewLiteral(r)
 	case []byte:
 		return NewLiteral(r)
-	case uuid.UUID:
+	case UUID:
 		return NewLiteral(r)
 	case Decimal:
 		return NewLiteral(r)
@@ -303,6 +303,10 @@ func literalFromVariant(v variant.Value) (Literal, bool) {
 		d, ok := decimalFromVariant(raw)
 
 		return DecimalLiteral(d), ok
+	case variant.UUID:
+		u, ok := uuid.FromArray(raw)
+
+		return UUIDLiteral(u), ok
 	}
 
 	// the rest map directly; null, object and array have no literal

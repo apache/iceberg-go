@@ -305,6 +305,10 @@ func formatDurationMs(ms *int64) string {
 	return d.String()
 }
 
+func formatTimestampMillis(timestampMs int64) string {
+	return time.UnixMilli(timestampMs).UTC().Format("2006-01-02T15:04:05.000Z07:00")
+}
+
 // Ensure unused imports are satisfied for stub files.
 var (
 	_ = (*catalog.Catalog)(nil)
