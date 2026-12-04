@@ -126,7 +126,7 @@ func TestNDVValueBytesMatchesLiteral(t *testing.T) {
 func BenchmarkAddRecordToSketches(b *testing.B) {
 	const rows = 8192
 	mem := memory.DefaultAllocator
-	dec, _ := iceberg.DecimalTypeOf(18, 2)
+	dec := iceberg.MustDecimalTypeOf(18, 2)
 
 	longs := array.NewInt64Builder(mem)
 	strs := array.NewStringBuilder(mem)
