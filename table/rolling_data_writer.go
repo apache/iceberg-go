@@ -354,6 +354,10 @@ type RollingDataWriter struct {
 	// that will ever reach recordCh.
 	sendMu      sync.RWMutex
 	noMoreSends bool
+
+	// firstErr keeps the first error stream reported, so that Add can return
+	// it after the stream stops instead of ErrWriterClosed or ctx.Err().
+	firstErr atomic.Pointer[error]
 }
 
 func (w *writerFactory) recordQueueCapacity() int {
@@ -425,7 +429,7 @@ func (r *RollingDataWriter) Add(record arrow.RecordBatch) error {
 	defer r.sendMu.RUnlock()
 
 	if r.noMoreSends {
-		return ErrWriterClosed
+		return r.stoppedErr(ErrWriterClosed)
 	}
 
 	record.Retain()
@@ -435,15 +439,25 @@ func (r *RollingDataWriter) Add(record arrow.RecordBatch) error {
 	case err, ok := <-r.errorCh:
 		record.Release()
 		if !ok {
-			return ErrWriterClosed
+			return r.stoppedErr(ErrWriterClosed)
 		}
 
 		return err
 	case <-r.ctx.Done():
 		record.Release()
 
-		return r.ctx.Err()
+		return r.stoppedErr(r.ctx.Err())
 	}
+}
+
+// stoppedErr returns the error that stopped the stream, or fallback when the
+// stream did not report one.
+func (r *RollingDataWriter) stoppedErr(fallback error) error {
+	if err := r.firstErr.Load(); err != nil {
+		return *err
+	}
+
+	return fallback
 }
 
 func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
@@ -632,6 +646,11 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 				TableProperties:   r.factory.tableProps,
 			}, r.factory.arrowSchema)
 		record.Release()
+		if err == nil {
+			if err = checkRequiredNulls(r.factory.fileSchema, converted); err != nil {
+				converted.Release()
+			}
+		}
 		if err != nil {
 			r.sendError(err)
 
@@ -781,6 +800,7 @@ func inferShreddingFromBatches(buf []arrow.RecordBatch, limit int) map[int]arrow
 }
 
 func (r *RollingDataWriter) sendError(err error) {
+	r.firstErr.CompareAndSwap(nil, &err)
 	select {
 	case r.errorCh <- err:
 	default:

@@ -660,6 +660,85 @@ func TestTranslateColumnNamesMissingColumnIsNull(t *testing.T) {
 	}
 }
 
+// A float column promoted to double is still float in old files. A double
+// literal with no exact float value is replaced by the floats around it, so
+// the float values compare as they do once widened to double.
+func TestTranslateColumnNamesPromotedFloat(t *testing.T) {
+	currentSchema := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 1, Name: "f", Type: iceberg.PrimitiveTypes.Float64},
+		iceberg.NestedField{ID: 2, Name: "s", Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 3, Name: "g", Type: iceberg.PrimitiveTypes.Float64},
+		)},
+	)
+	fileSchema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "f", Type: iceberg.PrimitiveTypes.Float32},
+		iceberg.NestedField{ID: 2, Name: "s", Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 3, Name: "g", Type: iceberg.PrimitiveTypes.Float32},
+		)},
+	)
+	f := iceberg.Reference("f")
+	inf, negInf := float32(math.Inf(1)), float32(math.Inf(-1))
+	// 1.1 lies between these two floats, and float32(1.1) is the one above
+	above := float32(1.1)
+	below := math.Nextafter32(above, negInf)
+	// 1e-50 lies between 0 and the smallest positive float
+	tiny := float32(math.SmallestNonzeroFloat32)
+
+	for _, tt := range []struct {
+		name     string
+		expr     iceberg.BooleanExpression
+		expected iceberg.BooleanExpression
+	}{
+		{"less than", iceberg.LessThan(f, 1.1), iceberg.LessThanEqual(f, below)},
+		{"less than or equal", iceberg.LessThanEqual(f, 1.1), iceberg.LessThanEqual(f, below)},
+		{"greater than", iceberg.GreaterThan(f, 1.1), iceberg.GreaterThanEqual(f, above)},
+		{"greater than or equal", iceberg.GreaterThanEqual(f, 1.1), iceberg.GreaterThanEqual(f, above)},
+		{
+			"equal", iceberg.EqualTo(f, 1.1),
+			iceberg.NewAnd(iceberg.EqualTo(f, below), iceberg.EqualTo(f, above)),
+		},
+		{
+			"not equal", iceberg.NotEqualTo(f, 1.1),
+			iceberg.NewOr(iceberg.NotEqualTo(f, below), iceberg.NotEqualTo(f, above)),
+		},
+		{"in", iceberg.IsIn(f, 1.1, 0.5, 2.0), iceberg.IsIn(f, float32(0.5), float32(2.0))},
+		{
+			"in without float values", iceberg.IsIn(f, 1e-50, 1.1),
+			iceberg.NewAnd(iceberg.EqualTo(f, float32(0)), iceberg.EqualTo(f, tiny)),
+		},
+		{"not in", iceberg.NotIn(f, 1.1, 0.5, 2.0), iceberg.NotIn(f, float32(0.5), float32(2.0))},
+		{
+			"not in without float values", iceberg.NotIn(f, 1.1, 1e-50),
+			iceberg.NewOr(iceberg.NotEqualTo(f, float32(0)), iceberg.NotEqualTo(f, tiny)),
+		},
+		{"above float range", iceberg.LessThan(f, 1e300), iceberg.LessThanEqual(f, float32(math.MaxFloat32))},
+		{"above float range greater than", iceberg.GreaterThan(f, 1e300), iceberg.GreaterThanEqual(f, inf)},
+		{"below float range", iceberg.LessThan(f, -1e300), iceberg.LessThanEqual(f, negInf)},
+		{
+			"below float range greater than", iceberg.GreaterThan(f, -1e300),
+			iceberg.GreaterThanEqual(f, float32(-math.MaxFloat32)),
+		},
+		{"between zero and smallest float", iceberg.GreaterThan(f, 1e-50), iceberg.GreaterThanEqual(f, tiny)},
+		{
+			"nested", iceberg.GreaterThan(iceberg.Reference("s.g"), 1.1),
+			iceberg.GreaterThanEqual(iceberg.Reference("s.g"), above),
+		},
+		// literals with an exact float value are kept as before
+		{"exact", iceberg.GreaterThan(f, 0.5), iceberg.GreaterThan(f, 0.5)},
+		{"exact in", iceberg.IsIn(f, 0.5, 2.0), iceberg.IsIn(f, 0.5, 2.0)},
+		{"infinity", iceberg.LessThan(f, math.Inf(1)), iceberg.LessThan(f, math.Inf(1))},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bound, err := iceberg.BindExpr(currentSchema, tt.expr, true)
+			require.NoError(t, err)
+
+			translated, err := iceberg.TranslateColumnNames(bound, fileSchema)
+			require.NoError(t, err)
+			assert.Truef(t, tt.expected.Equals(translated), "expected %s, got %s", tt.expected, translated)
+		})
+	}
+}
+
 func TestBoundBoolExprVisitor(t *testing.T) {
 	tests := []struct {
 		expr     iceberg.BooleanExpression
