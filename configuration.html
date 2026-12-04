@@ -664,13 +664,14 @@ if err := registry.Register(&quot;myfs&quot;, myFactory); err != nil {
 fs, err := registry.LoadFS(ctx, props, &quot;myfs://bucket/key&quot;)
 </code></pre>
 <p><code>io.NewRegistry()</code> copies schemes already registered globally (including blank-imported cloud backends) but keeps later registrations independent. <code>registry.Clone()</code> makes an isolated copy of another registry. <code>registry.Names()</code> lists the schemes registered in that instance. <code>registry.LoadFSFunc()</code> is the lazy factory equivalent. Global <code>io.LoadFS()</code> and <code>io.LoadFSFunc()</code> continue using the default registry.</p>
-<p>Pass the catalog's <code>WithIORegistry(registry)</code> option to <code>NewCatalog</code> in
-Glue, Hadoop, Hive, REST, or SQL. For direct view metadata creation or
-writes, pass <code>view.WithIORegistry(registry)</code> to the view helper.
-Omitting the option or passing nil uses the global registry. An empty
-non-nil registry has no registered schemes. A catalog-scoped registry does
-not affect <code>catalog.Load</code>, which uses the global registry with the built-in
-catalog registrars.</p>
+<p>For DynamoDB, pass <code>catalog.WithIORegistry(registry)</code> to <code>catalog.Load</code> or
+<code>(*catalog.Registry).Load</code> to select FileIO. Glue, Hadoop, Hive, REST, and SQL
+accept the same load option and also provide their own <code>WithIORegistry</code> option
+in <code>NewCatalog</code>. View metadata helpers accept <code>view.WithIORegistry(registry)</code>.</p>
+<p>Omitting the option or passing nil uses the global registry. An empty
+non-nil registry has no registered schemes. A custom factory must implement
+<code>catalog.IORegistryRegistrar</code> to receive a non-nil scoped registry. Otherwise the
+loader returns an error wrapping <code>iceberg.ErrNotImplemented</code>.</p>
 <p>The catalog holds the supplied registry, so registering or unregistering a
 scheme affects future FileIO resolutions. Hadoop opens its warehouse
 filesystem during construction and reuses it for warehouse operations.
@@ -699,6 +700,9 @@ func init() {
 }
 </code></pre>
 <p>After registration, <code>catalog.Load(ctx, &quot;default&quot;, iceberg.Properties{&quot;type&quot;: &quot;mycatalog&quot;, ...})</code> will route to the factory. Custom catalogs must implement <code>Close() error</code> to satisfy <code>catalog.Catalog</code>, and callers must close them when finished. Built-in types: <code>rest</code>, <code>hive</code>, <code>glue</code>, <code>sql</code>, <code>hadoop</code>, <code>dynamodb</code>.</p>
+<p>To opt in to <code>catalog.WithIORegistry</code>, implement <code>catalog.IORegistryRegistrar</code> or
+register a <code>catalog.IORegistryRegistrarFunc</code>. Other factories return an error
+wrapping <code>iceberg.ErrNotImplemented</code> when called with a non-nil FileIO registry.</p>
 <p><code>catalog.GetRegisteredCatalogs()</code> returns the current list; <code>catalog.Unregister(catalogType)</code> removes one.</p>
 <h3 id="locationprovider"><a class="header" href="#locationprovider">LocationProvider</a></h3>
 <p><a href="https://github.com/apache/iceberg-go/blob/main/table/locations.go"><code>table/locations.go</code></a> defines the <code>LocationProvider</code> interface and ships two implementations: <code>simpleLocationProvider</code> (default) and <code>objectStoreLocationProvider</code> (selected by <code>write.object-storage.enabled = true</code>). The provider is chosen by table properties and is not user-pluggable today.</p>

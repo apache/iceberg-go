@@ -928,10 +928,11 @@ files are still live. Both checks run before filesystem access. A refs-only
 error matches <code>table.ErrInvalidOperation</code> through <code>errors.Is</code>.</p>
 <p>Create the REST catalog with <code>snapshot-loading-mode=all</code> (or omit the
 property), for example using <code>rest.WithAdditionalProps</code>, then reload the
-table before cleanup. A one-time <code>LoadTableWithFullSnapshotHistory</code> load is
-enough for planning and dry runs. Deletion refreshes the table using the
-catalog's configured mode, so its regular loads must also return full
-history. A server override that forces <code>refs</code> prevents deletion.
+table before cleanup. Alternatively, load the table once with
+<code>LoadTableWithFullSnapshotHistory</code>. Refreshes keep a full-history table
+complete, so planning, dry runs, and deletion all work even when the catalog
+or a server override uses <code>refs</code>. The <code>iceberg clean-orphan-files</code> command
+loads REST tables this way.
 <code>maintenance.PurgeFiles</code>, used when dropping a table, is not subject to
 this restriction; best-effort purge may miss files outside the table
 location that were omitted from refs-only metadata.</p>

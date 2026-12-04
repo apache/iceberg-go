@@ -865,13 +865,14 @@ if err := registry.Register(&quot;myfs&quot;, myFactory); err != nil {
 fs, err := registry.LoadFS(ctx, props, &quot;myfs://bucket/key&quot;)
 </code></pre>
 <p><code>io.NewRegistry()</code> copies schemes already registered globally (including blank-imported cloud backends) but keeps later registrations independent. <code>registry.Clone()</code> makes an isolated copy of another registry. <code>registry.Names()</code> lists the schemes registered in that instance. <code>registry.LoadFSFunc()</code> is the lazy factory equivalent. Global <code>io.LoadFS()</code> and <code>io.LoadFSFunc()</code> continue using the default registry.</p>
-<p>Pass the catalog's <code>WithIORegistry(registry)</code> option to <code>NewCatalog</code> in
-Glue, Hadoop, Hive, REST, or SQL. For direct view metadata creation or
-writes, pass <code>view.WithIORegistry(registry)</code> to the view helper.
-Omitting the option or passing nil uses the global registry. An empty
-non-nil registry has no registered schemes. A catalog-scoped registry does
-not affect <code>catalog.Load</code>, which uses the global registry with the built-in
-catalog registrars.</p>
+<p>For DynamoDB, pass <code>catalog.WithIORegistry(registry)</code> to <code>catalog.Load</code> or
+<code>(*catalog.Registry).Load</code> to select FileIO. Glue, Hadoop, Hive, REST, and SQL
+accept the same load option and also provide their own <code>WithIORegistry</code> option
+in <code>NewCatalog</code>. View metadata helpers accept <code>view.WithIORegistry(registry)</code>.</p>
+<p>Omitting the option or passing nil uses the global registry. An empty
+non-nil registry has no registered schemes. A custom factory must implement
+<code>catalog.IORegistryRegistrar</code> to receive a non-nil scoped registry. Otherwise the
+loader returns an error wrapping <code>iceberg.ErrNotImplemented</code>.</p>
 <p>The catalog holds the supplied registry, so registering or unregistering a
 scheme affects future FileIO resolutions. Hadoop opens its warehouse
 filesystem during construction and reuses it for warehouse operations.
@@ -900,6 +901,9 @@ func init() {
 }
 </code></pre>
 <p>After registration, <code>catalog.Load(ctx, &quot;default&quot;, iceberg.Properties{&quot;type&quot;: &quot;mycatalog&quot;, ...})</code> will route to the factory. Custom catalogs must implement <code>Close() error</code> to satisfy <code>catalog.Catalog</code>, and callers must close them when finished. Built-in types: <code>rest</code>, <code>hive</code>, <code>glue</code>, <code>sql</code>, <code>hadoop</code>, <code>dynamodb</code>.</p>
+<p>To opt in to <code>catalog.WithIORegistry</code>, implement <code>catalog.IORegistryRegistrar</code> or
+register a <code>catalog.IORegistryRegistrarFunc</code>. Other factories return an error
+wrapping <code>iceberg.ErrNotImplemented</code> when called with a non-nil FileIO registry.</p>
 <p><code>catalog.GetRegisteredCatalogs()</code> returns the current list; <code>catalog.Unregister(catalogType)</code> removes one.</p>
 <h3 id="locationprovider"><a class="header" href="#locationprovider">LocationProvider</a></h3>
 <p><a href="https://github.com/apache/iceberg-go/blob/main/table/locations.go"><code>table/locations.go</code></a> defines the <code>LocationProvider</code> interface and ships two implementations: <code>simpleLocationProvider</code> (default) and <code>objectStoreLocationProvider</code> (selected by <code>write.object-storage.enabled = true</code>). The provider is chosen by table properties and is not user-pluggable today.</p>
@@ -1256,9 +1260,8 @@ iceberg clean-orphan-files --older-than 5d my_db.events
 iceberg clean-orphan-files --location s3://old-warehouse/my_db/events my_db.events
 </code></pre>
 <p>Orphan cleanup, including <code>--dry-run</code>, requires complete snapshot history and
-<code>gc.enabled=true</code>. The CLI uses the REST server's snapshot-loading settings.
-If the server uses <code>snapshot-loading-mode=refs</code>, configure it to use
-<code>snapshot-loading-mode=all</code> before running cleanup.</p>
+<code>gc.enabled=true</code>. For REST catalogs, cleanup and <code>--dry-run</code> load full
+snapshot history, even with <code>snapshot-loading-mode=refs</code>.</p>
 <h2 id="file-maintenance"><a class="header" href="#file-maintenance">File maintenance</a></h2>
 <h3 id="data-file-compaction"><a class="header" href="#data-file-compaction">Data-file compaction</a></h3>
 <p>Preview the groups that compaction would rewrite with <code>compact analyze</code>.
@@ -2100,10 +2103,11 @@ files are still live. Both checks run before filesystem access. A refs-only
 error matches <code>table.ErrInvalidOperation</code> through <code>errors.Is</code>.</p>
 <p>Create the REST catalog with <code>snapshot-loading-mode=all</code> (or omit the
 property), for example using <code>rest.WithAdditionalProps</code>, then reload the
-table before cleanup. A one-time <code>LoadTableWithFullSnapshotHistory</code> load is
-enough for planning and dry runs. Deletion refreshes the table using the
-catalog's configured mode, so its regular loads must also return full
-history. A server override that forces <code>refs</code> prevents deletion.
+table before cleanup. Alternatively, load the table once with
+<code>LoadTableWithFullSnapshotHistory</code>. Refreshes keep a full-history table
+complete, so planning, dry runs, and deletion all work even when the catalog
+or a server override uses <code>refs</code>. The <code>iceberg clean-orphan-files</code> command
+loads REST tables this way.
 <code>maintenance.PurgeFiles</code>, used when dropping a table, is not subject to
 this restriction; best-effort purge may miss files outside the table
 location that were omitted from refs-only metadata.</p>
@@ -3339,6 +3343,9 @@ make integration-external-rest
 <h3 id="unreleased-compatibility-notes"><a class="header" href="#unreleased-compatibility-notes">Unreleased compatibility notes</a></h3>
 <ul>
 <li>
+<p><strong>Catalog loaders accept a scoped FileIO registry.</strong> <code>catalog.Load</code> and <code>(*catalog.Registry).Load</code> now take a trailing <code>...LoadOption</code> and accept <code>catalog.WithIORegistry</code>. Existing calls still compile. Function values and interfaces with the old signature need a wrapper that calls the loader without options. Custom factories that implement only <code>catalog.Registrar</code> continue to work without a scoped registry. When <code>catalog.WithIORegistry</code> supplies a non-nil registry to such a factory, loading returns an error wrapping <code>iceberg.ErrNotImplemented</code>.</p>
+</li>
+<li>
 <p><strong><code>compaction.Config.Validate</code> requires a valid <code>PackingLookback</code>.</strong> <code>PackingLookback</code> values of <code>0</code> or above <code>math.MaxInt</code> now fail <code>Config.Validate</code>, <code>Config.PlanCompaction</code>, and <code>compaction.Analyze</code>. Previously, omitting <code>PackingLookback</code> in a <code>compaction.Config</code> struct literal passed validation with lookback <code>0</code>, evicted every candidate into a bin of length 1, and silently dropped all candidates into <code>SkippedFiles</code> when <code>MinInputFiles</code> was at least 2. Start from <code>compaction.DefaultConfig()</code> or set <code>PackingLookback</code> to at least <code>1</code> (for example, <code>compaction.DefaultPackingLookback</code>).</p>
 </li>
 <li>
@@ -3348,7 +3355,7 @@ make integration-external-rest
 <p><strong><code>AddDataFiles</code> and <code>AddDataFilesByPath</code> no longer add a file twice on retry.</strong> When a commit retry finds that a concurrent commit already added one of the same paths, the commit now fails with <code>table.ErrDuplicateDataFiles</code>, which also matches <code>table.ErrTransactionUnusable</code>. Previously, the retry added the file a second time and scans returned its rows twice. With <code>WithoutDuplicateCheck</code> or <code>ignoreDuplicates=true</code>, the retry still adds the file again, as before.</p>
 </li>
 <li>
-<p><strong>Orphan cleanup requires complete snapshot history.</strong> <code>DeleteOrphanFiles</code>, <code>PlanOrphanFiles</code>, <code>ExecuteOrphanCleanup</code>, dry runs, and <code>iceberg clean-orphan-files</code> now reject tables loaded with REST <code>snapshot-loading-mode=refs</code>, returning an error wrapping <code>table.ErrInvalidOperation</code>. Configure the REST catalog with <code>snapshot-loading-mode=all</code> (or omit it) and reload the table; a server override that forces <code>refs</code> prevents cleanup through that catalog. <code>maintenance.PurgeFiles</code> is unaffected.</p>
+<p><strong>Orphan cleanup requires complete snapshot history.</strong> <code>DeleteOrphanFiles</code>, <code>PlanOrphanFiles</code>, <code>ExecuteOrphanCleanup</code>, dry runs, and <code>iceberg clean-orphan-files</code> now reject tables loaded with REST <code>snapshot-loading-mode=refs</code>, returning an error wrapping <code>table.ErrInvalidOperation</code>. Configure the REST catalog with <code>snapshot-loading-mode=all</code> (or omit it) and reload the table, or load it with <code>LoadTableWithFullSnapshotHistory</code>; refreshes keep that load complete, so cleanup works even when a server override forces <code>refs</code>. <code>iceberg clean-orphan-files</code> loads REST tables with full snapshot history. <code>maintenance.PurgeFiles</code> is unaffected.</p>
 </li>
 <li>
 <p><strong>Schema updates rewrite the table's name mapping.</strong> When a table has <code>schema.name-mapping.default</code>, every <code>UpdateSchema</code> commit now updates it, as in Java and PyIceberg; before, it changed only when <code>WithNameMapping</code> was passed. Added columns are mapped by name and renamed columns keep their old names, so data files without field IDs resolve them. If a new column reuses a name freed by <code>DeleteColumn</code> or <code>RenameColumn</code>, that name now maps to the new column: in older files without field IDs, the new column reads the values stored under that name, and a renamed column no longer reads them. Tables without the property are unaffected.</p>
@@ -3374,6 +3381,9 @@ make integration-external-rest
 </li>
 <li>
 <p><strong>Third-party types in the exported API follow iceberg-go's major version.</strong> At v1, the exported API still uses arrow-go v18 (<code>table</code>, <code>table/inspect</code>, and the decimal and variant types), <code>aws.Config</code>, <code>oauth2.TokenSource</code>, the gocloud.dev <code>*blob.Bucket</code> in <code>blobfs.New</code>, the OpenTelemetry <code>metric.Meter</code>, and the gohive Thrift structs in <code>hive.HiveClient</code>. If any of them has to move to a new major version, iceberg-go moves to a new major version too. <code>golang.org/x/oauth2</code> and gocloud.dev are still pre-v1, and a breaking change there is treated the same way.</p>
+</li>
+<li>
+<p><strong>Writes reject nulls in required fields.</strong> <code>Append</code>, <code>AppendTable</code>, <code>Overwrite</code>, <code>WriteRecords</code>, copy-on-write <code>Delete</code>, <code>RewriteDataFiles</code> and equality delete writes now return an error wrapping <code>iceberg.ErrInvalidArgument</code> when a required field holds a null under non-null parents. Before, the null was written as the type's zero value, such as <code>0</code> or <code>&quot;&quot;</code>, and the file metrics reported no nulls. Nullable Arrow fields that hold no nulls are still accepted. A rewrite also fails when it reads a file that holds nulls in a column made required later with <code>allowIncompatibleChanges</code>. Make that column optional again before rewriting such files.</p>
 </li>
 </ul>
 <h3 id="v080-compatibility-notes"><a class="header" href="#v080-compatibility-notes">v0.8.0 compatibility notes</a></h3>
