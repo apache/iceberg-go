@@ -188,3 +188,38 @@ func TestWriteRecordsRejectsNullsInNonNullableArrowFields(t *testing.T) {
 	require.ErrorIs(t, writeErr, iceberg.ErrInvalidArgument)
 	assert.ErrorContains(t, writeErr, "cannot write null values to required field id")
 }
+
+func TestAppendRejectsUnknownNullCountInRequiredListElement(t *testing.T) {
+	tbl := newRequiredNullsTestTable(t, *iceberg.UnpartitionedSpec)
+	sc, err := table.SchemaToArrowSchemaWithOptions(tbl.Schema(), table.ArrowSchemaOptions{
+		IncludeFieldIDs: true, TableProperties: tbl.Properties(),
+	})
+	require.NoError(t, err)
+
+	base, _, err := array.RecordFromJSON(memory.DefaultAllocator, sc, strings.NewReader(
+		`[{"id": 1, "s": {"x": 1}, "l": [10, null, 30]}]`))
+	require.NoError(t, err)
+	defer base.Release()
+
+	original := base.Column(2).(*array.List)
+	elements := array.NewSlice(original.ListValues(), 0, int64(original.ListValues().Len()))
+	defer elements.Release()
+	require.Equal(t, array.UnknownNullCount, elements.Data().NullN())
+
+	data := array.NewData(original.DataType(), original.Len(), original.Data().Buffers(),
+		[]arrow.ArrayData{elements.Data()}, original.Data().NullN(), original.Data().Offset())
+	rebuilt := array.NewListData(data)
+	data.Release()
+	defer rebuilt.Release()
+
+	rec := array.NewRecordBatch(sc, []arrow.Array{base.Column(0), base.Column(1), rebuilt}, base.NumRows())
+	defer rec.Release()
+	rdr, err := array.NewRecordReader(sc, []arrow.RecordBatch{rec})
+	require.NoError(t, err)
+	defer rdr.Release()
+
+	tx := tbl.NewTransaction()
+	err = tx.Append(t.Context(), rdr, nil)
+	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+	require.ErrorContains(t, err, "cannot write null values to required field l.element")
+}

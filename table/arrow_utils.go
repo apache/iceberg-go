@@ -1651,10 +1651,12 @@ func listElementsValid(list array.ListLike, n int, valid []bool) []bool {
 	return elemValid
 }
 
-// dataHasNulls reports whether d or any of its children holds a null. It
-// looks at whole child buffers, so it may report nulls outside a slice.
+// dataHasNulls reports whether d or any of its children may hold a null. It
+// looks at whole child buffers, so it may report nulls outside a slice. An
+// unknown null count (array.UnknownNullCount, as left by array.NewSlice or a
+// C Data import) counts as a possible null.
 func dataHasNulls(d arrow.ArrayData) bool {
-	if d.NullN() > 0 {
+	if d.NullN() != 0 {
 		return true
 	}
 
