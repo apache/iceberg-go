@@ -3305,6 +3305,84 @@ func (suite *StrictMetricsTestSuite) TestNotInMetrics() {
 	}
 }
 
+func (suite *StrictMetricsTestSuite) TestStartsWithAndNotStartsWith() {
+	stringFile := func(lower, upper string) iceberg.DataFile {
+		return &mockDataFile{
+			path:        "string_file.parquet",
+			format:      iceberg.ParquetFile,
+			count:       50,
+			filesize:    3,
+			valueCounts: map[int]int64{3: 50},
+			nullCounts:  map[int]int64{3: 0},
+			lowerBounds: map[int][]byte{3: []byte(lower)},
+			upperBounds: map[int][]byte{3: []byte(upper)},
+		}
+	}
+	abcToAbd, aaToDC, aaToAb := stringFile("abc", "abd"), stringFile("aa", "dC"), stringFile("aa", "ab")
+	bbbOnly := &mockDataFile{
+		path:        "bbb_file.parquet",
+		format:      iceberg.ParquetFile,
+		count:       50,
+		filesize:    3,
+		valueCounts: map[int]int64{5: 50},
+		nullCounts:  map[int]int64{5: 10},
+		lowerBounds: map[int][]byte{5: []byte("bbb")},
+		upperBounds: map[int][]byte{5: []byte("bbb")},
+	}
+
+	required, allNulls, someNulls := iceberg.Reference("required"), iceberg.Reference("all_nulls"), iceberg.Reference("some_nulls")
+
+	tests := []struct {
+		expr     iceberg.BooleanExpression
+		file     iceberg.DataFile
+		expected bool
+		msg      string
+	}{
+		{iceberg.StartsWith(required, "ab"), abcToAbd, true, "should match: both bounds start with the prefix"},
+		{iceberg.StartsWith(required, "a"), abcToAbd, true, "should match: both bounds start with the single char prefix"},
+		{iceberg.StartsWith(required, ""), abcToAbd, true, "should match: all strings start with empty prefix"},
+		{iceberg.StartsWith(required, "abc"), abcToAbd, false, "should not match: upper bound does not start with the prefix"},
+		{iceberg.StartsWith(required, "zzz"), abcToAbd, false, "should not match: no bounds start with the prefix"},
+		{iceberg.StartsWith(required, "abcdef"), abcToAbd, false, "should not match: prefix is longer than the bounds"},
+		{iceberg.StartsWith(required, "a"), aaToDC, false, "should not match: upper bound does not start with the prefix"},
+		{iceberg.StartsWith(required, "e"), aaToDC, false, "should not match: no bounds start with the prefix"},
+		{iceberg.StartsWith(required, "a"), suite.dataFiles[0], false, "should not match: no bounds available for column"},
+		{iceberg.StartsWith(allNulls, "a"), suite.dataFiles[0], false, "should not match: all null values do not satisfy startsWith"},
+		{iceberg.StartsWith(someNulls, "b"), suite.dataFiles[1], false, "should not match: some nulls means not all rows can satisfy startsWith"},
+		{iceberg.StartsWith(someNulls, "b"), bbbOnly, false, "should not match: both bounds start with the prefix, but the column has nulls"},
+		{iceberg.StartsWith(required, "ab"), aaToAb, false, "should not match: lower bound does not start with the prefix"},
+
+		{iceberg.NotStartsWith(allNulls, "a"), suite.dataFiles[0], true, "should match: all null values satisfy notStartsWith"},
+		{iceberg.NotStartsWith(required, "aaa"), abcToAbd, true, "should match: all values are above the prefix range"},
+		{iceberg.NotStartsWith(required, "zzz"), abcToAbd, true, "should match: all values are below the prefix range"},
+		{iceberg.NotStartsWith(required, "aaaaaaa"), abcToAbd, true, "should match: all values are above the long prefix"},
+		{iceberg.NotStartsWith(required, "zzzzzzz"), abcToAbd, true, "should match: all values are below the long prefix"},
+		{iceberg.NotStartsWith(required, "ab"), abcToAbd, false, "should not match: bounds overlap the prefix range"},
+		{iceberg.NotStartsWith(required, "abc"), abcToAbd, false, "should not match: lower bound starts with the prefix"},
+		{iceberg.NotStartsWith(required, "abcdef"), abcToAbd, false, "should not match: prefix overlaps with bound range"},
+		{iceberg.NotStartsWith(required, ""), abcToAbd, false, "should not match: all strings start with empty prefix"},
+		{iceberg.NotStartsWith(required, "e"), aaToDC, true, "should match: all values are below the prefix"},
+		{iceberg.NotStartsWith(required, "a"), aaToDC, false, "should not match: lower bound starts with the prefix"},
+		{iceberg.NotStartsWith(required, "c"), aaToDC, false, "should not match: prefix is within the bounds range"},
+		{iceberg.NotStartsWith(required, "a"), suite.dataFiles[0], false, "should not match: no bounds available for column"},
+		{iceberg.NotStartsWith(someNulls, "zzz"), suite.dataFiles[1], true, "should match: all values are below the prefix"},
+		{iceberg.NotStartsWith(someNulls, "aaa"), suite.dataFiles[1], true, "should match: all values are above the prefix"},
+		{iceberg.NotStartsWith(someNulls, "bbb"), bbbOnly, false, "should not match: bounds exactly equal the prefix"},
+		{iceberg.NotStartsWith(someNulls, "zzz"), bbbOnly, true, "should match: all values are below the prefix"},
+		{iceberg.NotStartsWith(someNulls, "aaa"), bbbOnly, true, "should match: all values are above the prefix"},
+	}
+
+	for _, tt := range tests {
+		suite.Run(tt.expr.String()+"/"+tt.file.FilePath(), func() {
+			eval, err := newStrictMetricsEvaluator(suite.schemaDataFile, tt.expr, true, true)
+			suite.Require().NoError(err)
+			shouldRead, err := eval(tt.file)
+			suite.Require().NoError(err)
+			suite.Equal(tt.expected, shouldRead, tt.msg)
+		})
+	}
+}
+
 func TestEvaluators(t *testing.T) {
 	suite.Run(t, &ProjectionTestSuite{})
 	suite.Run(t, &InclusiveMetricsTestSuite{})
