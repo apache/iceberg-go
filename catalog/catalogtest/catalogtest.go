@@ -32,7 +32,8 @@
 // Each test gets its own catalog from Config.NewCatalog, so tests never share
 // state and may run in any order. The view tests are skipped for catalogs that
 // do not implement [catalog.ViewCatalog] or whose view calls return
-// [iceberg.ErrNotImplemented].
+// [iceberg.ErrNotImplemented], and the view rename tests likewise for
+// [catalog.RenamableViewCatalog].
 package catalogtest
 
 import (
@@ -195,6 +196,11 @@ func RunCatalogTests(t *testing.T, cfg Config) {
 	if cfg.SupportsRenameTable {
 		t.Run("RenameTableOntoExistingView", func(t *testing.T) { testRenameTableOntoExistingView(t, cfg) })
 	}
+	t.Run("RenameView", func(t *testing.T) { testRenameView(t, cfg) })
+	t.Run("RenameViewAcrossNamespaces", func(t *testing.T) { testRenameViewAcrossNamespaces(t, cfg) })
+	t.Run("RenameMissingView", func(t *testing.T) { testRenameMissingView(t, cfg) })
+	t.Run("RenameViewToMissingNamespace", func(t *testing.T) { testRenameViewToMissingNamespace(t, cfg) })
+	t.Run("RenameViewToExisting", func(t *testing.T) { testRenameViewToExisting(t, cfg) })
 }
 
 // testBasicCreateTable asserts that a newly created table is visible to the
