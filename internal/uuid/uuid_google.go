@@ -15,11 +15,8 @@
 // specific language governing permissions and limitations
 // under the License.
 
-// Package uuid wraps the UUID implementation so it can be swapped for the
-// standard library without touching callers, which should use this package
-// instead of naming the implementation. Only API that both
-// github.com/google/uuid and the standard library uuid package can provide
-// belongs here.
+//go:build !go1.27
+
 package uuid
 
 import "github.com/google/uuid"
@@ -38,3 +35,7 @@ func MustParse(s string) UUID { return uuid.MustParse(s) }
 
 // FromBytes returns the UUID held in b, which must be exactly 16 bytes long.
 func FromBytes(b []byte) (UUID, error) { return uuid.FromBytes(b) }
+
+// NewV7 returns a time-ordered (version 7) UUID. It panics if the random
+// source fails, as New does.
+func NewV7() UUID { return uuid.Must(uuid.NewV7()) }

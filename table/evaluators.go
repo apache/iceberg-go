@@ -23,14 +23,15 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/metadata"
 	parquetschema "github.com/apache/arrow-go/v18/parquet/schema"
 	"github.com/apache/iceberg-go"
 	iceberginternal "github.com/apache/iceberg-go/internal"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table/internal"
-	"github.com/google/uuid"
 )
 
 const (
@@ -2039,12 +2040,62 @@ func (m *strictMetricsEval) VisitNotIn(t iceberg.BoundTerm, s iceberg.Set[iceber
 	return rowsMightNotMatch
 }
 
-func (m *strictMetricsEval) VisitStartsWith(iceberg.BoundTerm, iceberg.Literal) bool {
+func (m *strictMetricsEval) VisitStartsWith(t iceberg.BoundTerm, lit iceberg.Literal) bool {
+	field := t.Ref().Field()
+	if m.mayContainNulls(field) {
+		return rowsMightNotMatch
+	}
+
+	lowerBound, upperBound := m.lowerBounds[field.ID], m.upperBounds[field.ID]
+	if lowerBound == nil || upperBound == nil {
+		return rowsMightNotMatch
+	}
+
+	// Strings that start with the prefix sort next to each other. Every value
+	// lies between the bounds, so when both bounds start with the prefix,
+	// every value does too.
+	prefix := prefixOf(lit)
+	if strings.HasPrefix(string(lowerBound), prefix) && strings.HasPrefix(string(upperBound), prefix) {
+		return rowsMustMatch
+	}
+
 	return rowsMightNotMatch
 }
 
-func (m *strictMetricsEval) VisitNotStartsWith(iceberg.BoundTerm, iceberg.Literal) bool {
+func (m *strictMetricsEval) VisitNotStartsWith(t iceberg.BoundTerm, lit iceberg.Literal) bool {
+	fieldID := t.Ref().Field().ID
+	if m.containsNullsOnly(fieldID) {
+		return rowsMustMatch
+	}
+
+	prefix := prefixOf(lit)
+
+	// Compare each bound with only its first len(prefix) bytes. If even the
+	// lower bound sorts after the prefix, or even the upper bound sorts before
+	// it, no value in the file can start with the prefix.
+	if lowerBound := m.lowerBounds[fieldID]; lowerBound != nil {
+		if string(lowerBound[:min(len(lowerBound), len(prefix))]) > prefix {
+			return rowsMustMatch
+		}
+	}
+
+	if upperBound := m.upperBounds[fieldID]; upperBound != nil {
+		if string(upperBound[:min(len(upperBound), len(prefix))]) < prefix {
+			return rowsMustMatch
+		}
+	}
+
 	return rowsMightNotMatch
+}
+
+// prefixOf returns the prefix of a startsWith or notStartsWith literal, which
+// is a string or binary literal.
+func prefixOf(lit iceberg.Literal) string {
+	if val, ok := lit.(iceberg.TypedLiteral[string]); ok {
+		return val.Value()
+	}
+
+	return string(lit.(iceberg.TypedLiteral[[]byte]).Value())
 }
 
 // Strict evaluation asks whether every row must match. Bounds can prove a bbox
@@ -2226,7 +2277,7 @@ func (c *bloomPredicateCollector) VisitEqual(t iceberg.BoundTerm, lit iceberg.Li
 		return nil
 	}
 
-	return []internal.RowGroupBloomPred{{FieldID: field.ID, PhysBytes: physBytes}}
+	return []internal.RowGroupBloomPred{{FieldID: field.ID, FieldType: field.Type, PhysBytes: physBytes}}
 }
 
 func (c *bloomPredicateCollector) VisitIn(t iceberg.BoundTerm, s iceberg.Set[iceberg.Literal]) []internal.RowGroupBloomPred {
@@ -2249,7 +2300,7 @@ func (c *bloomPredicateCollector) VisitIn(t iceberg.BoundTerm, s iceberg.Set[ice
 		physBytes = append(physBytes, candidates...)
 	}
 
-	return []internal.RowGroupBloomPred{{FieldID: field.ID, PhysBytes: physBytes}}
+	return []internal.RowGroupBloomPred{{FieldID: field.ID, FieldType: field.Type, PhysBytes: physBytes}}
 }
 
 func (c *bloomPredicateCollector) VisitNotIn(_ iceberg.BoundTerm, _ iceberg.Set[iceberg.Literal]) []internal.RowGroupBloomPred {

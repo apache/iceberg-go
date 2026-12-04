@@ -30,8 +30,8 @@ import (
 	"unsafe"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/davecgh/go-spew/spew"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -3837,7 +3837,7 @@ func TestSetUUIDRejectsNil(t *testing.T) {
 	builder := builderWithoutChanges(2)
 	originalUUID := builder.uuid
 
-	err := builder.SetUUID(uuid.Nil)
+	err := builder.SetUUID(uuid.UUID{})
 	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
 	require.False(t, builder.HasChanges())
 	require.Equal(t, originalUUID, builder.uuid)
@@ -3852,9 +3852,9 @@ func TestNewMetadataWithUUIDGeneratesUUIDForNil(t *testing.T) {
 	partSpec := partitionSpec()
 	order := sortOrder()
 
-	meta, err := NewMetadataWithUUID(&tableSchema, &partSpec, order, "s3://bucket/test/location", nil, uuid.Nil)
+	meta, err := NewMetadataWithUUID(&tableSchema, &partSpec, order, "s3://bucket/test/location", nil, uuid.UUID{})
 	require.NoError(t, err)
-	require.NotEqual(t, uuid.Nil, meta.TableUUID())
+	require.NotEqual(t, uuid.UUID{}, meta.TableUUID())
 }
 
 func TestSetFormatVersionDowngradeNotAllowed(t *testing.T) {

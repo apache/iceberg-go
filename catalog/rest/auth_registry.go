@@ -219,6 +219,6 @@ func newBasicAuthManager(props iceberg.Properties) (basicAuthManager, error) {
 	return basicAuthManager{header: "Basic " + credentials}, nil
 }
 
-func (b basicAuthManager) AuthHeader() (string, string, error) {
+func (b basicAuthManager) AuthHeader(context.Context) (string, string, error) {
 	return authorizationHeader, b.header, nil
 }
