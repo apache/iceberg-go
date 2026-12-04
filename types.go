@@ -345,11 +345,17 @@ func (n *NestedField) Equals(other NestedField) bool {
 func (n NestedField) MarshalJSON() ([]byte, error) {
 	var initialDefault, writeDefault *any
 	if n.InitialDefault != nil {
-		value := defaultValueToJSON(n.Type, n.InitialDefault)
+		value, err := defaultValueToJSON(n.Type, n.InitialDefault)
+		if err != nil {
+			return nil, fmt.Errorf("initial-default for field %q: %w", n.Name, err)
+		}
 		initialDefault = &value
 	}
 	if n.WriteDefault != nil {
-		value := defaultValueToJSON(n.Type, n.WriteDefault)
+		value, err := defaultValueToJSON(n.Type, n.WriteDefault)
+		if err != nil {
+			return nil, fmt.Errorf("write-default for field %q: %w", n.Name, err)
+		}
 		writeDefault = &value
 	}
 
@@ -368,18 +374,100 @@ func (n NestedField) MarshalJSON() ([]byte, error) {
 	})
 }
 
-func defaultValueToJSON(typ Type, value any) any {
+func defaultValueToJSON(typ Type, value any) (any, error) {
 	if encoded, ok := hexDefault(typ, value); ok {
-		return encoded
+		return encoded, nil
 	}
 	// Decimal has no JSON encoding of its own, and its decimal128 value has no
 	// exported fields, so it would be written as {"Val":{},"Scale":2} and lose
 	// the value. Write the spec's single-value form, a string such as "14.20".
 	if d, ok := value.(Decimal); ok {
-		return d.String()
+		return d.String(), nil
+	}
+	if s, ok, err := temporalDefaultString(typ, value); ok {
+		return s, err
 	}
 
-	return value
+	return value, nil
+}
+
+// temporalDefaultString returns the spec's JSON single-value form of a date,
+// time or timestamp default: an ISO-8601 string such as "2017-11-16" or
+// "2017-11-16T22:31:08.123456+00:00", which Java's SingleValueParser requires.
+// It accepts the typed value that AddColumn stores, and the int64 that a
+// numeric default written by older iceberg-go versions decodes to, and
+// reports false for any other value.
+//
+// It returns an error for a value that has no string form that reads back:
+// a date or timestamp outside the years 0000 to 9999, which Go formats
+// without the sign Java writes (such as "+10183-09-21") and
+// [StringLiteral.To] cannot parse, or a time outside a single day.
+func temporalDefaultString(typ Type, value any) (string, bool, error) {
+	var (
+		tm     time.Time
+		layout string
+		ok     bool
+	)
+	switch typ.(type) {
+	case DateType:
+		var v Date
+		v, ok = temporalDefaultValue[Date](value)
+		tm, layout = v.ToTime(), "2006-01-02"
+	case TimeType:
+		var v Time
+		v, ok = temporalDefaultValue[Time](value)
+		if ok && (v < 0 || int64(v) >= (24*time.Hour).Microseconds()) {
+			return "", true, fmt.Errorf("%w: time default %d is not a time of day", ErrInvalidArgument, v)
+		}
+		tm, layout = v.ToTime(), "15:04:05.000000"
+	case TimestampType:
+		var v Timestamp
+		v, ok = temporalDefaultValue[Timestamp](value)
+		tm, layout = v.ToTime(), "2006-01-02T15:04:05.000000"
+	case TimestampTzType:
+		var v Timestamp
+		v, ok = temporalDefaultValue[Timestamp](value)
+		tm, layout = v.ToTime(), "2006-01-02T15:04:05.000000+00:00"
+	case TimestampNsType:
+		var v TimestampNano
+		v, ok = temporalDefaultValue[TimestampNano](value)
+		tm, layout = v.ToTime(), "2006-01-02T15:04:05.000000000"
+	case TimestampTzNsType:
+		var v TimestampNano
+		v, ok = temporalDefaultValue[TimestampNano](value)
+		tm, layout = v.ToTime(), "2006-01-02T15:04:05.000000000+00:00"
+	}
+	if !ok {
+		return "", false, nil
+	}
+	if year := tm.Year(); year < 0 || year > 9999 {
+		return "", true, fmt.Errorf("%w: %s default %v is in year %d, outside the supported years 0000 to 9999",
+			ErrInvalidArgument, typ, value, year)
+	}
+
+	return tm.Format(layout), true, nil
+}
+
+func temporalDefaultValue[T Date | Time | Timestamp | TimestampNano](value any) (T, bool) {
+	switch v := value.(type) {
+	case T:
+		return v, true
+	case int64:
+		return T(v), true
+	}
+
+	return 0, false
+}
+
+// isTemporalType reports whether typ is a date, time or timestamp type, whose
+// defaults metadata JSON holds as ISO-8601 strings.
+func isTemporalType(typ Type) bool {
+	switch typ.(type) {
+	case DateType, TimeType, TimestampType, TimestampTzType, TimestampNsType, TimestampTzNsType:
+		return true
+	}
+
+	return false
 }
 
 // decodeNestedFieldDefault preserves long values without converting them to float64.
@@ -400,6 +488,24 @@ func decodeNestedFieldDefault(raw json.RawMessage, typ Type, allowExpression boo
 		}
 
 		return *value, nil
+	}
+
+	// Older iceberg-go versions wrote date, time and timestamp defaults as a
+	// number of days, microseconds or nanoseconds. Decode it as an int64, since
+	// a float64 cannot hold every nanosecond timestamp, and keep the string
+	// form that the spec defines and NewSchema stores, so a reloaded schema
+	// equals the one it was written from. A value with no string form stays
+	// an int64; writing it fails.
+	if isTemporalType(typ) && len(trimmed) > 0 && (trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9')) {
+		var value int64
+		if err := json.Unmarshal(trimmed, &value); err != nil {
+			return nil, fmt.Errorf("%w: invalid %s default: %w", ErrInvalidSchema, typ, err)
+		}
+		if s, ok, err := temporalDefaultString(typ, value); ok && err == nil {
+			return s, nil
+		}
+
+		return value, nil
 	}
 
 	// Preserve numbers in object and list defaults, including v4 expressions.

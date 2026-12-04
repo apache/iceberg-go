@@ -970,6 +970,148 @@ func TestNestedFieldMarshalDecimalDefaultsAsString(t *testing.T) {
 	assert.Equal(t, "-0.05", decoded.WriteDefault)
 }
 
+// Date, time and timestamp defaults must be written as ISO-8601 strings, the
+// spec's JSON single-value serialization. Java's SingleValueParser rejects a
+// number for these types, so a table with such a default could not be loaded.
+func TestNestedFieldMarshalTemporalDefaultsAsISOStrings(t *testing.T) {
+	tests := []struct {
+		typ      iceberg.Type
+		input    string
+		expected string
+	}{
+		{iceberg.PrimitiveTypes.Date, "2017-11-16", "2017-11-16"},
+		{iceberg.PrimitiveTypes.Date, "1969-12-31", "1969-12-31"},
+		{iceberg.PrimitiveTypes.Time, "22:31:08.123456", "22:31:08.123456"},
+		{iceberg.PrimitiveTypes.Timestamp, "2017-11-16T22:31:08.123456", "2017-11-16T22:31:08.123456"},
+		{iceberg.PrimitiveTypes.TimestampTz, "2017-11-16T22:31:08.123456+00:00", "2017-11-16T22:31:08.123456+00:00"},
+		{iceberg.PrimitiveTypes.TimestampNs, "2017-11-16T22:31:08.123456789", "2017-11-16T22:31:08.123456789"},
+		{iceberg.PrimitiveTypes.TimestampTzNs, "2017-11-16T22:31:08.123456789+00:00", "2017-11-16T22:31:08.123456789+00:00"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.typ.String()+"/"+tt.input, func(t *testing.T) {
+			lit, err := iceberg.NewLiteral(tt.input).To(tt.typ)
+			require.NoError(t, err)
+
+			field := iceberg.NestedField{
+				ID: 1, Name: "col", Type: tt.typ,
+				// AddColumn stores a default literal's Any(), such as an iceberg.Date.
+				InitialDefault: lit.Any(),
+				WriteDefault:   lit.Any(),
+			}
+
+			actual, err := json.Marshal(field)
+			require.NoError(t, err)
+
+			var raw struct {
+				InitialDefault any `json:"initial-default"`
+				WriteDefault   any `json:"write-default"`
+			}
+			require.NoError(t, json.Unmarshal(actual, &raw))
+			assert.Equal(t, tt.expected, raw.InitialDefault)
+			assert.Equal(t, tt.expected, raw.WriteDefault)
+
+			// The written string must parse back to the same value.
+			back, err := iceberg.NewLiteral(tt.expected).To(tt.typ)
+			require.NoError(t, err)
+			assert.Equal(t, lit.Any(), back.Any())
+		})
+	}
+}
+
+// A numeric temporal default written by older iceberg-go versions still loads,
+// exactly, as the spec's string form, and is written back as that string.
+func TestNestedFieldRewritesLegacyNumericTemporalDefault(t *testing.T) {
+	tests := []struct {
+		typ      string
+		value    string
+		expected string
+	}{
+		{"date", "17486", "2017-11-16"},
+		{"date", "-1", "1969-12-31"},
+		{"time", "81068123456", "22:31:08.123456"},
+		{"timestamp", "1510871468123456", "2017-11-16T22:31:08.123456"},
+		{"timestamptz", "1510871468123456", "2017-11-16T22:31:08.123456+00:00"},
+		// Beyond float64's 53-bit mantissa, so it must not decode through float64.
+		{"timestamp_ns", "1510871468123456789", "2017-11-16T22:31:08.123456789"},
+		{"timestamptz_ns", "1510871468123456789", "2017-11-16T22:31:08.123456789+00:00"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.typ+"/"+tt.value, func(t *testing.T) {
+			var field iceberg.NestedField
+			require.NoError(t, json.Unmarshal([]byte(`{"id":1,"name":"col","type":"`+tt.typ+
+				`","required":false,"initial-default":`+tt.value+`,"write-default":`+tt.value+`}`), &field))
+			assert.Equal(t, tt.expected, field.InitialDefault)
+			assert.Equal(t, tt.expected, field.WriteDefault)
+
+			actual, err := json.Marshal(field)
+			require.NoError(t, err)
+			assert.JSONEq(t, `{"id":1,"name":"col","type":"`+tt.typ+`","required":false,`+
+				`"initial-default":"`+tt.expected+`","write-default":"`+tt.expected+`"}`, string(actual))
+		})
+	}
+}
+
+// A legacy numeric default with no string form that reads back still loads,
+// as an int64, but writing it fails rather than writing a value that cannot
+// be parsed.
+func TestNestedFieldKeepsUnrepresentableLegacyTemporalDefault(t *testing.T) {
+	var field iceberg.NestedField
+	require.NoError(t, json.Unmarshal(
+		[]byte(`{"id":1,"name":"day","type":"date","required":false,"initial-default":3000000}`), &field))
+	assert.Equal(t, int64(3000000), field.InitialDefault)
+
+	_, err := json.Marshal(field)
+	assert.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+}
+
+func TestNestedFieldRejectsNonIntegerLegacyTemporalDefault(t *testing.T) {
+	var field iceberg.NestedField
+	err := json.Unmarshal(
+		[]byte(`{"id":1,"name":"day","type":"date","required":false,"initial-default":1.5}`), &field)
+	assert.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+}
+
+// Go formats years after 9999 without the sign that Java writes, such as
+// "10183-09-21" for "+10183-09-21", and negative years in a form that
+// StringLiteral.To cannot parse, so such a default cannot be written as a
+// string that reads back. Writing it fails instead.
+func TestNestedFieldRejectsUnrepresentableTemporalDefault(t *testing.T) {
+	tests := []struct {
+		name  string
+		typ   iceberg.Type
+		value any
+	}{
+		{"date after 9999", iceberg.PrimitiveTypes.Date, iceberg.Date(3000000)},
+		{"date before 0000", iceberg.PrimitiveTypes.Date, iceberg.Date(-800000)},
+		{"timestamp after 9999", iceberg.PrimitiveTypes.Timestamp, iceberg.Timestamp(253402300800000000)},
+		{"timestamptz before 0000", iceberg.PrimitiveTypes.TimestampTz, iceberg.Timestamp(-62198755200000000)},
+		{"negative time", iceberg.PrimitiveTypes.Time, iceberg.Time(-1)},
+		{"time of 24:00", iceberg.PrimitiveTypes.Time, iceberg.Time(86400000000)},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := json.Marshal(iceberg.NestedField{ID: 1, Name: "col", Type: tt.typ, InitialDefault: tt.value})
+			assert.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+			_, err = json.Marshal(iceberg.NestedField{ID: 1, Name: "col", Type: tt.typ, WriteDefault: tt.value})
+			assert.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+		})
+	}
+
+	// The first and last days that can be written read back.
+	for _, day := range []string{"0000-01-01", "9999-12-31"} {
+		lit, err := iceberg.NewLiteral(day).To(iceberg.PrimitiveTypes.Date)
+		require.NoError(t, err)
+		data, err := json.Marshal(iceberg.NestedField{
+			ID: 1, Name: "col", Type: iceberg.PrimitiveTypes.Date, InitialDefault: lit.Any(),
+		})
+		require.NoError(t, err)
+		assert.Contains(t, string(data), `"initial-default":"`+day+`"`)
+	}
+}
+
 func TestTypeIFaceMarshalJSONNilType(t *testing.T) {
 	// A NestedField with a nil Type must not panic during JSON marshalling.
 	// Prior to this fix, typeIFace.MarshalJSON called t.Type.Type() on a nil
