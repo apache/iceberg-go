@@ -968,6 +968,107 @@ func (t *scanTranslator) VisitBound(pred BoundPredicate) BooleanExpression {
 			return AlwaysFalse{}
 		}
 		ref = Reference(fileColName)
+
+		if fileField, ok := t.fileSchema.FindFieldByID(pred.Ref().Field().ID); ok &&
+			fileField.Type.Equals(PrimitiveTypes.Float32) &&
+			pred.Ref().Type().Equals(PrimitiveTypes.Float64) {
+			return promotedFloatPredicate(pred, ref)
+		}
+	}
+
+	return unbindPredicate(pred, ref)
+}
+
+// floatNeighbors returns the largest float below and the smallest float above
+// v when v has no exact float value, and ok false when it has one.
+func floatNeighbors(v float64) (below, above float32, ok bool) {
+	switch {
+	case math.IsInf(v, 0):
+		return 0, 0, false
+	case v > math.MaxFloat32:
+		return math.MaxFloat32, float32(math.Inf(1)), true
+	case v < -math.MaxFloat32:
+		return float32(math.Inf(-1)), -math.MaxFloat32, true
+	}
+
+	f := float32(v)
+	switch {
+	case float64(f) < v:
+		return f, math.Nextafter32(f, float32(math.Inf(1))), true
+	case float64(f) > v:
+		return math.Nextafter32(f, float32(math.Inf(-1))), f, true
+	}
+
+	return 0, 0, false
+}
+
+// promotedFloatPredicate translates a predicate on a double column for a file
+// written before the column was promoted from float. A float widens to a
+// double exactly, so the predicate is rewritten to compare the float values
+// with the nearest floats around the literal instead of narrowing the literal,
+// which would round it to a float that rows can equal or exceed.
+func promotedFloatPredicate(pred BoundPredicate, ref Reference) BooleanExpression {
+	// x = v and x != v for a v with no exact float value. Comparing with the
+	// two floats around v keeps the result NULL for a NULL row, as it would be
+	// for the double comparison, also when the predicate is negated.
+	never := func(below, above float32) BooleanExpression {
+		return NewAnd(EqualTo(ref, below), EqualTo(ref, above))
+	}
+	always := func(below, above float32) BooleanExpression {
+		return NewOr(NotEqualTo(ref, below), NotEqualTo(ref, above))
+	}
+
+	switch p := pred.(type) {
+	case BoundLiteralPredicate:
+		lit, ok := p.Literal().(Float64Literal)
+		if !ok {
+			break
+		}
+		below, above, ok := floatNeighbors(float64(lit))
+		if !ok {
+			break
+		}
+
+		switch p.Op() {
+		case OpLT, OpLTEQ:
+			return LessThanEqual(ref, below)
+		case OpGT, OpGTEQ:
+			return GreaterThanEqual(ref, above)
+		case OpEQ:
+			return never(below, above)
+		case OpNEQ:
+			return always(below, above)
+		}
+	case BoundSetPredicate:
+		var exact []float32
+		var below, above float32
+		inexact := false
+		for _, m := range boundSetLiteralsForVisit(p).Members() {
+			v, ok := m.(Float64Literal)
+			if !ok {
+				return unbindPredicate(pred, ref)
+			}
+			if b, a, ok := floatNeighbors(float64(v)); ok {
+				below, above, inexact = b, a, true
+			} else {
+				exact = append(exact, float32(v))
+			}
+		}
+		if !inexact {
+			break
+		}
+
+		// a member with no exact float value never equals a row
+		switch {
+		case p.Op() == OpIn && len(exact) > 0:
+			return IsIn(ref, exact...)
+		case p.Op() == OpIn:
+			return never(below, above)
+		case p.Op() == OpNotIn && len(exact) > 0:
+			return NotIn(ref, exact...)
+		case p.Op() == OpNotIn:
+			return always(below, above)
+		}
 	}
 
 	return unbindPredicate(pred, ref)
