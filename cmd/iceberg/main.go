@@ -213,6 +213,7 @@ type Args struct {
 	Tag              *TagCmd              `arg:"subcommand:tag" help:"manage table tags"`
 	ExpireSnaps      *ExpireSnapshotsCmd  `arg:"subcommand:expire-snapshots" help:"expire old snapshots"`
 	CleanOrphans     *CleanOrphanFilesCmd `arg:"subcommand:clean-orphan-files" help:"remove orphan files"`
+	DanglingDeletes  *DanglingDeletesCmd  `arg:"subcommand:remove-dangling-deletes" help:"remove delete files that apply to no data file"`
 	Upgrade          *UpgradeCmd          `arg:"subcommand:upgrade" help:"upgrade table format version"`
 	Rollback         *RollbackCmd         `arg:"subcommand:rollback" help:"roll back to a previous snapshot"`
 
@@ -368,6 +369,8 @@ func main() {
 		runExpireSnapshots(ctx, output, cat, args.ExpireSnaps)
 	case args.CleanOrphans != nil:
 		runCleanOrphanFiles(ctx, output, cat, args.CleanOrphans)
+	case args.DanglingDeletes != nil:
+		runRemoveDanglingDeletes(ctx, output, cat, args.DanglingDeletes)
 	case args.Upgrade != nil:
 		runUpgrade(ctx, output, cat, args.Upgrade)
 	case args.Rollback != nil:
