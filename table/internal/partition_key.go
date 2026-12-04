@@ -25,7 +25,7 @@ import (
 	"strconv"
 
 	"github.com/apache/iceberg-go"
-	"github.com/google/uuid"
+	"github.com/apache/iceberg-go/internal/uuid"
 )
 
 type (
