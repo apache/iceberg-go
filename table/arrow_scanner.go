@@ -1866,16 +1866,25 @@ type enumeratedRecord struct {
 }
 
 type recordSink struct {
-	out     chan<- enumeratedRecord
-	credits taskCredits
-	held    bool
+	out       chan<- enumeratedRecord
+	credits   taskCredits
+	cancel    context.CancelCauseFunc
+	held      bool
+	unordered bool
 }
 
 func newRecordSink(out chan<- enumeratedRecord) *recordSink {
 	return &recordSink{out: out, credits: newTaskCredits()}
 }
 
+func newUnorderedRecordSink(out chan<- enumeratedRecord, cancel context.CancelCauseFunc) *recordSink {
+	return &recordSink{out: out, cancel: cancel, unordered: true}
+}
+
 func (s *recordSink) reserve(ctx context.Context) error {
+	if s.credits == nil {
+		return nil
+	}
 	if err := s.credits.acquire(ctx); err != nil {
 		return err
 	}
@@ -1884,14 +1893,33 @@ func (s *recordSink) reserve(ctx context.Context) error {
 	return nil
 }
 
-func (s *recordSink) send(rec enumeratedRecord) {
+func (s *recordSink) send(ctx context.Context, rec enumeratedRecord) bool {
+	if s.unordered {
+		select {
+		case s.out <- rec:
+			return true
+		case <-ctx.Done():
+			if rec.Record.Value != nil {
+				rec.Record.Value.Release()
+			}
+
+			return false
+		}
+	}
 	if rec.Record.Last {
 		rec.credits = s.handOff()
 	}
 	s.out <- rec
+
+	return true
 }
 
 func (s *recordSink) fail(task tblutils.Enumerated[FileScanTask], err error) {
+	if s.unordered {
+		s.cancel(err)
+
+		return
+	}
 	s.out <- enumeratedRecord{Task: task, Err: err, credits: s.handOff()}
 }
 
@@ -2723,6 +2751,42 @@ func (as *arrowScan) processRecordsWithPlans(
 	}
 	defer recRdr.Release()
 
+	if sink.unordered {
+		var idx int
+		for {
+			if err := ctx.Err(); err != nil {
+				return context.Cause(ctx)
+			}
+			if !recRdr.Next() {
+				break
+			}
+
+			batch := recRdr.RecordBatch()
+			batch.Retain()
+
+			for _, f := range pipeline {
+				batch, err = f(batch)
+				if err != nil {
+					return err
+				}
+			}
+
+			if !sink.send(ctx, enumeratedRecord{
+				Record: tblutils.Enumerated[arrow.RecordBatch]{Value: batch, Index: idx},
+				Task:   task,
+			}) {
+				return context.Cause(ctx)
+			}
+			idx++
+		}
+
+		if recRdr.Err() != nil && recRdr.Err() != io.EOF {
+			err = recRdr.Err()
+		}
+
+		return err
+	}
+
 	var (
 		idx  int
 		prev arrow.RecordBatch
@@ -2730,7 +2794,7 @@ func (as *arrowScan) processRecordsWithPlans(
 
 	for recRdr.Next() {
 		if prev != nil {
-			sink.send(enumeratedRecord{Record: tblutils.Enumerated[arrow.RecordBatch]{
+			sink.send(ctx, enumeratedRecord{Record: tblutils.Enumerated[arrow.RecordBatch]{
 				Value: prev, Index: idx, Last: false,
 			}, Task: task})
 			idx++
@@ -2748,7 +2812,7 @@ func (as *arrowScan) processRecordsWithPlans(
 	}
 
 	if prev != nil {
-		sink.send(enumeratedRecord{Record: tblutils.Enumerated[arrow.RecordBatch]{
+		sink.send(ctx, enumeratedRecord{Record: tblutils.Enumerated[arrow.RecordBatch]{
 			Value: prev, Index: idx, Last: true,
 		}, Task: task})
 	} else {
@@ -2762,7 +2826,7 @@ func (as *arrowScan) processRecordsWithPlans(
 		if err != nil {
 			return err
 		}
-		sink.send(enumeratedRecord{Record: tblutils.Enumerated[arrow.RecordBatch]{
+		sink.send(ctx, enumeratedRecord{Record: tblutils.Enumerated[arrow.RecordBatch]{
 			Value: array.NewRecordBatch(emptySchema, nil, 0), Index: idx, Last: true,
 		}, Task: task})
 	}
@@ -3268,12 +3332,15 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 	}
 
 	if dropFile {
+		if sink.unordered {
+			return nil
+		}
 		var emptySchema *arrow.Schema
 		emptySchema, err = as.emptyBatchSchema()
 		if err != nil {
 			return err
 		}
-		sink.send(enumeratedRecord{Task: task, Record: tblutils.Enumerated[arrow.RecordBatch]{
+		sink.send(ctx, enumeratedRecord{Task: task, Record: tblutils.Enumerated[arrow.RecordBatch]{
 			Value: array.NewRecordBatch(emptySchema, nil, 0), Index: 0, Last: true,
 		}})
 
@@ -3390,7 +3457,7 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 		if err != nil {
 			return err
 		}
-		sink.send(enumeratedRecord{Task: task, Record: tblutils.Enumerated[arrow.RecordBatch]{
+		sink.send(ctx, enumeratedRecord{Task: task, Record: tblutils.Enumerated[arrow.RecordBatch]{
 			Value: array.NewRecordBatch(emptySchema, nil, 0), Index: 0, Last: true,
 		}})
 
@@ -3453,11 +3520,15 @@ func createIteratorWithCleanup(ctx context.Context, numWorkers uint, records <-c
 			}
 		})
 
+	return iterateRecords(ctx, sequenced, deletesPerFile, cancel, rowLimit, cleanup)
+}
+
+func iterateRecords(ctx context.Context, ch <-chan enumeratedRecord, deletesPerFile perFilePosDeletes, cancel context.CancelCauseFunc, rowLimit int64, cleanup func()) iter.Seq2[arrow.RecordBatch, error] {
 	totalRowCount := int64(0)
 
 	return func(yield func(arrow.RecordBatch, error) bool) {
 		defer func() {
-			for rec := range sequenced {
+			for rec := range ch {
 				rec.credits.release()
 				if rec.Record.Value != nil {
 					rec.Record.Value.Release()
@@ -3480,7 +3551,7 @@ func createIteratorWithCleanup(ctx context.Context, numWorkers uint, records <-c
 				}
 
 				return
-			case enum, ok := <-sequenced:
+			case enum, ok := <-ch:
 				if !ok {
 					if err := context.Cause(ctx); err != nil {
 						yield(nil, err)
@@ -3534,7 +3605,11 @@ func newScanTaskChannel(taskCount, numWorkers int) chan tblutils.Enumerated[File
 }
 
 func (as *arrowScan) recordBatchesFromTasksAndDeletes(ctx context.Context, tasks []FileScanTask, positionDeleteLoader *lazyPositionDeleteLoader, dvLoader *lazyDeletionVectorLoader, equalityDeleteLoader *lazyEqualityDeleteLoader, invariants *arrowScanInvariants) iter.Seq2[arrow.RecordBatch, error] {
-	cleanup := func() {
+	return as.recordBatchesWithCleanup(ctx, tasks, 0, true, positionDeleteLoader, dvLoader, equalityDeleteLoader, invariants, as.deleteLoaderCleanup(positionDeleteLoader))
+}
+
+func (as *arrowScan) deleteLoaderCleanup(positionDeleteLoader *lazyPositionDeleteLoader) func() {
+	return func() {
 		if positionDeleteLoader != nil {
 			positionDeleteLoader.release()
 		}
@@ -3542,14 +3617,12 @@ func (as *arrowScan) recordBatchesFromTasksAndDeletes(ctx context.Context, tasks
 			as.added.posLoader.release()
 		}
 	}
-
-	return as.recordBatchesWithCleanup(ctx, tasks, 0, positionDeleteLoader, dvLoader, equalityDeleteLoader, invariants, cleanup)
 }
 
 // recordBatchesWithCleanup is recordBatchesFromTasksAndDeletes with the
 // cleanup run when iteration ends chosen by the caller. tasks start at
 // loaderOffset in the task slice positionDeleteLoader was built from.
-func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileScanTask, loaderOffset int, positionDeleteLoader *lazyPositionDeleteLoader, dvLoader *lazyDeletionVectorLoader, equalityDeleteLoader *lazyEqualityDeleteLoader, invariants *arrowScanInvariants, cleanup func()) iter.Seq2[arrow.RecordBatch, error] {
+func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileScanTask, loaderOffset int, ordered bool, positionDeleteLoader *lazyPositionDeleteLoader, dvLoader *lazyDeletionVectorLoader, equalityDeleteLoader *lazyEqualityDeleteLoader, invariants *arrowScanInvariants, cleanup func()) iter.Seq2[arrow.RecordBatch, error] {
 	return func(yield func(arrow.RecordBatch, error) bool) {
 		extSet := substrait.NewExtensionSet()
 		scanCtx, cancel := context.WithCancelCause(exprs.WithExtensionIDSet(ctx, extSet))
@@ -3562,7 +3635,12 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 		for range numWorkers {
 			go func() {
 				defer wg.Done()
-				sink := newRecordSink(records)
+				var sink *recordSink
+				if ordered {
+					sink = newRecordSink(records)
+				} else {
+					sink = newUnorderedRecordSink(records, cancel)
+				}
 				for {
 					if err := sink.reserve(scanCtx); err != nil {
 						return
@@ -3638,8 +3716,12 @@ func (as *arrowScan) recordBatchesWithCleanup(ctx context.Context, tasks []FileS
 			}
 		}()
 
-		createIteratorWithCleanup(scanCtx, uint(numWorkers), records, nil,
-			cancel, as.rowLimit, cleanup)(yield)
+		if ordered {
+			createIteratorWithCleanup(scanCtx, uint(numWorkers), records, nil,
+				cancel, as.rowLimit, cleanup)(yield)
+		} else {
+			iterateRecords(scanCtx, records, nil, cancel, as.rowLimit, cleanup)(yield)
+		}
 	}
 }
 
@@ -3660,6 +3742,25 @@ func (as *arrowScan) GetRecords(ctx context.Context, tasks []FileScanTask) (*arr
 
 	return resultSchema, as.recordBatchesFromTasksAndDeletes(reads.ctx, tasks,
 		reads.positionDeletes, reads.deletionVectors, reads.equalityDeletes, reads.invariants), nil
+}
+
+// GetRecordsUnordered is GetRecords without task-order sequencing: workers
+// stream decoded batches directly through the bounded records channel.
+func (as *arrowScan) GetRecordsUnordered(ctx context.Context, tasks []FileScanTask) (*arrow.Schema, iter.Seq2[arrow.RecordBatch, error], error) {
+	if as.added != nil {
+		return nil, nil, fmt.Errorf("%w: added-delete reads go through GetRecords only", ErrInvalidOperation)
+	}
+	resultSchema, reads, err := as.prepareTaskReads(ctx, tasks)
+	if err != nil {
+		return nil, nil, err
+	}
+	if reads == nil {
+		return resultSchema, func(yield func(arrow.RecordBatch, error) bool) {}, nil
+	}
+
+	return resultSchema, as.recordBatchesWithCleanup(reads.ctx, tasks, 0, false,
+		reads.positionDeletes, reads.deletionVectors, reads.equalityDeletes, reads.invariants,
+		as.deleteLoaderCleanup(reads.positionDeletes)), nil
 }
 
 // GetRecordsPerTask is GetRecords returning one single-use stream per task,
@@ -3688,7 +3789,7 @@ func (as *arrowScan) GetRecordsPerTask(ctx context.Context, tasks []FileScanTask
 	}
 
 	for i := range tasks {
-		streams[i] = as.recordBatchesWithCleanup(reads.ctx, tasks[i:i+1], i,
+		streams[i] = as.recordBatchesWithCleanup(reads.ctx, tasks[i:i+1], i, true,
 			reads.positionDeletes, reads.deletionVectors, reads.equalityDeletes, reads.invariants, nil)
 	}
 
