@@ -606,6 +606,38 @@ func TestRewriteCompactionRetainsSharedDeleteWhenLastGroupOnlyIsRewritten(t *tes
 	}
 }
 
+func TestRewriteCompactionRetainsExtraDeleteThatMatchesWorkerCandidate(t *testing.T) {
+	ctx := t.Context()
+	tbl, groups := setupSharedPositionDeleteRewrite(t, newRewriteTestTable(t))
+	// The unrewritten source still needs this worker candidate.
+	extraDeletes := groups[0].Tasks[0].DeleteFiles
+	require.Len(t, extraDeletes, 1)
+
+	tx := tbl.NewTransaction()
+	result, err := tx.RewriteDataFiles(ctx, groups[:1], table.RewriteDataFilesOptions{
+		ExtraDeleteFilesToRemove: extraDeletes,
+	})
+	require.NoError(t, err)
+	require.Equal(t, 1, result.RewrittenGroups)
+	require.Zero(t, result.RemovedPositionDeleteFiles)
+
+	committed, err := tx.Commit(ctx)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []int64{2, 4}, scanIDs(t, committed))
+
+	tasks, err := committed.Scan().PlanFiles(ctx)
+	require.NoError(t, err)
+	require.Len(t, tasks, 2)
+	filesWithDeletes := 0
+	for _, task := range tasks {
+		if len(task.DeleteFiles) > 0 {
+			filesWithDeletes++
+		}
+	}
+	require.Equal(t, 1, filesWithDeletes, "the surviving source file still needs the shared delete")
+	require.NotContains(t, committed.CurrentSnapshot().Summary.Properties, "removed-position-delete-files")
+}
+
 func TestRewriteCompactionDropsSharedDeleteWithOnlyNewerSurvivor(t *testing.T) {
 	for _, mode := range []string{"atomic", "distributed"} {
 		t.Run(mode, func(t *testing.T) {
