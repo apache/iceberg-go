@@ -258,13 +258,15 @@ func WithCompactionTargetFileSize(size int64) CompactionGroupOption {
 // WithCompactionScanConcurrency sets the scan concurrency used when
 // reading the group's tasks. Forwarded to [Table.Scan] as
 // [WithMaxConcurrency]. Zero (the default) means runtime.GOMAXPROCS.
-// The scan runs min(n, number of tasks) workers, so the worker count
-// multiplies the read-side term of the memory bound stated on
+// For bin-pack compaction on Parquet files with n > 1, the scan may run
+// up to n workers across row groups even when the group has fewer than n
+// tasks; otherwise it runs min(n, number of tasks) workers. The worker
+// count multiplies the read-side term of the memory bound stated on
 // [WithCompactionArrowBatchSize]. For bin-pack compaction, multiple
-// workers interleave batches from different input files in completion
-// order, which can widen compacted row-group min/max statistics and
-// weaken pruning on naturally ordered inputs (such as time-ordered
-// appends or writer-sorted files). Pass
+// workers interleave batches from different input files and Parquet row
+// groups in completion order, which can widen compacted row-group
+// min/max statistics and weaken pruning on naturally ordered inputs
+// (such as time-ordered appends or writer-sorted files). Pass
 // WithCompactionScanConcurrency(1) to preserve input order.
 func WithCompactionScanConcurrency(n int) CompactionGroupOption {
 	return func(c *compactionGroupConfig) {

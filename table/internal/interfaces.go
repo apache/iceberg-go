@@ -84,6 +84,22 @@ type DictionaryReader interface {
 	ReadDictionaries(fieldIDs map[int]struct{}, mapping iceberg.NameMapping) error
 }
 
+// SelectedRowGroup locates a surviving row group within a Parquet file.
+type SelectedRowGroup struct {
+	Index       int
+	FirstRowPos int64
+	NumRows     int64
+}
+
+// RowGroupFileReader is a FileReader that can plan surviving row groups once
+// and open record readers for explicit row-group subsets without re-running
+// row-group pruning.
+type RowGroupFileReader interface {
+	FileReader
+	SelectRowGroups(cols []int, tester *ParquetRowGroupTester) ([]SelectedRowGroup, error)
+	GetRowGroupRecords(ctx context.Context, cols []int, rowGroups []int) (array.RecordReader, error)
+}
+
 // FileWriter is an incremental single-file writer with open/write/close
 // lifecycle. It writes Arrow record batches and tracks bytes written for
 // rolling file decisions.
