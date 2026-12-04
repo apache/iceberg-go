@@ -226,6 +226,9 @@ func (w *defaultDataFileWriter) writeFile(ctx context.Context, partitionValues m
 		}
 		batches[i] = rec
 		defer rec.Release()
+		if err := checkRequiredNulls(w.fileSchema, rec); err != nil {
+			return nil, err
+		}
 	}
 
 	filePath := w.loc.NewDataLocation(
