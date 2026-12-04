@@ -451,6 +451,8 @@ func (w walkFS) Stat(name string) (fs.FileInfo, error) {
 	}, nil
 }
 
+// ReadDir lists the children of name. A directory with nothing under it reads as empty:
+// an ADLS hierarchical namespace lists a directory after its last object is deleted.
 func (w walkFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	if !fs.ValidPath(name) {
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrInvalid}
@@ -463,7 +465,6 @@ func (w walkFS) ReadDir(name string) ([]fs.DirEntry, error) {
 
 	var files []*blob.ListObject
 	dirs := map[string]bool{}
-	hasMarker := false
 	iter := w.bfs.List(&blob.ListOptions{Prefix: prefix, Delimiter: "/"})
 	for {
 		obj, err := iter.Next(w.ctx)
@@ -476,8 +477,6 @@ func (w walkFS) ReadDir(name string) ([]fs.DirEntry, error) {
 
 		if obj.Key == prefix {
 			// The "name/" marker of the directory being read, not a child of it.
-			hasMarker = true
-
 			continue
 		}
 
@@ -507,11 +506,6 @@ func (w walkFS) ReadDir(name string) ([]fs.DirEntry, error) {
 			modTime: obj.ModTime,
 			sys:     obj,
 		}})
-	}
-
-	// A directory holding only its marker is empty, not missing.
-	if len(entries) == 0 && name != "." && !hasMarker {
-		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrNotExist}
 	}
 
 	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })

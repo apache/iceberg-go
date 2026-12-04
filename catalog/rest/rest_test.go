@@ -2412,6 +2412,56 @@ func TestOrphanCleanupHonorsEffectiveRESTSnapshotMode(t *testing.T) {
 	}
 }
 
+func TestOrphanCleanupRefreshKeepsRESTFullSnapshotHistory(t *testing.T) {
+	const scheme = "orphan-cleanup-full-test"
+	const location = scheme + "://warehouse/table"
+	const orphan = location + "/data/orphan.parquet"
+
+	metadata, err := table.NewMetadata(tableSchemaSimple, iceberg.UnpartitionedSpec,
+		table.UnsortedSortOrder, location, nil)
+	require.NoError(t, err)
+	response, err := json.Marshal(map[string]any{
+		"metadata-location": location + "/metadata/v1.metadata.json",
+		"metadata":          metadata,
+	})
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	fs := iceio.NewMemFS()
+	require.NoError(t, fs.WriteFile(ctx, orphan, []byte("orphan")))
+	registry := &iceio.Registry{}
+	require.NoError(t, registry.Register(scheme, func(context.Context, *url.URL, map[string]string) (iceio.IO, error) {
+		return fs, nil
+	}))
+
+	loads := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/config", func(w http.ResponseWriter, _ *http.Request) {
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"defaults":  iceberg.Properties{"snapshot-loading-mode": "refs"},
+			"endpoints": rest.AllEndpointStrings,
+		}))
+	})
+	mux.HandleFunc("GET /v1/namespaces/db/tables/tbl", func(w http.ResponseWriter, req *http.Request) {
+		loads++
+		assert.Equal(t, "all", req.URL.Query().Get("snapshots"))
+		_, err := w.Write(response)
+		assert.NoError(t, err)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	cat, err := rest.NewCatalog(ctx, "rest", srv.URL, rest.WithIORegistry(registry))
+	require.NoError(t, err)
+	tbl, err := cat.LoadTableWithFullSnapshotHistory(ctx, catalog.ToIdentifier("db", "tbl"))
+	require.NoError(t, err)
+
+	result, err := maintenance.DeleteOrphanFiles(ctx, tbl, maintenance.WithCleanupFilesOlderThan(0))
+	require.NoError(t, err)
+	require.Equal(t, []string{orphan}, result.DeletedFiles)
+	require.Equal(t, 3, loads, "the initial load and both cleanup refreshes request full history")
+}
+
 func (r *RestCatalogSuite) TestRenameTable409() {
 	r.mux.HandleFunc("/v1/tables/rename", func(w http.ResponseWriter, req *http.Request) {
 		if !r.Equal(http.MethodPost, req.Method) {

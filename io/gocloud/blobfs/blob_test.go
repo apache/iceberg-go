@@ -1536,6 +1536,74 @@ func TestBlobFileIOWalkDirSkipsSubdirectoryMarkers(t *testing.T) {
 	}, files)
 }
 
+// prefixListBucket answers each listing with the objects recorded for its prefix.
+type prefixListBucket struct {
+	driver.Bucket
+	pages map[string][]*driver.ListObject
+}
+
+func (*prefixListBucket) ErrorCode(error) gcerrors.ErrorCode { return gcerrors.Unknown }
+
+func (b *prefixListBucket) ListPaged(_ context.Context, opts *driver.ListOptions) (*driver.ListPage, error) {
+	return &driver.ListPage{Objects: b.pages[opts.Prefix]}, nil
+}
+
+func (*prefixListBucket) Close() error { return nil }
+
+// TestBlobFileIOWalkDirEmptyDirectoryWithoutMarker walks a store that keeps a
+// directory after its last object is deleted, as an ADLS Gen2 hierarchical
+// namespace does. The parent listing returns the directory as a prefix, and
+// the listing under it returns nothing, not even a "name/" marker.
+func TestBlobFileIOWalkDirEmptyDirectoryWithoutMarker(t *testing.T) {
+	ctx := context.Background()
+
+	bucket := blob.NewBucket(&prefixListBucket{pages: map[string][]*driver.ListObject{
+		"tbl/": {
+			{Key: "tbl/a.parquet", Size: 1},
+			{Key: "tbl/empty/", IsDir: true},
+			{Key: "tbl/z.parquet", Size: 1},
+		},
+	}})
+	defer bucket.Close()
+
+	bfs := testBlobFileIO(ctx, "mybucket", bucket)
+
+	var dirs, files []string
+	err := bfs.WalkDir(ctx, "s3://mybucket/tbl", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+
+		if d.IsDir() {
+			dirs = append(dirs, path)
+		} else {
+			files = append(files, path)
+		}
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"s3://mybucket/tbl", "s3://mybucket/tbl/empty"}, dirs)
+	assert.Equal(t, []string{"s3://mybucket/tbl/a.parquet", "s3://mybucket/tbl/z.parquet"}, files)
+}
+
+// TestBlobFileIOWalkDirMissingRoot checks that a root the bucket does not hold
+// is reported as missing.
+func TestBlobFileIOWalkDirMissingRoot(t *testing.T) {
+	ctx := context.Background()
+
+	bucket := memblob.OpenBucket(nil)
+	defer bucket.Close()
+
+	bfs := testBlobFileIO(ctx, "mybucket", bucket)
+
+	err := bfs.WalkDir(ctx, "s3://mybucket/missing", func(_ string, _ fs.DirEntry, err error) error {
+		return err
+	})
+	require.ErrorIs(t, err, fs.ErrNotExist)
+}
+
 // TestBlobFileIOWalkDirTrailingSlashRoot checks that a root written with a
 // trailing slash walks the same paths as the root without one.
 func TestBlobFileIOWalkDirTrailingSlashRoot(t *testing.T) {
