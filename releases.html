@@ -427,6 +427,9 @@
 <p><strong>Empty string partition bounds are written as non-null bytes.</strong> New manifests preserve empty string lower and upper bounds, fixing filtered scans on identity partitions. Manifests written before this fix may retain null bounds for an empty string and can continue to skip matching rows until rewritten.</p>
 </li>
 <li>
+<p><strong>Bin-pack compaction uses canonical partition groups.</strong> <code>PlanCompaction</code> keeps partition values that previously shared a key in separate groups and returns <code>table.ErrInvalidOperation</code> for unsupported partition value types. <code>ExecuteCompactionGroup</code> returns the same error if a group contains files from different partitions or partition specs.</p>
+</li>
+<li>
 <p><strong>Name mapping rejects ambiguous aliases and duplicate field IDs.</strong> Scans of files without field IDs now return <code>ErrInvalidSchema</code> when the same name belongs to multiple mapped fields at one level, instead of silently choosing the first. Repeated names on one mapping entry and same names under separate structs remain valid. Reusing a field ID returns <code>ErrInvalidSchema</code> instead of panicking.</p>
 </li>
 <li>
@@ -636,6 +639,12 @@
 </li>
 <li>
 <p><strong>Deletion vectors identify row positions.</strong> New Puffin blobs list <code>_pos</code> field ID <code>2147483645</code> in <code>fields</code>, matching Iceberg Java. Existing files are unchanged.</p>
+</li>
+<li>
+<p><strong>Compaction keeps deletes that still apply.</strong> Compaction retains shared position deletes and deletion vectors that still apply to surviving data files. Removal counts exclude the retained deletes. Workers should put position deletes in <code>SafePosDeletes</code> and deletion vectors in <code>SafeDeletionVectors</code>. If <code>RewriteFiles.ApplyResult</code> receives an equality delete or a file in the wrong field, <code>Commit</code> returns <code>ErrInvalidOperation</code>.</p>
+</li>
+<li>
+<p><strong>File replacements that change delete files can fail if transaction state changes during staging.</strong> <code>Transaction.ReplaceFiles</code>, <code>RewriteFiles.Commit</code>, and <code>Transaction.ConvertEqualityDeletesToDeletionVectors</code> can return <code>table.ErrCommitFailed</code> if another operation changes the transaction head or metadata used to write the replacement, such as the schema, name mapping, or write location. Independent table property updates can stage alongside the rewrite. Replan against the current transaction state before retrying.</p>
 </li>
 <li>
 <p><strong>Partition and sort source accessors renamed.</strong> Replace <code>PartitionField.SourceID()</code> and <code>SortField.SourceID()</code> with <code>FirstSourceID()</code>. Their behavior and serialized fields are unchanged.</p>
