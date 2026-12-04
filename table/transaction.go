@@ -2677,7 +2677,7 @@ func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string
 // The filter uses both inclusive and strict metrics evaluators on file statistics to classify files:
 //   - Inclusive evaluator identifies candidate files that may contain matching rows
 //   - Strict evaluator determines if all rows in a file must match the filter
-//   - Files that pass inclusive but not strict evaluation are rewritten with filtered data
+//   - Files that pass inclusive but not strict evaluation are rewritten with filtered data if any of their rows match the filter
 //
 // New data from the provided table is written to the table regardless of the filter.
 //
@@ -2748,7 +2748,7 @@ func WithOverwriteCaseInsensitive() OverwriteOption {
 // The filter uses both inclusive and strict metrics evaluators on file statistics to classify files:
 //   - Inclusive evaluator identifies candidate files that may contain matching rows
 //   - Strict evaluator determines if all rows in a file must match the filter
-//   - Files that pass inclusive but not strict evaluation are rewritten with filtered data
+//   - Files that pass inclusive but not strict evaluation are rewritten with filtered data if any of their rows match the filter
 //
 // New data from the provided RecordReader is written to the table regardless of the filter.
 //
