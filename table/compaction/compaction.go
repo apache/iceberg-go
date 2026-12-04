@@ -21,6 +21,7 @@ package compaction
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"reflect"
 	"slices"
 
@@ -65,8 +66,8 @@ type Config struct {
 	DeleteRatioThreshold float64
 
 	// PackingLookback controls how many open bins the packer considers
-	// before evicting. Higher values produce better packing at the cost
-	// of memory. Default: DefaultPackingLookback.
+	// before evicting. Must be at least 1. Higher values produce better
+	// packing at the cost of memory. DefaultConfig sets DefaultPackingLookback.
 	PackingLookback uint
 
 	// PreserveDeadEqualityDeletes, when true, retains equality delete
@@ -170,6 +171,12 @@ func (cfg Config) Validate() error {
 	if cfg.MaxGroupSizeBytes != 0 && cfg.MaxGroupSizeBytes < cfg.TargetFileSizeBytes {
 		return fmt.Errorf("max group size (%d) must be zero or at least the target file size (%d)",
 			cfg.MaxGroupSizeBytes, cfg.TargetFileSizeBytes)
+	}
+	if cfg.PackingLookback == 0 {
+		return fmt.Errorf("packing lookback must be >= 1, got %d", cfg.PackingLookback)
+	}
+	if cfg.PackingLookback > math.MaxInt {
+		return fmt.Errorf("packing lookback must be <= %d, got %d", math.MaxInt, cfg.PackingLookback)
 	}
 
 	return nil

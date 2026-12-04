@@ -47,11 +47,11 @@ import (
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/catalog/internal"
 	sqlcat "github.com/apache/iceberg-go/catalog/sql"
+	"github.com/apache/iceberg-go/internal/uuid"
 	_ "github.com/apache/iceberg-go/io/gocloud"
 	"github.com/apache/iceberg-go/metrics"
 	"github.com/apache/iceberg-go/table"
 	"github.com/apache/iceberg-go/view"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -2256,7 +2256,7 @@ func (s *SqliteCatalogTestSuite) TestStaleAppendWithNoOpExpireRetriesAfterPeerAp
 	s.Require().NoError(err)
 	tx := stale.NewTransaction()
 	s.stageStringRow(ctx, tx, "stale")
-	s.Require().NoError(tx.ExpireSnapshots())
+	s.Require().NoError(tx.ExpireSnapshots(ctx))
 
 	peer, err := cat.LoadTable(ctx, tblID)
 	s.Require().NoError(err)
@@ -2325,7 +2325,7 @@ func (s *SqliteCatalogTestSuite) TestStaleExpireSnapshotsReplansAfterPeerRollbac
 		time.Sleep(time.Millisecond)
 
 		tx := stale.NewTransaction()
-		s.Require().NoError(tx.ExpireSnapshots(table.WithRetainLast(3), table.WithOlderThan(0), table.WithPostCommit(false)))
+		s.Require().NoError(tx.ExpireSnapshots(ctx, table.WithRetainLast(3), table.WithOlderThan(0), table.WithPostCommit(false)))
 		_, err = tx.Commit(ctx)
 		s.Require().NoError(err)
 
@@ -2391,7 +2391,7 @@ func (s *SqliteCatalogTestSuite) TestStaleExpireWithStagedBranchReplansAfterPeer
 		tx, err := stale.NewTransactionOnBranch("feature")
 		s.Require().NoError(err)
 		s.stageStringRow(ctx, tx, "stale")
-		s.Require().NoError(tx.ExpireSnapshots(table.WithRetainLast(1), table.WithOlderThan(0), table.WithPostCommit(false)))
+		s.Require().NoError(tx.ExpireSnapshots(ctx, table.WithRetainLast(1), table.WithOlderThan(0), table.WithPostCommit(false)))
 		_, err = tx.Commit(ctx)
 		s.Require().NoError(err)
 
@@ -2451,7 +2451,7 @@ func (s *SqliteCatalogTestSuite) TestStaleAppendAndExpireReplansAfterPeerRollbac
 
 		tx := stale.NewTransaction()
 		s.stageStringRow(ctx, tx, "a")
-		s.Require().NoError(tx.ExpireSnapshots(table.WithRetainLast(3), table.WithOlderThan(0)))
+		s.Require().NoError(tx.ExpireSnapshots(ctx, table.WithRetainLast(3), table.WithOlderThan(0)))
 
 		peer, err := cat.LoadTable(ctx, tblID)
 		s.Require().NoError(err)
@@ -2490,7 +2490,7 @@ func (s *SqliteCatalogTestSuite) TestStaleExpireSnapshotsKeepsBranchPeerCreated(
 		time.Sleep(time.Millisecond)
 
 		tx := stale.NewTransaction()
-		s.Require().NoError(tx.ExpireSnapshots(table.WithRetainLast(1), table.WithOlderThan(0)))
+		s.Require().NoError(tx.ExpireSnapshots(ctx, table.WithRetainLast(1), table.WithOlderThan(0)))
 
 		// Creating an unread ref causes no conflict, so append to force a retry.
 		_, _, err = cat.CommitTable(ctx, tblID, nil, []table.Update{

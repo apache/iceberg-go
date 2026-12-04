@@ -31,9 +31,9 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table"
 	"github.com/apache/iceberg-go/view"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/uptrace/bun/driver/sqliteshim"
 )
@@ -242,7 +242,7 @@ func TestRenameViewPreservesUnknownCommitError(t *testing.T) {
 	require.NoError(t, err)
 	wrapped := &renameCommitErrorDriver{Driver: base.Driver(), err: cause}
 	require.NoError(t, base.Close())
-	name := "rename-commit-error-" + uuid.NewString()
+	name := "rename-commit-error-" + uuid.New().String()
 	sql.Register(name, wrapped)
 	db, err := sql.Open(name, filepath.Join(t.TempDir(), "catalog.db"))
 	require.NoError(t, err)

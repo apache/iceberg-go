@@ -48,9 +48,9 @@ import (
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/catalog/sql"
 	"github.com/apache/iceberg-go/internal/iomock"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -2024,7 +2024,7 @@ func (t *TableWritingTestSuite) TestExpireSnapshots() {
 	t.Require().Equal(5, len(tbl.Metadata().Snapshots()))
 
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.ExpireSnapshots(table.WithOlderThan(0), table.WithRetainLast(2)))
+	t.Require().NoError(tx.ExpireSnapshots(ctx, table.WithOlderThan(0), table.WithRetainLast(2)))
 	tbl, err = tx.Commit(ctx)
 	t.Require().NoError(err)
 	t.Require().Equal(2, len(tbl.Metadata().Snapshots()))
@@ -2078,7 +2078,7 @@ func (t *TableWritingTestSuite) TestExpireSnapshotsNoOpWhenNothingToExpire() {
 	// - RetainLast(10) keeps more snapshots than we have
 	// - OlderThan(time.Hour) won't expire recent snapshots
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.ExpireSnapshots(table.WithOlderThan(time.Hour), table.WithRetainLast(10)))
+	t.Require().NoError(tx.ExpireSnapshots(ctx, table.WithOlderThan(time.Hour), table.WithRetainLast(10)))
 	tbl, err = tx.Commit(ctx)
 	t.Require().NoError(err)
 
@@ -2139,7 +2139,7 @@ func (t *TableWritingTestSuite) TestExpireSnapshotsUsesTableProperties() {
 
 	// Call ExpireSnapshots with NO options — must rely entirely on table properties.
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.ExpireSnapshots())
+	t.Require().NoError(tx.ExpireSnapshots(ctx))
 	tbl, err = tx.Commit(ctx)
 	t.Require().NoError(err)
 
@@ -2196,7 +2196,7 @@ func (t *TableWritingTestSuite) TestExpireSnapshotsWithMissingParent() {
 
 	// Expire the first 3 snapshots, keeping only the last 2
 	tx := tbl.NewTransaction()
-	t.Require().NoError(tx.ExpireSnapshots(table.WithOlderThan(0), table.WithRetainLast(2)))
+	t.Require().NoError(tx.ExpireSnapshots(ctx, table.WithOlderThan(0), table.WithRetainLast(2)))
 	tbl, err = tx.Commit(ctx)
 	t.Require().NoError(err)
 	t.Require().Equal(2, len(tbl.Metadata().Snapshots()))
@@ -2226,7 +2226,7 @@ func (t *TableWritingTestSuite) TestExpireSnapshotsWithMissingParent() {
 	// This should succeed without error despite the missing parent.
 	// WithRetainLast(2) will cause it to walk back through snapshot 4's parent chain,
 	// encountering the missing snapshot 3.
-	err = tx.ExpireSnapshots(table.WithOlderThan(0), table.WithRetainLast(2))
+	err = tx.ExpireSnapshots(ctx, table.WithOlderThan(0), table.WithRetainLast(2))
 	t.Require().NoError(err, "ExpireSnapshots should handle missing parent gracefully")
 
 	tbl, err = tx.Commit(ctx)
@@ -2325,7 +2325,7 @@ func (t *TableWritingTestSuite) TestExpireSnapshotsReplansAfterRefRollback() {
 
 		ctx := context.Background()
 		tx := tbl.NewTransaction()
-		t.Require().NoError(tx.ExpireSnapshots(table.WithOlderThan(0), table.WithRetainLast(3)))
+		t.Require().NoError(tx.ExpireSnapshots(ctx, table.WithOlderThan(0), table.WithRetainLast(3)))
 
 		var err error
 		cat.metadata, _, err = cat.CommitTable(ctx, tbl.Identifier(), nil, []table.Update{
@@ -2360,7 +2360,7 @@ func (t *TableWritingTestSuite) TestExpireSnapshotsReplansAfterRefUpdate() {
 			func(ctx context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, cat)
 
 		tx := tbl.NewTransaction()
-		t.Require().NoError(tx.ExpireSnapshots(table.WithOlderThan(time.Hour), table.WithRetainLast(1)))
+		t.Require().NoError(tx.ExpireSnapshots(ctx, table.WithOlderThan(time.Hour), table.WithRetainLast(1)))
 		staged, err := tx.StagedTable()
 		t.Require().NoError(err)
 		t.Require().Nil(staged.Metadata().SnapshotByName("expiring-tag"), "the staged plan removes the tag")

@@ -26,7 +26,6 @@ import (
 	"strings"
 
 	"github.com/apache/iceberg-go/internal"
-	"github.com/google/uuid"
 )
 
 // BooleanExprVisitor is an interface for recursively visiting the nodes of a
@@ -493,7 +492,7 @@ func doCmp(st StructLike, term BoundTerm, lit Literal) int {
 	case StringType:
 		return typedCmp[string](st, term, lit)
 	case UUIDType:
-		return typedCmp[uuid.UUID](st, term, lit)
+		return typedCmp[UUID](st, term, lit)
 	case DecimalType:
 		return typedCmp[Decimal](st, term, lit)
 	case VariantType:
@@ -1071,7 +1070,7 @@ func (sanitizeVisitor) VisitBound(pred BoundPredicate) sanitizedResult {
 	// Rebuild over the column name as an unbound reference: the sanitized form is
 	// only serialized or logged, and an unbound predicate with a masked string
 	// literal serializes without needing the field's type.
-	ref := Reference(pred.Term().Ref().Field().Name)
+	ref := Reference(boundRefName(pred.Term().Ref()))
 	term := unboundTermForBound(pred.Term(), ref)
 	switch p := pred.(type) {
 	case BoundUnaryPredicate:

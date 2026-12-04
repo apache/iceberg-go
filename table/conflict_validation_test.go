@@ -32,8 +32,8 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/internal"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -555,7 +555,7 @@ func TestCanonicalPartitionKey(t *testing.T) {
 		{"string", map[int]any{1: "x"}, map[int]any{1: "y"}},
 		{"string vs its bytes", map[int]any{1: "x"}, map[int]any{1: []byte("x")}},
 		{"bytes", map[int]any{1: []byte{0xde}}, map[int]any{1: []byte{0xad}}},
-		{"uuid", map[int]any{1: sampleUUID}, map[int]any{1: uuid.Nil}},
+		{"uuid", map[int]any{1: sampleUUID}, map[int]any{1: uuid.UUID{}}},
 		{"decimal value", map[int]any{1: dec}, map[int]any{1: decOther}},
 		{"decimal scale", map[int]any{1: dec}, map[int]any{1: decOtherScale}},
 		{"different field ids", map[int]any{1: int64(1)}, map[int]any{2: int64(1)}},
