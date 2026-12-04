@@ -449,7 +449,7 @@ func (n *nameMapProjectVisitor) Schema(_ *Schema, _ *MappedField, structResult N
 
 func (n *nameMapProjectVisitor) Struct(_ StructType, _ *MappedField, fieldResults []NestedField) NestedField {
 	return NestedField{
-		Type: &StructType{fields: fieldResults},
+		Type: newStructType(fieldResults),
 	}
 }
 
@@ -488,11 +488,7 @@ func (n *nameMapProjectVisitor) List(lt ListType, listPartner *MappedField, elem
 	elementID := n.mappedFieldID(listPartner, "element")
 
 	return NestedField{
-		Type: &ListType{
-			elementID:       elementID,
-			element:         elemResult.Type,
-			elementRequired: lt.elementRequired,
-		},
+		Type: NewListType(elementID, elemResult.Type, lt.ElementRequired()),
 	}
 }
 
@@ -506,13 +502,7 @@ func (n *nameMapProjectVisitor) Map(m MapType, mapPartner *MappedField, keyResul
 	valID := n.mappedFieldID(mapPartner, "value")
 
 	return NestedField{
-		Type: &MapType{
-			keyID:         keyID,
-			keyType:       keyResult.Type,
-			valueID:       valID,
-			valueType:     valResult.Type,
-			valueRequired: m.valueRequired,
-		},
+		Type: NewMapType(keyID, keyResult.Type, valID, valResult.Type, m.ValueRequired()),
 	}
 }
 
@@ -552,7 +542,7 @@ func ApplyNameMapping(schemaWithoutIDs *Schema, nameMapping NameMapping) (*Schem
 		return nil, err
 	}
 
-	fields := top.Type.(*StructType).fields
+	fields := top.Type.(StructType).fieldList()
 	if err := checkDuplicateFieldIDs(nil, fields); err != nil {
 		return nil, err
 	}
@@ -567,8 +557,8 @@ func (createMapping) Schema(_ *Schema, result []MappedField) []MappedField {
 }
 
 func (createMapping) Struct(st StructType, result [][]MappedField) []MappedField {
-	output := make([]MappedField, len(st.fields))
-	for i, field := range st.fields {
+	output := make([]MappedField, len(st.fieldList()))
+	for i, field := range st.fieldList() {
 		output[i] = MappedField{
 			Names:   []string{field.Name},
 			FieldID: &field.ID,
@@ -586,7 +576,7 @@ func (createMapping) Field(_ NestedField, result []MappedField) []MappedField {
 func (createMapping) List(listType ListType, elemResult []MappedField) []MappedField {
 	return []MappedField{{
 		Names:   []string{"element"},
-		FieldID: &listType.elementID,
+		FieldID: new(listType.ElementID()),
 		Fields:  elemResult,
 	}}
 }
@@ -595,12 +585,12 @@ func (createMapping) Map(mapType MapType, keyResult, valResult []MappedField) []
 	return []MappedField{
 		{
 			Names:   []string{"key"},
-			FieldID: &mapType.keyID,
+			FieldID: new(mapType.KeyID()),
 			Fields:  keyResult,
 		},
 		{
 			Names:   []string{"value"},
-			FieldID: &mapType.valueID,
+			FieldID: new(mapType.ValueID()),
 			Fields:  valResult,
 		},
 	}

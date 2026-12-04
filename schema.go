@@ -30,8 +30,6 @@ import (
 	"unicode"
 	"unicode/utf16"
 	"unicode/utf8"
-
-	"github.com/apache/iceberg-go/internal"
 )
 
 // Schema is an Iceberg table schema, represented as a struct with
@@ -91,7 +89,7 @@ func NewSchema(id int, fields ...NestedField) *Schema {
 // and types are not modified, and the schema keeps its own copy of
 // identifierIDs.
 func NewSchemaWithIdentifiers(id int, identifierIDs []int, fields ...NestedField) *Schema {
-	fields, _ = normalizeDefaults(fields)
+	fields, _ = normalizeDefaults(detachFields(fields))
 	s := &Schema{ID: id, fields: fields, identifierFieldIDs: slices.Clone(identifierIDs)}
 	s.init()
 
@@ -151,7 +149,7 @@ func (s *Schema) ValidateIdentifierFields() error {
 			if !ok {
 				return fmt.Errorf("%w: identifier field %q has unknown parent %d", ErrInvalidSchema, field.Name, parentID)
 			}
-			if _, isStruct := parent.Type.(*StructType); !isStruct {
+			if _, isStruct := parent.Type.(StructType); !isStruct {
 				return fmt.Errorf("%w: identifier field %q cannot be nested in %q", ErrInvalidSchema, field.Name, parent.Name)
 			}
 			if !parent.Required {
@@ -198,21 +196,21 @@ func checkFieldIDs(seen map[int]string, fields []NestedField, allIDs bool) error
 		// Recurse into nested types without touching the type pointer for
 		// primitives — only StructType, ListType, and MapType carry child fields.
 		switch t := f.Type.(type) {
-		case *StructType:
-			if t != nil {
-				if err := checkFieldIDs(seen, t.fields, allIDs); err != nil {
+		case StructType:
+			if t.p != nil {
+				if err := checkFieldIDs(seen, t.fieldList(), allIDs); err != nil {
 					return err
 				}
 			}
-		case *ListType:
-			if t != nil {
+		case ListType:
+			if t.p != nil {
 				elem := t.ElementField()
 				if err := checkFieldIDs(seen, []NestedField{elem}, allIDs); err != nil {
 					return err
 				}
 			}
-		case *MapType:
-			if t != nil {
+		case MapType:
+			if t.p != nil {
 				if err := checkFieldIDs(seen, []NestedField{t.KeyField(), t.ValueField()}, allIDs); err != nil {
 					return err
 				}
@@ -270,7 +268,7 @@ func (s *Schema) FlatFields() (iter.Seq[NestedField], error) {
 
 	return func(yield func(NestedField) bool) {
 		for field := range maps.Values(fields) {
-			if !yield(cloneField(field)) {
+			if !yield(field.detached()) {
 				return
 			}
 		}
@@ -385,26 +383,27 @@ func (s *Schema) NameMapping() NameMapping { return s.lazyNameMapping() }
 func (s *Schema) Type() string { return "struct" }
 
 // AsStruct returns a Struct with the same fields as the schema which can
-// then be used as a Type.
-func (s *Schema) AsStruct() StructType { return StructType{fields: cloneFields(s.fields)} }
-
-// asStructRef returns a read-only view over the schema field slice for
-// internal callers that only traverse fields and must avoid clone-on-read
-// overhead on hot paths.
-func (s *Schema) asStructRef() StructType { return StructType{fields: s.fields} }
+// then be used as a Type. It shares the schema's fields, which cannot change.
+func (s *Schema) AsStruct() StructType { return newStructType(s.fields) }
 
 func (s *Schema) NumFields() int          { return len(s.fields) }
-func (s *Schema) Field(i int) NestedField { return cloneField(s.fields[i]) }
-func (s *Schema) Fields() []NestedField   { return cloneFields(s.fields) }
+func (s *Schema) Field(i int) NestedField { return s.fields[i].detached() }
 
-// FieldsRef returns the schema-owned fields for trusted internal callers.
-// The returned slice and everything reachable through the fields must be
-// treated as read-only.
-//
-// FieldsRef is for use by iceberg-go's own packages only: its sentinel argument
-// cannot be constructed outside this module. It is not covered by the module's
-// compatibility guarantees. Use [Schema.Fields] instead.
-func (s *Schema) FieldsRef(_ internal.SchemaRef) []NestedField { return s.fields }
+// Fields returns a copy of the schema's top-level fields. Use NumFields and
+// Field, or All, to read them without copying the slice.
+func (s *Schema) Fields() []NestedField { return detachFields(s.fields) }
+
+// All returns an iterator over the schema's top-level fields and their
+// positions. It does not copy the field list.
+func (s *Schema) All() iter.Seq2[int, NestedField] {
+	return func(yield func(int, NestedField) bool) {
+		for i, f := range s.fields {
+			if !yield(i, f.detached()) {
+				return
+			}
+		}
+	}
+}
 
 // IdentifierFieldIDs returns a copy of the IDs of the schema's identifier
 // fields.
@@ -495,57 +494,6 @@ func (s *Schema) MarshalJSON() ([]byte, error) {
 	}{Type: "struct", Fields: fields, ID: s.ID, IdentifierFieldIDs: ids})
 }
 
-func cloneFields(fields []NestedField) []NestedField {
-	if len(fields) == 0 {
-		return nil
-	}
-
-	cloned := make([]NestedField, len(fields))
-	for i, field := range fields {
-		cloned[i] = cloneField(field)
-	}
-
-	return cloned
-}
-
-func cloneField(field NestedField) NestedField {
-	return NestedField{
-		ID:             field.ID,
-		Name:           field.Name,
-		Type:           cloneType(field.Type),
-		Required:       field.Required,
-		Doc:            field.Doc,
-		InitialDefault: CloneDefaultValue(field.InitialDefault),
-		WriteDefault:   CloneDefaultValue(field.WriteDefault),
-	}
-}
-
-func cloneType(t Type) Type {
-	if t == nil {
-		return nil
-	}
-
-	switch typed := t.(type) {
-	case *StructType:
-		return &StructType{fields: cloneFields(typed.fields)}
-	case *ListType:
-		cloned := *typed
-		cloned.element = cloneType(typed.element)
-
-		return &cloned
-	case *MapType:
-		cloned := *typed
-		cloned.keyType = cloneType(typed.keyType)
-		cloned.valueType = cloneType(typed.valueType)
-
-		return &cloned
-	default:
-		// Leaf and parameterized non-container types are immutable value objects,
-		// so sharing them between clones is safe.
-		return t
-	}
-}
-
 // FindColumnName returns the name of the column identified by the
 // passed in field id. The second return value reports whether or
 // not the field id was found in the schema.
@@ -606,27 +554,10 @@ func (s *Schema) findFieldByNameCaseInsensitive(name string) (NestedField, bool,
 // FindFieldByID is like [*Schema.FindColumnName], but returns the whole
 // field rather than just the field name.
 func (s *Schema) FindFieldByID(id int) (NestedField, bool) {
-	f, ok := s.FindFieldByIDRef(id, internal.SchemaRef{})
-	if ok {
-		f = cloneField(f)
-	}
-
-	return f, ok
-}
-
-// FindFieldByIDRef returns a schema-owned field without cloning it. The returned
-// field is a value copy, but its Type and everything reachable from that Type
-// are shared with the schema and must be treated as read-only. This method is
-// limited to internal callers that need to avoid clone-on-read overhead.
-//
-// FindFieldByIDRef is for use by iceberg-go's own packages only: its sentinel
-// argument cannot be constructed outside this module. It is not covered by the
-// module's compatibility guarantees. Use [Schema.FindFieldByID] instead.
-func (s *Schema) FindFieldByIDRef(id int, _ internal.SchemaRef) (NestedField, bool) {
 	idx, _ := s.lazyIDToField()
 	f, ok := idx[id]
 
-	return f, ok
+	return f.detached(), ok
 }
 
 // FindTypeByID is like [*Schema.FindFieldByID], but returns only the data
@@ -747,17 +678,17 @@ func highestFieldIDFields(fields []NestedField) int {
 
 func highestFieldIDType(typ Type) int {
 	switch typ := typ.(type) {
-	case *StructType:
-		if typ != nil {
-			return highestFieldIDFields(typ.fields)
+	case StructType:
+		if typ.p != nil {
+			return highestFieldIDFields(typ.fieldList())
 		}
-	case *ListType:
-		if typ != nil {
-			return max(typ.elementID, highestFieldIDType(typ.element))
+	case ListType:
+		if typ.p != nil {
+			return max(typ.ElementID(), highestFieldIDType(typ.Element()))
 		}
-	case *MapType:
-		if typ != nil {
-			return max(typ.keyID, typ.valueID, highestFieldIDType(typ.keyType), highestFieldIDType(typ.valueType))
+	case MapType:
+		if typ.p != nil {
+			return max(typ.KeyID(), typ.ValueID(), highestFieldIDType(typ.KeyType()), highestFieldIDType(typ.ValueType()))
 		}
 	}
 
@@ -923,16 +854,17 @@ func Visit[T any](sc *Schema, visitor SchemaVisitor[T]) (res T, err error) {
 		}
 	}()
 
-	return visitor.Schema(sc, visitStruct(sc.asStructRef(), visitor)), nil
+	return visitor.Schema(sc, visitStruct(sc.AsStruct(), visitor)), nil
 }
 
 func visitStruct[T any](obj StructType, visitor SchemaVisitor[T]) T {
-	results := make([]T, len(obj.fields))
+	results := make([]T, len(obj.fieldList()))
 
 	bf, _ := visitor.(BeforeFieldVisitor)
 	af, _ := visitor.(AfterFieldVisitor)
 
-	for i, f := range obj.fields {
+	for i, f := range obj.fieldList() {
+		f = f.detached()
 		if bf != nil {
 			bf.BeforeField(f)
 		}
@@ -1005,12 +937,12 @@ func visitMap[T any](obj MapType, visitor SchemaVisitor[T]) T {
 
 func visitField[T any](f NestedField, visitor SchemaVisitor[T]) T {
 	switch typ := f.Type.(type) {
-	case *StructType:
-		return visitStruct(*typ, visitor)
-	case *ListType:
-		return visitList(*typ, visitor)
-	case *MapType:
-		return visitMap(*typ, visitor)
+	case StructType:
+		return visitStruct(typ, visitor)
+	case ListType:
+		return visitList(typ, visitor)
+	case MapType:
+		return visitMap(typ, visitor)
 	case VariantType:
 		if perPrimitive, ok := visitor.(SchemaVisitorPerPrimitiveType[T]); ok {
 			return perPrimitive.VisitVariant()
@@ -1094,14 +1026,14 @@ func PreOrderVisit[T any](sc *Schema, visitor PreOrderSchemaVisitor[T]) (res T, 
 	}()
 
 	return visitor.Schema(sc, func() T {
-		return visitStructPreOrder(sc.asStructRef(), visitor)
+		return visitStructPreOrder(sc.AsStruct(), visitor)
 	}), nil
 }
 
 func visitStructPreOrder[T any](obj StructType, visitor PreOrderSchemaVisitor[T]) T {
-	results := make([]func() T, len(obj.fields))
+	results := make([]func() T, len(obj.fieldList()))
 
-	for i, f := range obj.fields {
+	for i, f := range obj.fieldList() {
 		results[i] = func() T {
 			return visitFieldPreOrder(f, visitor)
 		}
@@ -1127,12 +1059,12 @@ func visitMapPreOrder[T any](obj MapType, visitor PreOrderSchemaVisitor[T]) T {
 func visitFieldPreOrder[T any](f NestedField, visitor PreOrderSchemaVisitor[T]) T {
 	var fn func() T
 	switch typ := f.Type.(type) {
-	case *StructType:
-		fn = func() T { return visitStructPreOrder(*typ, visitor) }
-	case *ListType:
-		fn = func() T { return visitListPreOrder(*typ, visitor) }
-	case *MapType:
-		fn = func() T { return visitMapPreOrder(*typ, visitor) }
+	case StructType:
+		fn = func() T { return visitStructPreOrder(typ, visitor) }
+	case ListType:
+		fn = func() T { return visitListPreOrder(typ, visitor) }
+	case MapType:
+		fn = func() T { return visitMapPreOrder(typ, visitor) }
 	case VariantType:
 		fn = func() T { return visitor.Variant(typ) }
 	default:
@@ -1167,14 +1099,14 @@ func (i *indexByID) Field(field NestedField, _ map[int]NestedField) map[int]Nest
 }
 
 func (i *indexByID) List(list ListType, _ map[int]NestedField) map[int]NestedField {
-	i.index[list.elementID] = list.ElementField()
+	i.index[list.ElementID()] = list.ElementField()
 
 	return i.index
 }
 
 func (i *indexByID) Map(mapType MapType, _, _ map[int]NestedField) map[int]NestedField {
-	i.index[mapType.keyID] = mapType.KeyField()
-	i.index[mapType.valueID] = mapType.ValueField()
+	i.index[mapType.KeyID()] = mapType.KeyField()
+	i.index[mapType.ValueID()] = mapType.ValueField()
 
 	return i.index
 }
@@ -1320,27 +1252,27 @@ func (i *indexByName) Field(field NestedField, _ map[string]int) map[string]int 
 }
 
 func (i *indexByName) List(list ListType, _ map[string]int) map[string]int {
-	i.addField(list.ElementField().Name, list.elementID)
+	i.addField(list.ElementField().Name, list.ElementID())
 
 	return i.index
 }
 
 func (i *indexByName) Map(mapType MapType, _, _ map[string]int) map[string]int {
-	i.addField(mapType.KeyField().Name, mapType.keyID)
-	i.addField(mapType.ValueField().Name, mapType.valueID)
+	i.addField(mapType.KeyField().Name, mapType.KeyID())
+	i.addField(mapType.ValueField().Name, mapType.ValueID())
 
 	return i.index
 }
 
 func (i *indexByName) BeforeListElement(elem NestedField) {
-	if _, ok := elem.Type.(*StructType); !ok && i.shortNameId != nil {
+	if _, ok := elem.Type.(StructType); !ok && i.shortNameId != nil {
 		i.shortPath.push(elem.Name)
 	}
 	i.fullPath.push(elem.Name)
 }
 
 func (i *indexByName) AfterListElement(elem NestedField) {
-	if _, ok := elem.Type.(*StructType); !ok && i.shortNameId != nil {
+	if _, ok := elem.Type.(StructType); !ok && i.shortNameId != nil {
 		i.shortPath.pop()
 	}
 	i.fullPath.pop()
@@ -1373,7 +1305,7 @@ func PruneColumns(schema *Schema, selected map[int]Void, selectFullTypes bool) (
 
 	n, ok := result.(NestedType)
 	if !ok {
-		n = &StructType{}
+		n = StructType{}
 	}
 
 	newIdentifierIDs := make([]int, 0, len(schema.identifierFieldIDs))
@@ -1400,7 +1332,7 @@ func (p *pruneColVisitor) Schema(_ *Schema, structResult Type) Type {
 }
 
 func (p *pruneColVisitor) Struct(st StructType, fieldResults []Type) Type {
-	selected, fields := []NestedField{}, st.fields
+	selected, fields := []NestedField{}, st.fieldList()
 	sameType := true
 
 	for i, t := range fieldResults {
@@ -1425,9 +1357,9 @@ func (p *pruneColVisitor) Struct(st StructType, fieldResults []Type) Type {
 	if len(selected) > 0 {
 		if len(selected) == len(fields) && sameType {
 			// nothing changed, return the original
-			return &st
+			return st
 		} else {
-			return &StructType{fields: selected}
+			return newStructType(selected)
 		}
 	}
 
@@ -1448,7 +1380,7 @@ func (p *pruneColVisitor) Field(field NestedField, fieldResult Type) Type {
 		return field.Type
 	}
 
-	if _, ok := field.Type.(*StructType); ok {
+	if _, ok := field.Type.(StructType); ok {
 		return p.projectSelectedStruct(fieldResult)
 	}
 
@@ -1466,105 +1398,96 @@ func (p *pruneColVisitor) Field(field NestedField, fieldResult Type) Type {
 }
 
 func (p *pruneColVisitor) List(list ListType, elemResult Type) Type {
-	_, ok := p.selected[list.elementID]
+	_, ok := p.selected[list.ElementID()]
 	if !ok {
 		if elemResult != nil {
-			return p.projectList(&list, elemResult)
+			return p.projectList(list, elemResult)
 		}
 
 		return nil
 	}
 
 	if p.fullTypes {
-		return &list
+		return list
 	}
 
-	_, ok = list.element.(*StructType)
-	if list.element != nil && ok {
+	_, ok = list.Element().(StructType)
+	if list.Element() != nil && ok {
 		projected := p.projectSelectedStruct(elemResult)
 
-		return p.projectList(&list, projected)
+		return p.projectList(list, projected)
 	}
 
-	if _, ok = list.element.(PrimitiveType); !ok {
+	if _, ok = list.Element().(PrimitiveType); !ok {
 		panic(fmt.Errorf("%w: cannot explicitly project List or Map types, %d of type %s was selected",
-			ErrInvalidSchema, list.elementID, list.element))
+			ErrInvalidSchema, list.ElementID(), list.Element()))
 	}
 
-	return &list
+	return list
 }
 
 func (p *pruneColVisitor) Map(mapType MapType, keyResult, valueResult Type) Type {
-	_, ok := p.selected[mapType.valueID]
+	_, ok := p.selected[mapType.ValueID()]
 	if !ok {
 		if valueResult != nil {
-			return p.projectMap(&mapType, valueResult)
+			return p.projectMap(mapType, valueResult)
 		}
 
-		if _, ok = p.selected[mapType.keyID]; ok {
-			return &mapType
+		if _, ok = p.selected[mapType.KeyID()]; ok {
+			return mapType
 		}
 
 		return nil
 	}
 
 	if p.fullTypes {
-		return &mapType
+		return mapType
 	}
 
-	_, ok = mapType.valueType.(*StructType)
-	if mapType.valueType != nil && ok {
+	_, ok = mapType.ValueType().(StructType)
+	if mapType.ValueType() != nil && ok {
 		projected := p.projectSelectedStruct(valueResult)
 
-		return p.projectMap(&mapType, projected)
+		return p.projectMap(mapType, projected)
 	}
 
-	if _, ok = mapType.valueType.(PrimitiveType); !ok {
+	if _, ok = mapType.ValueType().(PrimitiveType); !ok {
 		panic(fmt.Errorf("%w: cannot explicitly project List or Map types, Map value %d of type %s was selected",
-			ErrInvalidSchema, mapType.valueID, mapType.valueType))
+			ErrInvalidSchema, mapType.ValueID(), mapType.ValueType()))
 	}
 
-	return &mapType
+	return mapType
 }
 
 func (p *pruneColVisitor) Primitive(_ PrimitiveType) Type { return nil }
 func (p *pruneColVisitor) Variant(_ VariantType) Type     { return nil }
 
-func (*pruneColVisitor) projectSelectedStruct(projected Type) *StructType {
+func (*pruneColVisitor) projectSelectedStruct(projected Type) StructType {
 	if projected == nil {
-		return &StructType{}
+		return StructType{}
 	}
 
-	if ty, ok := projected.(*StructType); ok {
+	if ty, ok := projected.(StructType); ok {
 		return ty
 	}
 
 	panic(fmt.Errorf("%w: expected a struct type, got %T", ErrInvalidSchema, projected))
 }
 
-func (*pruneColVisitor) projectList(listType *ListType, elementResult Type) *ListType {
-	if listType.element.Equals(elementResult) {
+func (*pruneColVisitor) projectList(listType ListType, elementResult Type) ListType {
+	if listType.Element().Equals(elementResult) {
 		return listType
 	}
 
-	return &ListType{
-		elementID: listType.elementID, element: elementResult,
-		elementRequired: listType.elementRequired,
-	}
+	return NewListType(listType.ElementID(), elementResult, listType.ElementRequired())
 }
 
-func (*pruneColVisitor) projectMap(mapType *MapType, valueResult Type) *MapType {
-	if mapType.valueType.Equals(valueResult) {
+func (*pruneColVisitor) projectMap(mapType MapType, valueResult Type) MapType {
+	if mapType.ValueType().Equals(valueResult) {
 		return mapType
 	}
 
-	return &MapType{
-		keyID:         mapType.keyID,
-		valueID:       mapType.valueID,
-		keyType:       mapType.keyType,
-		valueType:     valueResult,
-		valueRequired: mapType.valueRequired,
-	}
+	return NewMapType(mapType.KeyID(), mapType.KeyType(), mapType.ValueID(), valueResult, mapType.ValueRequired())
 }
 
 // IndexParents generates an index of field IDs to their parent field
@@ -1600,7 +1523,7 @@ func (i *indexParents) Struct(st StructType, _ []map[int]int) map[int]int {
 	stackLen := len(i.idStack)
 	if stackLen > 0 {
 		parent = i.idStack[stackLen-1]
-		for _, f := range st.fields {
+		for _, f := range st.fieldList() {
 			i.idToParent[f.ID] = parent
 		}
 	}
@@ -1613,15 +1536,15 @@ func (i *indexParents) Field(NestedField, map[int]int) map[int]int {
 }
 
 func (i *indexParents) List(list ListType, _ map[int]int) map[int]int {
-	i.idToParent[list.elementID] = i.idStack[len(i.idStack)-1]
+	i.idToParent[list.ElementID()] = i.idStack[len(i.idStack)-1]
 
 	return i.idToParent
 }
 
 func (i *indexParents) Map(mapType MapType, _, _ map[int]int) map[int]int {
 	parent := i.idStack[len(i.idStack)-1]
-	i.idToParent[mapType.keyID] = parent
-	i.idToParent[mapType.valueID] = parent
+	i.idToParent[mapType.KeyID()] = parent
+	i.idToParent[mapType.ValueID()] = parent
 
 	return i.idToParent
 }
@@ -1642,7 +1565,7 @@ func (buildPosAccessors) Schema(_ *Schema, structResult map[int]accessor) map[in
 
 func (buildPosAccessors) Struct(st StructType, fieldResults []map[int]accessor) map[int]accessor {
 	result := map[int]accessor{}
-	for pos, f := range st.fields {
+	for pos, f := range st.fieldList() {
 		if innerMap := fieldResults[pos]; len(innerMap) != 0 {
 			for inner, acc := range innerMap {
 				result[inner] = accessor{pos: pos, inner: &acc}
@@ -1711,13 +1634,13 @@ func (s *setFreshIDs) Schema(_ *Schema, structResult func() Type) Type {
 
 func (s *setFreshIDs) Struct(st StructType, fieldResults []func() Type) Type {
 	// Assign all sibling IDs before recursing, matching Java.
-	newIDs := make([]int, len(st.fields))
-	for idx, f := range st.fields {
+	newIDs := make([]int, len(st.fieldList()))
+	for idx, f := range st.fieldList() {
 		newIDs[idx] = s.getAndInc(f.ID)
 	}
 
-	newFields := make([]NestedField, len(st.fields))
-	for idx, f := range st.fields {
+	newFields := make([]NestedField, len(st.fieldList()))
+	for idx, f := range st.fieldList() {
 		newFields[idx] = NestedField{
 			ID:             newIDs[idx],
 			Name:           f.Name,
@@ -1729,7 +1652,7 @@ func (s *setFreshIDs) Struct(st StructType, fieldResults []func() Type) Type {
 		}
 	}
 
-	return &StructType{fields: newFields}
+	return newStructType(newFields)
 }
 
 func (s *setFreshIDs) Field(_ NestedField, fieldResult func() Type) Type {
@@ -1737,26 +1660,16 @@ func (s *setFreshIDs) Field(_ NestedField, fieldResult func() Type) Type {
 }
 
 func (s *setFreshIDs) List(list ListType, elemResult func() Type) Type {
-	elemID := s.getAndInc(list.elementID)
+	elemID := s.getAndInc(list.ElementID())
 
-	return &ListType{
-		elementID:       elemID,
-		element:         elemResult(),
-		elementRequired: list.elementRequired,
-	}
+	return NewListType(elemID, elemResult(), list.ElementRequired())
 }
 
 func (s *setFreshIDs) Map(mapType MapType, keyResult, valueResult func() Type) Type {
-	keyID := s.getAndInc(mapType.keyID)
-	valueID := s.getAndInc(mapType.valueID)
+	keyID := s.getAndInc(mapType.KeyID())
+	valueID := s.getAndInc(mapType.ValueID())
 
-	return &MapType{
-		keyID:         keyID,
-		valueID:       valueID,
-		keyType:       keyResult(),
-		valueType:     valueResult(),
-		valueRequired: mapType.valueRequired,
-	}
+	return NewMapType(keyID, keyResult(), valueID, valueResult(), mapType.ValueRequired())
 }
 
 func (s *setFreshIDs) Primitive(p PrimitiveType) Type {
@@ -1799,7 +1712,7 @@ func AssignFreshSchemaIDsWithBase(sc, base *Schema, nextID func() int) (*Schema,
 		return nil, err
 	}
 
-	fields := outType.(*StructType).fields
+	fields := outType.(StructType).fieldList()
 	var newIdentifierIDs []int
 	if len(sc.identifierFieldIDs) != 0 {
 		newIdentifierIDs = make([]int, len(sc.identifierFieldIDs))
@@ -1863,7 +1776,7 @@ func VisitSchemaWithPartner[T, P any](sc *Schema, partner P, visitor SchemaWithP
 
 	structPartner := accessor.SchemaPartner(partner)
 
-	return visitor.Schema(sc, partner, visitStructWithPartner(sc.asStructRef(), structPartner, visitor, accessor)), nil
+	return visitor.Schema(sc, partner, visitStructWithPartner(sc.AsStruct(), structPartner, visitor, accessor)), nil
 }
 
 func visitStructWithPartner[T, P any](st StructType, partner P, visitor SchemaWithPartnerVisitor[T, P], accessor PartnerAccessor[P]) T {
@@ -1879,9 +1792,9 @@ func visitStructWithPartner[T, P any](st StructType, partner P, visitor SchemaWi
 	bf, _ := visitor.(beforeField)
 	af, _ := visitor.(afterField)
 
-	fieldResults := make([]T, len(st.fields))
+	fieldResults := make([]T, len(st.fieldList()))
 
-	for i, f := range st.fields {
+	for i, f := range st.fieldList() {
 		fieldPartner := accessor.FieldPartner(partner, f.ID, f.Name)
 		if bf != nil {
 			bf.BeforeField(f, fieldPartner)
@@ -1910,7 +1823,7 @@ func visitListWithPartner[T, P any](listType ListType, partner P, visitor Schema
 	if ble, ok := visitor.(beforeListElem); ok {
 		ble.BeforeListElement(listType.ElementField(), elemPartner)
 	}
-	elemResult := visitTypeWithPartner(listType.element, elemPartner, visitor, accessor)
+	elemResult := visitTypeWithPartner(listType.Element(), elemPartner, visitor, accessor)
 	if ale, ok := visitor.(afterListElem); ok {
 		ale.AfterListElement(listType.ElementField(), elemPartner)
 	}
@@ -1939,7 +1852,7 @@ func visitMapWithPartner[T, P any](m MapType, partner P, visitor SchemaWithPartn
 	if bmk, ok := visitor.(beforeMapKey); ok {
 		bmk.BeforeMapKey(m.KeyField(), keyPartner)
 	}
-	keyResult := visitTypeWithPartner(m.keyType, keyPartner, visitor, accessor)
+	keyResult := visitTypeWithPartner(m.KeyType(), keyPartner, visitor, accessor)
 	if amk, ok := visitor.(afterMapKey); ok {
 		amk.AfterMapKey(m.KeyField(), keyPartner)
 	}
@@ -1948,7 +1861,7 @@ func visitMapWithPartner[T, P any](m MapType, partner P, visitor SchemaWithPartn
 	if bmv, ok := visitor.(beforeMapValue); ok {
 		bmv.BeforeMapValue(m.ValueField(), valPartner)
 	}
-	valResult := visitTypeWithPartner(m.valueType, valPartner, visitor, accessor)
+	valResult := visitTypeWithPartner(m.ValueType(), valPartner, visitor, accessor)
 	if amv, ok := visitor.(afterMapValue); ok {
 		amv.AfterMapValue(m.ValueField(), valPartner)
 	}
@@ -1958,12 +1871,12 @@ func visitMapWithPartner[T, P any](m MapType, partner P, visitor SchemaWithPartn
 
 func visitTypeWithPartner[T, P any](t Type, fieldPartner P, visitor SchemaWithPartnerVisitor[T, P], accessor PartnerAccessor[P]) T {
 	switch t := t.(type) {
-	case *ListType:
-		return visitListWithPartner(*t, fieldPartner, visitor, accessor)
-	case *StructType:
-		return visitStructWithPartner(*t, fieldPartner, visitor, accessor)
-	case *MapType:
-		return visitMapWithPartner(*t, fieldPartner, visitor, accessor)
+	case ListType:
+		return visitListWithPartner(t, fieldPartner, visitor, accessor)
+	case StructType:
+		return visitStructWithPartner(t, fieldPartner, visitor, accessor)
+	case MapType:
+		return visitMapWithPartner(t, fieldPartner, visitor, accessor)
 	case VariantType:
 		return visitor.Variant(t, fieldPartner)
 	default:
@@ -2064,7 +1977,7 @@ func SanitizeColumnNames(sc *Schema) (*Schema, error) {
 	}
 
 	return NewSchemaWithIdentifiers(sc.ID, sc.identifierFieldIDs,
-		result.Type.(*StructType).fields...), nil
+		result.Type.(StructType).fieldList()...), nil
 }
 
 type sanitizeColumnNameVisitor struct{}
@@ -2099,20 +2012,15 @@ func (sanitizeColumnNameVisitor) Struct(_ StructType, fieldResults []NestedField
 		seen[field.Name] = field.ID
 	}
 
-	return NestedField{Type: &StructType{fields: fieldResults}}
+	return NestedField{Type: newStructType(fieldResults)}
 }
 
 func (sanitizeColumnNameVisitor) List(list ListType, elemResult NestedField) NestedField {
-	list.element = elemResult.Type
-
-	return NestedField{Type: &list}
+	return NestedField{Type: NewListType(list.ElementID(), elemResult.Type, list.ElementRequired())}
 }
 
 func (sanitizeColumnNameVisitor) Map(mapType MapType, keyResult, valueResult NestedField) NestedField {
-	mapType.keyType = keyResult.Type
-	mapType.valueType = valueResult.Type
-
-	return NestedField{Type: &mapType}
+	return NestedField{Type: NewMapType(mapType.KeyID(), keyResult.Type, mapType.ValueID(), valueResult.Type, mapType.ValueRequired())}
 }
 
 func (sanitizeColumnNameVisitor) Primitive(p PrimitiveType) NestedField {

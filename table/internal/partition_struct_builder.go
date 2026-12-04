@@ -43,7 +43,7 @@ type partitionFieldBuilder struct {
 
 func NewPartitionStructBuilder(
 	builder *array.StructBuilder,
-	partitionType *iceberg.StructType,
+	partitionType iceberg.StructType,
 ) (*PartitionStructBuilder, error) {
 	arrowType, ok := builder.Type().(*arrow.StructType)
 	if !ok {

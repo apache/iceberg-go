@@ -23,7 +23,6 @@ import (
 	"strings"
 
 	"github.com/apache/iceberg-go"
-	iceberginternal "github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/table"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/service/glue/types"
@@ -75,7 +74,7 @@ func schemasToGlueColumns(metadata table.Metadata, existingColumns []types.Colum
 	// Preserve nil for fields that have never had an Iceberg doc, but keep an
 	// explicit empty string when a documented field was cleared in a later schema.
 	clearedComments := make(map[string]struct{})
-	for _, field := range currentSchema.FieldsRef(iceberginternal.SchemaRef{}) {
+	for _, field := range currentSchema.Fields() {
 		if field.Doc != "" {
 			continue
 		}
@@ -84,7 +83,7 @@ func schemasToGlueColumns(metadata table.Metadata, existingColumns []types.Colum
 			if schema.ID == currentSchema.ID {
 				continue
 			}
-			if previous, ok := schema.FindFieldByIDRef(field.ID, iceberginternal.SchemaRef{}); ok && previous.Doc != "" {
+			if previous, ok := schema.FindFieldByID(field.ID); ok && previous.Doc != "" {
 				clearedComments[strconv.Itoa(field.ID)] = struct{}{}
 
 				break
@@ -114,7 +113,7 @@ func schemasToGlueColumns(metadata table.Metadata, existingColumns []types.Colum
 // schemaToGlueColumns converts an Iceberg schema to a list of Glue columns.
 func schemaToGlueColumns(schema *iceberg.Schema, isCurrent bool) []types.Column {
 	var columns []types.Column
-	for _, field := range schema.FieldsRef(iceberginternal.SchemaRef{}) {
+	for _, field := range schema.Fields() {
 		columns = append(columns, fieldToGlueColumn(field, isCurrent))
 	}
 
@@ -173,7 +172,7 @@ func icebergTypeToGlueType(typ iceberg.Type) string {
 		return fmt.Sprintf("decimal(%d,%d)", t.Precision(), t.Scale())
 	case iceberg.FixedType:
 		return "binary"
-	case *iceberg.StructType:
+	case iceberg.StructType:
 		// For struct types, create a struct<field1:type1,field2:type2,...> representation
 		var fieldStrings []string
 		for _, field := range t.Fields() {
@@ -182,12 +181,12 @@ func icebergTypeToGlueType(typ iceberg.Type) string {
 		}
 
 		return fmt.Sprintf("struct<%s>", strings.Join(fieldStrings, ","))
-	case *iceberg.ListType:
+	case iceberg.ListType:
 		// For list types, create an array<type> representation
 		elementField := t.ElementField()
 
 		return fmt.Sprintf("array<%s>", icebergTypeToGlueType(elementField.Type))
-	case *iceberg.MapType:
+	case iceberg.MapType:
 		// For map types, create a map<keyType,valueType> representation
 		keyField := t.KeyField()
 		valueField := t.ValueField()

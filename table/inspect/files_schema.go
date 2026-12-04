@@ -24,27 +24,27 @@ import (
 // DataFilesSchema returns the common content-file schema used by the files
 // metadata tables. The partition field is omitted for an unpartitioned table,
 // as required by the Iceberg metadata-table spec.
-func DataFilesSchema(partitionType *iceberg.StructType) *iceberg.Schema {
+func DataFilesSchema(partitionType iceberg.StructType) *iceberg.Schema {
 	return iceberg.NewSchema(0, inspectContentFileFields(partitionType)...)
 }
 
 // FilesSchema returns the schema shared by the files metadata tables.
-func FilesSchema(partitionType *iceberg.StructType) *iceberg.Schema {
+func FilesSchema(partitionType iceberg.StructType) *iceberg.Schema {
 	return DataFilesSchema(partitionType)
 }
 
 // AllFilesSchema returns the schema of the all_files metadata table.
-func AllFilesSchema(partitionType *iceberg.StructType) *iceberg.Schema {
+func AllFilesSchema(partitionType iceberg.StructType) *iceberg.Schema {
 	return DataFilesSchema(partitionType)
 }
 
 // AllDataFilesSchema returns the schema of the all_data_files metadata table.
-func AllDataFilesSchema(partitionType *iceberg.StructType) *iceberg.Schema {
+func AllDataFilesSchema(partitionType iceberg.StructType) *iceberg.Schema {
 	return DataFilesSchema(partitionType)
 }
 
 // AllDeleteFilesSchema returns the schema of the all_delete_files metadata table.
-func AllDeleteFilesSchema(partitionType *iceberg.StructType) *iceberg.Schema {
+func AllDeleteFilesSchema(partitionType iceberg.StructType) *iceberg.Schema {
 	return DataFilesSchema(partitionType)
 }
 
@@ -72,14 +72,14 @@ const (
 	inspectContentFieldIDContentSize        = 145
 )
 
-func inspectContentFileFields(partitionType *iceberg.StructType) []iceberg.NestedField {
+func inspectContentFileFields(partitionType iceberg.StructType) []iceberg.NestedField {
 	fields := []iceberg.NestedField{
 		{ID: inspectContentFieldIDContent, Name: "content", Type: iceberg.PrimitiveTypes.Int32, Required: false},
 		{ID: inspectContentFieldIDFilePath, Name: "file_path", Type: iceberg.PrimitiveTypes.String, Required: true},
 		{ID: inspectContentFieldIDFileFormat, Name: "file_format", Type: iceberg.PrimitiveTypes.String, Required: true},
 		{ID: inspectContentFieldIDSpecID, Name: "spec_id", Type: iceberg.PrimitiveTypes.Int32, Required: false},
 	}
-	if partitionType != nil && partitionType.NumFields() > 0 {
+	if partitionType.NumFields() > 0 {
 		fields = append(fields, iceberg.NestedField{
 			ID: inspectContentFieldIDPartition, Name: "partition", Type: partitionType, Required: true,
 		})
@@ -106,10 +106,10 @@ func inspectContentFileFields(partitionType *iceberg.StructType) []iceberg.Neste
 	return fields
 }
 
-func inspectInt64MapType(keyID, valueID int) *iceberg.MapType {
+func inspectInt64MapType(keyID, valueID int) iceberg.MapType {
 	return iceberg.NewMapType(keyID, iceberg.PrimitiveTypes.Int32, valueID, iceberg.PrimitiveTypes.Int64, true)
 }
 
-func inspectBinaryMapType(keyID, valueID int) *iceberg.MapType {
+func inspectBinaryMapType(keyID, valueID int) iceberg.MapType {
 	return iceberg.NewMapType(keyID, iceberg.PrimitiveTypes.Int32, valueID, iceberg.PrimitiveTypes.Binary, true)
 }

@@ -114,7 +114,7 @@ type positionDeleteRecordAppender struct {
 	deleteFilePath   *array.StringBuilder
 	contentOffset    *array.Int64Builder
 	contentSize      *array.Int64Builder
-	partitionType    *iceberg.StructType
+	partitionType    iceberg.StructType
 	partitionIDByOld map[int]int
 	formatVersion    int
 	projection       positionDeleteProjectionOptions
@@ -138,7 +138,7 @@ type positionDeleteProjectionOptions struct {
 
 func newPositionDeleteRecordAppender(
 	bldr *array.RecordBuilder,
-	partitionType *iceberg.StructType,
+	partitionType iceberg.StructType,
 	partitionIDByOld map[int]int,
 	formatVersion int,
 	options ...positionDeleteProjectionOptions,
@@ -492,7 +492,7 @@ func (i inspector) positionDeleteRecordReader(
 	arrowSchema *arrow.Schema,
 	fs iceio.IO,
 	manifests iter.Seq[iceberg.ManifestFile],
-	partitionType *iceberg.StructType,
+	partitionType iceberg.StructType,
 	partitionIDByOld map[int]int,
 	formatVersion int,
 	nameMapping iceberg.NameMapping,
@@ -807,11 +807,11 @@ func validatePositionDeleteFilePathValues(values arrow.TypedArray[string], arr a
 
 func positionDeletesPartitionType(
 	metadata table.Metadata,
-) (*iceberg.StructType, map[int]int, error) {
+) (iceberg.StructType, map[int]int, error) {
 	currentSchema := metadata.CurrentSchema()
 	base, err := tblutils.UnifiedPartitionType(metadata.PartitionSpecs(), currentSchema)
 	if err != nil {
-		return nil, nil, err
+		return iceberg.StructType{}, nil, err
 	}
 
 	used := map[int]struct{}{
@@ -842,7 +842,7 @@ func positionDeletesPartitionType(
 		for {
 			if nextID > maxFieldID {
 				if wrapped {
-					return nil, nil, fmt.Errorf("%w: no field ID available for position delete partition field %q",
+					return iceberg.StructType{}, nil, fmt.Errorf("%w: no field ID available for position delete partition field %q",
 						iceberg.ErrInvalidSchema, field.Name)
 				}
 				nextID = 1
@@ -850,7 +850,7 @@ func positionDeletesPartitionType(
 			}
 			fieldID := int(nextID)
 			if _, exists := used[fieldID]; !exists {
-				if _, exists := currentSchema.FindFieldByIDRef(fieldID, iceinternal.SchemaRef{}); !exists {
+				if _, exists := currentSchema.FindFieldByID(fieldID); !exists {
 					break
 				}
 			}
@@ -870,17 +870,17 @@ func positionDeletesPartitionType(
 // PositionDeletesSchema returns the schema of the position_deletes metadata table.
 func PositionDeletesSchema(
 	tableSchema *iceberg.Schema,
-	partitionType *iceberg.StructType,
+	partitionType iceberg.StructType,
 	formatVersion int,
 ) *iceberg.Schema {
-	rowType := *iceberg.NewStructType()
+	rowType := iceberg.NewStructType()
 	if tableSchema != nil {
 		rowType = tableSchema.AsStruct()
 	}
 	fields := []iceberg.NestedField{
 		{ID: positionDeleteFilePathID, Name: "file_path", Type: iceberg.PrimitiveTypes.String, Required: true},
 		{ID: positionDeletePosID, Name: "pos", Type: iceberg.PrimitiveTypes.Int64, Required: true},
-		{ID: positionDeleteRowID, Name: "row", Type: &rowType, Required: false},
+		{ID: positionDeleteRowID, Name: "row", Type: rowType, Required: false},
 	}
 	if partitionType.NumFields() > 0 {
 		fields = append(fields, iceberg.NestedField{

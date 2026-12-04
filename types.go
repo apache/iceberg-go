@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"iter"
 	"math"
 	"reflect"
 	"regexp"
@@ -291,16 +292,22 @@ func (t *typeIFace) UnmarshalJSON(b []byte) error {
 
 	switch aux.TypeName {
 	case "list":
-		t.Type = &ListType{}
+		var l ListType
+		err = l.UnmarshalJSON(b)
+		t.Type = l
 	case "map":
-		t.Type = &MapType{}
+		var m MapType
+		err = m.UnmarshalJSON(b)
+		t.Type = m
 	case "struct":
-		t.Type = &StructType{}
+		var s StructType
+		err = s.UnmarshalJSON(b)
+		t.Type = s
 	default:
 		return fmt.Errorf("%w: %s", ErrInvalidTypeString, aux.TypeName)
 	}
 
-	return json.Unmarshal(b, t.Type)
+	return err
 }
 
 type NestedField struct {
@@ -590,50 +597,109 @@ func (n *NestedField) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
-// StructType is a struct type. Build one with NewStructType and read its
-// fields with NumFields, Field or Fields.
-type StructType struct {
-	fields []NestedField
+// detached returns n with its container defaults ([]any, map[string]any and
+// byte slices) copied, so the caller cannot change a default owned by a type
+// or schema. Scalar defaults are returned as they are, without allocating.
+func (n NestedField) detached() NestedField {
+	if n.InitialDefault != nil || n.WriteDefault != nil {
+		n.cloneDefaults()
+	}
+
+	return n
+}
+
+func (n *NestedField) cloneDefaults() {
+	n.InitialDefault = CloneDefaultValue(n.InitialDefault)
+	n.WriteDefault = CloneDefaultValue(n.WriteDefault)
+}
+
+// detachFields returns a copy of fields whose container defaults are copied
+// too. Types are immutable values, so copying the slice is enough for them.
+func detachFields(fields []NestedField) []NestedField {
+	if fields == nil {
+		return nil
+	}
+	out := make([]NestedField, len(fields))
+	for i, f := range fields {
+		out[i] = f.detached()
+	}
+
+	return out
+}
+
+// StructType is a struct type. It is an immutable value: build one with
+// NewStructType and read its fields with NumFields, Field, All or Fields.
+// Copies of a StructType share their fields, which nothing can change. The
+// zero value is a struct with no fields.
+type StructType struct{ p *structType }
+
+type structType struct{ fields []NestedField }
+
+// newStructType returns a struct type that takes ownership of fields.
+func newStructType(fields []NestedField) StructType {
+	return StructType{p: &structType{fields: fields}}
 }
 
 // NewStructType returns a struct type with the given fields. The fields are
 // copied, so later changes to a slice passed with fields... do not affect the
 // returned type.
-func NewStructType(fields ...NestedField) *StructType {
-	return &StructType{fields: slices.Clone(fields)}
+func NewStructType(fields ...NestedField) StructType {
+	if fields == nil {
+		return StructType{}
+	}
+
+	return newStructType(detachFields(fields))
 }
 
-func (s *StructType) Equals(other Type) bool {
-	st, ok := other.(*StructType)
+// fieldList returns the struct's own fields, for read-only use inside this
+// package.
+func (s StructType) fieldList() []NestedField {
+	if s.p == nil {
+		return nil
+	}
+
+	return s.p.fields
+}
+
+func (s StructType) Equals(other Type) bool {
+	st, ok := other.(StructType)
 	if !ok {
 		return false
 	}
 
-	return slices.EqualFunc(s.fields, st.fields, func(a, b NestedField) bool {
+	return slices.EqualFunc(s.fieldList(), st.fieldList(), func(a, b NestedField) bool {
 		return a.Equals(b)
 	})
 }
 
 // NumFields returns the number of fields in the struct.
-func (s *StructType) NumFields() int { return len(s.fields) }
+func (s StructType) NumFields() int { return len(s.fieldList()) }
 
 // Field returns the i-th field of the struct. It panics if i is out of range.
-func (s *StructType) Field(i int) NestedField { return s.fields[i] }
+func (s StructType) Field(i int) NestedField { return s.fieldList()[i].detached() }
 
-// Fields returns a copy of the struct's fields. Changing the returned slice
-// does not change the struct. Use NumFields and Field to read the fields
-// without copying them.
-func (s *StructType) Fields() []NestedField { return slices.Clone(s.fields) }
+// All returns an iterator over the struct's fields and their positions. It
+// does not copy the field list.
+func (s StructType) All() iter.Seq2[int, NestedField] {
+	return func(yield func(int, NestedField) bool) {
+		for i, f := range s.fieldList() {
+			if !yield(i, f.detached()) {
+				return
+			}
+		}
+	}
+}
+
+// Fields returns a copy of the struct's fields. Use NumFields and Field, or
+// All, to read the fields without copying them.
+func (s StructType) Fields() []NestedField { return detachFields(s.fieldList()) }
 
 // The JSON methods of the nested types name every serialized field instead of
 // encoding through an alias of the type, so the wire format does not depend on
 // which Go fields are exported.
 
-// MarshalJSON has a value receiver on purpose: [Schema.AsStruct] returns a
-// StructType value, which must not encode as {}. The other methods keep
-// pointer receivers, so only *StructType implements Type.
 func (s StructType) MarshalJSON() ([]byte, error) {
-	fields := s.fields
+	fields := s.fieldList()
 	if fields == nil {
 		fields = []NestedField{}
 	}
@@ -644,6 +710,8 @@ func (s StructType) MarshalJSON() ([]byte, error) {
 	}{Type: s.Type(), Fields: fields})
 }
 
+// UnmarshalJSON replaces s with the decoded type. It never changes the fields
+// of the type s held before, which other values may share.
 func (s *StructType) UnmarshalJSON(b []byte) error {
 	aux := struct {
 		Fields *[]NestedField `json:"fields"`
@@ -655,16 +723,16 @@ func (s *StructType) UnmarshalJSON(b []byte) error {
 		return fmt.Errorf("%w: struct is missing required 'fields' array in JSON", ErrInvalidSchema)
 	}
 
-	s.fields = *aux.Fields
+	*s = newStructType(*aux.Fields)
 
 	return nil
 }
 
-func (*StructType) Type() string { return "struct" }
-func (s *StructType) String() string {
+func (StructType) Type() string { return "struct" }
+func (s StructType) String() string {
 	var b strings.Builder
 	b.WriteString("struct<")
-	for i, f := range s.fields {
+	for i, f := range s.fieldList() {
 		if i != 0 {
 			b.WriteString(", ")
 		}
@@ -687,8 +755,11 @@ func (s *StructType) String() string {
 	return b.String()
 }
 
-// ListType is a list type. Build one with NewListType.
-type ListType struct {
+// ListType is a list type. It is an immutable value: build one with
+// NewListType.
+type ListType struct{ p *listType }
+
+type listType struct {
 	elementID       int
 	element         Type
 	elementRequired bool
@@ -696,61 +767,73 @@ type ListType struct {
 
 // NewListType returns a list type whose element field has the given ID, type
 // and required flag.
-func NewListType(elementID int, element Type, required bool) *ListType {
-	return &ListType{elementID: elementID, element: element, elementRequired: required}
+func NewListType(elementID int, element Type, required bool) ListType {
+	return ListType{p: &listType{elementID: elementID, element: element, elementRequired: required}}
+}
+
+func (l ListType) data() listType {
+	if l.p == nil {
+		return listType{}
+	}
+
+	return *l.p
 }
 
 // ElementID returns the field ID of the list's element.
-func (l *ListType) ElementID() int { return l.elementID }
+func (l ListType) ElementID() int { return l.data().elementID }
 
 // Element returns the type of the list's element.
-func (l *ListType) Element() Type { return l.element }
+func (l ListType) Element() Type { return l.data().element }
 
 // ElementRequired reports whether the list's elements are required.
-func (l *ListType) ElementRequired() bool { return l.elementRequired }
+func (l ListType) ElementRequired() bool { return l.data().elementRequired }
 
-// MarshalJSON has a value receiver on purpose: a ListType value, such as one
-// held in a map, must not encode as {}. The other methods keep pointer
-// receivers, so only *ListType implements Type.
 func (l ListType) MarshalJSON() ([]byte, error) {
+	d := l.data()
+
 	return json.Marshal(struct {
 		Type            string     `json:"type"`
 		ElementID       int        `json:"element-id"`
 		ElementRequired bool       `json:"element-required"`
 		Element         *typeIFace `json:"element"`
 	}{
-		Type: l.Type(), ElementID: l.elementID, ElementRequired: l.elementRequired,
-		Element: &typeIFace{l.element},
+		Type: l.Type(), ElementID: d.elementID, ElementRequired: d.elementRequired,
+		Element: &typeIFace{d.element},
 	})
 }
 
-func (l *ListType) Equals(other Type) bool {
-	rhs, ok := other.(*ListType)
+func (l ListType) Equals(other Type) bool {
+	rhs, ok := other.(ListType)
 	if !ok {
 		return false
 	}
+	a, b := l.data(), rhs.data()
 
-	return l.elementID == rhs.elementID &&
-		l.element.Equals(rhs.element) &&
-		l.elementRequired == rhs.elementRequired
+	return a.elementID == b.elementID &&
+		a.element.Equals(b.element) &&
+		a.elementRequired == b.elementRequired
 }
 
-func (l *ListType) Fields() []NestedField {
+func (l ListType) Fields() []NestedField {
 	return []NestedField{l.ElementField()}
 }
 
-func (l *ListType) ElementField() NestedField {
+func (l ListType) ElementField() NestedField {
+	d := l.data()
+
 	return NestedField{
-		ID:       l.elementID,
+		ID:       d.elementID,
 		Name:     "element",
-		Type:     l.element,
-		Required: l.elementRequired,
+		Type:     d.element,
+		Required: d.elementRequired,
 	}
 }
 
-func (*ListType) Type() string     { return "list" }
-func (l *ListType) String() string { return fmt.Sprintf("list<%s>", l.element) }
+func (ListType) Type() string     { return "list" }
+func (l ListType) String() string { return fmt.Sprintf("list<%s>", l.Element()) }
 
+// UnmarshalJSON replaces l with the decoded type. It never changes the type l
+// held before, which other values may share.
 func (l *ListType) UnmarshalJSON(b []byte) error {
 	aux := struct {
 		ID   *int      `json:"element-id"`
@@ -771,15 +854,15 @@ func (l *ListType) UnmarshalJSON(b []byte) error {
 		return fmt.Errorf("%w: field is missing required 'element-required' key in JSON", ErrInvalidSchema)
 	}
 
-	l.elementID = *aux.ID
-	l.element = aux.Elem.Type
-	l.elementRequired = *aux.Req
+	*l = NewListType(*aux.ID, aux.Elem.Type, *aux.Req)
 
 	return nil
 }
 
-// MapType is a map type. Build one with NewMapType.
-type MapType struct {
+// MapType is a map type. It is an immutable value: build one with NewMapType.
+type MapType struct{ p *mapType }
+
+type mapType struct {
 	keyID         int
 	keyType       Type
 	valueID       int
@@ -789,32 +872,39 @@ type MapType struct {
 
 // NewMapType returns a map type with the given key and value fields. Map keys
 // are always required.
-func NewMapType(keyID int, key Type, valueID int, value Type, valueRequired bool) *MapType {
-	return &MapType{
+func NewMapType(keyID int, key Type, valueID int, value Type, valueRequired bool) MapType {
+	return MapType{p: &mapType{
 		keyID: keyID, keyType: key,
 		valueID: valueID, valueType: value, valueRequired: valueRequired,
+	}}
+}
+
+func (m MapType) data() mapType {
+	if m.p == nil {
+		return mapType{}
 	}
+
+	return *m.p
 }
 
 // KeyID returns the field ID of the map's key.
-func (m *MapType) KeyID() int { return m.keyID }
+func (m MapType) KeyID() int { return m.data().keyID }
 
 // KeyType returns the type of the map's key.
-func (m *MapType) KeyType() Type { return m.keyType }
+func (m MapType) KeyType() Type { return m.data().keyType }
 
 // ValueID returns the field ID of the map's value.
-func (m *MapType) ValueID() int { return m.valueID }
+func (m MapType) ValueID() int { return m.data().valueID }
 
 // ValueType returns the type of the map's value.
-func (m *MapType) ValueType() Type { return m.valueType }
+func (m MapType) ValueType() Type { return m.data().valueType }
 
 // ValueRequired reports whether the map's values are required.
-func (m *MapType) ValueRequired() bool { return m.valueRequired }
+func (m MapType) ValueRequired() bool { return m.data().valueRequired }
 
-// MarshalJSON has a value receiver on purpose: a MapType value, such as one
-// held in a map, must not encode as {}. The other methods keep pointer
-// receivers, so only *MapType implements Type.
 func (m MapType) MarshalJSON() ([]byte, error) {
+	d := m.data()
+
 	return json.Marshal(struct {
 		Type          string     `json:"type"`
 		KeyID         int        `json:"key-id"`
@@ -823,52 +913,59 @@ func (m MapType) MarshalJSON() ([]byte, error) {
 		KeyType       *typeIFace `json:"key"`
 		ValueType     *typeIFace `json:"value"`
 	}{
-		Type: m.Type(), KeyID: m.keyID, ValueID: m.valueID, ValueRequired: m.valueRequired,
-		KeyType:   &typeIFace{m.keyType},
-		ValueType: &typeIFace{m.valueType},
+		Type: m.Type(), KeyID: d.keyID, ValueID: d.valueID, ValueRequired: d.valueRequired,
+		KeyType:   &typeIFace{d.keyType},
+		ValueType: &typeIFace{d.valueType},
 	})
 }
 
-func (m *MapType) Equals(other Type) bool {
-	rhs, ok := other.(*MapType)
+func (m MapType) Equals(other Type) bool {
+	rhs, ok := other.(MapType)
 	if !ok {
 		return false
 	}
+	a, b := m.data(), rhs.data()
 
-	return m.keyID == rhs.keyID &&
-		m.keyType.Equals(rhs.keyType) &&
-		m.valueID == rhs.valueID &&
-		m.valueType.Equals(rhs.valueType) &&
-		m.valueRequired == rhs.valueRequired
+	return a.keyID == b.keyID &&
+		a.keyType.Equals(b.keyType) &&
+		a.valueID == b.valueID &&
+		a.valueType.Equals(b.valueType) &&
+		a.valueRequired == b.valueRequired
 }
 
-func (m *MapType) Fields() []NestedField {
+func (m MapType) Fields() []NestedField {
 	return []NestedField{m.KeyField(), m.ValueField()}
 }
 
-func (m *MapType) KeyField() NestedField {
+func (m MapType) KeyField() NestedField {
+	d := m.data()
+
 	return NestedField{
 		Name:     "key",
-		ID:       m.keyID,
-		Type:     m.keyType,
+		ID:       d.keyID,
+		Type:     d.keyType,
 		Required: true,
 	}
 }
 
-func (m *MapType) ValueField() NestedField {
+func (m MapType) ValueField() NestedField {
+	d := m.data()
+
 	return NestedField{
 		Name:     "value",
-		ID:       m.valueID,
-		Type:     m.valueType,
-		Required: m.valueRequired,
+		ID:       d.valueID,
+		Type:     d.valueType,
+		Required: d.valueRequired,
 	}
 }
 
-func (*MapType) Type() string { return "map" }
-func (m *MapType) String() string {
-	return fmt.Sprintf("map<%s, %s>", m.keyType, m.valueType)
+func (MapType) Type() string { return "map" }
+func (m MapType) String() string {
+	return fmt.Sprintf("map<%s, %s>", m.KeyType(), m.ValueType())
 }
 
+// UnmarshalJSON replaces m with the decoded type. It never changes the type m
+// held before, which other values may share.
 func (m *MapType) UnmarshalJSON(b []byte) error {
 	aux := struct {
 		KeyID    *int      `json:"key-id"`
@@ -898,9 +995,7 @@ func (m *MapType) UnmarshalJSON(b []byte) error {
 		return fmt.Errorf("%w: field is missing required 'value-required' key in JSON", ErrInvalidSchema)
 	}
 
-	m.keyID, m.keyType = *aux.KeyID, aux.Key.Type
-	m.valueID, m.valueType = *aux.ValueID, aux.Value.Type
-	m.valueRequired = *aux.ValueReq
+	*m = NewMapType(*aux.KeyID, aux.Key.Type, *aux.ValueID, aux.Value.Type, *aux.ValueReq)
 
 	return nil
 }

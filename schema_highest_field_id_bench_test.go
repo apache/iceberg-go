@@ -70,7 +70,7 @@ func benchmarkHighestNestedSchema(depth int) *Schema {
 		field = NestedField{
 			ID:   i + 1,
 			Name: fmt.Sprintf("level_%d", i),
-			Type: &StructType{fields: []NestedField{field}},
+			Type: newStructType([]NestedField{field}),
 		}
 	}
 
@@ -84,19 +84,11 @@ func benchmarkHighestMixedSchema(groups int) *Schema {
 		fields[i] = NestedField{
 			ID:   nextID,
 			Name: fmt.Sprintf("field_%d", i),
-			Type: &MapType{
-				keyID:   nextID + 1,
-				keyType: PrimitiveTypes.String,
-				valueID: nextID + 2,
-				valueType: &ListType{
-					elementID: nextID + 3,
-					element: &StructType{fields: []NestedField{{
-						ID:   nextID + 4,
-						Name: "value",
-						Type: PrimitiveTypes.Int64,
-					}}},
-				},
-			},
+			Type: NewMapType(nextID+1, PrimitiveTypes.String, nextID+2, NewListType(nextID+3, newStructType([]NestedField{{
+				ID:   nextID + 4,
+				Name: "value",
+				Type: PrimitiveTypes.Int64,
+			}}), false), false),
 		}
 		nextID += 5
 	}

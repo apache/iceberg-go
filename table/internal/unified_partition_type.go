@@ -23,7 +23,6 @@ import (
 	"sort"
 
 	"github.com/apache/iceberg-go"
-	iceinternal "github.com/apache/iceberg-go/internal"
 )
 
 // UnifiedPartitionType returns the table-wide partition type for specs,
@@ -33,7 +32,7 @@ import (
 func UnifiedPartitionType(
 	specs []iceberg.PartitionSpec,
 	currentSchema *iceberg.Schema,
-) (*iceberg.StructType, error) {
+) (iceberg.StructType, error) {
 	specs = slices.Clone(specs)
 	sort.Slice(specs, func(left, right int) bool {
 		return specs[left].ID() > specs[right].ID()
@@ -44,7 +43,7 @@ func UnifiedPartitionType(
 	for _, spec := range specs {
 		for _, field := range spec.Fields() {
 			if isUnknownPartitionTransform(field.Transform) {
-				return nil, fmt.Errorf("%w: cannot build metadata partition type for field %d with unknown transform %s",
+				return iceberg.StructType{}, fmt.Errorf("%w: cannot build metadata partition type for field %d with unknown transform %s",
 					iceberg.ErrInvalidPartitionSpec, field.FieldID, field.Transform)
 			}
 		}
@@ -56,7 +55,7 @@ func UnifiedPartitionType(
 				// This is an existence check only. FindTypeByID clones the
 				// complete nested type on every call, which is wasteful while
 				// building the union of position-delete partition fields.
-				if _, ok := currentSchema.FindFieldByIDRef(sourceID, iceinternal.SchemaRef{}); !ok {
+				if _, ok := currentSchema.FindFieldByID(sourceID); !ok {
 					active = false
 
 					break
@@ -68,7 +67,7 @@ func UnifiedPartitionType(
 
 			if previous, exists := selected[field.FieldID]; exists {
 				if !slices.Equal(previous.SourceIDs, field.SourceIDs) {
-					return nil, fmt.Errorf("%w: partition field ID %d has incompatible source IDs %v and %v",
+					return iceberg.StructType{}, fmt.Errorf("%w: partition field ID %d has incompatible source IDs %v and %v",
 						iceberg.ErrInvalidPartitionSpec, field.FieldID, previous.SourceIDs, field.SourceIDs)
 				}
 
@@ -86,7 +85,7 @@ func UnifiedPartitionType(
 				}
 
 				if !previous.Transform.Equals(field.Transform) {
-					return nil, fmt.Errorf("%w: partition field ID %d has incompatible transforms %q and %q",
+					return iceberg.StructType{}, fmt.Errorf("%w: partition field ID %d has incompatible transforms %q and %q",
 						iceberg.ErrInvalidPartitionSpec, field.FieldID, previous.Transform, field.Transform)
 				}
 

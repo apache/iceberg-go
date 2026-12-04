@@ -34,7 +34,7 @@ import (
 func inspectPartitionBatchFixture(
 	tb testing.TB,
 	count int,
-) (*iceberg.StructType, *arrow.Schema, []*tblutils.PartitionAggregate) {
+) (iceberg.StructType, *arrow.Schema, []*tblutils.PartitionAggregate) {
 	tb.Helper()
 
 	partitionType := iceberg.NewStructType(

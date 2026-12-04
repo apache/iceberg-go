@@ -1731,7 +1731,7 @@ type partitionSummaryStats struct {
 }
 
 func newPartitionSummaryStats(spec PartitionSpec, schema *Schema) (*partitionSummaryStats, error) {
-	fields := spec.PartitionType(schema).fields
+	fields := spec.PartitionType(schema).fieldList()
 	stats := make([]fieldStats, len(fields))
 	var err error
 	for i, field := range fields {

@@ -29,7 +29,7 @@ import (
 	tblutils "github.com/apache/iceberg-go/table/internal"
 )
 
-func appendContentFileRecord(bldr *array.RecordBuilder, partitionType *iceberg.StructType, file iceberg.DataFile) error {
+func appendContentFileRecord(bldr *array.RecordBuilder, partitionType iceberg.StructType, file iceberg.DataFile) error {
 	contentFileBuilder, err := newInspectContentFileBuilder(bldr, partitionType)
 	if err != nil {
 		return err
@@ -38,7 +38,7 @@ func appendContentFileRecord(bldr *array.RecordBuilder, partitionType *iceberg.S
 	return contentFileBuilder.append(file)
 }
 
-func newInspectContentFileAppender(partitionType *iceberg.StructType) func(*array.RecordBuilder, iceberg.DataFile) error {
+func newInspectContentFileAppender(partitionType iceberg.StructType) func(*array.RecordBuilder, iceberg.DataFile) error {
 	var current *array.RecordBuilder
 	var contentFileBuilder inspectContentFileBuilder
 	var bindErr error
@@ -89,11 +89,11 @@ type inspectContentFileBuilder struct {
 	upperBoundFieldIDs []int
 }
 
-func newInspectContentFileBuilder(bldr *array.RecordBuilder, partitionType *iceberg.StructType) (inspectContentFileBuilder, error) {
+func newInspectContentFileBuilder(bldr *array.RecordBuilder, partitionType iceberg.StructType) (inspectContentFileBuilder, error) {
 	return newInspectContentFileBuilderFromFields(bldr.Schema().Fields(), bldr.Field, partitionType)
 }
 
-func newInspectContentFileStructBuilder(bldr *array.StructBuilder, partitionType *iceberg.StructType) (inspectContentFileBuilder, error) {
+func newInspectContentFileStructBuilder(bldr *array.StructBuilder, partitionType iceberg.StructType) (inspectContentFileBuilder, error) {
 	structType, ok := bldr.Type().(*arrow.StructType)
 	if !ok {
 		return inspectContentFileBuilder{}, fmt.Errorf("content-file builder has type %T, want struct", bldr.Type())
@@ -105,7 +105,7 @@ func newInspectContentFileStructBuilder(bldr *array.StructBuilder, partitionType
 func newInspectContentFileBuilderFromFields(
 	fields []arrow.Field,
 	builder func(int) array.Builder,
-	partitionType *iceberg.StructType,
+	partitionType iceberg.StructType,
 ) (inspectContentFileBuilder, error) {
 	lookup, err := tblutils.NewBuilderLookup("content-file", fields, builder)
 	if err != nil {
@@ -128,7 +128,7 @@ func newInspectContentFileBuilderFromFields(
 	if out.specID, err = inspectBuilderAs[*array.Int32Builder](lookup, inspectContentFieldIDSpecID, "spec_id"); err != nil {
 		return out, err
 	}
-	if partitionType != nil && partitionType.NumFields() > 0 {
+	if partitionType.NumFields() > 0 {
 		partitionBuilder, bindErr := inspectBuilderAs[*array.StructBuilder](lookup, inspectContentFieldIDPartition, "partition")
 		if bindErr != nil {
 			return out, bindErr
@@ -241,7 +241,7 @@ func (b *inspectContentFileBuilder) append(file iceberg.DataFile) error {
 	return nil
 }
 
-func inspectContentFileFieldIDs(partitionType *iceberg.StructType) map[int]struct{} {
+func inspectContentFileFieldIDs(partitionType iceberg.StructType) map[int]struct{} {
 	ids := map[int]struct{}{
 		inspectContentFieldIDContent:            {},
 		inspectContentFieldIDFilePath:           {},
@@ -264,7 +264,7 @@ func inspectContentFileFieldIDs(partitionType *iceberg.StructType) map[int]struc
 		inspectContentFieldIDContentOffset:      {},
 		inspectContentFieldIDContentSize:        {},
 	}
-	if partitionType != nil && partitionType.NumFields() > 0 {
+	if partitionType.NumFields() > 0 {
 		ids[inspectContentFieldIDPartition] = struct{}{}
 	}
 

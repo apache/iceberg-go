@@ -67,7 +67,7 @@ func (i inspector) partitions(ctx context.Context) (array.RecordReader, error) {
 func (i inspector) partitionAggregateReader(
 	ctx context.Context,
 	arrowSchema *arrow.Schema,
-	partitionType *iceberg.StructType,
+	partitionType iceberg.StructType,
 	aggregates []*tblutils.PartitionAggregate,
 ) array.RecordReader {
 	return array.ReaderFromIter(arrowSchema, func(yield func(arrow.RecordBatch, error) bool) {
@@ -106,7 +106,7 @@ func (i inspector) partitionAggregateReader(
 // per-manifest partition aggregation state.
 const inspectPartitionManifestConcurrency = 8
 
-func (i inspector) partitionAggregates(ctx context.Context, partitionType *iceberg.StructType) ([]*tblutils.PartitionAggregate, error) {
+func (i inspector) partitionAggregates(ctx context.Context, partitionType iceberg.StructType) ([]*tblutils.PartitionAggregate, error) {
 	snapshot := i.tbl.Metadata().CurrentSnapshot()
 	if snapshot == nil {
 		return nil, nil
@@ -211,7 +211,7 @@ func (i inspector) foldInspectPartitionManifest(
 	ctx context.Context,
 	fs iceio.IO,
 	manifest iceberg.ManifestFile,
-	partitionType *iceberg.StructType,
+	partitionType iceberg.StructType,
 	snapshotTimes map[int64]int64,
 	aggregateTree *tblutils.PartitionAggregateTree,
 	aggregates *[]*tblutils.PartitionAggregate,
@@ -365,8 +365,8 @@ func inspectPartitionKey(partition map[int]any) string {
 // PartitionsSchema returns the partition metadata-table schema. For an
 // unpartitioned table the partition and spec_id columns are omitted, matching
 // Java's PartitionsTable behavior.
-func PartitionsSchema(partitionType *iceberg.StructType) *iceberg.Schema {
-	if partitionType == nil || partitionType.NumFields() == 0 {
+func PartitionsSchema(partitionType iceberg.StructType) *iceberg.Schema {
+	if partitionType.NumFields() == 0 {
 		return iceberg.NewSchema(0,
 			iceberg.NestedField{ID: 2, Name: "record_count", Type: iceberg.PrimitiveTypes.Int64, Required: true},
 			iceberg.NestedField{ID: 3, Name: "file_count", Type: iceberg.PrimitiveTypes.Int32, Required: true},
@@ -395,9 +395,9 @@ func PartitionsSchema(partitionType *iceberg.StructType) *iceberg.Schema {
 	)
 }
 
-func appendPartitionAggregate(bldr *array.RecordBuilder, partitionType *iceberg.StructType, aggregate tblutils.PartitionAggregate) error {
+func appendPartitionAggregate(bldr *array.RecordBuilder, partitionType iceberg.StructType, aggregate tblutils.PartitionAggregate) error {
 	idx := 0
-	if partitionType != nil && partitionType.NumFields() > 0 {
+	if partitionType.NumFields() > 0 {
 		partition := bldr.Field(idx).(*array.StructBuilder)
 		arrowType := partition.Type().(*arrow.StructType)
 		partition.Append(true)

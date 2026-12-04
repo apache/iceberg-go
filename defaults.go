@@ -132,46 +132,34 @@ func normalizedDefault(typ Type, value any) (string, bool) {
 
 func normalizeTypeDefaults(typ Type) (Type, bool) {
 	switch typ := typ.(type) {
-	case *StructType:
-		if typ == nil {
-			return nil, false
-		}
-		fields, ok := normalizeDefaults(typ.fields)
+	case StructType:
+		fields, ok := normalizeDefaults(typ.fieldList())
 		if !ok {
 			return nil, false
 		}
 
-		return &StructType{fields: fields}, true
-	case *ListType:
-		if typ == nil {
-			return nil, false
-		}
-		elem, ok := normalizeTypeDefaults(typ.element)
+		return newStructType(fields), true
+	case ListType:
+		elem, ok := normalizeTypeDefaults(typ.Element())
 		if !ok {
 			return nil, false
 		}
-		cloned := *typ
-		cloned.element = elem
 
-		return &cloned, true
-	case *MapType:
-		if typ == nil {
-			return nil, false
-		}
-		key, keyOK := normalizeTypeDefaults(typ.keyType)
-		value, valueOK := normalizeTypeDefaults(typ.valueType)
+		return NewListType(typ.ElementID(), elem, typ.ElementRequired()), true
+	case MapType:
+		key, keyOK := normalizeTypeDefaults(typ.KeyType())
+		value, valueOK := normalizeTypeDefaults(typ.ValueType())
 		if !keyOK && !valueOK {
 			return nil, false
 		}
-		cloned := *typ
-		if keyOK {
-			cloned.keyType = key
+		if !keyOK {
+			key = typ.KeyType()
 		}
-		if valueOK {
-			cloned.valueType = value
+		if !valueOK {
+			value = typ.ValueType()
 		}
 
-		return &cloned, true
+		return NewMapType(typ.KeyID(), key, typ.ValueID(), value, typ.ValueRequired()), true
 	}
 
 	return nil, false

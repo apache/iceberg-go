@@ -152,7 +152,7 @@ func decodedTypeOf(typ iceberg.Type) map[string]any {
 		return map[string]any{"type": "geometry", "crs": typ.CRS()}
 	case iceberg.GeographyType:
 		return map[string]any{"type": "geography", "crs": typ.CRS(), "algorithm": typ.Algorithm()}
-	case *iceberg.StructType:
+	case iceberg.StructType:
 		fields := []any{}
 		for _, f := range typ.Fields() {
 			fields = append(fields, map[string]any{
@@ -161,12 +161,12 @@ func decodedTypeOf(typ iceberg.Type) map[string]any {
 		}
 
 		return map[string]any{"type": "struct", "fields": fields}
-	case *iceberg.ListType:
+	case iceberg.ListType:
 		return map[string]any{
 			"type": "list", "element-id": typ.ElementID(),
 			"element-required": typ.ElementRequired(), "element": decodedTypeOf(typ.Element()),
 		}
-	case *iceberg.MapType:
+	case iceberg.MapType:
 		return map[string]any{
 			"type": "map", "key-id": typ.KeyID(), "key": decodedTypeOf(typ.KeyType()),
 			"value-id": typ.ValueID(), "value-required": typ.ValueRequired(), "value": decodedTypeOf(typ.ValueType()),

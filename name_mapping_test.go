@@ -141,7 +141,7 @@ func TestApplyNameMappingWithIDLessFields(t *testing.T) {
 	require.Equal(t, 1, result.Field(0).ID)
 	require.Equal(t, -1, result.Field(1).ID)
 
-	nested, ok := result.Field(1).Type.(*iceberg.StructType)
+	nested, ok := result.Field(1).Type.(iceberg.StructType)
 	require.True(t, ok)
 	require.Equal(t, -1, nested.Field(0).ID)
 }
@@ -242,8 +242,8 @@ func TestApplyNameMappingAllowsSameNestedNameInDifferentStructs(t *testing.T) {
 	result, err := iceberg.ApplyNameMapping(schema, mapping)
 	require.NoError(t, err)
 	require.NotNil(t, result)
-	assert.Equal(t, 2, result.Field(0).Type.(*iceberg.StructType).Field(0).ID)
-	assert.Equal(t, 4, result.Field(1).Type.(*iceberg.StructType).Field(0).ID)
+	assert.Equal(t, 2, result.Field(0).Type.(iceberg.StructType).Field(0).ID)
+	assert.Equal(t, 4, result.Field(1).Type.(iceberg.StructType).Field(0).ID)
 }
 
 func TestMappedFieldFindFieldByName(t *testing.T) {

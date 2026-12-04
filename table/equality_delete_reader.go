@@ -139,7 +139,7 @@ func indexArrowFields(schema *iceberg.Schema) arrowFieldRefsByID {
 			path := append(append([]int(nil), parentPath...), i)
 			refs[field.ID] = append(refs[field.ID], arrowFieldRef{path: path})
 
-			if nested, ok := field.Type.(*iceberg.StructType); ok {
+			if nested, ok := field.Type.(iceberg.StructType); ok {
 				visit(nested.Fields(), path)
 			}
 		}
@@ -165,7 +165,7 @@ func (r *requestedArrowFieldResolver) visit(fields []iceberg.NestedField) {
 			r.refs[field.ID] = append(r.refs[field.ID], arrowFieldRef{path: slices.Clone(r.path)})
 		}
 
-		if nested, ok := field.Type.(*iceberg.StructType); ok {
+		if nested, ok := field.Type.(iceberg.StructType); ok {
 			r.visit(nested.Fields())
 		}
 
@@ -192,7 +192,7 @@ func resolveArrowFieldsByID(schema *iceberg.Schema, fieldIDs []int) arrowFieldRe
 		refs:      refs,
 	}
 	resolver.path = resolver.pathBuf[:0]
-	resolver.visit(schema.FieldsRef(iceinternal.SchemaRef{}))
+	resolver.visit(schema.Fields())
 
 	return refs
 }
@@ -583,8 +583,8 @@ func mergeEqualityProjectionFields(
 				continue
 			}
 
-			existingStruct, existingIsStruct := fields[i].Type.(*iceberg.StructType)
-			projectedStruct, projectedIsStruct := projectedField.Type.(*iceberg.StructType)
+			existingStruct, existingIsStruct := fields[i].Type.(iceberg.StructType)
+			projectedStruct, projectedIsStruct := projectedField.Type.(iceberg.StructType)
 			if existingIsStruct && projectedIsStruct {
 				fields[i].Type = iceberg.NewStructType(mergeEqualityProjectionFields(existingStruct.Fields(), projectedStruct.Fields())...)
 			}

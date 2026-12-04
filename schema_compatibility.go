@@ -99,15 +99,15 @@ type compatibilityChecker struct {
 }
 
 func (c *compatibilityChecker) Schema(_ *Schema, structErrors func() []string) []string {
-	st := c.schema.asStructRef()
-	c.current = &st
+	st := c.schema.AsStruct()
+	c.current = st
 	defer func() { c.current = nil }()
 
 	return structErrors()
 }
 
 func (c *compatibilityChecker) Struct(readStruct StructType, fieldErrors []func() []string) []string {
-	st, ok := c.current.(*StructType)
+	st, ok := c.current.(StructType)
 	if !ok {
 		return []string{fmt.Sprintf(": %s cannot be read as a struct", c.current)}
 	}
@@ -118,13 +118,13 @@ func (c *compatibilityChecker) Struct(readStruct StructType, fieldErrors []func(
 	}
 
 	if c.checkOrdering {
-		ordinals := make(map[int]int, len(st.fields))
-		for i, f := range st.fields {
+		ordinals := make(map[int]int, len(st.fieldList()))
+		for i, f := range st.fieldList() {
 			ordinals[f.ID] = i
 		}
 
 		lastOrdinal, lastName := -1, ""
-		for _, readField := range readStruct.fields {
+		for _, readField := range readStruct.fieldList() {
 			ordinal, ok := ordinals[readField.ID]
 			if !ok {
 				continue
@@ -146,7 +146,7 @@ func (c *compatibilityChecker) Field(readField NestedField, fieldErrors func() [
 		return fieldErrors()
 	}
 
-	st, ok := c.current.(*StructType)
+	st, ok := c.current.(StructType)
 	if !ok {
 		return nil // Struct() already reported the mismatch
 	}
@@ -155,7 +155,7 @@ func (c *compatibilityChecker) Field(readField NestedField, fieldErrors func() [
 		writeField NestedField
 		found      bool
 	)
-	for _, f := range st.fields {
+	for _, f := range st.fieldList() {
 		if f.ID == readField.ID {
 			writeField, found = f, true
 
@@ -192,38 +192,38 @@ func (c *compatibilityChecker) Field(readField NestedField, fieldErrors func() [
 }
 
 func (c *compatibilityChecker) List(readList ListType, elementErrors func() []string) []string {
-	list, ok := c.current.(*ListType)
+	list, ok := c.current.(ListType)
 	if !ok {
 		return []string{fmt.Sprintf(": %s cannot be read as a list", c.current)}
 	}
 
 	var errs []string
-	if readList.elementRequired && !list.elementRequired {
+	if readList.ElementRequired() && !list.ElementRequired() {
 		errs = append(errs, ": elements should be required, but are optional")
 	}
 
-	c.current, c.inContainer = list.element, true
+	c.current, c.inContainer = list.Element(), true
 	defer func() { c.current = list }()
 
 	return append(errs, elementErrors()...)
 }
 
 func (c *compatibilityChecker) Map(readMap MapType, keyErrors, valueErrors func() []string) []string {
-	m, ok := c.current.(*MapType)
+	m, ok := c.current.(MapType)
 	if !ok {
 		return []string{fmt.Sprintf(": %s cannot be read as a map", c.current)}
 	}
 	defer func() { c.current = m }()
 
 	var errs []string
-	if readMap.valueRequired && !m.valueRequired {
+	if readMap.ValueRequired() && !m.ValueRequired() {
 		errs = append(errs, ": values should be required, but are optional")
 	}
 
-	c.current, c.inContainer = m.keyType, true
+	c.current, c.inContainer = m.KeyType(), true
 	errs = append(errs, keyErrors()...)
 
-	c.current, c.inContainer = m.valueType, true
+	c.current, c.inContainer = m.ValueType(), true
 
 	return append(errs, valueErrors()...)
 }
