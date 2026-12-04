@@ -37,11 +37,6 @@ jobs:
       contents: read
       pull-requests: write
     steps:
-    # Checks out the default branch, never the pull request
-    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      with:
-        sparse-checkout: .github/labeler.yml
-        persist-credentials: false
     # workflow_run.pull_requests is empty for forks
     - name: Find the pull requests
       id: pr
