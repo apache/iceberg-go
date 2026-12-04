@@ -802,8 +802,6 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 		pinned[co.branch] = struct{}{}
 	}
 
-	fromMain := createsBranchFromMain(t.metadata, co.branch, updates)
-
 	// commitStart brackets the commit loop itself (not FS resolution above or
 	// metadata cleanup below) so TotalDuration times only the CommitTable
 	// submission loop, matching Java's CommitReport.
@@ -924,12 +922,12 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 		// validateDataFilesExist still reads the branch head. Real
 		// divergence detection fires on attempts > 0 once `current` is the post-conflict state.
 		//
-		// A branch missing on `current` is checked against main when this
-		// commit creates it from main, because replay rebuilds it on main's
-		// new head. Otherwise nothing can conflict on a branch that does not
-		// exist yet, and newConflictContext would return ErrCommitDiverged.
+		// A write that creates its branch from main is checked against main,
+		// because replay rebuilds it on main's new head. Otherwise nothing can
+		// conflict on a branch that does not exist yet, and newConflictContext
+		// would return ErrCommitDiverged.
 		validated := co.branch
-		if fromMain && current.SnapshotByName(co.branch) == nil {
+		if createsBranchFromMain(current, co.branch, updates) {
 			validated = MainBranch
 		}
 		if co.branch != "" && len(co.validators) > 0 && current.SnapshotByName(validated) != nil {
@@ -1195,17 +1193,15 @@ func latestSnapshotForBranch(meta Metadata, branch string) *Snapshot {
 	return meta.CurrentSnapshot()
 }
 
-// createsBranchFromMain reports whether updates stage a snapshot on branch
-// while the branch is missing
-//
-// MetadataBuilder.currentSnapshotForRef then parents it on main's head
-// on every replay as well
-func createsBranchFromMain(base Metadata, branch string, updates []Update) bool {
+// createsBranchFromMain reports whether updates, applied to meta, add a
+// snapshot on branch while branch is missing, counting the ref changes staged
+// before it. MetadataBuilder.currentSnapshotForRef then parents that snapshot on main's head.
+func createsBranchFromMain(meta Metadata, branch string, updates []Update) bool {
 	if branch == "" || branch == MainBranch {
 		return false
 	}
 
-	exists := base.SnapshotByName(branch) != nil
+	exists := meta.SnapshotByName(branch) != nil
 	for _, u := range updates {
 		switch u := u.(type) {
 		case *addSnapshotUpdate:

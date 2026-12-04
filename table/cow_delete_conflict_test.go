@@ -539,11 +539,12 @@ func TestCopyOnWriteConflict_NewBranchKeepsUnrelatedMainCommits(t *testing.T) {
 }
 
 // A new branch the transaction sets from another ref does not start from main,
-// so a delete on main is no conflict and the branch keeps the row,
+// so a delete on main is no conflict and the branch keeps the row.
 // Renamed away before the write, the branch starts from main again and is checked.
 func TestCopyOnWriteConflict_NewBranchChecksMainOnlyWhenStartedFromMain(t *testing.T) {
 	refMoves := []struct {
 		name       string
+		existing   bool
 		move       func(t *testing.T, txn *table.Transaction)
 		wantErr    error
 		wantBranch []int64
@@ -563,6 +564,14 @@ func TestCopyOnWriteConflict_NewBranchChecksMainOnlyWhenStartedFromMain(t *testi
 			},
 			wantErr: table.ErrConflictingDeleteFiles,
 		},
+		{
+			name:     "existing branch renamed away before the write",
+			existing: true,
+			move: func(t *testing.T, txn *table.Transaction) {
+				require.NoError(t, txn.RenameBranch(branchPlanningRef, "renamed"))
+			},
+			wantErr: table.ErrConflictingDeleteFiles,
+		},
 	}
 	for _, version := range cowFormatVersions {
 		for _, op := range cowOps {
@@ -573,6 +582,9 @@ func TestCopyOnWriteConflict_NewBranchChecksMainOnlyWhenStartedFromMain(t *testi
 					source, err := tbl.NewTransactionOnBranch("source")
 					require.NoError(t, err)
 					require.NoError(t, source.ReplaceBranchFromRef("source", table.MainBranch))
+					if refMove.existing {
+						require.NoError(t, source.ReplaceBranchFromRef(branchPlanningRef, table.MainBranch))
+					}
 					tbl, err = source.Commit(ctx)
 					require.NoError(t, err)
 
@@ -595,6 +607,36 @@ func TestCopyOnWriteConflict_NewBranchChecksMainOnlyWhenStartedFromMain(t *testi
 					assert.Equal(t, []int64{1, 2, 3, 5, 6, 7, 8, 9, 10}, idsOnRef(t, committed, table.MainBranch))
 				})
 			}
+		}
+	}
+}
+
+// A peer that creates the branch first wins it, so a retry rebuilds this commit
+// on the peer's head and must check the peer's delete on that branch.
+func TestCopyOnWriteConflict_NewBranchCreatedByPeerChecksBranch(t *testing.T) {
+	for _, version := range cowFormatVersions {
+		for _, op := range cowOps {
+			t.Run(fmt.Sprintf("v%s/%s", version, op), func(t *testing.T) {
+				ctx := context.Background()
+				tbl := appendTenRows(t, newCoWConflictTestTable(t, version, table.IsolationSnapshot))
+
+				txn, err := tbl.NewTransactionOnBranch(branchPlanningRef)
+				require.NoError(t, err)
+				stageCopyOnWrite(t, txn, op, iceberg.EqualTo(iceberg.Reference("id"), int64(2)))
+
+				peer, err := tbl.NewTransactionOnBranch(branchPlanningRef)
+				require.NoError(t, err)
+				require.NoError(t, peer.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(4)), nil))
+				_, err = peer.Commit(ctx)
+				require.NoError(t, err)
+
+				_, err = txn.Commit(ctx)
+				require.ErrorIs(t, err, table.ErrConflictingDeleteFiles)
+
+				require.NoError(t, tbl.Refresh(ctx))
+				assert.Equal(t, []int64{1, 2, 3, 5, 6, 7, 8, 9, 10}, idsOnRef(t, tbl, branchPlanningRef))
+				assert.Equal(t, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, idsOnRef(t, tbl, table.MainBranch))
+			})
 		}
 	}
 }
