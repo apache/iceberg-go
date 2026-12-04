@@ -1531,18 +1531,14 @@ func toRequestedSchema(ctx context.Context, requested, fileSchema *iceberg.Schem
 }
 
 // projectToRequestedSchema is toRequestedSchema with the identity partition
-// values of the data file being read, keyed by source field ID. A requested
-// field the file does not store takes its partition value before any default.
+// values of the data file being read, keyed by source field ID and already
+// converted to requested by convertPartitionConstants. A requested field the
+// file does not store takes its partition value before any default.
 func projectToRequestedSchema(ctx context.Context, requested, fileSchema *iceberg.Schema, batch arrow.RecordBatch, opts SchemaOptions, targetArrowSchema *arrow.Schema, partitionConstants map[int]any) (arrow.RecordBatch, error) {
 	if targetArrowSchema != nil && arrowSchemaEqual(batch.Schema(), targetArrowSchema) {
 		batch.Retain()
 
 		return batch, nil
-	}
-
-	partitionConstants, err := convertPartitionConstants(requested, partitionConstants)
-	if err != nil {
-		return nil, err
 	}
 
 	st := array.RecordToStructArray(batch)
@@ -1575,7 +1571,7 @@ func projectToRequestedSchema(ctx context.Context, requested, fileSchema *iceber
 // the requested schema: a manifest keeps the partition type the file was
 // written with, so a field promoted since still carries the narrower value.
 // It returns constants itself when there are none, and otherwise allocates a
-// new map per call, which is once per record batch.
+// new map, so callers convert once per file task rather than per record batch.
 func convertPartitionConstants(requested *iceberg.Schema, constants map[int]any) (map[int]any, error) {
 	if len(constants) == 0 {
 		return constants, nil
