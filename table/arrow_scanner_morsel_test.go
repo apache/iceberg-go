@@ -40,6 +40,7 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
+	tblutils "github.com/apache/iceberg-go/table/internal"
 	"github.com/stretchr/testify/require"
 	avro "github.com/twmb/avro"
 	"github.com/twmb/avro/ocf"
@@ -48,21 +49,27 @@ import (
 type morselBarrierIO struct {
 	iceio.LocalFS
 
-	mu                 sync.Mutex
-	targetPath         string
-	dataEndOffset      int64
-	wantParallelReads  int
-	failOnOpen         int
-	failErr            error
-	failClosePath      string
-	failCloseErr       error
-	activeOpens        int
-	maxConcurrentOpens int
-	totalOpens         int
-	activeDataReads    int
-	maxConcurrentReads int
-	barrier            chan struct{}
-	barrierBroken      bool
+	mu                        sync.Mutex
+	targetPath                string
+	dataEndOffset             int64
+	wantParallelReads         int
+	wantPerOpenReads          int
+	wantConcurrentOpens       int
+	failOnOpen                int
+	failErr                   error
+	failClosePath             string
+	failCloseErr              error
+	activeOpens               int
+	maxConcurrentOpens        int
+	totalOpens                int
+	activeDataReads           int
+	maxConcurrentReads        int
+	maxConcurrentReadsPerOpen int
+	barrier                   chan struct{}
+	barrierBroken             bool
+
+	// waitCtx bounds barrier waits; nil falls back to a fixed timeout.
+	waitCtx context.Context
 }
 
 func newMorselBarrierIO(targetPath string, dataEndOffset int64, wantParallelReads int) *morselBarrierIO {
@@ -74,8 +81,12 @@ func newMorselBarrierIO(targetPath string, dataEndOffset int64, wantParallelRead
 	}
 }
 
+func (b *morselBarrierIO) matchesTarget(name string) bool {
+	return b.targetPath == "" || name == b.targetPath
+}
+
 func (b *morselBarrierIO) Open(ctx context.Context, name string) (iceio.File, error) {
-	if name == b.targetPath {
+	if b.matchesTarget(name) {
 		b.mu.Lock()
 		nextOpen := b.totalOpens + 1
 		failOn, failErr := b.failOnOpen, b.failErr
@@ -98,13 +109,15 @@ func (b *morselBarrierIO) Open(ctx context.Context, name string) (iceio.File, er
 	}
 
 	b.mu.Lock()
-	track := name == b.targetPath || (b.failClosePath != "" && name == b.failClosePath)
-	if name == b.targetPath {
+	matched := b.matchesTarget(name)
+	track := matched || (b.failClosePath != "" && name == b.failClosePath)
+	if matched {
 		b.activeOpens++
 		b.totalOpens++
 		if b.activeOpens > b.maxConcurrentOpens {
 			b.maxConcurrentOpens = b.activeOpens
 		}
+		b.releaseBarrierIfSatisfiedLocked()
 	}
 	b.mu.Unlock()
 
@@ -119,7 +132,7 @@ func (b *morselBarrierIO) noteClose(path string) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	if path == b.targetPath {
+	if b.matchesTarget(path) {
 		b.activeOpens--
 	}
 	if b.failClosePath != "" && path == b.failClosePath {
@@ -129,31 +142,64 @@ func (b *morselBarrierIO) noteClose(path string) error {
 	return nil
 }
 
-func (b *morselBarrierIO) enterDataRead() {
+func (b *morselBarrierIO) enterDataRead(f *morselBarrierFile) {
 	b.mu.Lock()
 	b.activeDataReads++
 	if b.activeDataReads > b.maxConcurrentReads {
 		b.maxConcurrentReads = b.activeDataReads
 	}
-	if b.wantParallelReads > 0 && b.activeDataReads >= b.wantParallelReads && !b.barrierBroken {
-		b.barrierBroken = true
-		close(b.barrier)
+	f.activeDataReads++
+	if f.activeDataReads > b.maxConcurrentReadsPerOpen {
+		b.maxConcurrentReadsPerOpen = f.activeDataReads
 	}
+	b.releaseBarrierIfSatisfiedLocked()
 	barrier := b.barrier
-	want := b.wantParallelReads
+	shouldWait := b.wantParallelReads > 1 || b.wantPerOpenReads > 1 || b.wantConcurrentOpens > 1
 	b.mu.Unlock()
 
-	if want > 1 {
-		select {
-		case <-barrier:
-		case <-time.After(500 * time.Millisecond):
+	if shouldWait {
+		if b.waitCtx != nil {
+			select {
+			case <-barrier:
+			case <-b.waitCtx.Done():
+			}
+		} else {
+			select {
+			case <-barrier:
+			case <-time.After(500 * time.Millisecond):
+			}
 		}
 	}
 }
 
-func (b *morselBarrierIO) leaveDataRead() {
+func (b *morselBarrierIO) releaseBarrierIfSatisfiedLocked() {
+	if !b.barrierBroken && b.barrierSatisfiedLocked() {
+		b.barrierBroken = true
+		close(b.barrier)
+	}
+}
+
+func (b *morselBarrierIO) barrierSatisfiedLocked() bool {
+	if b.wantParallelReads <= 1 && b.wantPerOpenReads <= 1 && b.wantConcurrentOpens <= 1 {
+		return false
+	}
+	if b.wantParallelReads > 0 && b.activeDataReads < b.wantParallelReads {
+		return false
+	}
+	if b.wantPerOpenReads > 0 && b.maxConcurrentReadsPerOpen < b.wantPerOpenReads {
+		return false
+	}
+	if b.wantConcurrentOpens > 0 && b.maxConcurrentOpens < b.wantConcurrentOpens {
+		return false
+	}
+
+	return true
+}
+
+func (b *morselBarrierIO) leaveDataRead(f *morselBarrierFile) {
 	b.mu.Lock()
 	b.activeDataReads--
+	f.activeDataReads--
 	b.mu.Unlock()
 }
 
@@ -164,19 +210,27 @@ func (b *morselBarrierIO) stats() (activeOpens, maxConcOpens, maxConcReads, tota
 	return b.activeOpens, b.maxConcurrentOpens, b.maxConcurrentReads, b.totalOpens
 }
 
+func (b *morselBarrierIO) maxReadsPerOpen() int {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	return b.maxConcurrentReadsPerOpen
+}
+
 type morselBarrierFile struct {
 	iceio.File
 
-	path  string
-	owner *morselBarrierIO
-	once  sync.Once
+	path            string
+	owner           *morselBarrierIO
+	activeDataReads int
+	once            sync.Once
 }
 
 func (f *morselBarrierFile) ReadAt(p []byte, off int64) (int, error) {
 	// Gate only row-group page reads (below dataEndOffset), leaving footer reads unblocked.
-	if f.path == f.owner.targetPath && f.owner.wantParallelReads > 1 && off < f.owner.dataEndOffset {
-		f.owner.enterDataRead()
-		defer f.owner.leaveDataRead()
+	if f.owner.matchesTarget(f.path) && off < f.owner.dataEndOffset {
+		f.owner.enterDataRead(f)
+		defer f.owner.leaveDataRead(f)
 	}
 
 	return f.File.ReadAt(p, off)
@@ -1071,6 +1125,303 @@ func TestMorselizedEdgeCases(t *testing.T) {
 			mem.AssertSize(t, 0)
 		})
 	}
+}
+
+func writeFourColParquetDataFile(tb testing.TB, arrowSchema *arrow.Schema, path string, firstID, numRGs, rowsPerRG int) iceberg.DataFile {
+	tb.Helper()
+
+	totalRows := numRGs * rowsPerRG
+	mem := memory.DefaultAllocator
+	idBldr := array.NewInt64Builder(mem)
+	defer idBldr.Release()
+	v1Bldr := array.NewInt64Builder(mem)
+	defer v1Bldr.Release()
+	v2Bldr := array.NewFloat64Builder(mem)
+	defer v2Bldr.Release()
+	payloadBldr := array.NewStringBuilder(mem)
+	defer payloadBldr.Release()
+
+	for i := range totalRows {
+		id := firstID + i
+		idBldr.Append(int64(id))
+		v1Bldr.Append(int64(id * 31))
+		v2Bldr.Append(float64(id) * 0.125)
+		payloadBldr.Append(fmt.Sprintf("payload-%06d", id))
+	}
+	idArr := idBldr.NewArray()
+	defer idArr.Release()
+	v1Arr := v1Bldr.NewArray()
+	defer v1Arr.Release()
+	v2Arr := v2Bldr.NewArray()
+	defer v2Arr.Release()
+	payloadArr := payloadBldr.NewArray()
+	defer payloadArr.Release()
+
+	rec := array.NewRecordBatch(arrowSchema, []arrow.Array{idArr, v1Arr, v2Arr, payloadArr}, int64(totalRows))
+	defer rec.Release()
+	arrowTable := array.NewTableFromRecords(arrowSchema, []arrow.RecordBatch{rec})
+	defer arrowTable.Release()
+
+	fw, err := iceio.LocalFS{}.Create(context.Background(), path)
+	require.NoError(tb, err)
+	defer fw.Close()
+	chunkSize := int64(max(rowsPerRG, 1))
+	require.NoError(tb, pqarrow.WriteTable(arrowTable, fw, chunkSize,
+		parquet.NewWriterProperties(parquet.WithStats(true)), pqarrow.DefaultWriterProps()))
+
+	info, err := os.Stat(path)
+	require.NoError(tb, err)
+
+	bldr, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
+		path, iceberg.ParquetFile, nil, nil, nil, int64(totalRows), info.Size())
+	require.NoError(tb, err)
+
+	return bldr.Build()
+}
+
+type spyRowGroupFileReader struct {
+	tblutils.RowGroupFileReader
+
+	called          bool
+	gotCols         []int
+	gotRowGroups    []int
+	parallelColumns bool
+	err             error
+}
+
+func (s *spyRowGroupFileReader) GetRowGroupRecords(
+	_ context.Context, cols []int, rowGroups []int, parallelColumns bool,
+) (array.RecordReader, error) {
+	s.called = true
+	s.gotCols = cols
+	s.gotRowGroups = rowGroups
+	s.parallelColumns = parallelColumns
+
+	return nil, s.err
+}
+
+func TestMorselizedColumnParallelism(t *testing.T) {
+	fourColSchema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "v1", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 3, Name: "v2", Type: iceberg.PrimitiveTypes.Float64, Required: true},
+		iceberg.NestedField{ID: 4, Name: "payload", Type: iceberg.PrimitiveTypes.String, Required: true},
+	)
+	fourColArrowSchema, err := SchemaToArrowSchemaWithOptions(fourColSchema, ArrowSchemaOptions{IncludeFieldIDs: true})
+	require.NoError(t, err)
+
+	t.Run("single_rg_parallel_columns", func(t *testing.T) {
+		dir := filepath.ToSlash(t.TempDir())
+		filePath := dir + "/data/single-rg-4col.parquet"
+		df := writeFourColParquetDataFile(t, fourColArrowSchema, filePath, 0, 1, 64)
+		dataEnd := parquetDataEndOffset(t, filePath)
+
+		barrierIO := newMorselBarrierIO(filePath, dataEnd, 2)
+		barrierIO.wantPerOpenReads = 2
+		meta, err := NewMetadata(fourColSchema, iceberg.UnpartitionedSpec, UnsortedSortOrder, dir,
+			iceberg.Properties{PropertyFormatVersion: "2"})
+		require.NoError(t, err)
+		tbl := New(Identifier{"db", "single_rg_parallel"}, meta, dir+"/metadata/v1.metadata.json",
+			func(context.Context) (iceio.IO, error) { return barrierIO, nil }, nil)
+
+		mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
+		scanCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		barrierIO.waitCtx = scanCtx
+		ctx := compute.WithAllocator(scanCtx, mem)
+		rows := collectUnorderedRows(t, ctx, tbl.Scan(WithMaxConcurrency(4)), []FileScanTask{{File: df}})
+		require.NoError(t, scanCtx.Err(), "barrier wait timed out before concurrency condition was met")
+		require.Len(t, rows, 64)
+
+		active, _, _, totalOpens := barrierIO.stats()
+		require.Equal(t, 0, active)
+		require.Equal(t, 1, totalOpens)
+		require.GreaterOrEqual(t, barrierIO.maxReadsPerOpen(), 2,
+			"expected parallel column ReadAt on unsplit single-row-group file")
+		mem.AssertSize(t, 0)
+	})
+
+	t.Run("few_rgs_below_workers_parallel_columns", func(t *testing.T) {
+		dir := filepath.ToSlash(t.TempDir())
+		filePath := dir + "/data/two-rg-4col.parquet"
+		df := writeFourColParquetDataFile(t, fourColArrowSchema, filePath, 0, 2, 64)
+		dataEnd := parquetDataEndOffset(t, filePath)
+
+		barrierIO := newMorselBarrierIO(filePath, dataEnd, 2)
+		barrierIO.wantPerOpenReads = 2
+		barrierIO.wantConcurrentOpens = 2
+		meta, err := NewMetadata(fourColSchema, iceberg.UnpartitionedSpec, UnsortedSortOrder, dir,
+			iceberg.Properties{PropertyFormatVersion: "2"})
+		require.NoError(t, err)
+		tbl := New(Identifier{"db", "few_rgs_parallel"}, meta, dir+"/metadata/v1.metadata.json",
+			func(context.Context) (iceio.IO, error) { return barrierIO, nil }, nil)
+
+		mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
+		scanCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		barrierIO.waitCtx = scanCtx
+		ctx := compute.WithAllocator(scanCtx, mem)
+		rows := collectUnorderedRows(t, ctx, tbl.Scan(WithMaxConcurrency(4)), []FileScanTask{{File: df}})
+		require.NoError(t, scanCtx.Err(), "barrier wait timed out before concurrency condition was met")
+		require.Len(t, rows, 2*64)
+		require.Contains(t, rows, "0|0|0|payload-000000")
+		require.Contains(t, rows, "127|3937|15.875|payload-000127")
+
+		active, maxConcOpens, _, totalOpens := barrierIO.stats()
+		require.Equal(t, 0, active)
+		require.Equal(t, 2, totalOpens)
+		require.GreaterOrEqual(t, maxConcOpens, 2,
+			"expected cross-worker row-group morselization on 2-row-group file")
+		require.GreaterOrEqual(t, barrierIO.maxReadsPerOpen(), 2,
+			"expected parallel column ReadAt per open handle when selected row groups < workers")
+		mem.AssertSize(t, 0)
+	})
+
+	t.Run("pruned_below_workers_parallel_columns", func(t *testing.T) {
+		dir := filepath.ToSlash(t.TempDir())
+		filePath := dir + "/data/pruned-below-workers-4col.parquet"
+		df := writeFourColParquetDataFile(t, fourColArrowSchema, filePath, 0, 4, 64)
+		dataEnd := parquetDataEndOffset(t, filePath)
+
+		barrierIO := newMorselBarrierIO(filePath, dataEnd, 2)
+		barrierIO.wantPerOpenReads = 2
+		meta, err := NewMetadata(fourColSchema, iceberg.UnpartitionedSpec, UnsortedSortOrder, dir,
+			iceberg.Properties{PropertyFormatVersion: "2"})
+		require.NoError(t, err)
+		tbl := New(Identifier{"db", "pruned_below_workers_parallel"}, meta, dir+"/metadata/v1.metadata.json",
+			func(context.Context) (iceio.IO, error) { return barrierIO, nil }, nil)
+
+		filter := iceberg.NewAnd(
+			iceberg.GreaterThanEqual(iceberg.Reference("id"), int64(64)),
+			iceberg.LessThan(iceberg.Reference("id"), int64(192)),
+		)
+		mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
+		scanCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		barrierIO.waitCtx = scanCtx
+		ctx := compute.WithAllocator(scanCtx, mem)
+		rows := collectUnorderedRows(t, ctx,
+			tbl.Scan(WithMaxConcurrency(4), WithRowFilter(filter)),
+			[]FileScanTask{{File: df}})
+		require.NoError(t, scanCtx.Err(), "barrier wait timed out before concurrency condition was met")
+		require.Len(t, rows, 2*64)
+		require.Contains(t, rows, "64|1984|8|payload-000064")
+		require.Contains(t, rows, "191|5921|23.875|payload-000191")
+
+		active, _, _, totalOpens := barrierIO.stats()
+		require.Equal(t, 0, active)
+		require.LessOrEqual(t, totalOpens, 2)
+		require.GreaterOrEqual(t, barrierIO.maxReadsPerOpen(), 2,
+			"expected parallel column ReadAt when pruning leaves fewer row groups than workers")
+		mem.AssertSize(t, 0)
+	})
+
+	t.Run("multi_rg_at_or_above_workers_serial_columns", func(t *testing.T) {
+		dir := filepath.ToSlash(t.TempDir())
+		filePath := dir + "/data/multi-rg-4col.parquet"
+		df := writeFourColParquetDataFile(t, fourColArrowSchema, filePath, 0, 8, 64)
+		dataEnd := parquetDataEndOffset(t, filePath)
+
+		barrierIO := newMorselBarrierIO(filePath, dataEnd, 2)
+		meta, err := NewMetadata(fourColSchema, iceberg.UnpartitionedSpec, UnsortedSortOrder, dir,
+			iceberg.Properties{PropertyFormatVersion: "2"})
+		require.NoError(t, err)
+		tbl := New(Identifier{"db", "multi_rg_serial"}, meta, dir+"/metadata/v1.metadata.json",
+			func(context.Context) (iceio.IO, error) { return barrierIO, nil }, nil)
+
+		mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
+		scanCtx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+		defer cancel()
+		barrierIO.waitCtx = scanCtx
+		ctx := compute.WithAllocator(scanCtx, mem)
+		rows := collectUnorderedRows(t, ctx, tbl.Scan(WithMaxConcurrency(4)), []FileScanTask{{File: df}})
+		require.NoError(t, scanCtx.Err(), "barrier wait timed out before concurrency condition was met")
+		require.Len(t, rows, 8*64)
+
+		active, _, maxConcReads, _ := barrierIO.stats()
+		require.Equal(t, 0, active)
+		require.GreaterOrEqual(t, maxConcReads, 2,
+			"expected cross-worker row-group morselization")
+		require.Equal(t, 1, barrierIO.maxReadsPerOpen(),
+			"expected serial per-handle column reads when selected row groups >= workers")
+		mem.AssertSize(t, 0)
+	})
+
+	t.Run("read_parquet_morsel_parallel_columns_flag", func(t *testing.T) {
+		stopErr := errors.New("spy stop")
+		makeSelected := func(n int) []tblutils.SelectedRowGroup {
+			selected := make([]tblutils.SelectedRowGroup, n)
+			for i := range n {
+				selected[i] = tblutils.SelectedRowGroup{Index: i, FirstRowPos: int64(i * 64), NumRows: 64}
+			}
+
+			return selected
+		}
+
+		for _, tc := range []struct {
+			name        string
+			numSelected int
+			want        bool
+		}{
+			{name: "selected_1_below_workers", numSelected: 1, want: true},
+			{name: "selected_3_below_workers", numSelected: 3, want: true},
+			{name: "selected_4_equal_workers", numSelected: 4, want: false},
+			{name: "selected_5_above_workers", numSelected: 5, want: false},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				selected := makeSelected(tc.numSelected)
+				spy := &spyRowGroupFileReader{err: stopErr}
+				pf := &preparedParquetTask{
+					pipeline:   &preparedTaskPipeline{},
+					colIndices: []int{0, 1, 2, 3},
+					selected:   selected,
+				}
+				as := &arrowScan{concurrency: 4}
+				err := as.readParquetMorsel(context.Background(), pf, selected[0], spy, nil, nil)
+				require.ErrorIs(t, err, stopErr)
+				require.True(t, spy.called)
+				require.Equal(t, tc.want, spy.parallelColumns)
+				require.Equal(t, []int{selected[0].Index}, spy.gotRowGroups)
+			})
+		}
+	})
+
+	t.Run("eight_single_rg_files_multiset_equivalence", func(t *testing.T) {
+		dir := filepath.ToSlash(t.TempDir())
+		tasks := make([]FileScanTask, 8)
+		for i := range tasks {
+			p := fmt.Sprintf("%s/data/f-%02d.parquet", dir, i)
+			tasks[i] = FileScanTask{File: writeFourColParquetDataFile(t, fourColArrowSchema, p, i*64, 1, 64)}
+		}
+
+		meta, err := NewMetadata(fourColSchema, iceberg.UnpartitionedSpec, UnsortedSortOrder, dir,
+			iceberg.Properties{PropertyFormatVersion: "2"})
+		require.NoError(t, err)
+
+		tbl1 := New(Identifier{"db", "8x1rg_c1"}, meta, dir+"/metadata/v1.metadata.json",
+			func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, nil)
+		mem1 := memory.NewCheckedAllocator(memory.NewGoAllocator())
+		want := collectUnorderedRows(t, compute.WithAllocator(context.Background(), mem1),
+			tbl1.Scan(WithMaxConcurrency(1), WithArrowBatchSize(23)), tasks)
+		mem1.AssertSize(t, 0)
+
+		trackIO := newMorselBarrierIO("", 0, 0)
+		tbl4 := New(Identifier{"db", "8x1rg_c4"}, meta, dir+"/metadata/v1.metadata.json",
+			func(context.Context) (iceio.IO, error) { return trackIO, nil }, nil)
+		mem4 := memory.NewCheckedAllocator(memory.NewGoAllocator())
+		got := collectUnorderedRows(t, compute.WithAllocator(context.Background(), mem4),
+			tbl4.Scan(WithMaxConcurrency(4), WithArrowBatchSize(23)), tasks)
+		mem4.AssertSize(t, 0)
+
+		slices.Sort(want)
+		slices.Sort(got)
+		require.Equal(t, want, got)
+		require.Len(t, got, 8*64)
+
+		active, _, _, totalOpens := trackIO.stats()
+		require.Equal(t, 0, active)
+		require.Equal(t, 8, totalOpens)
+	})
 }
 
 func BenchmarkSingleFileRowGroupMorselization(b *testing.B) {
