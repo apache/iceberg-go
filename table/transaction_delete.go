@@ -667,7 +667,7 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 		return nil, err
 	}
 
-	dropCheck, err := newRewriteDropCheck(fs, builtMeta, meta, complementFilter, postFilter, caseSensitive, concurrency)
+	dropCheck, err := newRewriteDropCheck(fs, builtMeta, meta, complementFilter, caseSensitive, concurrency)
 	if err != nil {
 		return nil, err
 	}
@@ -718,6 +718,7 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 
 // rewriteDropCheck tells whether rewriting a file would drop any of its rows.
 // It evaluates the filter the way [Transaction.rewriteSingleFile] does for that file, so both agree on the rows that go.
+// It reads only the columns the filter references, and skips row groups whose statistics show no row to drop.
 type rewriteDropCheck struct {
 	fs            io.IO
 	builtMeta     Metadata
@@ -725,21 +726,36 @@ type rewriteDropCheck struct {
 	schema        *iceberg.Schema
 	caseSensitive bool
 	concurrency   int
-	// postFilter keeps the rows that survive, evaluated after projection to schema.
-	// It is the filter a rewrite that preserves row lineage applies.
-	postFilter func(context.Context, arrow.RecordBatch) (arrow.RecordBatch, error)
-	// dropFilter is the bound negation of the survivor filter, for the scanner.
-	// Other rewrites apply the survivor filter in the scanner, so this selects the rows they drop.
-	dropFilter     iceberg.BooleanExpression
+	// dropFilter is the bound negation of the survivor filter.
+	// It selects the rows a rewrite drops, so the check scans with it and prunes row groups with it.
+	dropFilter iceberg.BooleanExpression
+	// dropProjection holds the columns dropFilter references.
 	dropProjection *iceberg.Schema
+	// postFilter keeps the rows that survive, evaluated on dropProjection after the scan.
+	// A rewrite that preserves row lineage applies the survivor filter this way,
+	// after type promotion and initial defaults. It is nil when dropFilter is constant.
+	postFilter func(context.Context, arrow.RecordBatch) (arrow.RecordBatch, error)
 }
 
-func newRewriteDropCheck(fs io.IO, builtMeta Metadata, meta *MetadataBuilder, complementFilter iceberg.BooleanExpression, postFilter func(context.Context, arrow.RecordBatch) (arrow.RecordBatch, error), caseSensitive bool, concurrency int) (*rewriteDropCheck, error) {
+func newRewriteDropCheck(fs io.IO, builtMeta Metadata, meta *MetadataBuilder, complementFilter iceberg.BooleanExpression, caseSensitive bool, concurrency int) (*rewriteDropCheck, error) {
 	schema := meta.CurrentSchema()
 	// The survivor filter is never NULL for a row, so its negation selects exactly the rows it rejects.
 	dropFilter, err := iceberg.BindExpr(schema, iceberg.NewNot(complementFilter), caseSensitive)
 	if err != nil {
 		return nil, fmt.Errorf("failed to bind drop filter: %w", err)
+	}
+
+	check := &rewriteDropCheck{
+		fs:            fs,
+		builtMeta:     builtMeta,
+		formatVersion: meta.formatVersion,
+		schema:        schema,
+		caseSensitive: caseSensitive,
+		concurrency:   concurrency,
+		dropFilter:    dropFilter,
+	}
+	if check.constantResult() != nil {
+		return check, nil
 	}
 
 	filterIDs, err := iceberg.ExtractFieldIDs(dropFilter)
@@ -750,36 +766,44 @@ func newRewriteDropCheck(fs io.IO, builtMeta Metadata, meta *MetadataBuilder, co
 	for _, id := range filterIDs {
 		selected[id] = iceberg.Void{}
 	}
-	dropProjection, err := iceberg.PruneColumns(schema, selected, false)
+	pruned, err := iceberg.PruneColumns(schema, selected, false)
+	if err != nil {
+		return nil, err
+	}
+	// PruneColumns leaves the schema's lazy indexes unset, and postFilter binds against it.
+	check.dropProjection = iceberg.NewSchemaWithIdentifiers(pruned.ID, pruned.IdentifierFieldIDs(), pruned.Fields()...)
+	check.postFilter, err = prepareBatchFilter(complementFilter, check.dropProjection, caseSensitive)
 	if err != nil {
 		return nil, err
 	}
 
-	return &rewriteDropCheck{
-		fs:             fs,
-		builtMeta:      builtMeta,
-		formatVersion:  meta.formatVersion,
-		schema:         schema,
-		caseSensitive:  caseSensitive,
-		concurrency:    concurrency,
-		postFilter:     postFilter,
-		dropFilter:     dropFilter,
-		dropProjection: dropProjection,
-	}, nil
+	return check, nil
+}
+
+// constantResult returns the answer of dropsRows when dropFilter is a constant, and nil otherwise.
+// A constant filter references no column, so there is nothing to read.
+func (c *rewriteDropCheck) constantResult() *bool {
+	var drops bool
+	switch {
+	case c.dropFilter.Equals(iceberg.AlwaysFalse{}):
+		drops = false
+	case c.dropFilter.Equals(iceberg.AlwaysTrue{}):
+		// Every live row goes; rewrite as before.
+		drops = true
+	default:
+		return nil
+	}
+
+	return &drops
 }
 
 // dropsRows reports whether rewriting task's file would drop any row that its deletes leave live.
 func (c *rewriteDropCheck) dropsRows(ctx context.Context, task FileScanTask) (bool, error) {
+	if drops := c.constantResult(); drops != nil {
+		return *drops, nil
+	}
 	if preservesRowLineage(c.formatVersion, task.File) {
 		return c.postFilterDropsRows(ctx, task)
-	}
-
-	switch {
-	case c.dropFilter.Equals(iceberg.AlwaysFalse{}):
-		return false, nil
-	case c.dropFilter.Equals(iceberg.AlwaysTrue{}):
-		// The filter references no column, so there is nothing to read; rewrite as before.
-		return true, nil
 	}
 
 	scanner := &arrowScan{
@@ -811,15 +835,18 @@ func (c *rewriteDropCheck) dropsRows(ctx context.Context, task FileScanTask) (bo
 	return false, nil
 }
 
-// postFilterDropsRows reads the file projected to the table schema, as a rewrite that preserves row lineage does,
-// so type promotion and initial defaults apply before the survivor filter.
+// postFilterDropsRows reads the filter columns projected to the table schema, as a rewrite that preserves
+// row lineage does, so type promotion and initial defaults apply before the survivor filter.
+// The scan keeps every row and leaves the filter to postFilter, but it still prunes row groups with dropFilter.
+// A pruned row group has no row to drop, so skipping it cannot change the answer.
 func (c *rewriteDropCheck) postFilterDropsRows(ctx context.Context, task FileScanTask) (bool, error) {
 	scanner := &arrowScan{
 		metadata:        c.builtMeta,
 		fs:              c.fs,
 		scanSchema:      c.schema,
-		projectedSchema: c.schema,
+		projectedSchema: c.dropProjection,
 		boundRowFilter:  iceberg.AlwaysTrue{},
+		rowGroupFilter:  c.dropFilter,
 		caseSensitive:   c.caseSensitive,
 		rowLimit:        -1,
 		concurrency:     c.concurrency,

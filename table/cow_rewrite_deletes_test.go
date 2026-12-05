@@ -390,11 +390,20 @@ func TestCoWRewriteKeepsFilesWithoutMatchingRows(t *testing.T) {
 			seed: func(t *testing.T, tbl *table.Table) *table.Table { return mergeOnReadDelete(t, tbl, 3) },
 		},
 		{
-			name: "equality delete", formatVersion: "2", ids: []int64{1, 3, 5},
+			name: "equality delete on v2", formatVersion: "2", ids: []int64{1, 3, 5},
 			seed: func(t *testing.T, tbl *table.Table) *table.Table {
 				return appendEqualityDelete(t, tbl, []int{1}, `[{"id": 3}]`)
 			},
 		},
+		{
+			name: "equality delete on v3", formatVersion: "3", ids: []int64{1, 3, 5},
+			seed: func(t *testing.T, tbl *table.Table) *table.Table {
+				return appendEqualityDelete(t, tbl, []int{1}, `[{"id": 3}]`)
+			},
+		},
+		// Row groups hold 5 rows, so 3 falls inside the bounds of the second group only.
+		{name: "value inside a row group's bounds on v2", formatVersion: "2", ids: []int64{-6, -5, -4, -3, -2, -1, 0, 1, 2, 4}},
+		{name: "value inside a row group's bounds on v3", formatVersion: "3", ids: []int64{-6, -5, -4, -3, -2, -1, 0, 1, 2, 4}},
 	}
 
 	operations := []struct {
@@ -475,6 +484,8 @@ func TestCoWRewriteOnlyRewritesFilesWithMatchingRows(t *testing.T) {
 // TestCoWRewriteChecksRowsLikeTheRewrite checks files that the check for matching rows must still rewrite.
 // It must judge the rows of a file as the rewrite does: after type promotion and initial defaults for a rewrite
 // that preserves row lineage, and for a filter that binds to a constant on a nullable column.
+// It must also read every row group that holds a row to drop, and apply equality deletes on columns
+// the filter does not reference.
 func TestCoWRewriteChecksRowsLikeTheRewrite(t *testing.T) {
 	cases := []struct {
 		name          string
@@ -533,6 +544,54 @@ func TestCoWRewriteChecksRowsLikeTheRewrite(t *testing.T) {
 			filter:  iceberg.EqualTo(iceberg.Reference("loc.country"), "DE"),
 			wantIDs: []int64{2},
 		},
+		{
+			// Row groups hold 5 rows, so every row of the second group matches and none of the first.
+			name: "match fills a row group on v2", formatVersion: "2",
+			setup:   withTwoRowGroups,
+			filter:  iceberg.GreaterThanEqual(iceberg.Reference("id"), int64(6)),
+			wantIDs: []int64{1, 2, 3, 4, 5},
+		},
+		{
+			name: "match fills a row group on v3", formatVersion: "3",
+			setup:   withTwoRowGroups,
+			filter:  iceberg.GreaterThanEqual(iceberg.Reference("id"), int64(6)),
+			wantIDs: []int64{1, 2, 3, 4, 5},
+		},
+		{
+			// 1.3 written as a float reads as 1.2999999523162842 once promoted, which is greater than 1.2999999.
+			// Only the first row group matches, so it must not be pruned.
+			name: "float promoted to double in a row group", formatVersion: "3",
+			setup: func(t *testing.T, tbl *table.Table) *table.Table {
+				t.Helper()
+				tbl = evolveSchema(t, tbl, func(u *table.UpdateSchema) *table.UpdateSchema {
+					return u.AddColumn([]string{"f"}, iceberg.PrimitiveTypes.Float32, "", false, nil)
+				})
+				tbl = appendRows(t, tbl, `[
+					{"id": 1, "f": 1.3}, {"id": 2, "f": 1.3}, {"id": 3, "f": 1.3}, {"id": 4, "f": 1.3}, {"id": 5, "f": 1.3},
+					{"id": 6, "f": 0.5}, {"id": 7, "f": 0.5}, {"id": 8, "f": 0.5}, {"id": 9, "f": 0.5}, {"id": 10, "f": 0.5}
+				]`)
+
+				return evolveSchema(t, tbl, func(u *table.UpdateSchema) *table.UpdateSchema {
+					return u.UpdateColumn([]string{"f"}, table.ColumnUpdate{
+						FieldType: iceberg.Optional[iceberg.Type]{Valid: true, Val: iceberg.PrimitiveTypes.Float64},
+					})
+				})
+			},
+			filter:  iceberg.GreaterThan(iceberg.Reference("f"), 1.2999999),
+			wantIDs: []int64{6, 7, 8, 9, 10},
+		},
+		{
+			// The equality delete removes id 2 through the data column, which the filter does not reference.
+			name: "equality delete on another column", formatVersion: "3",
+			setup: func(t *testing.T, tbl *table.Table) *table.Table {
+				t.Helper()
+				tbl = appendRows(t, tbl, `[{"id": 1, "data": "a"}, {"id": 2, "data": "b"}, {"id": 3, "data": "c"}]`)
+
+				return appendEqualityDelete(t, tbl, []int{2}, `[{"data": "b"}]`)
+			},
+			filter:  iceberg.IsIn(iceberg.Reference("id"), int64(2), int64(3)),
+			wantIDs: []int64{1},
+		},
 	}
 
 	for _, tc := range cases {
@@ -547,6 +606,13 @@ func TestCoWRewriteChecksRowsLikeTheRewrite(t *testing.T) {
 			assert.Equal(t, "1", summary["added-data-files"])
 		})
 	}
+}
+
+// withTwoRowGroups appends ids 1 to 10 in one file, which the table's row group limit splits into two groups.
+func withTwoRowGroups(t *testing.T, tbl *table.Table) *table.Table {
+	t.Helper()
+
+	return appendRowsOnRef(t, tbl, table.MainBranch, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
 }
 
 // withNullableIntColumn adds an optional int column i and appends ids 1 to 3, where id 2 has a NULL i.
