@@ -191,7 +191,8 @@ func planBufferedDataManifestTasks(
 
 	tasks := make([]FileScanTask, 0, len(entries.dataEntries))
 	for _, entry := range entries.dataEntries {
-		task, err := fileScanTaskForDataEntry(entry, posDeleteIndex, dvIndex, eqDeleteIndex)
+		task, err := fileScanTaskForDataEntry(
+			entry, posDeleteIndex, dvIndex, eqDeleteIndex)
 		if err != nil {
 			return nil, err
 		}
