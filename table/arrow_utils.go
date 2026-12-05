@@ -1535,7 +1535,8 @@ func toRequestedSchema(ctx context.Context, requested, fileSchema *iceberg.Schem
 // converted to requested by convertPartitionConstants. A requested field the
 // file does not store takes its partition value before any default.
 func projectToRequestedSchema(ctx context.Context, requested, fileSchema *iceberg.Schema, batch arrow.RecordBatch, opts SchemaOptions, targetArrowSchema *arrow.Schema, partitionConstants map[int]any) (arrow.RecordBatch, error) {
-	if targetArrowSchema != nil && arrowSchemaEqual(batch.Schema(), targetArrowSchema) {
+	if targetArrowSchema != nil && arrowSchemaEqual(batch.Schema(), targetArrowSchema) &&
+		columnsMatchSchema(batch, targetArrowSchema) && !hasOversizedColumn(batch) {
 		batch.Retain()
 
 		return batch, nil
@@ -1596,13 +1597,446 @@ func convertPartitionConstants(requested *iceberg.Schema, constants map[int]any)
 }
 
 func arrowSchemaEqual(left, right *arrow.Schema) bool {
+	if left == right {
+		return true
+	}
 	if left == nil || right == nil {
-		return left == right
+		return false
 	}
 
-	// Schema.Equal ignores top-level metadata. Full projection strips it, so
-	// guard it here; otherwise the fast path would preserve metadata projection drops.
-	return left.Equal(right) && left.Metadata().Equal(right.Metadata())
+	// Schema.Equal ignores top-level metadata, nested list/map child names, and
+	// extension storage metadata; full projection normalizes all of them.
+	if !left.Equal(right) || !left.Metadata().Equal(right.Metadata()) {
+		return false
+	}
+	for i := range left.NumFields() {
+		if !arrowNestedFieldNamesEqual(left.Field(i).Type, right.Field(i).Type) {
+			return false
+		}
+	}
+
+	return true
+}
+
+type projectionTier uint8
+
+const (
+	projectionFull projectionTier = iota
+	projectionIdentity
+	projectionRelabel
+)
+
+// relabelNode describes a zero-copy structural relabel for an arrow.ArrayData.
+// A nil node means the input ArrayData already matches the target type exactly
+// (including nested field names, nullability, and metadata) and is retained as-is.
+type relabelNode struct {
+	targetType arrow.DataType
+	children   []*relabelNode
+}
+
+// recordProjector caches schema classification for repeated projection of record
+// batches against a fixed requested/file schema pair on a single goroutine.
+type recordProjector struct {
+	requested         *iceberg.Schema
+	fileSchema        *iceberg.Schema
+	opts              SchemaOptions
+	targetArrowSchema *arrow.Schema
+
+	targetChecked   bool
+	targetValid     bool
+	lastInputSchema *arrow.Schema
+	tier            projectionTier
+	relabelNodes    []*relabelNode
+}
+
+func newRecordProjector(requested, fileSchema *iceberg.Schema, opts SchemaOptions, targetArrowSchema *arrow.Schema) *recordProjector {
+	return &recordProjector{
+		requested:         requested,
+		fileSchema:        fileSchema,
+		opts:              opts,
+		targetArrowSchema: targetArrowSchema,
+	}
+}
+
+func (p *recordProjector) hasValidTargetSchema() bool {
+	if p.targetChecked {
+		return p.targetValid
+	}
+	p.targetChecked = true
+	// Full projection strips top-level metadata via RecordFromStructArray(..., nil).
+	if p.targetArrowSchema == nil || p.requested == nil || p.targetArrowSchema.HasMetadata() {
+		return false
+	}
+	expected, err := SchemaToArrowSchemaWithOptions(p.requested, ArrowSchemaOptions{
+		IncludeFieldIDs:    p.opts.IncludeFieldIDs,
+		UseLargeTypes:      p.opts.UseLargeTypes,
+		TableProperties:    p.opts.TableProperties,
+		dictionaryFieldIDs: p.opts.dictionaryFieldIDs,
+	})
+	if err != nil {
+		return false
+	}
+	p.targetValid = arrowSchemaEqual(p.targetArrowSchema, expected)
+
+	return p.targetValid
+}
+
+func (p *recordProjector) project(ctx context.Context, batch arrow.RecordBatch) (arrow.RecordBatch, error) {
+	inSchema := batch.Schema()
+	if inSchema != p.lastInputSchema && !arrowSchemaEqual(inSchema, p.lastInputSchema) {
+		p.classify(inSchema)
+	}
+
+	if p.tier != projectionFull && !columnsMatchSchema(batch, inSchema) {
+		return projectToRequestedSchema(ctx, p.requested, p.fileSchema, batch, p.opts, nil, nil)
+	}
+
+	switch p.tier {
+	case projectionIdentity:
+		if hasOversizedColumn(batch) {
+			return batch.NewSlice(0, batch.NumRows()), nil
+		}
+		batch.Retain()
+
+		return batch, nil
+	case projectionRelabel:
+		return p.relabel(batch), nil
+	default:
+		return projectToRequestedSchema(ctx, p.requested, p.fileSchema, batch, p.opts, nil, nil)
+	}
+}
+
+func (p *recordProjector) classify(inSchema *arrow.Schema) {
+	p.lastInputSchema = inSchema
+	p.relabelNodes = nil
+
+	nodes, ok := p.buildRelabelPlan(inSchema)
+	if !ok {
+		p.tier = projectionFull
+
+		return
+	}
+
+	if arrowSchemaEqual(inSchema, p.targetArrowSchema) {
+		p.tier = projectionIdentity
+
+		return
+	}
+
+	p.tier = projectionRelabel
+	p.relabelNodes = nodes
+}
+
+func (p *recordProjector) buildRelabelPlan(inSchema *arrow.Schema) ([]*relabelNode, bool) {
+	if !p.hasValidTargetSchema() || p.fileSchema == nil || inSchema == nil {
+		return nil, false
+	}
+
+	inFields := inSchema.Fields()
+	tgtFields := p.targetArrowSchema.Fields()
+	reqFields := p.requested.Fields()
+	fileFields := p.fileSchema.Fields()
+	if len(inFields) != len(tgtFields) || len(inFields) != len(reqFields) || len(inFields) != len(fileFields) {
+		return nil, false
+	}
+
+	nodes := make([]*relabelNode, len(inFields))
+	for i := range inFields {
+		node, ok := buildFieldRelabelNode(inFields[i], tgtFields[i], reqFields[i], fileFields[i])
+		if !ok {
+			return nil, false
+		}
+		nodes[i] = node
+	}
+
+	return nodes, true
+}
+
+func (p *recordProjector) relabel(batch arrow.RecordBatch) arrow.RecordBatch {
+	numRows := batch.NumRows()
+	cols := make([]arrow.Array, len(p.relabelNodes))
+	defer func() {
+		for _, col := range cols {
+			if col != nil {
+				col.Release()
+			}
+		}
+	}()
+
+	for i, node := range p.relabelNodes {
+		col := batch.Column(i)
+		trimmed := false
+		if int64(col.Len()) > numRows {
+			col = array.NewSlice(col, 0, numRows)
+			trimmed = true
+		}
+		if node == nil {
+			if !trimmed {
+				col.Retain()
+			}
+			cols[i] = col
+
+			continue
+		}
+		data := relabelArrayData(col.Data(), node)
+		if trimmed {
+			col.Release()
+		}
+		cols[i] = array.MakeFromData(data)
+		data.Release()
+	}
+
+	return array.NewRecordBatch(p.targetArrowSchema, cols, numRows)
+}
+
+func hasOversizedColumn(batch arrow.RecordBatch) bool {
+	numRows := batch.NumRows()
+	for i := range int(batch.NumCols()) {
+		if int64(batch.Column(i).Len()) > numRows {
+			return true
+		}
+	}
+
+	return false
+}
+
+func columnsMatchSchema(batch arrow.RecordBatch, sc *arrow.Schema) bool {
+	if int(batch.NumCols()) != sc.NumFields() {
+		return false
+	}
+	for i := range int(batch.NumCols()) {
+		colType := batch.Column(i).DataType()
+		fieldType := sc.Field(i).Type
+		if colType != fieldType && !arrowTypeExactEqual(colType, fieldType) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func relabelArrayData(data arrow.ArrayData, node *relabelNode) arrow.ArrayData {
+	if node == nil {
+		data.Retain()
+
+		return data
+	}
+
+	children := data.Children()
+	newChildren := make([]arrow.ArrayData, len(children))
+	for i, child := range children {
+		newChildren[i] = relabelArrayData(child, node.children[i])
+	}
+
+	out := array.NewData(node.targetType, data.Len(), data.Buffers(), newChildren, data.NullN(), data.Offset())
+	for _, child := range newChildren {
+		child.Release()
+	}
+
+	return out
+}
+
+func buildFieldRelabelNode(inField, tgtField arrow.Field, reqField, fileField iceberg.NestedField) (*relabelNode, bool) {
+	if fileField.ID != reqField.ID || inField.Name != fileField.Name {
+		return nil, false
+	}
+	if id := getFieldID(inField); id != nil && *id != reqField.ID {
+		return nil, false
+	}
+
+	return buildTypeRelabelNode(inField.Type, tgtField.Type, reqField.Type, fileField.Type)
+}
+
+func buildTypeRelabelNode(inType, tgtType arrow.DataType, reqType, fileType iceberg.Type) (*relabelNode, bool) {
+	switch reqT := reqType.(type) {
+	case *iceberg.StructType:
+		fileT, ok := fileType.(*iceberg.StructType)
+		if !ok {
+			return nil, false
+		}
+		inSt, ok := inType.(*arrow.StructType)
+		if !ok {
+			return nil, false
+		}
+		tgtSt, ok := tgtType.(*arrow.StructType)
+		if !ok {
+			return nil, false
+		}
+		inFields := inSt.Fields()
+		tgtFields := tgtSt.Fields()
+		reqFields := reqT.Fields()
+		fileFields := fileT.Fields()
+		if len(inFields) != len(tgtFields) || len(inFields) != len(reqFields) || len(inFields) != len(fileFields) {
+			return nil, false
+		}
+
+		children := make([]*relabelNode, len(inFields))
+		needsRelabel := false
+		for i := range inFields {
+			child, ok := buildFieldRelabelNode(inFields[i], tgtFields[i], reqFields[i], fileFields[i])
+			if !ok {
+				return nil, false
+			}
+			children[i] = child
+			if child != nil || !arrowFieldHeaderEqual(inFields[i], tgtFields[i]) {
+				needsRelabel = true
+			}
+		}
+		if !needsRelabel {
+			return nil, true
+		}
+
+		return &relabelNode{targetType: tgtSt, children: children}, true
+
+	case *iceberg.ListType:
+		fileT, ok := fileType.(*iceberg.ListType)
+		if !ok || reqT.ElementID() != fileT.ElementID() {
+			return nil, false
+		}
+		var inElem, tgtElem arrow.Field
+		switch inL := inType.(type) {
+		case *arrow.ListType:
+			tgtL, ok := tgtType.(*arrow.ListType)
+			if !ok {
+				return nil, false
+			}
+			inElem, tgtElem = inL.ElemField(), tgtL.ElemField()
+		case *arrow.LargeListType:
+			tgtL, ok := tgtType.(*arrow.LargeListType)
+			if !ok {
+				return nil, false
+			}
+			inElem, tgtElem = inL.ElemField(), tgtL.ElemField()
+		default:
+			return nil, false
+		}
+
+		if id := getFieldID(inElem); id != nil && *id != reqT.ElementID() {
+			return nil, false
+		}
+
+		elemNode, ok := buildTypeRelabelNode(inElem.Type, tgtElem.Type, reqT.Element(), fileT.Element())
+		if !ok {
+			return nil, false
+		}
+		if elemNode == nil && arrowFieldHeaderEqual(inElem, tgtElem) {
+			return nil, true
+		}
+
+		return &relabelNode{targetType: tgtType, children: []*relabelNode{elemNode}}, true
+
+	case *iceberg.MapType:
+		fileT, ok := fileType.(*iceberg.MapType)
+		if !ok || reqT.KeyID() != fileT.KeyID() || reqT.ValueID() != fileT.ValueID() {
+			return nil, false
+		}
+		inM, ok := inType.(*arrow.MapType)
+		if !ok {
+			return nil, false
+		}
+		tgtM, ok := tgtType.(*arrow.MapType)
+		if !ok || inM.KeysSorted != tgtM.KeysSorted {
+			return nil, false
+		}
+
+		inKey, tgtKey := inM.KeyField(), tgtM.KeyField()
+		inVal, tgtVal := inM.ItemField(), tgtM.ItemField()
+		if id := getFieldID(inKey); id != nil && *id != reqT.KeyID() {
+			return nil, false
+		}
+		if id := getFieldID(inVal); id != nil && *id != reqT.ValueID() {
+			return nil, false
+		}
+
+		keyNode, ok := buildTypeRelabelNode(inKey.Type, tgtKey.Type, reqT.KeyType(), fileT.KeyType())
+		if !ok {
+			return nil, false
+		}
+		valNode, ok := buildTypeRelabelNode(inVal.Type, tgtVal.Type, reqT.ValueType(), fileT.ValueType())
+		if !ok {
+			return nil, false
+		}
+
+		entriesNeedRelabel := keyNode != nil || valNode != nil ||
+			!arrowFieldHeaderEqual(inKey, tgtKey) || !arrowFieldHeaderEqual(inVal, tgtVal)
+		mapNeedsRelabel := entriesNeedRelabel || !arrowFieldHeaderEqual(inM.ElemField(), tgtM.ElemField())
+		if !mapNeedsRelabel {
+			return nil, true
+		}
+
+		var entriesNode *relabelNode
+		if entriesNeedRelabel {
+			entriesNode = &relabelNode{
+				targetType: tgtM.Elem(),
+				children:   []*relabelNode{keyNode, valNode},
+			}
+		}
+
+		return &relabelNode{targetType: tgtM, children: []*relabelNode{entriesNode}}, true
+
+	default:
+		if !reqType.Equals(fileType) || !arrowTypeExactEqual(inType, tgtType) {
+			return nil, false
+		}
+
+		return nil, true
+	}
+}
+
+func arrowFieldHeaderEqual(a, b arrow.Field) bool {
+	return a.Name == b.Name && a.Nullable == b.Nullable && a.Metadata.Equal(b.Metadata)
+}
+
+func arrowTypeExactEqual(left, right arrow.DataType) bool {
+	if left == right {
+		return true
+	}
+	if !arrow.TypeEqual(left, right, arrow.CheckMetadata()) {
+		return false
+	}
+
+	return arrowNestedFieldNamesEqual(left, right)
+}
+
+func arrowNestedFieldNamesEqual(left, right arrow.DataType) bool {
+	if left == right {
+		return true
+	}
+	switch l := left.(type) {
+	case arrow.ExtensionType:
+		r, ok := right.(arrow.ExtensionType)
+		if !ok || l.ExtensionName() != r.ExtensionName() {
+			return false
+		}
+
+		return arrowTypeExactEqual(l.StorageType(), r.StorageType())
+	case *arrow.StructType:
+		r := right.(*arrow.StructType)
+		for i := range l.NumFields() {
+			if !arrowNestedFieldNamesEqual(l.Field(i).Type, r.Field(i).Type) {
+				return false
+			}
+		}
+	case *arrow.MapType:
+		r := right.(*arrow.MapType)
+		if l.ElemField().Name != r.ElemField().Name ||
+			l.KeyField().Name != r.KeyField().Name ||
+			l.ItemField().Name != r.ItemField().Name {
+			return false
+		}
+
+		return arrowNestedFieldNamesEqual(l.KeyType(), r.KeyType()) &&
+			arrowNestedFieldNamesEqual(l.ItemType(), r.ItemType())
+	case arrow.ListLikeType:
+		r := right.(arrow.ListLikeType)
+		if l.ElemField().Name != r.ElemField().Name {
+			return false
+		}
+
+		return arrowNestedFieldNamesEqual(l.Elem(), r.Elem())
+	}
+
+	return true
 }
 
 // checkRequiredNulls returns an error if a required field in sc holds a null
