@@ -211,6 +211,15 @@ func (t *Transaction) performMergeOnReadDeletion(ctx context.Context, snapshotPr
 		return nil, err
 	}
 
+	// foldPositionDeletes is the first Parquet reader here, so apply the table's
+	// reader properties (after rejecting invalid ones) before it runs.
+	if len(withPartialDeletions) > 0 {
+		if err := tblutils.ValidateParquetReadProperties(meta.props); err != nil {
+			return nil, err
+		}
+		ctx = tblutils.WithTableProperties(ctx, meta.props)
+	}
+
 	// On v3 every removed file takes its deletion vector with it, and a partially deleted file's vector is
 	// merged into its replacement. A file's first vector also absorbs its v2 position deletes, which readers
 	// stop applying once the file has a vector. DVs only exist from v3, so v2 skips the read.
