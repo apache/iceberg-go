@@ -731,7 +731,7 @@ type rewriteDropCheck struct {
 	// The check applies it after the scan, in the same way that a rewrite preserving row lineage filters its rows.
 	postFilter func(context.Context, arrow.RecordBatch) (arrow.RecordBatch, error)
 	// dropFilter matches exactly the rows that the rewrite removes.
-	// It is the negation of the survivor filter, bound to the table schema.
+	// It is the opposite of the filter that picks the rows to keep.
 	dropFilter     iceberg.BooleanExpression
 	dropProjection *iceberg.Schema
 }
@@ -867,15 +867,13 @@ func (c *rewriteDropCheck) postFilterDropsRows(ctx context.Context, task FileSca
 	return false, nil
 }
 
-// prepareProjectedBatchFilter prepares filter for record batches that are read with projection,
-// which holds some of the columns of schema.
-// The rewrite and the check for rows to drop both prepare their survivor filter here, so the two always
-// make the same decision for a row even though they read different columns.
+// prepareProjectedBatchFilter prepares filter to run on record batches that hold only the columns in projection.
 //
-// The filter is bound to schema first, and the bound filter is then renamed onto projection.
-// Binding directly to projection would not work, because binding can turn a predicate into a constant.
-// For example, "id IS NULL" is always false when id is required, so id may be left out of projection,
-// and the original filter would then name a column that projection does not have.
+// It binds filter to the full table schema first, and only then points the filter at the columns in projection.
+// Binding straight to projection can fail. For example, if id is a required column, "id IS NULL" turns into
+// false during binding, so id is not in projection, but the original filter still mentions id.
+//
+// The rewrite and the check for rows to drop both call this function, so they keep and drop the same rows.
 func prepareProjectedBatchFilter(filter iceberg.BooleanExpression, schema, projection *iceberg.Schema, caseSensitive bool) (func(context.Context, arrow.RecordBatch) (arrow.RecordBatch, error), error) {
 	bound, err := iceberg.BindExpr(schema, filter, caseSensitive)
 	if err != nil {
