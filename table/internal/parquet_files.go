@@ -118,6 +118,10 @@ func (parquetFormat) Open(ctx context.Context, fs iceio.IO, path string) (_ File
 	if err != nil {
 		return nil, err
 	}
+	preAllocBinary, err := parquetPreAllocBinaryData(ctx)
+	if err != nil {
+		return nil, err
+	}
 	inputfile, err := fs.Open(ctx, path)
 	if err != nil {
 		return nil, err
@@ -136,7 +140,9 @@ func (parquetFormat) Open(ctx context.Context, fs iceio.IO, path string) (_ File
 		return nil, err
 	}
 
-	arrRdr, err := pqarrow.NewFileReader(rdr, pqarrow.ArrowReadProperties{}, alloc)
+	arrRdr, err := pqarrow.NewFileReader(rdr, pqarrow.ArrowReadProperties{
+		PreAllocBinaryData: preAllocBinary,
+	}, alloc)
 	if err != nil {
 		return nil, err
 	}
@@ -3397,6 +3403,10 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 	if err != nil {
 		return nil, err
 	}
+	preAllocBinary, err := parquetPreAllocBinaryData(ctx)
+	if err != nil {
+		return nil, err
+	}
 	pf, err := pfs.fs.Open(ctx, pfs.file.FilePath())
 	if err != nil {
 		return nil, err
@@ -3449,8 +3459,9 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 
 	props := TablePropertiesFromContext(ctx)
 	arrProps := pqarrow.ArrowReadProperties{
-		Parallel:  true,
-		BatchSize: int64(props.GetInt(ParquetBatchSizeKey, ParquetBatchSizeDefault)),
+		Parallel:           true,
+		BatchSize:          int64(props.GetInt(ParquetBatchSizeKey, ParquetBatchSizeDefault)),
+		PreAllocBinaryData: preAllocBinary,
 	}
 
 	if pfs.file.ContentType() == iceberg.EntryContentPosDeletes {
