@@ -1820,6 +1820,10 @@ func (b *MetadataBuilder) Build() (Metadata, error) {
 		return nil, err
 	}
 
+	if err := common.checkDefaultSpecSources(); err != nil {
+		return nil, err
+	}
+
 	switch b.formatVersion {
 	case 1:
 		schema, err := b.GetSchemaByID(b.currentSchemaID)
@@ -3035,6 +3039,37 @@ func (c *commonMetadata) checkPartitionSpecs() error {
 
 	return fmt.Errorf("%w: default-spec-id %d can't be found",
 		ErrInvalidMetadata, c.DefaultSpecID)
+}
+
+// checkDefaultSpecSources rejects a default partition spec whose source
+// columns are missing from the current schema, as Java does when it builds
+// metadata. Void fields are skipped because v1 keeps them for removed
+// partition fields, and older specs may still reference dropped columns.
+// Only Build runs this check, so metadata written before it stays readable.
+func (c *commonMetadata) checkDefaultSpecSources() error {
+	schema := c.CurrentSchema()
+	for _, spec := range c.Specs {
+		if spec.ID() != c.DefaultSpecID {
+			continue
+		}
+
+		for _, field := range spec.Fields() {
+			if _, isVoid := field.Transform.(iceberg.VoidTransform); isVoid {
+				continue
+			}
+
+			for _, sourceID := range field.SourceIDs {
+				if _, ok := schema.FindFieldByID(sourceID); !ok {
+					return fmt.Errorf("%w: default partition spec %d is not compatible with current schema: cannot find source column for partition field: %s",
+						ErrInvalidMetadata, spec.ID(), &field)
+				}
+			}
+		}
+
+		return nil
+	}
+
+	return nil
 }
 
 func (c *commonMetadata) checkSortOrders() error {

@@ -1791,6 +1791,52 @@ func TestSetIdentifierField(t *testing.T) {
 	})
 }
 
+func TestDeleteDefaultPartitionSourceColumn(t *testing.T) {
+	ageSpec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{3}, FieldID: 1000, Name: "age", Transform: iceberg.IdentityTransform{},
+	})
+	newTxn := func(t *testing.T, formatVersion string) *Transaction {
+		meta, err := NewMetadata(originalSchema, &ageSpec, UnsortedSortOrder, "",
+			iceberg.Properties{PropertyFormatVersion: formatVersion})
+		require.NoError(t, err)
+
+		return New([]string{"id"}, meta, "", nil, nil).NewTransaction()
+	}
+
+	t.Run("source of default spec", func(t *testing.T) {
+		txn := newTxn(t, "2")
+		require.NoError(t, txn.UpdateSchema(true, false).DeleteColumn([]string{"age"}).Commit())
+
+		_, err := txn.StagedTable()
+		require.ErrorIs(t, err, ErrInvalidMetadata)
+		assert.ErrorContains(t, err, "cannot find source column for partition field: 1000: age: identity(3)")
+	})
+
+	t.Run("source of historical spec only", func(t *testing.T) {
+		txn := newTxn(t, "2")
+		require.NoError(t, txn.UpdateSpec(true).RemoveField("age").Commit())
+		require.NoError(t, txn.UpdateSchema(true, false).DeleteColumn([]string{"age"}).Commit())
+
+		staged, err := txn.StagedTable()
+		require.NoError(t, err)
+		_, ok := staged.Schema().FindFieldByName("age")
+		assert.False(t, ok)
+	})
+
+	t.Run("source of v1 void field", func(t *testing.T) {
+		txn := newTxn(t, "1")
+		require.NoError(t, txn.UpdateSpec(true).RemoveField("age").Commit())
+		require.NoError(t, txn.UpdateSchema(true, false).DeleteColumn([]string{"age"}).Commit())
+
+		staged, err := txn.StagedTable()
+		require.NoError(t, err)
+		spec := staged.Spec()
+		field := spec.Field(0)
+		assert.Equal(t, iceberg.VoidTransform{}, field.Transform)
+		assert.Equal(t, 3, field.FirstSourceID())
+	})
+}
+
 func TestDeleteIdentifierColumn(t *testing.T) {
 	schemaWithIdentifiers := iceberg.NewSchemaWithIdentifiers(1, []int{1},
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
