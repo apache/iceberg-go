@@ -718,15 +718,20 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 
 // rewriteDropCheck tells whether rewriting a file would drop any of its rows.
 // It evaluates the filter the way [Transaction.rewriteSingleFile] does for that file, so both agree on the rows that go.
-// It reads only the columns the filter references, and skips row groups whose statistics show no row to drop.
+// To keep the check cheap, it reads only the columns that the filter uses,
+// and it skips every row group whose statistics show that none of its rows would be dropped.
 type rewriteDropCheck struct {
-	fs             io.IO
-	builtMeta      Metadata
-	formatVersion  int
-	schema         *iceberg.Schema
-	caseSensitive  bool
-	concurrency    int
-	postFilter     func(context.Context, arrow.RecordBatch) (arrow.RecordBatch, error)
+	fs            io.IO
+	builtMeta     Metadata
+	formatVersion int
+	schema        *iceberg.Schema
+	caseSensitive bool
+	concurrency   int
+	// postFilter takes a batch of rows read from the file and returns only the rows that the rewrite keeps.
+	// The check applies it after the scan, in the same way that a rewrite preserving row lineage filters its rows.
+	postFilter func(context.Context, arrow.RecordBatch) (arrow.RecordBatch, error)
+	// dropFilter matches exactly the rows that the rewrite removes.
+	// It is the negation of the survivor filter, bound to the table schema.
 	dropFilter     iceberg.BooleanExpression
 	dropProjection *iceberg.Schema
 }
@@ -752,10 +757,12 @@ func newRewriteDropCheck(fs io.IO, builtMeta Metadata, meta *MetadataBuilder, co
 		return nil, err
 	}
 
-	// A filter that references no column is answered without reading, so it needs no postFilter.
+	// A filter that uses no column is always true or always false.
+	// dropsRows answers such a filter without reading the file, so postFilter is not needed.
 	var postFilter func(context.Context, arrow.RecordBatch) (arrow.RecordBatch, error)
 	if len(filterIDs) > 0 {
-		// postFilter binds against this schema, which PruneColumns leaves unbindable.
+		// PruneColumns returns a schema without the indexes that binding needs,
+		// so build a new copy of it before preparing postFilter.
 		dropProjection = iceberg.NewSchemaWithIdentifiers(dropProjection.ID, dropProjection.IdentifierFieldIDs(), dropProjection.Fields()...)
 		postFilter, err = prepareBatchFilter(complementFilter, dropProjection, caseSensitive)
 		if err != nil {
@@ -819,10 +826,10 @@ func (c *rewriteDropCheck) dropsRows(ctx context.Context, task FileScanTask) (bo
 	return false, nil
 }
 
-// postFilterDropsRows reads the filter columns projected to the table schema, as a rewrite that preserves
-// row lineage does, so type promotion and initial defaults apply before the survivor filter.
-// The scan keeps every row and leaves the filter to postFilter, but it still prunes row groups with dropFilter.
-// A pruned row group has no row to drop, so skipping it cannot change the answer.
+// postFilterDropsRows reads the filter columns projected to the table schema, as a rewrite that preserves row lineage does,
+// so type promotion and initial defaults apply before the survivor filter.
+// It skips every row group whose statistics show that none of its rows would be dropped,
+// because such a row group cannot change the answer.
 func (c *rewriteDropCheck) postFilterDropsRows(ctx context.Context, task FileScanTask) (bool, error) {
 	scanner := &arrowScan{
 		metadata:        c.builtMeta,
