@@ -19,8 +19,9 @@ package table
 
 import "fmt"
 
-// Bin-pack streams rows in input order. Sort strategies can accept a mixed
-// group because they split records by the output partition before writing.
+// Bin-pack streams rows directly without regrouping by output partition.
+// Sort strategies can accept a mixed group because they split records by
+// the output partition before writing.
 func (binPackStrategy) validatePartition(tasks []FileScanTask) error {
 	var firstKey string
 	for i, task := range tasks {
