@@ -2443,6 +2443,11 @@ type ParquetRowGroupTester struct {
 	Survivors *[]RowGroupSpan
 }
 
+func (t *ParquetRowGroupTester) hasPruning() bool {
+	return t != nil && (t.RangeSet || t.StatsFn != nil ||
+		len(t.DictionaryPreds) > 0 || len(t.BloomPreds) > 0)
+}
+
 // RowGroupSpan locates a surviving row group within the data file: the absolute
 // position of its first row and the number of rows it holds.
 type RowGroupSpan struct {
@@ -2618,7 +2623,9 @@ func validParquetRowGroupOffsets(offsets []int64, numRowGroups int, fileSize int
 }
 
 func (w wrapPqArrowReader) GetRowGroupRecords(ctx context.Context, cols []int, rowGroups []int, parallelColumns bool) (array.RecordReader, error) {
+	prev := w.Props.Parallel
 	w.Props.Parallel = parallelColumns
+	defer func() { w.Props.Parallel = prev }()
 
 	return w.getRowGroupRecords(ctx, cols, rowGroups)
 }
@@ -2642,18 +2649,26 @@ func (w wrapPqArrowReader) getRowGroupRecords(ctx context.Context, cols []int, r
 	return newTimestampMillisRecordReader(rr, normSchema, alloc), nil
 }
 
-func (w wrapPqArrowReader) SelectRowGroups(cols []int, rowGroupTester *ParquetRowGroupTester) ([]SelectedRowGroup, error) {
-	rangeSet := rowGroupTester != nil && rowGroupTester.RangeSet
-	if rangeSet {
+func (w wrapPqArrowReader) validateRowGroupTester(rowGroupTester *ParquetRowGroupTester) (bool, error) {
+	if !rowGroupTester.hasPruning() {
+		return false, nil
+	}
+	if rowGroupTester.RangeSet {
 		if err := validateParquetRowGroupRange(
 			w.SourceFileSize(), rowGroupTester.Start, rowGroupTester.Length); err != nil {
-			return nil, err
+			return false, err
 		}
 	}
 
-	if rowGroupTester != nil && (rangeSet ||
-		rowGroupTester.StatsFn != nil || len(rowGroupTester.DictionaryPreds) > 0 ||
-		len(rowGroupTester.BloomPreds) > 0) {
+	return true, nil
+}
+
+func (w wrapPqArrowReader) SelectRowGroups(cols []int, rowGroupTester *ParquetRowGroupTester) ([]SelectedRowGroup, error) {
+	hasPruning, err := w.validateRowGroupTester(rowGroupTester)
+	if err != nil {
+		return nil, err
+	}
+	if hasPruning {
 		return w.selectRowGroupsWithSpans(cols, rowGroupTester)
 	}
 
@@ -2690,19 +2705,13 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 		}
 	}
 
-	rangeSet := rowGroupTester != nil && rowGroupTester.RangeSet
-	if rangeSet {
-		if err := validateParquetRowGroupRange(
-			w.SourceFileSize(), rowGroupTester.Start, rowGroupTester.Length); err != nil {
-			return nil, err
-		}
+	hasPruning, err := w.validateRowGroupTester(rowGroupTester)
+	if err != nil {
+		return nil, err
 	}
 
 	var rgList []int
-	if rowGroupTester != nil && (rangeSet ||
-		rowGroupTester.StatsFn != nil || len(rowGroupTester.DictionaryPreds) > 0 ||
-		len(rowGroupTester.BloomPreds) > 0) {
-		var err error
+	if hasPruning {
 		rgList, err = w.selectRowGroups(cols, rowGroupTester)
 		if err != nil {
 			return nil, err
