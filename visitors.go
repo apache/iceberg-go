@@ -720,6 +720,31 @@ func TranslateColumnNames(expr BooleanExpression, fileSchema *Schema) (BooleanEx
 	return res, nil
 }
 
+// TranslateColumnNamesForPruning is TranslateColumnNames for expressions used
+// only to prune files or row groups from statistics. It differs in keeping
+// geospatial bbox predicates, rebuilt over the file's column name, so
+// statistics-based evaluators can use them. Such an expression must never reach
+// the record filter, which has no form for bbox predicates. A bbox over a column
+// missing from the file becomes AlwaysTrue, which keeps the file.
+func TranslateColumnNamesForPruning(expr BooleanExpression, fileSchema *Schema) (BooleanExpression, error) {
+	tr := &scanTranslator{
+		fileSchema: fileSchema,
+		nextID:     fileSchema.HighestFieldID() + 1,
+		byKey:      map[string]int{},
+		keepBBox:   true,
+	}
+
+	res, err := VisitExpr(expr, tr)
+	if err != nil {
+		return nil, err
+	}
+	if len(tr.columns) > 0 {
+		return nil, fmt.Errorf("%w: variant extract terms require TranslateColumnNamesForScan", ErrNotImplemented)
+	}
+
+	return resolveNullColumns(res, false), nil
+}
+
 // VariantExtractColumn describes a synthetic column that materializes one variant extract term for filtering.
 type VariantExtractColumn struct {
 	Term       BoundExtract
@@ -789,6 +814,9 @@ type scanTranslator struct {
 	nameSeq    int
 	byKey      map[string]int
 	columns    []VariantExtractColumn
+	// keepBBox rebuilds bbox predicates instead of collapsing them to AlwaysTrue;
+	// set only for statistics pruning (see TranslateColumnNamesForPruning).
+	keepBBox bool
 }
 
 type defaultValueStruct []any
@@ -910,8 +938,16 @@ func (t *scanTranslator) VisitBound(pred BoundPredicate) BooleanExpression {
 	// A bbox predicate has no substrait/record-filter form; it is evaluated only
 	// during metrics-based file pruning, so the record filter must conservatively
 	// keep every row.
-	if _, ok := pred.(BoundBBoxPredicate); ok {
-		return AlwaysTrue{}
+	if bb, ok := pred.(BoundBBoxPredicate); ok {
+		if !t.keepBBox {
+			return AlwaysTrue{}
+		}
+		name, found := t.fileSchema.FindColumnName(pred.Term().Ref().Field().ID)
+		if !found {
+			return AlwaysTrue{}
+		}
+
+		return &unboundBBoxPredicate{op: pred.Op(), term: Reference(name), bbox: bb.BBox()}
 	}
 
 	var ref Reference
