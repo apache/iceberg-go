@@ -764,7 +764,20 @@ func newRewriteDropCheck(fs io.IO, builtMeta Metadata, meta *MetadataBuilder, co
 		// PruneColumns returns a schema without the indexes that binding needs,
 		// so build a new copy of it before preparing postFilter.
 		dropProjection = iceberg.NewSchemaWithIdentifiers(dropProjection.ID, dropProjection.IdentifierFieldIDs(), dropProjection.Fields()...)
-		postFilter, err = prepareBatchFilter(complementFilter, dropProjection, caseSensitive)
+
+		// Binding can turn a predicate into a constant. For example, "id IS NULL" is always false
+		// when id is required. The column of such a predicate is then missing from dropProjection,
+		// so binding the original filter to dropProjection would fail.
+		// So bind the filter to the table schema first, and then rename the bound filter onto dropProjection.
+		boundComplement, err := iceberg.BindExpr(schema, complementFilter, caseSensitive)
+		if err != nil {
+			return nil, fmt.Errorf("failed to bind survivor filter: %w", err)
+		}
+		projectedComplement, err := iceberg.TranslateColumnNames(boundComplement, dropProjection)
+		if err != nil {
+			return nil, err
+		}
+		postFilter, err = prepareBatchFilter(projectedComplement, dropProjection, caseSensitive)
 		if err != nil {
 			return nil, err
 		}

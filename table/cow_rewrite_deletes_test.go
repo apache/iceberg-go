@@ -581,6 +581,17 @@ func TestCoWRewriteChecksRowsLikeTheRewrite(t *testing.T) {
 			wantIDs: []int64{6, 7, 8, 9, 10},
 		},
 		{
+			// id is required, so "id IS NULL" binds to false and id is not one of the filter columns.
+			name: "predicate that binds to a constant on a required column", formatVersion: "3",
+			setup: func(t *testing.T, tbl *table.Table) *table.Table {
+				t.Helper()
+
+				return appendRows(t, tbl, `[{"id": 1, "data": "a"}, {"id": 2, "data": "b"}, {"id": 3, "data": "c"}]`)
+			},
+			filter:  iceberg.NewOr(iceberg.IsNull(iceberg.Reference("id")), iceberg.EqualTo(iceberg.Reference("data"), "b")),
+			wantIDs: []int64{1, 3},
+		},
+		{
 			// The equality delete removes id 2 through the data column, which the filter does not reference.
 			name: "equality delete on another column", formatVersion: "3",
 			setup: func(t *testing.T, tbl *table.Table) *table.Table {
