@@ -576,9 +576,9 @@ type planningDeletes struct {
 
 // classifyLiveDeletes reads every live delete file of the planning snapshot and sorts it by kind.
 //
-// Known limitation: every live delete manifest of the snapshot is read on each call, with no
-// partition pruning, so a narrow merge-on-read delete on a delete-heavy table pays for all of them.
-// Copy-on-write prunes them instead; see readPlanningDeletes.
+// Known limitation (#2160): every live delete manifest of the snapshot is read on each call, with
+// no partition pruning, so a narrow merge-on-read delete on a delete-heavy table pays for all of
+// them. Copy-on-write prunes them instead; see readPlanningDeletes.
 func (t *Transaction) classifyLiveDeletes(ctx context.Context, fs io.IO) (classifiedManifestEntries, error) {
 	meta, err := t.txnMeta()
 	if err != nil {
@@ -729,10 +729,13 @@ func deleteManifestEvaluator(spec iceberg.PartitionSpec, schema *iceberg.Schema,
 // partition tuples, or AlwaysTrue when there are more than inPredicateLimit distinct tuples.
 func partitionTuplesFilter(spec iceberg.PartitionSpec, partitions []map[int]any) (iceberg.BooleanExpression, error) {
 	var filter iceberg.BooleanExpression = iceberg.AlwaysFalse{}
-	// fmt prints maps with sorted keys, so equal tuples print the same.
 	seen := make(map[string]struct{}, len(partitions))
 	for _, partition := range partitions {
-		key := fmt.Sprint(partition)
+		tuple, err := tblutils.AppendPartitionTuple(nil, partition)
+		if err != nil {
+			return nil, err
+		}
+		key := string(tuple)
 		if _, dup := seen[key]; dup {
 			continue
 		}

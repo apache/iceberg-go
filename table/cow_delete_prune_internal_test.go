@@ -144,3 +144,31 @@ func TestCopyOnWriteDeleteAppliesDeletesOfRewrittenPartition(t *testing.T) {
 		})
 	}
 }
+
+// A copy-on-write delete that drops a file whole on v3 removes that file's deletion vector with it, since a DV
+// left behind would reference a removed file, and leaves the DV of the other partition alone.
+func TestCopyOnWriteDeleteDropsDeletionVectorOfRemovedFile(t *testing.T) {
+	region, id := iceberg.Reference("region"), iceberg.Reference("id")
+	tbl := regionTestTable(t, iceberg.Properties{PropertyFormatVersion: "3", WriteDeleteModeKey: WriteModeMergeOnRead})
+	tbl = morDelete(t, tbl, iceberg.NewAnd(iceberg.EqualTo(region, "west"), iceberg.EqualTo(id, int64(3))))
+	tbl = morDelete(t, tbl, iceberg.NewAnd(iceberg.EqualTo(region, "east"), iceberg.EqualTo(id, int64(2))))
+	files := dataFilesByPartition(t, tbl)
+	eastPath, westPath := files["east"].DataFile().FilePath(), files["west"].DataFile().FilePath()
+
+	txn := tbl.NewTransaction()
+	require.NoError(t, txn.SetProperties(iceberg.Properties{WriteDeleteModeKey: WriteModeCopyOnWrite}))
+	require.NoError(t, txn.Delete(t.Context(), iceberg.EqualTo(region, "east"), nil))
+	tbl, err := txn.Commit(t.Context())
+	require.NoError(t, err)
+
+	var dvTargets []string
+	for entry, err := range tbl.CurrentSnapshot().entries(t.Context(), iceio.LocalFS{}, iceberg.ManifestContentDeletes, true) {
+		require.NoError(t, err)
+		if IsDeletionVector(entry.DataFile()) {
+			dvTargets = append(dvTargets, *entry.DataFile().ReferencedDataFile())
+		}
+	}
+	require.NotContains(t, dvTargets, eastPath)
+	require.Equal(t, []string{westPath}, dvTargets)
+	require.Equal(t, []string{"1:west"}, scanIDAndColumn(t, tbl))
+}
