@@ -76,20 +76,3 @@ func newParquetReaderProperties(ctx context.Context, mem memory.Allocator) (*par
 
 	return props, nil
 }
-
-type parquetParallelColumnsContextKey struct{}
-
-// WithParquetParallelColumns controls whether pqarrow decodes columns in
-// parallel within a single Parquet file reader. Defaults to true when unset.
-func WithParquetParallelColumns(ctx context.Context, parallel bool) context.Context {
-	return context.WithValue(ctx, parquetParallelColumnsContextKey{}, parallel)
-}
-
-func parquetParallelColumnsFromContext(ctx context.Context) bool {
-	parallel, ok := ctx.Value(parquetParallelColumnsContextKey{}).(bool)
-	if !ok {
-		return true
-	}
-
-	return parallel
-}

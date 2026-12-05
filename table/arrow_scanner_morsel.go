@@ -351,7 +351,10 @@ func (as *arrowScan) readParquetMorsel(
 		return err
 	}
 
-	recRdr, err := rdr.GetRowGroupRecords(ctx, pf.colIndices, []int{rg.Index})
+	// Decode columns in parallel while selected row groups cannot saturate the
+	// worker pool; once len(pf.selected) >= as.concurrency, keep columns serial
+	// so workers parallelize across row groups without nested decoder spikes.
+	recRdr, err := rdr.GetRowGroupRecords(ctx, pf.colIndices, []int{rg.Index}, len(pf.selected) < as.concurrency)
 	if err != nil {
 		return err
 	}
@@ -371,11 +374,7 @@ func (as *arrowScan) recordBatchesUnorderedMorselized(
 ) iter.Seq2[arrow.RecordBatch, error] {
 	return func(yield func(arrow.RecordBatch, error) bool) {
 		extSet := substrait.NewExtensionSet()
-		// Disable nested per-column pqarrow parallelism so concurrent column
-		// decoders stay bounded by numWorkers rather than numWorkers x columns.
-		scanCtx, cancel := context.WithCancelCause(
-			tblutils.WithParquetParallelColumns(exprs.WithExtensionIDSet(ctx, extSet), false),
-		)
+		scanCtx, cancel := context.WithCancelCause(exprs.WithExtensionIDSet(ctx, extSet))
 		numWorkers := as.concurrency
 		sched := newMorselScheduler(tasks)
 		records := make(chan enumeratedRecord, numWorkers)

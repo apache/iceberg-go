@@ -97,7 +97,7 @@ type SelectedRowGroup struct {
 type RowGroupFileReader interface {
 	FileReader
 	SelectRowGroups(cols []int, tester *ParquetRowGroupTester) ([]SelectedRowGroup, error)
-	GetRowGroupRecords(ctx context.Context, cols []int, rowGroups []int) (array.RecordReader, error)
+	GetRowGroupRecords(ctx context.Context, cols []int, rowGroups []int, parallelColumns bool) (array.RecordReader, error)
 }
 
 // FileWriter is an incremental single-file writer with open/write/close

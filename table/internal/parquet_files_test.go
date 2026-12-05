@@ -31,6 +31,7 @@ import (
 	"math/big"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -3838,4 +3839,254 @@ func geoBoundBytes(coords ...float64) []byte {
 	}
 
 	return buf
+}
+
+type parallelBarrierBytesFile struct {
+	*bytes.Reader
+
+	mu                 sync.Mutex
+	dataEndOffset      int64
+	wantParallelReads  int
+	activeDataReads    int
+	maxConcurrentReads int
+	barrier            chan struct{}
+	barrierBroken      bool
+}
+
+func newParallelBarrierBytesFile(data []byte, dataEndOffset int64, wantParallelReads int) *parallelBarrierBytesFile {
+	return &parallelBarrierBytesFile{
+		Reader:            bytes.NewReader(data),
+		dataEndOffset:     dataEndOffset,
+		wantParallelReads: wantParallelReads,
+		barrier:           make(chan struct{}),
+	}
+}
+
+func (f *parallelBarrierBytesFile) ReadAt(p []byte, off int64) (int, error) {
+	if off < f.dataEndOffset {
+		f.mu.Lock()
+		f.activeDataReads++
+		if f.activeDataReads > f.maxConcurrentReads {
+			f.maxConcurrentReads = f.activeDataReads
+		}
+		if f.wantParallelReads > 0 && f.activeDataReads >= f.wantParallelReads && !f.barrierBroken {
+			f.barrierBroken = true
+			close(f.barrier)
+		}
+		barrier := f.barrier
+		want := f.wantParallelReads
+		f.mu.Unlock()
+
+		if want > 1 {
+			select {
+			case <-barrier:
+			case <-time.After(500 * time.Millisecond):
+			}
+		}
+
+		defer func() {
+			f.mu.Lock()
+			f.activeDataReads--
+			f.mu.Unlock()
+		}()
+	}
+
+	return f.Reader.ReadAt(p, off)
+}
+
+func (f *parallelBarrierBytesFile) Close() error { return nil }
+
+func (f *parallelBarrierBytesFile) Stat() (iofs.FileInfo, error) { return nil, nil }
+
+func (f *parallelBarrierBytesFile) maxReads() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+
+	return f.maxConcurrentReads
+}
+
+type parallelBarrierBytesFS struct {
+	file *parallelBarrierBytesFile
+}
+
+func (fs *parallelBarrierBytesFS) Open(_ context.Context, _ string) (iceio.File, error) {
+	return fs.file, nil
+}
+
+func (fs *parallelBarrierBytesFS) Remove(_ context.Context, _ string) error {
+	return nil
+}
+
+func TestParquetGetRowGroupRecordsParallelColumns(t *testing.T) {
+	iceSchema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "category", Type: iceberg.PrimitiveTypes.String, Required: true},
+		iceberg.NestedField{ID: 3, Name: "meta", Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 4, Name: "tag", Type: iceberg.PrimitiveTypes.String, Required: true},
+			iceberg.NestedField{ID: 5, Name: "score", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		), Required: true},
+		iceberg.NestedField{ID: 6, Name: "payload", Type: iceberg.PrimitiveTypes.String, Required: true},
+	)
+	arrowSchema, err := table.SchemaToArrowSchemaWithOptions(iceSchema, table.ArrowSchemaOptions{IncludeFieldIDs: true})
+	require.NoError(t, err)
+
+	const numRows = 64
+	buildMem := memory.DefaultAllocator
+	idBldr := array.NewInt64Builder(buildMem)
+	defer idBldr.Release()
+	catBldr := array.NewStringBuilder(buildMem)
+	defer catBldr.Release()
+	structBldr := array.NewStructBuilder(buildMem, arrowSchema.Field(2).Type.(*arrow.StructType))
+	defer structBldr.Release()
+	tagBldr := structBldr.FieldBuilder(0).(*array.StringBuilder)
+	scoreBldr := structBldr.FieldBuilder(1).(*array.Int64Builder)
+	payloadBldr := array.NewStringBuilder(buildMem)
+	defer payloadBldr.Release()
+
+	for i := range numRows {
+		idBldr.Append(int64(i))
+		catBldr.Append(fmt.Sprintf("cat-%d", i%4))
+		structBldr.Append(true)
+		tagBldr.Append(fmt.Sprintf("tag-%d", i))
+		scoreBldr.Append(int64(i * 10))
+		payloadBldr.Append(fmt.Sprintf("payload-%04d", i))
+	}
+
+	idArr := idBldr.NewArray()
+	defer idArr.Release()
+	catArr := catBldr.NewArray()
+	defer catArr.Release()
+	structArr := structBldr.NewArray()
+	defer structArr.Release()
+	payloadArr := payloadBldr.NewArray()
+	defer payloadArr.Release()
+
+	rec := array.NewRecordBatch(arrowSchema, []arrow.Array{idArr, catArr, structArr, payloadArr}, numRows)
+	defer rec.Release()
+	tbl := array.NewTableFromRecords(arrowSchema, []arrow.RecordBatch{rec})
+	defer tbl.Release()
+
+	var buf bytes.Buffer
+	require.NoError(t, pqarrow.WriteTable(tbl, &buf, numRows,
+		parquet.NewWriterProperties(parquet.WithStats(true)),
+		pqarrow.DefaultWriterProps()))
+	rawBytes := buf.Bytes()
+
+	pqRdr, err := file.NewParquetReader(bytes.NewReader(rawBytes))
+	require.NoError(t, err)
+	rgMeta := pqRdr.MetaData().RowGroup(0)
+	var dataEnd int64
+	for col := range rgMeta.NumColumns() {
+		cc, err := rgMeta.ColumnChunk(col)
+		require.NoError(t, err)
+		start := cc.DataPageOffset()
+		if cc.HasDictionaryPage() && cc.DictionaryPageOffset() >= 0 && cc.DictionaryPageOffset() < start {
+			start = cc.DictionaryPageOffset()
+		}
+		if end := start + cc.TotalCompressedSize(); end > dataEnd {
+			dataEnd = end
+		}
+	}
+	require.NoError(t, pqRdr.Close())
+
+	dfBldr, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
+		"test.parquet", iceberg.ParquetFile, nil, nil, nil, numRows, int64(len(rawBytes)))
+	require.NoError(t, err)
+	dataFile := dfBldr.Build()
+
+	projectedIDs := map[int]struct{}{1: {}, 2: {}, 3: {}, 4: {}, 5: {}, 6: {}}
+	dictIDs := map[int]struct{}{2: {}}
+
+	for _, tc := range []struct {
+		name              string
+		useGetRecords     bool
+		parallelColumns   bool
+		wantParallelReads int
+		wantMinReads      int
+		wantMaxReads      int
+	}{
+		{
+			name:              "GetRowGroupRecords_parallel_true",
+			parallelColumns:   true,
+			wantParallelReads: 2,
+			wantMinReads:      2,
+		},
+		{
+			name:              "GetRowGroupRecords_parallel_false",
+			parallelColumns:   false,
+			wantParallelReads: 0,
+			wantMinReads:      1,
+			wantMaxReads:      1,
+		},
+		{
+			name:              "GetRecords_retains_parallel_true",
+			useGetRecords:     true,
+			wantParallelReads: 2,
+			wantMinReads:      2,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
+			ctx := compute.WithAllocator(context.Background(), mem)
+
+			barrierFile := newParallelBarrierBytesFile(rawBytes, dataEnd, tc.wantParallelReads)
+			src, err := internal.GetFile(ctx, &parallelBarrierBytesFS{file: barrierFile}, dataFile, false)
+			require.NoError(t, err)
+
+			rdr, err := src.GetReader(ctx)
+			require.NoError(t, err)
+			closed := false
+			defer func() {
+				if !closed {
+					_ = rdr.Close()
+				}
+			}()
+
+			dictRdr, ok := rdr.(internal.DictionaryReader)
+			require.True(t, ok)
+			require.NoError(t, dictRdr.ReadDictionaries(dictIDs, nil))
+
+			_, colIndices, err := rdr.PrunedSchema(projectedIDs, nil)
+			require.NoError(t, err)
+
+			var recRdr array.RecordReader
+			if tc.useGetRecords {
+				recRdr, err = rdr.GetRecords(ctx, colIndices, nil)
+			} else {
+				rgRdr, ok := rdr.(internal.RowGroupFileReader)
+				require.True(t, ok)
+				recRdr, err = rgRdr.GetRowGroupRecords(ctx, colIndices, []int{0}, tc.parallelColumns)
+			}
+			require.NoError(t, err)
+
+			var totalRows int64
+			for recRdr.Next() {
+				batch := recRdr.RecordBatch()
+				require.IsType(t, &array.Dictionary{}, batch.Column(1))
+				st, ok := batch.Column(2).(*array.Struct)
+				require.True(t, ok)
+				tagCol := st.Field(0).(*array.String)
+				scoreCol := st.Field(1).(*array.Int64)
+				for i := range int(batch.NumRows()) {
+					rowIdx := int(totalRows) + i
+					require.Equal(t, fmt.Sprintf("tag-%d", rowIdx), tagCol.Value(i))
+					require.Equal(t, int64(rowIdx*10), scoreCol.Value(i))
+				}
+				totalRows += batch.NumRows()
+			}
+			require.NoError(t, recRdr.Err())
+			recRdr.Release()
+			require.Equal(t, int64(numRows), totalRows)
+
+			gotMaxReads := barrierFile.maxReads()
+			require.GreaterOrEqual(t, gotMaxReads, tc.wantMinReads)
+			if tc.wantMaxReads > 0 {
+				require.LessOrEqual(t, gotMaxReads, tc.wantMaxReads)
+			}
+
+			require.NoError(t, rdr.Close())
+			closed = true
+			mem.AssertSize(t, 0)
+		})
+	}
 }

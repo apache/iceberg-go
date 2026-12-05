@@ -2645,7 +2645,13 @@ func validParquetRowGroupOffsets(offsets []int64, numRowGroups int, fileSize int
 	return true
 }
 
-func (w wrapPqArrowReader) GetRowGroupRecords(ctx context.Context, cols []int, rowGroups []int) (array.RecordReader, error) {
+func (w wrapPqArrowReader) GetRowGroupRecords(ctx context.Context, cols []int, rowGroups []int, parallelColumns bool) (array.RecordReader, error) {
+	w.Props.Parallel = parallelColumns
+
+	return w.getRowGroupRecords(ctx, cols, rowGroups)
+}
+
+func (w wrapPqArrowReader) getRowGroupRecords(ctx context.Context, cols []int, rowGroups []int) (array.RecordReader, error) {
 	rr, err := w.GetRecordReader(ctx, cols, rowGroups)
 	if err != nil {
 		return nil, err
@@ -2731,7 +2737,7 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 		}
 	}
 
-	return w.GetRowGroupRecords(ctx, cols, rgList)
+	return w.getRowGroupRecords(ctx, cols, rgList)
 }
 
 // selectRowGroups returns the row groups that survive range, stats, dictionary,
@@ -3534,7 +3540,7 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 
 	props := TablePropertiesFromContext(ctx)
 	arrProps := pqarrow.ArrowReadProperties{
-		Parallel:  parquetParallelColumnsFromContext(ctx),
+		Parallel:  true,
 		BatchSize: int64(props.GetInt(ParquetBatchSizeKey, ParquetBatchSizeDefault)),
 	}
 
