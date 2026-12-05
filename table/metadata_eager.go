@@ -27,9 +27,10 @@ import (
 )
 
 // parseEagerMetadataV2 recognizes the strict subset of v2 metadata used by
-// ordinary snapshot histories. Unsupported JSON shapes cause this parser to
-// decline the metadata or use encoding/json for an individual snapshot, so
-// the specialized parser does not need to accept every valid JSON form.
+// ordinary snapshot histories. It only accepts input that encoding/json would
+// accept. Unsupported JSON shapes cause this parser to decline the metadata or
+// use encoding/json for an individual snapshot, so the specialized parser
+// does not need to accept every valid JSON form.
 func parseEagerMetadataV2(data []byte) (*metadataV2, bool) {
 	// Keep small metadata documents on the general path. The benchmark's
 	// 10-snapshot fixture stays below this cutoff, while larger history fixtures

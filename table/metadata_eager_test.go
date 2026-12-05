@@ -176,7 +176,21 @@ func replaceSnapshotJSON(data, old, new []byte) []byte {
 		return data
 	}
 
-	return append(data[:start], bytes.Replace(data[start:], old, new, 1)...)
+	return append(bytes.Clone(data[:start]), bytes.Replace(data[start:], old, new, 1)...)
+}
+
+func TestReplaceSnapshotJSONDoesNotMutateInput(t *testing.T) {
+	base := benchmarkMetadataJSON(1, 1, 1, 0, 0)
+	data := make([]byte, len(base), len(base)+128)
+	copy(data, base)
+	original := bytes.Clone(data)
+	replaced := replaceSnapshotJSON(data, []byte(`"snapshot-id":1,`), []byte(`"snapshot-id":2,`))
+	if !bytes.Equal(data, original) {
+		t.Fatal("replacing snapshot JSON modified its input")
+	}
+	if bytes.Equal(replaced, original) {
+		t.Fatal("snapshot JSON was not replaced")
+	}
 }
 
 func TestEagerMetadataV2LargeDocumentOwnership(t *testing.T) {
