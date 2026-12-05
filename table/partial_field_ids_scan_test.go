@@ -323,3 +323,87 @@ func TestAddDataFilesByPathRejectsPartialFieldIDs(t *testing.T) {
 	require.NoError(t, tbl.NewTransaction().AddDataFilesByPath(
 		ctx, []string{write("no_ids.parquet", extra, id)}, nil, false))
 }
+
+// addPartialFieldIDsEqualityDelete commits an equality delete file on the
+// field "id" with the given physical schema and rows.
+func addPartialFieldIDsEqualityDelete(t *testing.T, tbl *table.Table, fileSchema *arrow.Schema, rows string) *table.Table {
+	t.Helper()
+
+	ctx := t.Context()
+	data, err := array.TableFromJSON(memory.DefaultAllocator, fileSchema, []string{rows})
+	require.NoError(t, err)
+	defer data.Release()
+
+	filePath := tbl.Location() + "/data/equality-delete.parquet"
+	writer, err := (iceio.LocalFS{}).Create(ctx, filePath)
+	require.NoError(t, err)
+	require.NoError(t, pqarrow.WriteTable(data, writer, 2,
+		parquet.NewWriterProperties(), pqarrow.DefaultWriterProps()))
+
+	builder, err := iceberg.NewDataFileBuilder(
+		*iceberg.UnpartitionedSpec, iceberg.EntryContentEqDeletes, filePath, iceberg.ParquetFile,
+		nil, nil, nil, data.NumRows(), 1024,
+	)
+	require.NoError(t, err)
+	builder.EqualityFieldIDs([]int{1})
+
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.NewRowDelta(nil).AddDeletes(builder.Build()).Commit(ctx))
+	tbl, err = tx.Commit(ctx)
+	require.NoError(t, err)
+
+	return tbl
+}
+
+// An equality delete file is resolved the same way as a data file. Its key
+// column is found by ID, beside a column without one that the mapping names.
+func TestScanEqualityDeleteFileWithPartialFieldIDs(t *testing.T) {
+	tbl := addPartialFieldIDsEqualityDelete(t, newPartialFieldIDsTable(t),
+		arrow.NewSchema([]arrow.Field{
+			{Name: "extra", Type: arrow.BinaryTypes.String, Nullable: true},
+			{Name: "c1", Type: arrow.PrimitiveTypes.Int64, Metadata: parquetFieldID("1")},
+		}, nil), `[{"extra":"x2","c1":2}]`)
+
+	got := scanToJSON(t, tbl.Scan(table.WithSelectedFields("id", "extra")))
+	require.JSONEq(t, `[{"id":1,"extra":null},{"id":3,"extra":null}]`, got)
+}
+
+// A key column without an ID is absent from a delete file that has field IDs,
+// even when the mapping names it. The scan fails instead of dropping the delete.
+func TestScanEqualityDeleteFileWithPartialFieldIDsMissingKey(t *testing.T) {
+	tbl := addPartialFieldIDsEqualityDelete(t, newPartialFieldIDsTable(t),
+		arrow.NewSchema([]arrow.Field{
+			{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+			{Name: "c2", Type: arrow.BinaryTypes.String, Nullable: true, Metadata: parquetFieldID("2")},
+		}, nil), `[{"id":2,"c2":"bravo"}]`)
+
+	_, err := tbl.Scan(table.WithSelectedFields("id")).ToArrowTable(t.Context())
+	require.ErrorContains(t, err, "equality field ID 1 (id) not found")
+}
+
+// A copy-on-write delete rewrites the file from what a scan reads, so the
+// absent fields are written as null and the values the file held are gone.
+func TestCopyOnWriteDeleteOfDataFileWithPartialFieldIDs(t *testing.T) {
+	ctx := t.Context()
+	tbl := newPartialFieldIDsTable(t)
+	original := tbl.Location() + "/data/partial.parquet"
+
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(2)), nil))
+	tbl, err := tx.Commit(ctx)
+	require.NoError(t, err)
+
+	require.JSONEq(t, `[
+		{"id":1,"name":"alpha","location":{"lat":40.7128,"lon":-74.006},"tags":null,"props":null,"added":null,"extra":null,"orphan":null,"items":null},
+		{"id":3,"name":"charlie","location":{"lat":51.5074,"lon":-0.1278},"tags":null,"props":null,"added":null,"extra":null,"orphan":null,"items":null}
+	]`, scanToJSON(t, tbl.Scan()))
+
+	tasks, err := tbl.Scan().PlanFiles(ctx)
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	rewritten := tasks[0].File
+	require.NotEqual(t, original, rewritten.FilePath())
+	// "extra" held x1 and x3 in the original file.
+	require.EqualValues(t, 2, rewritten.NullValueCounts()[7])
+	require.EqualValues(t, 0, rewritten.NullValueCounts()[1])
+}
