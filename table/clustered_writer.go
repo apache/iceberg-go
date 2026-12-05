@@ -108,13 +108,7 @@ func clusteredPartitionedWrite(
 
 		takeFn := partitionBatchByKey(ctx)
 
-		processPart := func(rec arrow.RecordBatch, part *partitionInfo) error {
-			subBatch, err := takeFn(rec, part.rows)
-			if err != nil {
-				return err
-			}
-			defer subBatch.Release()
-
+		writePart := func(subBatch arrow.RecordBatch, part *partitionInfo) error {
 			if currentWriter == nil || !partitionRecordsEqual(currentRec, part.partitionRec) {
 				if err := closeCurrentWriter(); err != nil {
 					return err
@@ -132,6 +126,16 @@ func clusteredPartitionedWrite(
 			}
 
 			return currentWriter.Add(subBatch)
+		}
+
+		processPart := func(rec arrow.RecordBatch, part *partitionInfo) error {
+			subBatch, err := takeFn(rec, part.rows)
+			if err != nil {
+				return err
+			}
+			defer subBatch.Release()
+
+			return writePart(subBatch, part)
 		}
 
 		for rec, err := range records {
@@ -153,6 +157,20 @@ func clusteredPartitionedWrite(
 
 					return
 				}
+			}
+
+			if uniform, ok, err := extractionPlan.tryUniformPartition(rec); err != nil {
+				fail(err)
+
+				return
+			} else if ok {
+				if err := writePart(rec, uniform); err != nil {
+					fail(err)
+
+					return
+				}
+
+				continue
 			}
 
 			partitions, err := extractionPlan.getRecordPartitions(rec)
