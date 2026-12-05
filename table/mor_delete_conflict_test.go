@@ -33,6 +33,7 @@ import (
 	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -122,6 +123,28 @@ func TestMergeOnReadDeleteConflict_ReferencedDataFileRemoved(t *testing.T) {
 	require.ErrorIs(t, err, table.ErrDataFilesMissing)
 	require.NotErrorIs(t, err, table.ErrCommitFailed)
 	require.ErrorIs(t, err, table.ErrTransactionUnusable)
+}
+
+// A merge-on-read delete that creates its branch is rebuilt on main's new head
+// on retry, so it must fail when a concurrent main commit rewrote the file its
+// deletion vector references: the rewritten file still holds id 7.
+func TestMergeOnReadDeleteConflict_NewBranchReferencedDataFileRewrittenOnMain(t *testing.T) {
+	ctx := context.Background()
+	tbl := appendTenRows(t, newV3MoRConflictTestTable(t))
+
+	txn, err := tbl.NewTransactionOnBranch(branchPlanningRef)
+	require.NoError(t, err)
+	require.NoError(t, txn.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(7)), nil))
+
+	_, err = stageCopyOnWrite(t, tbl.NewTransaction(), "delete", iceberg.EqualTo(iceberg.Reference("id"), int64(2))).Commit(ctx)
+	require.NoError(t, err)
+
+	_, err = txn.Commit(ctx)
+	require.ErrorIs(t, err, table.ErrDataFilesMissing)
+
+	require.NoError(t, tbl.Refresh(ctx))
+	assert.Nil(t, tbl.SnapshotByName(branchPlanningRef), "a rejected commit must not create the branch")
+	assert.Equal(t, []int64{1, 3, 4, 5, 6, 7, 8, 9, 10}, idsInTable(t, tbl))
 }
 
 // A first deletion vector is replayable until another writer commits a
