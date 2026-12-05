@@ -2917,3 +2917,160 @@ func TestGetReferencedFilesAcrossBatchBoundary(t *testing.T) {
 		require.True(t, refs[fmt.Sprintf("s3://bucket/data/%d.parquet", i)])
 	}
 }
+
+func TestIsHiddenPath(t *testing.T) {
+	root := "s3://bucket/warehouse/db/tbl"
+	partitions := map[string]struct{}{"_part": {}, ".x": {}, "region": {}}
+
+	tests := []struct {
+		name   string
+		root   string
+		path   string
+		hidden bool
+	}{
+		{"data file", root, root + "/data/00000.parquet", false},
+		{"metadata file", root, root + "/metadata/v1.metadata.json", false},
+		{"delta log", root, root + "/_delta_log/00000.json", true},
+		{"hoodie dir", root, root + "/.hoodie/hoodie.properties", true},
+		{"hidden file", root, root + "/data/.hidden", true},
+		{"underscore file", root, root + "/data/_SUCCESS", true},
+		{"nested hidden dir", root, root + "/data/_tmp/part.parquet", true},
+		{"partition dir with underscore", root, root + "/data/_part=1/00000.parquet", false},
+		{"partition dir with dot", root, root + "/data/.x=1/00000.parquet", false},
+		{"unknown underscore partition dir", root, root + "/data/_other=1/00000.parquet", true},
+		{"unknown dot partition dir", root, root + "/data/.other=1/00000.parquet", true},
+		{"regular partition dir", root, root + "/data/region=us/00000.parquet", false},
+		{"root with trailing slash", root + "/", root + "/data/_SUCCESS", true},
+		{"root with trailing slash and data file", root + "/", root + "/data/00000.parquet", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.hidden, isHiddenPath(tt.path, tt.root, partitions))
+		})
+	}
+
+	// A hidden segment in the root itself must not hide every file.
+	assert.False(t, isHiddenPath("s3://bucket/_wh/tbl/data/a.parquet", "s3://bucket/_wh/tbl/", nil))
+	// A different scheme for the same location still resolves relative paths.
+	assert.True(t, isHiddenPath("s3a://bucket/warehouse/db/tbl/_delta_log/0.json", root, nil))
+	// Hadoop-style file:/ roots and repeated slashes match the bare paths
+	// that LocalFS yields while walking.
+	assert.False(t, isHiddenPath("/tmp/_wh/tbl/data/a.parquet", "file:/tmp/_wh/tbl", nil))
+	assert.False(t, isHiddenPath("/tmp/_wh/tbl/data/a.parquet", "/tmp/_wh//tbl", nil))
+	assert.True(t, isHiddenPath("/tmp/_wh/tbl/_delta_log/0.json", "file:/tmp/_wh/tbl", nil))
+	// Escaped and relative roots are cleaned and unescaped like the walked
+	// paths LocalFS yields, so the prefix check still matches.
+	assert.False(t, isHiddenPath("/tmp/_wh/my tbl/data/a.parquet", "file:///tmp/_wh/my%20tbl", nil))
+	assert.True(t, isHiddenPath("/tmp/_wh/my tbl/_delta_log/0.json", "file:///tmp/_wh/my%20tbl", nil))
+	assert.False(t, isHiddenPath("./_wh/tbl/data/a.parquet", "./_wh/tbl", nil))
+	assert.True(t, isHiddenPath("./_wh/tbl/_delta_log/0.json", "./_wh/tbl", nil))
+}
+
+func TestPlanOrphanFilesSkipsHiddenPathsOnLocalFS(t *testing.T) {
+	ctx := context.Background()
+	base := filepath.Join(t.TempDir(), "_wh", "tbl")
+	old := time.Now().Add(-48 * time.Hour)
+
+	files := []string{
+		"metadata/v1.metadata.json",
+		"data/orphan.parquet",
+		"_delta_log/00000.json",
+		".hoodie/hoodie.properties",
+	}
+	for _, name := range files {
+		full := filepath.Join(base, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o755))
+		require.NoError(t, os.WriteFile(full, []byte("x"), 0o644))
+		require.NoError(t, os.Chtimes(full, old, old))
+	}
+
+	for _, location := range []string{
+		"file:" + base,
+		"file://" + base,
+		base,
+	} {
+		t.Run(location, func(t *testing.T) {
+			metadataLocation := location + "/metadata/v1.metadata.json"
+			meta, err := table.NewMetadata(iceberg.NewSchema(0), nil, table.UnsortedSortOrder, location, nil)
+			require.NoError(t, err)
+			tbl := table.New(
+				table.Identifier{"db", "tbl"},
+				meta,
+				metadataLocation,
+				func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil },
+				nil,
+			)
+
+			plan, err := PlanOrphanFiles(ctx, tbl, WithCleanupFilesOlderThan(time.Hour))
+			require.NoError(t, err)
+			require.Len(t, plan.Files(), 1)
+			assert.True(t, strings.HasSuffix(plan.Files()[0], "data/orphan.parquet"), plan.Files()[0])
+		})
+	}
+
+	// A partitioned table: a directory named after a partition field, such as
+	// "_part=1", is not hidden, so an orphan under it is planned. Hidden files
+	// below it and unknown underscore directories are still skipped.
+	partBase := filepath.Join(t.TempDir(), "_wh", "part_tbl")
+	partFiles := []string{
+		"metadata/v1.metadata.json",
+		"_part=1/orphan.parquet",
+		"_part=1/_delta_log/0.json",
+		"_other=1/stray.parquet",
+	}
+	for _, name := range partFiles {
+		full := filepath.Join(partBase, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o755))
+		require.NoError(t, os.WriteFile(full, []byte("x"), 0o644))
+		require.NoError(t, os.Chtimes(full, old, old))
+	}
+
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{1}, FieldID: 1000, Name: "_part", Transform: iceberg.IdentityTransform{},
+	})
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "part_col", Type: iceberg.PrimitiveTypes.String, Required: false},
+	)
+	partMeta, err := table.NewMetadata(schema, &spec, table.UnsortedSortOrder, partBase, nil)
+	require.NoError(t, err)
+	partTbl := table.New(
+		table.Identifier{"db", "part_tbl"},
+		partMeta,
+		partBase+"/metadata/v1.metadata.json",
+		func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil },
+		nil,
+	)
+
+	partPlan, err := PlanOrphanFiles(ctx, partTbl, WithCleanupFilesOlderThan(time.Hour))
+	require.NoError(t, err)
+	require.Len(t, partPlan.Files(), 1)
+	assert.True(t, strings.HasSuffix(partPlan.Files()[0], filepath.FromSlash("_part=1/orphan.parquet")), partPlan.Files()[0])
+
+	// An escaped root: LocalFS walks the decoded path, so the prefix check
+	// must unescape the root the same way or every file is treated as hidden
+	// and nothing is planned.
+	escBase := filepath.Join(t.TempDir(), "_wh", "my tbl")
+	for _, name := range []string{"metadata/v1.metadata.json", "data/orphan.parquet"} {
+		full := filepath.Join(escBase, filepath.FromSlash(name))
+		require.NoError(t, os.MkdirAll(filepath.Dir(full), 0o755))
+		require.NoError(t, os.WriteFile(full, []byte("x"), 0o644))
+		require.NoError(t, os.Chtimes(full, old, old))
+	}
+
+	escLocation := "file://" + strings.ReplaceAll(escBase, " ", "%20")
+	escMeta, err := table.NewMetadata(iceberg.NewSchema(0), nil, table.UnsortedSortOrder, escLocation, nil)
+	require.NoError(t, err)
+	escTbl := table.New(
+		table.Identifier{"db", "esc_tbl"},
+		escMeta,
+		escLocation+"/metadata/v1.metadata.json",
+		func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil },
+		nil,
+	)
+
+	escPlan, err := PlanOrphanFiles(ctx, escTbl, WithCleanupFilesOlderThan(time.Hour))
+	require.NoError(t, err)
+	require.Len(t, escPlan.Files(), 1)
+	assert.True(t, strings.HasSuffix(escPlan.Files()[0], "data/orphan.parquet"), escPlan.Files()[0])
+}
