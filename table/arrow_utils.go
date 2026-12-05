@@ -1991,6 +1991,20 @@ func collectStatsPlanField(visitor *arrowStatsCollector, result map[int]tblutils
 	}
 }
 
+// markPartitionSources flags the stats plan columns that partition inference
+// reads, so their footer statistics are collected whatever their metrics mode.
+func markPartitionSources(plan map[int]tblutils.StatisticsCollector, spec iceberg.PartitionSpec) {
+	for _, field := range spec.Fields() {
+		if !field.Transform.PreservesOrder() {
+			continue
+		}
+		if col, ok := plan[field.FirstSourceID()]; ok {
+			col.PartitionSource = true
+			plan[field.FirstSourceID()] = col
+		}
+	}
+}
+
 func computeStatsPlan(sc *iceberg.Schema, props iceberg.Properties) (result map[int]tblutils.StatisticsCollector, err error) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -2329,9 +2343,11 @@ func fileToDataFile(ctx context.Context, fileIO iceio.IO, filePath string, curre
 			TableProperties: props,
 		}))
 	}
+	statsPlan := must(computeStatsPlan(currentSchema, props))
+	markPartitionSources(statsPlan, currentSpec)
 	statistics := format.DataFileStatsFromMeta(
 		rdr.Metadata(),
-		must(computeStatsPlan(currentSchema, props)),
+		statsPlan,
 		must(format.PathToIDMapping(pathToIDSchema)),
 		tblutils.VariantFieldIDsFromSchema(currentSchema),
 		arrSchema,
