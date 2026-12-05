@@ -26,9 +26,9 @@ import (
 	"strconv"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	icebergio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/puffin"
-	"github.com/google/uuid"
 )
 
 // ndvBlobProperty is the blob-metadata property key under which the estimated
@@ -81,8 +81,7 @@ func (t Table) WriteStatistics(ctx context.Context, snapshotID int64, columns ..
 	if err != nil && updated == nil {
 		// Only a definite failure means nothing references the file. After an
 		// unknown-state failure the catalog may have accepted the commit.
-		var unknown *commitStateUnknownError
-		if !errors.As(err, &unknown) {
+		if _, unknown := errors.AsType[*commitStateUnknownError](err); !unknown {
 			_ = wfs.Remove(context.WithoutCancel(ctx), statsFile.StatisticsPath)
 		}
 	}
@@ -107,7 +106,7 @@ func (t Table) writeStatisticsFile(ctx context.Context, snap *Snapshot, results 
 	if err != nil {
 		return nil, nil, fmt.Errorf("write statistics: %w", err)
 	}
-	path := lp.NewMetadataLocation(fmt.Sprintf("%d-%s.stats", snap.SnapshotID, uuid.NewString()))
+	path := lp.NewMetadataLocation(fmt.Sprintf("%d-%s.stats", snap.SnapshotID, uuid.New().String()))
 
 	var buf bytes.Buffer
 	w, err := puffin.NewWriter(&buf)
