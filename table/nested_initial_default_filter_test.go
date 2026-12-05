@@ -120,8 +120,7 @@ func TestCopyOnWriteDeleteNestedInitialDefault(t *testing.T) {
 		},
 	)
 	tbl := newEqDeleteReadTestTableWithSchema(t, oldSchema, iceberg.Properties{
-		table.PropertyFormatVersion: "3",
-		table.WriteDeleteModeKey:    table.WriteModeCopyOnWrite,
+		table.PropertyFormatVersion: "2",
 	})
 	fileSchema, err := table.SchemaToArrowSchema(oldSchema, nil, false, false)
 	require.NoError(t, err)
@@ -133,10 +132,19 @@ func TestCopyOnWriteDeleteNestedInitialDefault(t *testing.T) {
 	require.NoError(t, tx.AddDataFilesByPath(t.Context(), []string{dataPath}, nil, false))
 	tbl, err = tx.Commit(t.Context())
 	require.NoError(t, err)
+	// Keep this file from before v3 so copy-on-write filters rows while reading it.
+	tbl = upgradeToV3(t, tbl)
+
 	tx = tbl.NewTransaction()
 	require.NoError(t, tx.UpdateSchema(true, false).
 		AddColumn([]string{"loc", "country"}, iceberg.PrimitiveTypes.String, "", false, iceberg.StringLiteral("DE")).
 		Commit())
+	tbl, err = tx.Commit(t.Context())
+	require.NoError(t, err)
+	tx = tbl.NewTransaction()
+	require.NoError(t, tx.SetProperties(iceberg.Properties{
+		table.WriteDeleteModeKey: table.WriteModeCopyOnWrite,
+	}))
 	tbl, err = tx.Commit(t.Context())
 	require.NoError(t, err)
 

@@ -3362,6 +3362,7 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 	}
 
 	var logicalDefaultSchema *iceberg.Schema
+	var logicalDefaultConstants map[int]any
 	if needsLogicalDefaultFilter {
 		logicalDefaultSchema = as.logicalFilterSchema(nil)
 		if logicalDefaultSchema == nil {
@@ -3373,6 +3374,10 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		_, hasSeq := readSchema.FindFieldByID(iceberg.LastUpdatedSequenceNumberFieldID)
 		if hasRowID || hasSeq {
 			logicalDefaultSchema = iceberg.SchemaWithRowLineageColumns(logicalDefaultSchema, hasRowID, hasSeq)
+		}
+		logicalDefaultConstants, err = convertPartitionConstants(logicalDefaultSchema, filters.partitionConstants)
+		if err != nil {
+			return err
 		}
 		filterFunc, dropFile, err = as.getRecordFilter(ctx, logicalDefaultSchema, rowFilter)
 	} else if filterPlans != nil {
@@ -3409,11 +3414,11 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		pipeline = append(pipeline, func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
 			defer r.Release()
 
-			return ToRequestedSchema(ctx, outputSchema, inputSchema, r, SchemaOptions{
+			return projectToRequestedSchema(ctx, outputSchema, inputSchema, r, SchemaOptions{
 				IncludeFieldIDs: true,
 				UseLargeTypes:   as.useLargeTypes,
 				TableProperties: invariants.tableProperties,
-			})
+			}, nil, logicalDefaultConstants)
 		})
 		readSchema = outputSchema
 	}
@@ -3532,6 +3537,10 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 		// Their positions are still needed to write the delete records.
 		logicalFields := append(logicalSchema.Fields(), iceberg.PositionalDeleteSchema.Fields()...)
 		logicalWithPos := iceberg.NewSchemaWithIdentifiers(logicalSchema.ID, logicalSchema.IdentifierFieldIDs(), logicalFields...)
+		logicalConstants, err := convertPartitionConstants(logicalWithPos, filters.partitionConstants)
+		if err != nil {
+			return err
+		}
 		physicalWithPos := enrichedIcebergSchema
 		pipeline = append(pipeline, func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
 			defer r.Release()
@@ -3540,7 +3549,7 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 				IncludeFieldIDs: true,
 				UseLargeTypes:   as.useLargeTypes,
 				TableProperties: invariants.tableProperties,
-			}, nil, filters.partitionConstants)
+			}, nil, logicalConstants)
 		})
 		enrichedIcebergSchema = logicalWithPos
 		filterFunc, dropFile, err = as.getRecordFilter(ctx, logicalSchema, rowFilter)

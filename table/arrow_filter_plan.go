@@ -136,10 +136,7 @@ func (as *arrowScan) cachedFileFilterPlans(fileSchema *iceberg.Schema, includePr
 		pruningFilter = as.boundRowFilter
 	}
 
-	logicalSchema := as.filterSchema
-	if logicalSchema == nil {
-		logicalSchema = as.projectedSchema
-	}
+	logicalSchema := as.logicalFilterSchema(as.projectedSchema)
 	hasMissingDefault, err := pruningFilterHasMissingInitialDefault(
 		pruningFilter, logicalSchema, fileSchema)
 	if err != nil {
