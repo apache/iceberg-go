@@ -3537,9 +3537,9 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 		// Their positions are still needed to write the delete records.
 		logicalFields := append(logicalSchema.Fields(), iceberg.PositionalDeleteSchema.Fields()...)
 		logicalWithPos := iceberg.NewSchemaWithIdentifiers(logicalSchema.ID, logicalSchema.IdentifierFieldIDs(), logicalFields...)
-		logicalConstants, err := convertPartitionConstants(logicalWithPos, filters.partitionConstants)
-		if err != nil {
-			return err
+		logicalConstants, projectionErr := convertPartitionConstants(logicalWithPos, filters.partitionConstants)
+		if projectionErr != nil {
+			return projectionErr
 		}
 		physicalWithPos := enrichedIcebergSchema
 		pipeline = append(pipeline, func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
