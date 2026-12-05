@@ -112,7 +112,7 @@ func (t textOutput) DescribeTable(tbl *table.Table) {
 			{"Table format version", strconv.Itoa(tbl.Metadata().FormatVersion())},
 			{"Metadata location", tbl.MetadataLocation()},
 			{"Table UUID", tbl.Metadata().TableUUID().String()},
-			{"Last updated", strconv.Itoa(int(tbl.Metadata().LastUpdatedMillis()))},
+			{"Last updated", formatTimestampMillis(tbl.Metadata().LastUpdatedMillis())},
 			{"Sort Order", tbl.SortOrder().String()},
 			{"Partition Spec", tbl.Spec().String()},
 		}).Render()
