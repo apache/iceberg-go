@@ -1683,8 +1683,12 @@ func (p *recordProjector) hasValidTargetSchema() bool {
 
 func (p *recordProjector) project(ctx context.Context, batch arrow.RecordBatch) (arrow.RecordBatch, error) {
 	inSchema := batch.Schema()
-	if inSchema != p.lastInputSchema && !arrowSchemaEqual(inSchema, p.lastInputSchema) {
-		p.classify(inSchema)
+	if inSchema != p.lastInputSchema {
+		if !arrowSchemaEqual(inSchema, p.lastInputSchema) {
+			p.classify(inSchema)
+		} else {
+			p.lastInputSchema = inSchema
+		}
 	}
 
 	if p.tier != projectionFull && !columnsMatchSchema(batch, inSchema) {

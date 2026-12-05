@@ -1092,6 +1092,19 @@ func TestRecordProjectorFallbackGuards(t *testing.T) {
 		defer out4.Release()
 		assert.Equal(t, projectionRelabel, p.tier)
 		assert.Equal(t, "element", out4.Column(0).DataType().(*arrow.ListType).ElemField().Name)
+
+		itemSchemaCopy := arrow.NewSchema(itemSchema.Fields(), nil)
+		require.NotSame(t, itemSchema, itemSchemaCopy)
+		bItemCopy := makeBatch(itemSchemaCopy)
+		defer bItemCopy.Release()
+
+		prevNodes := p.relabelNodes
+		out5, err := p.project(ctx, bItemCopy)
+		require.NoError(t, err)
+		defer out5.Release()
+		assert.Equal(t, projectionRelabel, p.tier)
+		assert.Same(t, itemSchemaCopy, p.lastInputSchema)
+		assert.Same(t, &prevNodes[0], &p.relabelNodes[0])
 	})
 
 	t.Run("decimal mismatch, timestamptz alias, geoarrow, map KeysSorted, doc, renamed column", func(t *testing.T) {
