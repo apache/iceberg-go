@@ -662,7 +662,7 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 	// per-batch filter function is reused across every record batch from
 	// every file in this rewrite — substrait conversion in particular is
 	// non-trivial so doing it inside the iterator loop wastes work.
-	postFilter, err := prepareBatchFilter(complementFilter, meta.CurrentSchema(), caseSensitive)
+	postFilter, err := prepareProjectedBatchFilter(complementFilter, meta.CurrentSchema(), meta.CurrentSchema(), caseSensitive)
 	if err != nil {
 		return nil, err
 	}
@@ -764,20 +764,7 @@ func newRewriteDropCheck(fs io.IO, builtMeta Metadata, meta *MetadataBuilder, co
 		// PruneColumns returns a schema without the indexes that binding needs,
 		// so build a new copy of it before preparing postFilter.
 		dropProjection = iceberg.NewSchemaWithIdentifiers(dropProjection.ID, dropProjection.IdentifierFieldIDs(), dropProjection.Fields()...)
-
-		// Binding can turn a predicate into a constant. For example, "id IS NULL" is always false
-		// when id is required. The column of such a predicate is then missing from dropProjection,
-		// so binding the original filter to dropProjection would fail.
-		// So bind the filter to the table schema first, and then rename the bound filter onto dropProjection.
-		boundComplement, err := iceberg.BindExpr(schema, complementFilter, caseSensitive)
-		if err != nil {
-			return nil, fmt.Errorf("failed to bind survivor filter: %w", err)
-		}
-		projectedComplement, err := iceberg.TranslateColumnNames(boundComplement, dropProjection)
-		if err != nil {
-			return nil, err
-		}
-		postFilter, err = prepareBatchFilter(projectedComplement, dropProjection, caseSensitive)
+		postFilter, err = prepareProjectedBatchFilter(complementFilter, schema, dropProjection, caseSensitive)
 		if err != nil {
 			return nil, err
 		}
@@ -878,6 +865,28 @@ func (c *rewriteDropCheck) postFilterDropsRows(ctx context.Context, task FileSca
 	}
 
 	return false, nil
+}
+
+// prepareProjectedBatchFilter prepares filter for record batches that are read with projection,
+// which holds some of the columns of schema.
+// The rewrite and the check for rows to drop both prepare their survivor filter here, so the two always
+// make the same decision for a row even though they read different columns.
+//
+// The filter is bound to schema first, and the bound filter is then renamed onto projection.
+// Binding directly to projection would not work, because binding can turn a predicate into a constant.
+// For example, "id IS NULL" is always false when id is required, so id may be left out of projection,
+// and the original filter would then name a column that projection does not have.
+func prepareProjectedBatchFilter(filter iceberg.BooleanExpression, schema, projection *iceberg.Schema, caseSensitive bool) (func(context.Context, arrow.RecordBatch) (arrow.RecordBatch, error), error) {
+	bound, err := iceberg.BindExpr(schema, filter, caseSensitive)
+	if err != nil {
+		return nil, fmt.Errorf("failed to bind filter: %w", err)
+	}
+	projected, err := iceberg.TranslateColumnNames(bound, projection)
+	if err != nil {
+		return nil, err
+	}
+
+	return prepareBatchFilter(projected, projection, caseSensitive)
 }
 
 // preservesRowLineage reports whether a rewrite of df keeps the row lineage of its rows.
