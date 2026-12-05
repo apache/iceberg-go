@@ -109,7 +109,7 @@ func Test_textOutput_DescribeTable(t *testing.T) {
 			expected: `Table format version │ 2                                   
 Metadata location    │                                     
 Table UUID           │ 9c12d441-03fe-4693-9a96-a0705ddf69c1
-Last updated         │ 1602638573590                       
+Last updated         │ 2020-10-14T01:22:53.590Z` + strings.Repeat(" ", 12) + `
 Sort Order           │ 3: [                                
                      │ 2 asc nulls-first                   
                      │ bucket[4](3) desc nulls-last        
@@ -144,7 +144,7 @@ read.split.target.size │ 134217728
     "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c1",
     "location": "s3://bucket/test/location",
     "last-sequence-number": 0,
-    "last-updated-ms": 1602638573590,
+    "last-updated-ms": 1602638573000,
     "last-column-id": 3,
     "current-schema-id": 0,
     "schemas": [
@@ -178,7 +178,7 @@ read.split.target.size │ 134217728
 			expected: `Table format version │ 2                                   
 Metadata location    │                                     
 Table UUID           │ 9c12d441-03fe-4693-9a96-a0705ddf69c1
-Last updated         │ 1602638573590                       
+Last updated         │ 2020-10-14T01:22:53.000Z` + strings.Repeat(" ", 12) + `
 Sort Order           │ 0: []                               
 Partition Spec       │ []                                  
 
