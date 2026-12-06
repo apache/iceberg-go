@@ -236,6 +236,41 @@ func TestAzureTokenAuthentication(t *testing.T) {
 	}
 }
 
+func TestAzureStorageDomainFromLocation(t *testing.T) {
+	tests := []struct{ location, endpoint, wantHost string }{
+		{location: "abfss://c@acct.dfs.core.windows.net/p", wantHost: "acct.blob.core.windows.net"},
+		{location: "abfss://c@acct.dfs.core.chinacloudapi.cn/p", wantHost: "acct.blob.core.chinacloudapi.cn"},
+		{location: "wasbs://c@acct.blob.core.usgovcloudapi.net/p", wantHost: "acct.blob.core.usgovcloudapi.net"},
+		{location: "abfss://ws@onelake.dfs.fabric.microsoft.com/p", wantHost: "onelake.blob.fabric.microsoft.com"},
+		{location: "abfss://c@acct.dfs.attacker.example/p", wantHost: "acct.blob.core.windows.net"},
+		{location: "abfss://c@acct.dfs.core.chinacloudapi.cn/p", endpoint: "blob.example.com", wantHost: "acct.blob.example.com"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.location+" "+tt.endpoint, func(t *testing.T) {
+			parsed, err := url.Parse(tt.location)
+			require.NoError(t, err)
+			props := map[string]string{icebergio.ADLSToken: "token"}
+			if tt.endpoint != "" {
+				props[icebergio.ADLSEndpoint] = tt.endpoint
+			}
+			var gotHost string
+			options := &container.ClientOptions{ClientOptions: azcore.ClientOptions{
+				Retry: policy.RetryOptions{MaxRetries: -1},
+				Transport: tokenTestTransport(func(req *http.Request) (*http.Response, error) {
+					gotHost = req.URL.Host
+
+					return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
+				}),
+			}}
+			bucket, err := createAzureBucketWithOptions(t.Context(), parsed, props, azureCredentialFactories{}, options)
+			require.NoError(t, err)
+			defer bucket.Close()
+			_, _ = bucket.Exists(context.Background(), "file.parquet")
+			assert.Equal(t, tt.wantHost, gotHost)
+		})
+	}
+}
+
 // TestClearTokenShadowingCredentialsSelectsToken pins adlsauth, which the REST
 // catalog uses to keep a vended adls.token from being shadowed, to this
 // package's precedence order: once it has cleared a location's account, the

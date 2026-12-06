@@ -1789,6 +1789,50 @@ func TestListInitialDefaultPreservesLongValues(t *testing.T) {
 	assert.Contains(t, string(encoded), `"initial-default":[9007199254740993,9223372036854775807]`)
 }
 
+func TestFloatDefaultsKeepAFraction(t *testing.T) {
+	tests := []struct {
+		name  string
+		field iceberg.NestedField
+		want  string
+	}{
+		{
+			name:  "float",
+			field: iceberg.NestedField{ID: 1, Name: "f", Type: iceberg.PrimitiveTypes.Float32, InitialDefault: float32(0), WriteDefault: float32(1)},
+			want:  `"initial-default":0.0,"write-default":1.0`,
+		},
+		{
+			name:  "double",
+			field: iceberg.NestedField{ID: 1, Name: "d", Type: iceberg.PrimitiveTypes.Float64, InitialDefault: float64(-2), WriteDefault: 1.25},
+			want:  `"initial-default":-2.0,"write-default":1.25`,
+		},
+		{
+			name:  "double exponent and negative zero",
+			field: iceberg.NestedField{ID: 1, Name: "d", Type: iceberg.PrimitiveTypes.Float64, InitialDefault: 1e21, WriteDefault: math.Copysign(0, -1)},
+			want:  `"initial-default":1e+21,"write-default":-0.0`,
+		},
+		{
+			// An int default decodes to float64 and must stay an int.
+			name:  "int",
+			field: iceberg.NestedField{ID: 1, Name: "i", Type: iceberg.PrimitiveTypes.Int32, InitialDefault: float64(42)},
+			want:  `"initial-default":42}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			encoded, err := json.Marshal(tt.field)
+			require.NoError(t, err)
+			assert.Contains(t, string(encoded), tt.want)
+		})
+	}
+
+	// A whole-number default written by another writer still round-trips.
+	var field iceberg.NestedField
+	require.NoError(t, json.Unmarshal([]byte(`{"id":1,"name":"d","type":"double","required":false,"initial-default":0}`), &field))
+	encoded, err := json.Marshal(field)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"initial-default":0.0`)
+}
+
 func TestNonLongScalarDefaultKeepsExistingNumericType(t *testing.T) {
 	for _, input := range []string{
 		`{"id":1,"name":"integer","type":"int","required":false,"initial-default":42}`,

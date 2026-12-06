@@ -133,7 +133,7 @@ iceberg describe --catalog rest --uri http://localhost:8181 default.table-1
 Table format version │ 2
 Metadata location    │ s3://warehouse/default/table-1/metadata/00000-f0ccaadd-d988-482e-99da-3a37870288fe.metadata.json
 Table UUID           │ 33fa3fac-e638-4335-a085-343c6d9e7de5
-Last updated         │ 1753133512562
+Last updated         │ 2025-07-21T21:31:52.562Z
 Sort Order           │ 1: [
                      │ 1 desc nulls-last
                      │ ]
@@ -256,9 +256,8 @@ iceberg clean-orphan-files --location s3://old-warehouse/my_db/events my_db.even
 ```
 
 Orphan cleanup, including `--dry-run`, requires complete snapshot history and
-`gc.enabled=true`. The CLI uses the REST server's snapshot-loading settings.
-If the server uses `snapshot-loading-mode=refs`, configure it to use
-`snapshot-loading-mode=all` before running cleanup.
+`gc.enabled=true`. For REST catalogs, cleanup and `--dry-run` load full
+snapshot history, even with `snapshot-loading-mode=refs`.
 
 ## File maintenance
 
@@ -291,6 +290,26 @@ table's target size in bytes.
 
 ```sh
 iceberg rewrite-manifests --spec-id 0 my_db.events
+```
+
+### `remove-dangling-deletes`
+
+Remove position and equality delete files, and deletion vectors, that no
+longer apply to any data file, for example after compaction rewrote the data
+files they pointed at. The command commits one snapshot that drops their
+manifest references. It does not delete physical files, which older snapshots
+may still reference; `expire-snapshots` and `clean-orphan-files` reclaim them.
+Install the [`@main` build](#cli) to try it.
+
+| Flag | Description |
+| ---- | ----------- |
+| `--branch NAME` | Clean a branch other than `main` |
+| `--dry-run` | List dangling delete files without committing |
+| `--yes` | Skip the confirmation prompt |
+
+```sh
+iceberg remove-dangling-deletes --dry-run my_db.events
+iceberg remove-dangling-deletes --branch audit my_db.events
 ```
 
 ## Rollback

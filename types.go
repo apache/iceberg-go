@@ -387,6 +387,17 @@ func defaultValueToJSON(typ Type, value any) (any, error) {
 	if s, ok, err := temporalDefaultString(typ, value); ok {
 		return s, err
 	}
+	// Write float and double defaults with a fraction, as Float64Literal does.
+	// Gate on the type: an int default also decodes to float64.
+	switch typ.(type) {
+	case Float32Type, Float64Type:
+		switch v := value.(type) {
+		case float32:
+			return Float32Literal(v), nil
+		case float64:
+			return Float64Literal(v), nil
+		}
+	}
 
 	return value, nil
 }
