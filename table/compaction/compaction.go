@@ -42,28 +42,28 @@ type Config struct {
 	// Default: 75% of TargetFileSizeBytes.
 	MinFileSizeBytes int64
 
-	// MaxFileSizeBytes is the upper bound. Files larger than this are never rewritten
-	// (unless they exceed DeleteFileThreshold).
+	// MaxFileSizeBytes is the upper bound for size-based compaction.
 	// Default: 180% of TargetFileSizeBytes.
 	MaxFileSizeBytes int64
 
 	// MinInputFiles is the minimum number of files in a group to justify rewriting.
-	// Groups with fewer files are dropped from the plan.
+	// Groups with fewer files are retained if they contain a file that reaches
+	// either delete threshold, or if RewriteAll is set.
 	// Default: DefaultMinInputFiles.
 	MinInputFiles uint
 
 	// DeleteFileThreshold is the minimum number of delete files associated with
-	// a data file to force it into compaction regardless of file size.
+	// a data file to force it into compaction regardless of file size or group file count.
 	// Default: 5.
 	DeleteFileThreshold int
 
 	// DeleteRatioThreshold forces a data file into compaction when the fraction
 	// of its rows shadowed by file-scoped deletes (deletion vectors and
 	// path-scoped positional deletes) reaches this value, regardless of file
-	// size. File-scoped deletes apply to exactly one data file and carry an
-	// exact deleted-row count, so size-based selection alone never reclaims a
-	// right-sized file's dead space; this rule does. Range [0,1]; 0 disables
-	// it. Default: DefaultDeleteRatioThreshold.
+	// size or group file count. File-scoped deletes apply to exactly one data
+	// file and carry an exact deleted-row count. This rule reclaims dead space
+	// in right-sized files. Range [0,1]; 0 disables it.
+	// Default: DefaultDeleteRatioThreshold.
 	DeleteRatioThreshold float64
 
 	// PackingLookback controls how many open bins the packer considers
@@ -214,7 +214,7 @@ type Plan struct {
 	// Groups are the sets of files to compact, each within a single partition.
 	Groups []Group
 
-	// SkippedFiles is the count of files that are already optimal or oversized.
+	// SkippedFiles is the count of input files omitted from the rewrite groups.
 	SkippedFiles int
 
 	// TotalInputFiles is the total number of files scanned.
@@ -289,12 +289,20 @@ func (cfg Config) PlanCompaction(tasks []table.FileScanTask) (Plan, error) {
 	}
 	partitionIndices := make(map[string]int)
 	var partitionBuckets []partitionBucket
+	var deleteTriggeredPaths map[string]struct{}
 
 	for _, t := range wholeFileTasks {
-		if !cfg.RewriteAll && !cfg.isCandidate(t) {
+		candidate, deleteTriggered := cfg.classifyCandidate(t)
+		if !candidate {
 			plan.SkippedFiles++
 
 			continue
+		}
+		if deleteTriggered {
+			if deleteTriggeredPaths == nil {
+				deleteTriggeredPaths = make(map[string]struct{})
+			}
+			deleteTriggeredPaths[t.File.FilePath()] = struct{}{}
 		}
 
 		key, err := tblutils.CanonicalPartitionKey(t.File.SpecID(), internal.BorrowedDataFilePartition(t.File))
@@ -320,8 +328,18 @@ func (cfg Config) PlanCompaction(tasks []table.FileScanTask) (Plan, error) {
 		LargestBinFirst: false,
 	}
 
+	skipSmallGroup := func(tasks []table.FileScanTask) bool {
+		if cfg.RewriteAll || uint(len(tasks)) >= cfg.MinInputFiles {
+			return false
+		}
+		return len(deleteTriggeredPaths) == 0 || !slices.ContainsFunc(tasks, func(t table.FileScanTask) bool {
+			_, deleteTriggered := deleteTriggeredPaths[t.File.FilePath()]
+			return deleteTriggered
+		})
+	}
+
 	for _, bucket := range partitionBuckets {
-		if !cfg.RewriteAll && len(bucket.candidates) < int(cfg.MinInputFiles) {
+		if skipSmallGroup(bucket.candidates) {
 			plan.SkippedFiles += len(bucket.candidates)
 
 			continue
@@ -332,7 +350,7 @@ func (cfg Config) PlanCompaction(tasks []table.FileScanTask) (Plan, error) {
 		})
 
 		for _, bin := range bins {
-			if !cfg.RewriteAll && len(bin) < int(cfg.MinInputFiles) {
+			if skipSmallGroup(bin) {
 				plan.SkippedFiles += len(bin)
 
 				continue
@@ -394,9 +412,11 @@ func sameCompactionMetadata(a, b table.FileScanTask) bool {
 		equalDataFiles(a.DeletionVectorFiles, b.DeletionVectorFiles)
 }
 
-// isCandidate returns true if a file should be considered for compaction.
-func (cfg Config) isCandidate(t table.FileScanTask) bool {
-	size := t.File.FileSizeBytes()
+// classifyCandidate reports eligibility and whether deletes override the minimum group file count.
+func (cfg Config) classifyCandidate(t table.FileScanTask) (candidate, deleteTriggered bool) {
+	if cfg.RewriteAll {
+		return true, false
+	}
 
 	// Deletion vectors are counted here alongside positional and equality
 	// delete files, matching Java's unified task.deletes() count. A data file
@@ -408,7 +428,7 @@ func (cfg Config) isCandidate(t table.FileScanTask) bool {
 
 	// Too many delete files — always compact regardless of size.
 	if deleteCount >= cfg.DeleteFileThreshold {
-		return true
+		return true, true
 	}
 
 	// Enough rows shadowed by file-scoped deletes — compact to reclaim the dead
@@ -422,23 +442,13 @@ func (cfg Config) isCandidate(t table.FileScanTask) bool {
 		if records := t.File.Count(); records > 0 {
 			deleted := min(fileScopedDeletedRows(t), records)
 			if float64(deleted)/float64(records) >= cfg.DeleteRatioThreshold {
-				return true
+				return true, true
 			}
 		}
 	}
 
-	// Oversized with few deletes — skip.
-	if size > cfg.MaxFileSizeBytes {
-		return false
-	}
-
-	// Right-sized — skip (optimal).
-	if size >= cfg.MinFileSizeBytes {
-		return false
-	}
-
-	// Undersized — candidate.
-	return true
+	size := t.File.FileSizeBytes()
+	return size <= cfg.MaxFileSizeBytes && size < cfg.MinFileSizeBytes, false
 }
 
 // fileScopedDeletedRows sums the record counts of the task's file-scoped
