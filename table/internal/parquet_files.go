@@ -2029,6 +2029,10 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 		missingNulls     = make(map[int]struct{})
 		incompleteBounds = make(map[int]StatsAgg)
 		colAggs          = make(map[int]StatsAgg)
+		// Bounds of none and counts partition sources, kept only for inference.
+		partitionBounds = make(map[int]StatsAgg)
+		// Null counts of partition sources in every mode, used only for inference.
+		sourceNullCounts = make(map[int]int64)
 	)
 
 	for rg := range pqmeta.NumRowGroups() {
@@ -2055,11 +2059,17 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 
 				panic(column.resolveErr)
 			}
-			if column.variantChild || column.skipStats || column.statsCol.Mode.Typ == MetricModeNone {
+			if column.variantChild || column.skipStats {
 				continue
 			}
 
 			fieldID, statsCol := column.fieldID, column.statsCol
+			// Partition sources are read even when their metrics mode omits
+			// counts or bounds, so a partition value can be inferred.
+			if statsCol.Mode.Typ == MetricModeNone && !statsCol.PartitionSource {
+				continue
+			}
+			recordCounts := statsCol.Mode.Typ != MetricModeNone
 			colChunk, err = rowGroup.ColumnChunk(pos)
 			if err != nil {
 				panic(err)
@@ -2067,8 +2077,10 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 
 			// These metrics come from column chunk metadata, so keep totaling them even when stats are invalid.
 			// This deliberately diverges from Java, which drops value_counts for a column once any row group lacks stats.
-			colSizes[fieldID] += colChunk.TotalCompressedSize()
-			valueCounts[fieldID] += colChunk.NumValues()
+			if recordCounts {
+				colSizes[fieldID] += colChunk.TotalCompressedSize()
+				valueCounts[fieldID] += colChunk.NumValues()
+			}
 			// An empty row group contributes no nulls or bounds.
 			if rowGroup.NumRows() == 0 && colChunk.NumValues() == 0 {
 				continue
@@ -2095,13 +2107,18 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 			}
 
 			hasNullCount, hasBounds := ParquetColumnStatsPresence(pqmeta, rg, pos)
-			if hasNullCount {
-				nullValueCounts[fieldID] += stats.NullCount()
-			} else {
+			if !hasNullCount {
 				missingNulls[fieldID] = struct{}{}
+			} else {
+				if statsCol.PartitionSource {
+					sourceNullCounts[fieldID] += stats.NullCount()
+				}
+				if recordCounts {
+					nullValueCounts[fieldID] += stats.NullCount()
+				}
 			}
 
-			if statsCol.Mode.Typ == MetricModeCounts {
+			if statsCol.Mode.Typ == MetricModeCounts && !statsCol.PartitionSource {
 				continue
 			}
 
@@ -2143,6 +2160,8 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 	}
 
 	slices.Sort(splitOffsets)
+	// A null count known in any row group still proves the file has nulls, so
+	// sourceNullCounts keeps it when another row group omits its null count.
 	for fieldID := range missingNulls {
 		delete(nullValueCounts, fieldID)
 	}
@@ -2150,6 +2169,12 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 	for fieldID := range incompleteBounds {
 		incompleteBounds[fieldID] = colAggs[fieldID]
 		delete(colAggs, fieldID)
+	}
+	for fieldID, agg := range colAggs {
+		if mode := statsCols[fieldID].Mode.Typ; mode == MetricModeNone || mode == MetricModeCounts {
+			partitionBounds[fieldID] = agg
+			delete(colAggs, fieldID)
+		}
 	}
 
 	vlo, vup := p.collectVariantBoundsWithColumns(pqmeta, arrowSchema, colMapping, statsCols, columns)
@@ -2163,6 +2188,8 @@ func (p parquetFormat) DataFileStatsFromMeta(meta Metadata, statsCols map[int]St
 		SplitOffsets:       splitOffsets,
 		ColAggs:            colAggs,
 		incompleteBounds:   incompleteBounds,
+		partitionBounds:    partitionBounds,
+		sourceNullCounts:   sourceNullCounts,
 		VariantLowerBounds: vlo,
 		VariantUpperBounds: vup,
 	}

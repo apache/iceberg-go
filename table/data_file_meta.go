@@ -266,6 +266,7 @@ func DataFileFromMetadata(args DataFileArgs) (iceberg.DataFile, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to build stats plan: %w", err)
 	}
+	markPartitionSources(statsPlan, args.Spec)
 
 	pathMapping, err := format.PathToIDMapping(args.Schema)
 	if err != nil {
