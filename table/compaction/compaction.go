@@ -332,8 +332,10 @@ func (cfg Config) PlanCompaction(tasks []table.FileScanTask) (Plan, error) {
 		if cfg.RewriteAll || uint(len(tasks)) >= cfg.MinInputFiles {
 			return false
 		}
+
 		return len(deleteTriggeredPaths) == 0 || !slices.ContainsFunc(tasks, func(t table.FileScanTask) bool {
 			_, deleteTriggered := deleteTriggeredPaths[t.File.FilePath()]
+
 			return deleteTriggered
 		})
 	}
@@ -448,6 +450,7 @@ func (cfg Config) classifyCandidate(t table.FileScanTask) (candidate, deleteTrig
 	}
 
 	size := t.File.FileSizeBytes()
+
 	return size <= cfg.MaxFileSizeBytes && size < cfg.MinFileSizeBytes, false
 }
 
