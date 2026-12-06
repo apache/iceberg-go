@@ -29,6 +29,7 @@ import (
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -81,13 +82,12 @@ func cowTestRecords(t *testing.T, rowsJSON string) array.RecordReader {
 	return rdr
 }
 
-// stageCopyOnWrite stages, without committing, a copy-on-write removal of the
-// rows matching filter through either Delete or Overwrite (with no new rows).
-func stageCopyOnWrite(t *testing.T, tbl *table.Table, op string, filter iceberg.BooleanExpression) *table.Transaction {
+// stageCopyOnWrite stages on txn, without committing, a copy-on-write removal
+// of the rows matching filter through either Delete or Overwrite (with no new rows), and returns txn.
+func stageCopyOnWrite(t *testing.T, txn *table.Transaction, op string, filter iceberg.BooleanExpression) *table.Transaction {
 	t.Helper()
 	ctx := context.Background()
 
-	txn := tbl.NewTransaction()
 	switch op {
 	case "delete":
 		require.NoError(t, txn.SetProperties(iceberg.Properties{
@@ -134,7 +134,7 @@ func TestCopyOnWriteConflict_ConcurrentDeleteOnRemovedFile(t *testing.T) {
 						ctx := context.Background()
 						tbl := appendTenRows(t, newCoWConflictTestTable(t, version, isolation))
 
-						txn := stageCopyOnWrite(t, tbl, op, removal.filter)
+						txn := stageCopyOnWrite(t, tbl.NewTransaction(), op, removal.filter)
 
 						// A concurrent merge-on-read delete of id==4 commits first.
 						_, err := tbl.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(4)), nil)
@@ -160,7 +160,7 @@ func TestCopyOnWriteConflict_ConcurrentAppendCommits(t *testing.T) {
 					ctx := context.Background()
 					tbl := appendTenRows(t, newCoWConflictTestTable(t, version, isolation))
 
-					txn := stageCopyOnWrite(t, tbl, op, iceberg.EqualTo(iceberg.Reference("id"), int64(2)))
+					txn := stageCopyOnWrite(t, tbl.NewTransaction(), op, iceberg.EqualTo(iceberg.Reference("id"), int64(2)))
 
 					_, err := tbl.Append(ctx, cowTestRecords(t, `[{"id":11,"data":"k"},{"id":12,"data":"l"}]`), nil)
 					require.NoError(t, err)
@@ -374,7 +374,7 @@ func TestCopyOnWriteConflict_ConcurrentDeleteOnUntouchedFileCommits(t *testing.T
 					tbl, err := tbl.Append(ctx, cowTestRecords(t, `[{"id":11,"data":"k"},{"id":12,"data":"l"}]`), nil)
 					require.NoError(t, err)
 
-					txn := stageCopyOnWrite(t, tbl, op, iceberg.EqualTo(iceberg.Reference("id"), int64(2)))
+					txn := stageCopyOnWrite(t, tbl.NewTransaction(), op, iceberg.EqualTo(iceberg.Reference("id"), int64(2)))
 
 					_, err = tbl.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(12)), nil)
 					require.NoError(t, err)
@@ -432,11 +432,11 @@ func TestCopyOnWriteConflict_ConcurrentRemovalOfSameFileDiverges(t *testing.T) {
 						ctx := context.Background()
 						tbl := appendTenRows(t, newCoWConflictTestTable(t, version, isolation))
 
-						txn := stageCopyOnWrite(t, tbl, op, removal.filter)
+						txn := stageCopyOnWrite(t, tbl.NewTransaction(), op, removal.filter)
 
 						// A concurrent copy-on-write delete of id==4 rewrites the
 						// same data file first.
-						_, err := stageCopyOnWrite(t, tbl, "delete", iceberg.EqualTo(iceberg.Reference("id"), int64(4))).Commit(ctx)
+						_, err := stageCopyOnWrite(t, tbl.NewTransaction(), "delete", iceberg.EqualTo(iceberg.Reference("id"), int64(4))).Commit(ctx)
 						require.NoError(t, err)
 
 						_, err = txn.Commit(ctx)
@@ -449,6 +449,222 @@ func TestCopyOnWriteConflict_ConcurrentRemovalOfSameFileDiverges(t *testing.T) {
 					})
 				}
 			}
+		}
+	}
+}
+
+// A commit that creates its branch starts it from main's head, and a retry
+// rebuilds it on main's new head. A concurrent delete on main against a file
+// it removes must then reject it, as it would a commit on main.
+func TestCopyOnWriteConflict_NewBranchRejectsConcurrentDeleteOnMain(t *testing.T) {
+	for _, version := range cowFormatVersions {
+		for _, isolation := range cowIsolations {
+			for _, op := range cowOps {
+				for _, removal := range cowRemovals {
+					name := fmt.Sprintf("v%s/%s/%s/%s", version, isolation, op, removal.name)
+					t.Run(name, func(t *testing.T) {
+						ctx := context.Background()
+						tbl := appendTenRows(t, newCoWConflictTestTable(t, version, isolation))
+
+						txn, err := tbl.NewTransactionOnBranch(branchPlanningRef)
+						require.NoError(t, err)
+						stageCopyOnWrite(t, txn, op, removal.filter)
+
+						_, err = tbl.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(4)), nil)
+						require.NoError(t, err)
+
+						_, err = txn.Commit(ctx)
+						require.ErrorIs(t, err, table.ErrConflictingDeleteFiles)
+
+						require.NoError(t, tbl.Refresh(ctx))
+						assert.Nil(t, tbl.SnapshotByName(branchPlanningRef), "a rejected commit must not create the branch")
+						assert.Equal(t, []int64{1, 2, 3, 5, 6, 7, 8, 9, 10}, idsInTable(t, tbl))
+					})
+				}
+			}
+		}
+	}
+}
+
+// Under serializable isolation, a concurrent main append with a row the filter
+// matches must also reject a commit that creates its branch, as on main.
+func TestCopyOnWriteConflict_NewBranchRejectsMatchingMainAppendWhenSerializable(t *testing.T) {
+	for _, version := range cowFormatVersions {
+		for _, op := range cowOps {
+			t.Run(fmt.Sprintf("v%s/%s", version, op), func(t *testing.T) {
+				ctx := context.Background()
+				tbl := appendTenRows(t, newCoWConflictTestTable(t, version, table.IsolationSerializable))
+
+				txn, err := tbl.NewTransactionOnBranch(branchPlanningRef)
+				require.NoError(t, err)
+				stageCopyOnWrite(t, txn, op, iceberg.EqualTo(iceberg.Reference("id"), int64(2)))
+
+				_, err = tbl.Append(ctx, cowTestRecords(t, `[{"id":2,"data":"z"}]`), nil)
+				require.NoError(t, err)
+
+				_, err = txn.Commit(ctx)
+				require.ErrorIs(t, err, table.ErrConflictingDataFiles)
+
+				require.NoError(t, tbl.Refresh(ctx))
+				assert.Nil(t, tbl.SnapshotByName(branchPlanningRef), "a rejected commit must not create the branch")
+			})
+		}
+	}
+}
+
+// Main commits that leave the removed file alone must not reject a commit that
+// creates its branch, and the branch keeps them, because a retry rebuilds it on main's new head.
+func TestCopyOnWriteConflict_NewBranchKeepsUnrelatedMainCommits(t *testing.T) {
+	peers := []struct {
+		name       string
+		commit     func(t *testing.T, tbl *table.Table)
+		wantBranch []int64
+		wantMain   []int64
+	}{
+		{
+			name: "append",
+			commit: func(t *testing.T, tbl *table.Table) {
+				_, err := tbl.Append(context.Background(), cowTestRecords(t, `[{"id":13,"data":"m"}]`), nil)
+				require.NoError(t, err)
+			},
+			wantBranch: []int64{1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13},
+			wantMain:   []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13},
+		},
+		{
+			name: "delete in another file",
+			commit: func(t *testing.T, tbl *table.Table) {
+				_, err := tbl.Delete(context.Background(), iceberg.EqualTo(iceberg.Reference("id"), int64(12)), nil)
+				require.NoError(t, err)
+			},
+			wantBranch: []int64{1, 3, 4, 5, 6, 7, 8, 9, 10, 11},
+			wantMain:   []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11},
+		},
+	}
+	for _, version := range cowFormatVersions {
+		for _, isolation := range cowIsolations {
+			for _, op := range cowOps {
+				for _, peer := range peers {
+					t.Run(fmt.Sprintf("v%s/%s/%s/%s", version, isolation, op, peer.name), func(t *testing.T) {
+						ctx := context.Background()
+						tbl := appendTenRows(t, newCoWConflictTestTable(t, version, isolation))
+						tbl, err := tbl.Append(ctx, cowTestRecords(t, `[{"id":11,"data":"k"},{"id":12,"data":"l"}]`), nil)
+						require.NoError(t, err)
+
+						txn, err := tbl.NewTransactionOnBranch(branchPlanningRef)
+						require.NoError(t, err)
+						stageCopyOnWrite(t, txn, op, iceberg.EqualTo(iceberg.Reference("id"), int64(2)))
+						peer.commit(t, tbl)
+
+						committed, err := txn.Commit(ctx)
+						require.NoError(t, err)
+						assert.Equal(t, peer.wantBranch, idsOnRef(t, committed, branchPlanningRef))
+						assert.Equal(t, peer.wantMain, idsOnRef(t, committed, table.MainBranch))
+					})
+				}
+			}
+		}
+	}
+}
+
+// A new branch the transaction sets from another ref does not start from main,
+// so a delete on main is no conflict and the branch keeps the row.
+// Renamed away before the write, the branch starts from main again and is checked.
+func TestCopyOnWriteConflict_NewBranchChecksMainOnlyWhenStartedFromMain(t *testing.T) {
+	refMoves := []struct {
+		name       string
+		existing   bool
+		move       func(t *testing.T, txn *table.Transaction)
+		wantErr    error
+		wantBranch []int64
+	}{
+		{
+			name: "set from another ref",
+			move: func(t *testing.T, txn *table.Transaction) {
+				require.NoError(t, txn.ReplaceBranchFromRef(branchPlanningRef, "source"))
+			},
+			wantBranch: []int64{1, 3, 4, 5, 6, 7, 8, 9, 10},
+		},
+		{
+			name: "renamed away before the write",
+			move: func(t *testing.T, txn *table.Transaction) {
+				require.NoError(t, txn.ReplaceBranchFromRef(branchPlanningRef, "source"))
+				require.NoError(t, txn.RenameBranch(branchPlanningRef, "renamed"))
+			},
+			wantErr: table.ErrConflictingDeleteFiles,
+		},
+		{
+			name:     "existing branch renamed away before the write",
+			existing: true,
+			move: func(t *testing.T, txn *table.Transaction) {
+				require.NoError(t, txn.RenameBranch(branchPlanningRef, "renamed"))
+			},
+			wantErr: table.ErrConflictingDeleteFiles,
+		},
+	}
+	for _, version := range cowFormatVersions {
+		for _, op := range cowOps {
+			for _, refMove := range refMoves {
+				t.Run(fmt.Sprintf("v%s/%s/%s", version, op, refMove.name), func(t *testing.T) {
+					ctx := context.Background()
+					tbl := appendTenRows(t, newCoWConflictTestTable(t, version, table.IsolationSerializable))
+					source, err := tbl.NewTransactionOnBranch("source")
+					require.NoError(t, err)
+					require.NoError(t, source.ReplaceBranchFromRef("source", table.MainBranch))
+					if refMove.existing {
+						require.NoError(t, source.ReplaceBranchFromRef(branchPlanningRef, table.MainBranch))
+					}
+					tbl, err = source.Commit(ctx)
+					require.NoError(t, err)
+
+					txn, err := tbl.NewTransactionOnBranch(branchPlanningRef)
+					require.NoError(t, err)
+					refMove.move(t, txn)
+					stageCopyOnWrite(t, txn, op, iceberg.EqualTo(iceberg.Reference("id"), int64(2)))
+
+					_, err = tbl.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(4)), nil)
+					require.NoError(t, err)
+
+					committed, err := txn.Commit(ctx)
+					if refMove.wantErr != nil {
+						require.ErrorIs(t, err, refMove.wantErr)
+
+						return
+					}
+					require.NoError(t, err)
+					assert.Equal(t, refMove.wantBranch, idsOnRef(t, committed, branchPlanningRef))
+					assert.Equal(t, []int64{1, 2, 3, 5, 6, 7, 8, 9, 10}, idsOnRef(t, committed, table.MainBranch))
+				})
+			}
+		}
+	}
+}
+
+// A peer that creates the branch first wins it, so a retry rebuilds this commit
+// on the peer's head and must check the peer's delete on that branch.
+func TestCopyOnWriteConflict_NewBranchCreatedByPeerChecksBranch(t *testing.T) {
+	for _, version := range cowFormatVersions {
+		for _, op := range cowOps {
+			t.Run(fmt.Sprintf("v%s/%s", version, op), func(t *testing.T) {
+				ctx := context.Background()
+				tbl := appendTenRows(t, newCoWConflictTestTable(t, version, table.IsolationSnapshot))
+
+				txn, err := tbl.NewTransactionOnBranch(branchPlanningRef)
+				require.NoError(t, err)
+				stageCopyOnWrite(t, txn, op, iceberg.EqualTo(iceberg.Reference("id"), int64(2)))
+
+				peer, err := tbl.NewTransactionOnBranch(branchPlanningRef)
+				require.NoError(t, err)
+				require.NoError(t, peer.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(4)), nil))
+				_, err = peer.Commit(ctx)
+				require.NoError(t, err)
+
+				_, err = txn.Commit(ctx)
+				require.ErrorIs(t, err, table.ErrConflictingDeleteFiles)
+
+				require.NoError(t, tbl.Refresh(ctx))
+				assert.Equal(t, []int64{1, 2, 3, 5, 6, 7, 8, 9, 10}, idsOnRef(t, tbl, branchPlanningRef))
+				assert.Equal(t, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, idsOnRef(t, tbl, table.MainBranch))
+			})
 		}
 	}
 }
