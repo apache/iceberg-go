@@ -2338,6 +2338,57 @@ func (r *RestCatalogSuite) TestLoadTableWithSnapshotModeAll() {
 	r.EqualValues(3497810964824022504, tbl.CurrentSnapshot().SnapshotID)
 }
 
+// TestSnapshotLoadingModeIgnoresCase checks that snapshot-loading-mode accepts
+// any letter case, like the Java client, and that the value sent to the server
+// is lower case.
+func TestSnapshotLoadingModeIgnoresCase(t *testing.T) {
+	const modeKey = "snapshot-loading-mode"
+
+	metadata, err := table.NewMetadata(tableSchemaSimple, iceberg.UnpartitionedSpec,
+		table.UnsortedSortOrder, "s3://warehouse/table", nil)
+	require.NoError(t, err)
+	response, err := json.Marshal(map[string]any{
+		"metadata-location": "s3://warehouse/table/metadata/v1.metadata.json",
+		"metadata":          metadata,
+	})
+	require.NoError(t, err)
+
+	for _, tc := range []struct {
+		name        string
+		defaults    iceberg.Properties
+		clientProps iceberg.Properties
+		wantMode    string
+	}{
+		{name: "server default REFS", defaults: iceberg.Properties{modeKey: "REFS"}, wantMode: "refs"},
+		{name: "client Refs", clientProps: iceberg.Properties{modeKey: "Refs"}, wantMode: "refs"},
+		{name: "client ALL", clientProps: iceberg.Properties{modeKey: "ALL"}, wantMode: "all"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mux := http.NewServeMux()
+			mux.HandleFunc("GET /v1/config", func(w http.ResponseWriter, _ *http.Request) {
+				assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+					"defaults":  tc.defaults,
+					"endpoints": rest.AllEndpointStrings,
+				}))
+			})
+			mux.HandleFunc("GET /v1/namespaces/db/tables/tbl", func(w http.ResponseWriter, req *http.Request) {
+				assert.Equal(t, tc.wantMode, req.URL.Query().Get("snapshots"))
+				_, err := w.Write(response)
+				assert.NoError(t, err)
+			})
+			srv := httptest.NewServer(mux)
+			t.Cleanup(srv.Close)
+
+			cat, err := rest.NewCatalog(t.Context(), "rest", srv.URL,
+				rest.WithAdditionalProps(tc.clientProps))
+			require.NoError(t, err)
+			tbl, err := cat.LoadTable(t.Context(), catalog.ToIdentifier("db", "tbl"))
+			require.NoError(t, err)
+			require.Equal(t, tc.wantMode == "refs", tbl.SnapshotHistoryLimitedToRefs())
+		})
+	}
+}
+
 func TestOrphanCleanupHonorsEffectiveRESTSnapshotMode(t *testing.T) {
 	const scheme = "orphan-cleanup-test"
 	const location = scheme + "://warehouse/table"
