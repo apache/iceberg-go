@@ -146,3 +146,44 @@ func TestNewSchemaNormalizesNestedByteDefaultsWithoutModifyingCaller(t *testing.
 	assert.Same(t, inner, list.Element())
 	assert.Equal(t, []byte{3}, fields[1].WriteDefault)
 }
+
+// Date, time and timestamp defaults are stored as the ISO-8601 strings that
+// metadata JSON holds, so a schema built in process equals the same schema
+// read back from metadata.
+func TestNewSchemaStoresTemporalDefaultsAsStrings(t *testing.T) {
+	fields := []iceberg.NestedField{
+		{ID: 1, Name: "d", Type: iceberg.PrimitiveTypes.Date, InitialDefault: iceberg.Date(17486)},
+		{ID: 2, Name: "t", Type: iceberg.PrimitiveTypes.Time, WriteDefault: iceberg.Time(81068123456)},
+		{ID: 3, Name: "ts", Type: iceberg.PrimitiveTypes.Timestamp, InitialDefault: iceberg.Timestamp(1510871468123456)},
+		{ID: 4, Name: "tstz", Type: iceberg.PrimitiveTypes.TimestampTz, InitialDefault: iceberg.Timestamp(1510871468123456)},
+		{ID: 5, Name: "ns", Type: iceberg.PrimitiveTypes.TimestampNs, InitialDefault: iceberg.TimestampNano(1510871468123456789)},
+		{ID: 6, Name: "nstz", Type: iceberg.PrimitiveTypes.TimestampTzNs, WriteDefault: iceberg.TimestampNano(1510871468123456789)},
+	}
+	sc := iceberg.NewSchema(0, fields...)
+
+	assert.Equal(t, "2017-11-16", sc.Field(0).InitialDefault)
+	assert.Equal(t, "22:31:08.123456", sc.Field(1).WriteDefault)
+	assert.Equal(t, "2017-11-16T22:31:08.123456", sc.Field(2).InitialDefault)
+	assert.Equal(t, "2017-11-16T22:31:08.123456+00:00", sc.Field(3).InitialDefault)
+	assert.Equal(t, "2017-11-16T22:31:08.123456789", sc.Field(4).InitialDefault)
+	assert.Equal(t, "2017-11-16T22:31:08.123456789+00:00", sc.Field(5).WriteDefault)
+	assert.Equal(t, iceberg.Date(17486), fields[0].InitialDefault, "caller's field must not change")
+
+	data, err := json.Marshal(sc)
+	require.NoError(t, err)
+	var decoded iceberg.Schema
+	require.NoError(t, json.Unmarshal(data, &decoded))
+	assert.True(t, sc.Equals(&decoded), "built: %v, decoded: %v", sc.Fields(), decoded.Fields())
+}
+
+// A date with no string form that reads back is kept as it is, so writing
+// the schema reports it instead of writing a value that cannot be parsed.
+func TestNewSchemaKeepsUnrepresentableTemporalDefault(t *testing.T) {
+	sc := iceberg.NewSchema(0, iceberg.NestedField{
+		ID: 1, Name: "d", Type: iceberg.PrimitiveTypes.Date, InitialDefault: iceberg.Date(3000000),
+	})
+
+	assert.Equal(t, iceberg.Date(3000000), sc.Field(0).InitialDefault)
+	_, err := json.Marshal(sc)
+	assert.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+}
