@@ -350,7 +350,25 @@ func makeArrowFieldEncoderWithTypes(
 	}
 
 	var release func()
-	if !sourceType.Equals(targetType) {
+	if canDowncastTimestampPrecision(sourceType, targetType, true) {
+		// A nanosecond data column under a microsecond table column, such as
+		// Spark INT96, keys on the microseconds the scan projects it to. The
+		// projection refuses this for format version 3, so the encoder need
+		// not repeat the format check.
+		arrowType, err := TypeToArrowType(targetType, false, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		values, okValues := column.(*array.Timestamp)
+		targetArrowType, okTarget := arrowType.(*arrow.TimestampType)
+		if !okValues || !okTarget {
+			return nil, nil, fmt.Errorf("%w: equality delete field %d (%s) is %s, not a timestamp",
+				iceberg.ErrInvalidArgument, fieldID, fieldName, column.DataType())
+		}
+		floored := floorTimestampNanosecondsToMicroseconds(compute.GetAllocator(ctx), values, targetArrowType)
+		column = floored
+		release = floored.Release
+	} else if !sourceType.Equals(targetType) {
 		// Iceberg v3 permits date-to-timestamp promotions, which PromoteType
 		// does not handle; use the same exception as schema projection.
 		if !canPromoteDateToTimestamp(sourceType, targetType) {
