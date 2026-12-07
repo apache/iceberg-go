@@ -20,6 +20,7 @@ package table_test
 import (
 	"context"
 	"fmt"
+	"maps"
 	"path/filepath"
 	"testing"
 
@@ -402,7 +403,7 @@ func TestCopyOnWriteConflict_ConcurrentDeleteOnKeptFileCommits(t *testing.T) {
 					tbl, err := tbl.Append(ctx, cowTestRecords(t, `[{"id":11,"data":"k"},{"id":13,"data":"m"}]`), nil)
 					require.NoError(t, err)
 
-					txn := stageCopyOnWrite(t, tbl, op, iceberg.IsIn(iceberg.Reference("id"), int64(2), int64(12)))
+					txn := stageCopyOnWrite(t, tbl.NewTransaction(), op, iceberg.IsIn(iceberg.Reference("id"), int64(2), int64(12)))
 
 					_, err = tbl.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(13)), nil)
 					require.NoError(t, err)
@@ -621,12 +622,15 @@ func TestCopyOnWriteConflict_NewBranchChecksMainOnlyWhenStartedFromMain(t *testi
 					refMove.move(t, txn)
 					stageCopyOnWrite(t, txn, op, iceberg.EqualTo(iceberg.Reference("id"), int64(2)))
 
-					_, err = tbl.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(4)), nil)
+					afterPeer, err := tbl.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(4)), nil)
 					require.NoError(t, err)
 
 					committed, err := txn.Commit(ctx)
 					if refMove.wantErr != nil {
 						require.ErrorIs(t, err, refMove.wantErr)
+						require.NoError(t, tbl.Refresh(ctx))
+						assert.Equal(t, maps.Collect(afterPeer.Metadata().Refs()), maps.Collect(tbl.Metadata().Refs()),
+							"a rejected commit must not move, add or remove a ref")
 
 						return
 					}
