@@ -1722,13 +1722,6 @@ type arrowScanInvariants struct {
 	projectedIDs      set[int]
 	nameMapping       iceberg.NameMapping
 	outputArrowSchema *arrow.Schema
-	// downcastNsTimestamp reads a nanosecond file timestamp into a
-	// microsecond table column. Format versions 1 and 2 have no nanosecond
-	// types, so a nanosecond column in one of their files can only be the
-	// table's microsecond column written at a finer unit; Spark's INT96
-	// timestamps are read that way. PyIceberg downcasts on read for the same
-	// versions (_task_to_record_batches).
-	downcastNsTimestamp bool
 }
 
 // collectLeafIDs recursively collects leaf field IDs from a type
@@ -1808,8 +1801,6 @@ func (as *arrowScan) scanInvariants(tableProperties iceberg.Properties) (*arrowS
 		tableProperties: tableProperties,
 		projectedIDs:    projectedIDs,
 		nameMapping:     nameMapping,
-
-		downcastNsTimestamp: as.metadata.FormatVersion() <= 2,
 	}, nil
 }
 
@@ -3293,7 +3284,7 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 				// An equality delete keyed on a field the file leaves to its
 				// identity partition must compare the partition value, not null.
 				return projectToRequestedSchema(ctx, outputSchema, inputSchema, r, SchemaOptions{
-					DowncastTimestamp: invariants.downcastNsTimestamp,
+					DowncastTimestamp: true,
 					IncludeFieldIDs:   true,
 					UseLargeTypes:     as.useLargeTypes,
 					TableProperties:   invariants.tableProperties,
@@ -3382,7 +3373,12 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		}
 
 		return projectToRequestedSchema(ctx, as.projectedSchema, readSchema, r, SchemaOptions{
-			DowncastTimestamp:  invariants.downcastNsTimestamp,
+			// A nanosecond file column under a microsecond table column, such
+			// as Spark's INT96 timestamps, is floored to the microsecond on
+			// every format version, as Java's Parquet readers do. A column the
+			// table declares as timestamp_ns is read as is. The row filter
+			// compares the same floored values (flooredTimestampPredicate).
+			DowncastTimestamp:  true,
 			UseLargeTypes:      as.useLargeTypes,
 			TableProperties:    invariants.tableProperties,
 			dictionaryFieldIDs: as.dictionaryFieldIDs,

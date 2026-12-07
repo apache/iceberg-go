@@ -739,6 +739,81 @@ func TestTranslateColumnNamesPromotedFloat(t *testing.T) {
 	}
 }
 
+func TestTranslateColumnNamesFlooredNanosecondTimestamp(t *testing.T) {
+	currentSchema := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 1, Name: "ts", Type: iceberg.PrimitiveTypes.TimestampTz},
+		iceberg.NestedField{ID: 2, Name: "ns", Type: iceberg.PrimitiveTypes.TimestampTzNs},
+	)
+	// A Spark INT96 file stores the microsecond column in nanoseconds.
+	fileSchema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "ts", Type: iceberg.PrimitiveTypes.TimestampTzNs},
+		iceberg.NestedField{ID: 2, Name: "ns", Type: iceberg.PrimitiveTypes.TimestampTzNs},
+	)
+	ts := iceberg.Reference("ts")
+	// 2024-06-15T12:30:00.123456Z in microseconds, and the nanoseconds the
+	// scan floors to it.
+	const v = iceberg.Timestamp(1718454600123456)
+	lo, hi := iceberg.TimestampNano(v*1000), iceberg.TimestampNano(v*1000+999)
+	const w = iceberg.Timestamp(-1)
+	wlo, whi := iceberg.TimestampNano(-1000), iceberg.TimestampNano(-1)
+	equals := func(lo, hi iceberg.TimestampNano) iceberg.BooleanExpression {
+		return iceberg.NewAnd(iceberg.GreaterThanEqual(ts, lo), iceberg.LessThanEqual(ts, hi))
+	}
+	differs := func(lo, hi iceberg.TimestampNano) iceberg.BooleanExpression {
+		return iceberg.NewOr(iceberg.LessThan(ts, lo), iceberg.GreaterThan(ts, hi))
+	}
+	// The largest microsecond value with a nanosecond form floors from a
+	// range that ends at the largest int64.
+	const top = iceberg.Timestamp(math.MaxInt64 / 1000)
+	const bottom = iceberg.Timestamp(math.MinInt64 / 1000)
+	never, always := equals(1, 0), differs(1, 0)
+
+	for _, tt := range []struct {
+		name     string
+		expr     iceberg.BooleanExpression
+		expected iceberg.BooleanExpression
+	}{
+		{"less than", iceberg.LessThan(ts, v), iceberg.LessThan(ts, lo)},
+		{"less than or equal", iceberg.LessThanEqual(ts, v), iceberg.LessThanEqual(ts, hi)},
+		{"greater than", iceberg.GreaterThan(ts, v), iceberg.GreaterThan(ts, hi)},
+		{"greater than or equal", iceberg.GreaterThanEqual(ts, v), iceberg.GreaterThanEqual(ts, lo)},
+		{"equal", iceberg.EqualTo(ts, v), equals(lo, hi)},
+		{"not equal", iceberg.NotEqualTo(ts, v), differs(lo, hi)},
+		{"before the epoch", iceberg.EqualTo(ts, w), equals(wlo, whi)},
+		{"in", iceberg.IsIn(ts, v, w), iceberg.NewOr(equals(lo, hi), equals(wlo, whi))},
+		{"not in", iceberg.NotIn(ts, v, w), iceberg.NewAnd(differs(lo, hi), differs(wlo, whi))},
+		{
+			"top of the nanosecond range", iceberg.GreaterThan(ts, top),
+			iceberg.GreaterThan(ts, iceberg.TimestampNano(math.MaxInt64)),
+		},
+		// A literal outside the nanosecond range equals no stored value.
+		{"after the nanosecond range, less than", iceberg.LessThan(ts, top+1), always},
+		{"after the nanosecond range, greater than", iceberg.GreaterThan(ts, top+1), never},
+		{"after the nanosecond range, equal", iceberg.EqualTo(ts, top+1), never},
+		{"after the nanosecond range, not equal", iceberg.NotEqualTo(ts, top+1), always},
+		{"before the nanosecond range, less than", iceberg.LessThanEqual(ts, bottom-1), never},
+		{"before the nanosecond range, greater than", iceberg.GreaterThanEqual(ts, bottom-1), always},
+		{"in drops members outside the range", iceberg.IsIn(ts, v, top+1), equals(lo, hi)},
+		{"in with no member in range", iceberg.IsIn(ts, top+1, bottom-1), never},
+		{"not in with no member in range", iceberg.NotIn(ts, top+1, bottom-1), always},
+		{"null check is kept", iceberg.IsNull(ts), iceberg.IsNull(ts)},
+		// A column the table declares in nanoseconds is compared as is.
+		{
+			"nanosecond column", iceberg.GreaterThan(iceberg.Reference("ns"), iceberg.TimestampNano(5)),
+			iceberg.GreaterThan(iceberg.Reference("ns"), iceberg.TimestampNano(5)),
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bound, err := iceberg.BindExpr(currentSchema, tt.expr, true)
+			require.NoError(t, err)
+
+			translated, err := iceberg.TranslateColumnNames(bound, fileSchema)
+			require.NoError(t, err)
+			assert.Truef(t, tt.expected.Equals(translated), "expected %s, got %s", tt.expected, translated)
+		})
+	}
+}
+
 func TestBoundBoolExprVisitor(t *testing.T) {
 	tests := []struct {
 		expr     iceberg.BooleanExpression

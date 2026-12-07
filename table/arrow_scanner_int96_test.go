@@ -19,6 +19,7 @@ package table_test
 
 import (
 	"context"
+	"maps"
 	"path/filepath"
 	"strconv"
 	"testing"
@@ -70,11 +71,55 @@ func writeInt96Timestamps(t *testing.T, path string, values []time.Time) {
 		"the fixture must store ts as INT96")
 }
 
+// int96Table returns a table of the given format version whose timestamptz
+// column is backed by one INT96 file holding values, as after importing Spark
+// files.
+func int96Table(t *testing.T, formatVersion int, props iceberg.Properties, values []time.Time) (*table.Table, *iceberg.Schema, string) {
+	t.Helper()
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "int96.parquet")
+	writeInt96Timestamps(t, path, values)
+
+	schema := iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "ts", Type: iceberg.PrimitiveTypes.TimestampTz})
+	tblProps := iceberg.Properties{table.PropertyFormatVersion: strconv.Itoa(formatVersion)}
+	maps.Copy(tblProps, props)
+	meta, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, dir, tblProps)
+	require.NoError(t, err)
+	tbl := table.New(table.Identifier{"default", "int96"}, meta, dir+"/metadata/00000.json",
+		func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil },
+		&mergeCatalog{meta: meta})
+
+	bldr, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
+		path, iceberg.ParquetFile, nil, nil, nil, int64(len(values)), mustFileSize(t, path))
+	require.NoError(t, err)
+	if formatVersion >= 3 {
+		bldr.FirstRowID(0)
+	}
+	txn := tbl.NewTransaction()
+	require.NoError(t, txn.AddDataFiles(ctx, []iceberg.DataFile{bldr.Build()}, nil))
+	tbl, err = txn.Commit(ctx)
+	require.NoError(t, err)
+
+	return tbl, schema, dir
+}
+
+func scanTimestamps(t *testing.T, tbl *table.Table, filter iceberg.BooleanExpression) []arrow.Timestamp {
+	t.Helper()
+
+	got, err := tbl.Scan(table.WithRowFilter(filter)).ToArrowTable(context.Background())
+	require.NoError(t, err)
+	defer got.Release()
+	require.True(t, arrow.TypeEqual(&arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "UTC"},
+		got.Schema().Field(0).Type), "got %s", got.Schema().Field(0).Type)
+
+	return timestampValues(t, got.Column(0))
+}
+
 // TestScanReadsInt96TimestampsIntoMicrosecondColumn scans a table whose
-// timestamptz column is backed by an INT96 file, as after importing Spark
-// files. Format versions 1 and 2 have no nanosecond types, so the read
-// narrows the file's nanoseconds to the table's microseconds, as PyIceberg
-// does; format version 3 can declare nanosecond columns and keeps refusing.
+// timestamptz column is backed by an INT96 file. The read floors the file's
+// nanoseconds to the table's microseconds on every format version, as Java's
+// INT96 reader does, and filters and deletes compare the floored values.
 func TestScanReadsInt96TimestampsIntoMicrosecondColumn(t *testing.T) {
 	values := []time.Time{
 		time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
@@ -87,77 +132,110 @@ func TestScanReadsInt96TimestampsIntoMicrosecondColumn(t *testing.T) {
 		arrow.Timestamp(time.Date(2024, 6, 15, 12, 30, 0, 123456000, time.UTC).UnixMicro()),
 		arrow.Timestamp(-1),
 	}
+	// The scan shows values[1] as this value; its file nanoseconds lie above it.
+	const shown = "2024-06-15T12:30:00.123456+00:00"
+	ts := iceberg.Reference("ts")
 
-	tests := []struct {
-		formatVersion int
-		wantErr       string
-	}{
-		{formatVersion: 1},
-		{formatVersion: 2},
-		{formatVersion: 3, wantErr: "cannot promote timestamptz_ns to timestamptz"},
-	}
-	for _, tc := range tests {
-		t.Run("v"+strconv.Itoa(tc.formatVersion), func(t *testing.T) {
-			ctx := context.Background()
-			dir := t.TempDir()
-			path := filepath.Join(dir, "int96.parquet")
-			writeInt96Timestamps(t, path, values)
+	for _, formatVersion := range []int{1, 2, 3} {
+		t.Run("v"+strconv.Itoa(formatVersion), func(t *testing.T) {
+			tbl, schema, dir := int96Table(t, formatVersion, nil, values)
 
-			schema := iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "ts", Type: iceberg.PrimitiveTypes.TimestampTz})
-			meta, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, dir,
-				iceberg.Properties{table.PropertyFormatVersion: strconv.Itoa(tc.formatVersion)})
-			require.NoError(t, err)
-			tbl := table.New(table.Identifier{"default", "int96"}, meta, dir+"/metadata/00000.json",
-				func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil },
-				&mergeCatalog{meta: meta})
+			assert.Equal(t, want, scanTimestamps(t, tbl, iceberg.AlwaysTrue{}))
 
-			bldr, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
-				path, iceberg.ParquetFile, nil, nil, nil, int64(len(values)), mustFileSize(t, path))
-			require.NoError(t, err)
-			if tc.formatVersion >= 3 {
-				bldr.FirstRowID(0)
+			// A filter compares the value the scan shows, not the file's
+			// nanoseconds.
+			for _, tc := range []struct {
+				filter iceberg.BooleanExpression
+				want   []arrow.Timestamp
+			}{
+				{iceberg.EqualTo(ts, shown), want[1:2]},
+				{iceberg.NotEqualTo(ts, shown), []arrow.Timestamp{want[0], want[2]}},
+				{iceberg.GreaterThan(ts, shown), nil},
+				{iceberg.GreaterThanEqual(ts, shown), want[1:2]},
+				{iceberg.LessThan(ts, shown), []arrow.Timestamp{want[0], want[2]}},
+				{iceberg.LessThanEqual(ts, shown), want},
+				{iceberg.IsIn(ts, shown, "1969-12-31T23:59:59.999999+00:00"), want[1:]},
+				{iceberg.NotIn(ts, shown, "1969-12-31T23:59:59.999999+00:00"), want[0:1]},
+				// A sentinel after the nanosecond range compares with every row.
+				{iceberg.LessThan(ts, "9999-12-31T00:00:00+00:00"), want},
+				{iceberg.GreaterThan(ts, "9999-12-31T00:00:00+00:00"), nil},
+			} {
+				assert.Equal(t, tc.want, scanTimestamps(t, tbl, tc.filter), "%s", tc.filter)
 			}
-			txn := tbl.NewTransaction()
-			require.NoError(t, txn.AddDataFiles(ctx, []iceberg.DataFile{bldr.Build()}, nil))
-			tbl, err = txn.Commit(ctx)
-			require.NoError(t, err)
-
-			got, err := tbl.Scan().ToArrowTable(ctx)
-			if tc.wantErr != "" {
-				require.ErrorContains(t, err, tc.wantErr)
-
-				return
-			}
-			require.NoError(t, err)
-			defer got.Release()
-
-			require.True(t, arrow.TypeEqual(&arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: "UTC"},
-				got.Schema().Field(0).Type), "got %s", got.Schema().Field(0).Type)
-			assert.Equal(t, want, timestampValues(t, got.Column(0)))
-
-			// A filter on the column binds against the table type and must
-			// select the same row the narrowed value shows.
-			filtered, err := tbl.Scan(table.WithRowFilter(iceberg.EqualTo(
-				iceberg.Reference("ts"), "2024-01-01T00:00:00+00:00"))).ToArrowTable(ctx)
-			require.NoError(t, err)
-			defer filtered.Release()
-			assert.Equal(t, want[0:1], timestampValues(t, filtered.Column(0)))
 
 			// The changelog reader projects through the same path.
 			assert.Equal(t, want, changelogTimestamps(t, tbl))
 
-			if tc.formatVersion < 2 {
+			if formatVersion < 2 {
 				return
 			}
 			// An equality delete written by an Iceberg writer stores the
-			// table's microseconds and must match the narrowed data value.
-			tbl = addTimestampEqualityDelete(t, tbl, schema, dir, want[0])
-			afterDelete, err := tbl.Scan().ToArrowTable(ctx)
-			require.NoError(t, err)
-			defer afterDelete.Release()
-			assert.Equal(t, want[1:], timestampValues(t, afterDelete.Column(0)))
+			// table's microseconds and must match the floored data value.
+			tbl = addTimestampEqualityDelete(t, tbl, schema, dir, "eq-delete.parquet", want[1], false)
+			assert.Equal(t, []arrow.Timestamp{want[0], want[2]}, scanTimestamps(t, tbl, iceberg.AlwaysTrue{}))
+
+			// An INT96 equality delete file is floored too, so a value with
+			// other digits below the microsecond deletes the same row.
+			tbl = addTimestampEqualityDelete(t, tbl, schema, dir, "eq-delete-int96.parquet",
+				arrow.Timestamp(time.Date(1969, 12, 31, 23, 59, 59, 999999001, time.UTC).UnixNano()), true)
+			assert.Equal(t, want[0:1], scanTimestamps(t, tbl, iceberg.AlwaysTrue{}))
 		})
 	}
+}
+
+// TestDeleteInt96TimestampsComparesFlooredValues deletes by a filter on an
+// INT96-backed column. A row the scan shows as v must not match ts > v, in
+// either delete mode.
+func TestDeleteInt96TimestampsComparesFlooredValues(t *testing.T) {
+	values := []time.Time{
+		time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC),
+		time.Date(2024, 6, 15, 12, 30, 0, 123456789, time.UTC),
+	}
+	want := []arrow.Timestamp{
+		arrow.Timestamp(values[0].UnixMicro()),
+		arrow.Timestamp(time.Date(2024, 6, 15, 12, 30, 0, 123456000, time.UTC).UnixMicro()),
+	}
+	const shown = "2024-06-15T12:30:00.123456+00:00"
+	ts := iceberg.Reference("ts")
+
+	for _, formatVersion := range []int{2, 3} {
+		for _, mode := range []string{table.WriteModeCopyOnWrite, table.WriteModeMergeOnRead} {
+			t.Run("v"+strconv.Itoa(formatVersion)+"/"+mode, func(t *testing.T) {
+				ctx := context.Background()
+				tbl, _, _ := int96Table(t, formatVersion, iceberg.Properties{table.WriteDeleteModeKey: mode}, values)
+
+				txn := tbl.NewTransaction()
+				require.NoError(t, txn.Delete(ctx, iceberg.GreaterThan(ts, shown), nil))
+				tbl, err := txn.Commit(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, want, scanTimestamps(t, tbl, iceberg.AlwaysTrue{}))
+
+				txn = tbl.NewTransaction()
+				require.NoError(t, txn.Delete(ctx, iceberg.EqualTo(ts, shown), nil))
+				tbl, err = txn.Commit(ctx)
+				require.NoError(t, err)
+				assert.Equal(t, want[0:1], scanTimestamps(t, tbl, iceberg.AlwaysTrue{}))
+			})
+		}
+	}
+}
+
+// TestScanInt96TimestampsAfterUpgradeToV3 reads a v2 table with INT96 files
+// after it is upgraded to format version 3. The files do not change, so the
+// read must not either.
+func TestScanInt96TimestampsAfterUpgradeToV3(t *testing.T) {
+	ctx := context.Background()
+	value := time.Date(2024, 6, 15, 12, 30, 0, 123456789, time.UTC)
+	tbl, _, _ := int96Table(t, 2, nil, []time.Time{value})
+
+	txn := tbl.NewTransaction()
+	require.NoError(t, txn.UpgradeFormatVersion(3))
+	tbl, err := txn.Commit(ctx)
+	require.NoError(t, err)
+	require.Equal(t, 3, tbl.Metadata().FormatVersion())
+
+	assert.Equal(t, []arrow.Timestamp{arrow.Timestamp(time.Date(2024, 6, 15, 12, 30, 0, 123456000, time.UTC).UnixMicro())},
+		scanTimestamps(t, tbl, iceberg.AlwaysTrue{}))
 }
 
 func changelogTimestamps(t *testing.T, tbl *table.Table) []arrow.Timestamp {
@@ -177,8 +255,11 @@ func changelogTimestamps(t *testing.T, tbl *table.Table) []arrow.Timestamp {
 	return out
 }
 
-func addTimestampEqualityDelete(t *testing.T, tbl *table.Table, schema *iceberg.Schema, dir string,
-	value arrow.Timestamp,
+// addTimestampEqualityDelete commits an equality delete on ts. With int96 the
+// file stores value as INT96 nanoseconds, otherwise as the table's
+// microseconds.
+func addTimestampEqualityDelete(t *testing.T, tbl *table.Table, schema *iceberg.Schema, dir, name string,
+	value arrow.Timestamp, int96 bool,
 ) *table.Table {
 	t.Helper()
 	ctx := context.Background()
@@ -187,6 +268,15 @@ func addTimestampEqualityDelete(t *testing.T, tbl *table.Table, schema *iceberg.
 	require.NoError(t, err)
 	tsType, ok := sc.Field(0).Type.(*arrow.TimestampType)
 	require.True(t, ok, "field is %s", sc.Field(0).Type)
+	arrowProps := pqarrow.DefaultWriterProps()
+	if int96 {
+		tsType = &arrow.TimestampType{Unit: arrow.Nanosecond, TimeZone: "UTC"}
+		sc = arrow.NewSchema([]arrow.Field{{
+			Name: sc.Field(0).Name, Type: tsType, Nullable: true,
+			Metadata: sc.Field(0).Metadata,
+		}}, nil)
+		arrowProps = pqarrow.NewArrowWriterProperties(pqarrow.WithDeprecatedInt96Timestamps(true))
+	}
 	bldr := array.NewTimestampBuilder(memory.DefaultAllocator, tsType)
 	defer bldr.Release()
 	bldr.Append(value)
@@ -197,11 +287,10 @@ func addTimestampEqualityDelete(t *testing.T, tbl *table.Table, schema *iceberg.
 	arrTbl := array.NewTableFromRecords(sc, []arrow.RecordBatch{rec})
 	defer arrTbl.Release()
 
-	path := filepath.Join(dir, "eq-delete.parquet")
+	path := filepath.Join(dir, name)
 	fo, err := iceio.LocalFS{}.Create(ctx, path)
 	require.NoError(t, err)
-	require.NoError(t, pqarrow.WriteTable(arrTbl, fo, arrTbl.NumRows(), parquet.NewWriterProperties(),
-		pqarrow.DefaultWriterProps()))
+	require.NoError(t, pqarrow.WriteTable(arrTbl, fo, arrTbl.NumRows(), parquet.NewWriterProperties(), arrowProps))
 
 	del, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentEqDeletes,
 		path, iceberg.ParquetFile, nil, nil, nil, 1, mustFileSize(t, path))

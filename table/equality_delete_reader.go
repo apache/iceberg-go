@@ -351,10 +351,10 @@ func makeArrowFieldEncoderWithTypes(
 
 	var release func()
 	if canDowncastTimestampPrecision(sourceType, targetType, true) {
-		// A nanosecond data column under a microsecond table column, such as
-		// Spark INT96, keys on the microseconds the scan projects it to. The
-		// projection refuses this for format version 3, so the encoder need
-		// not repeat the format check.
+		// A nanosecond column under a microsecond table column, such as Spark
+		// INT96, keys on the microseconds the scan projects it to. This holds
+		// for data files and equality delete files alike, on every format
+		// version.
 		arrowType, err := TypeToArrowType(targetType, false, false)
 		if err != nil {
 			return nil, nil, err
