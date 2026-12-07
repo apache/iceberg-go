@@ -266,6 +266,30 @@ func TestWriteFileRejectsPosDeleteSortOrderClaim(t *testing.T) {
 	assert.Contains(t, err.Error(), "position delete")
 }
 
+// Only Parquet can be written. Other formats must fail here with an error, not
+// with a nil pointer panic in the position and equality delete writers built on this writer.
+func TestNewDataFileWriterRejectsUnsupportedFormat(t *testing.T) {
+	t.Parallel()
+
+	metadataBuilder, err := NewMetadataBuilder(2)
+	require.NoError(t, err)
+	require.NoError(t, metadataBuilder.AddSchema(iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+	)))
+	require.NoError(t, metadataBuilder.SetCurrentSchemaID(0))
+	unpartitioned := *iceberg.UnpartitionedSpec
+	require.NoError(t, metadataBuilder.AddPartitionSpec(&unpartitioned, true))
+	require.NoError(t, metadataBuilder.SetDefaultSpecID(0))
+
+	for _, format := range []string{"avro", "orc"} {
+		writer, err := newDataFileWriter(t.TempDir(), &io.LocalFS{}, metadataBuilder,
+			iceberg.Properties{WriteFormatDefaultKey: format})
+		require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+		assert.ErrorContains(t, err, WriteFormatDefaultKey+"="+format)
+		assert.Nil(t, writer)
+	}
+}
+
 func TestMetricsPropsFor(t *testing.T) {
 	tableProps := iceberg.Properties{
 		DefaultWriteMetricsModeKey:                 "counts",
