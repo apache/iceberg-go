@@ -1058,6 +1058,11 @@ func TestIncrementalChangelogScanSkipsDataManifestsOutsideAddedDeletes(t *testin
 				"mem://default/changelog-manifest-prune/pos.parquet", map[int]any{1000: int32(1)}, partOne.FilePath()),
 		},
 		{
+			name: "position without a file",
+			delete: newChangelogPosDelete(t, spec,
+				"mem://default/changelog-manifest-prune/pos-partition.parquet", map[int]any{1000: int32(1)}),
+		},
+		{
 			name: "deletion vector",
 			delete: newChangelogPartitionDeletionVector(t, spec,
 				"mem://default/changelog-manifest-prune/dv.puffin", partOne.FilePath(), map[int]any{1000: int32(1)}),
@@ -1236,6 +1241,18 @@ func changelogManifestPaths(manifests []iceberg.ManifestFile) []string {
 	}
 
 	return paths
+}
+
+func newChangelogPosDelete(t *testing.T, spec iceberg.PartitionSpec, path string, partition map[int]any) iceberg.DataFile {
+	t.Helper()
+
+	builder, err := iceberg.NewDataFileBuilder(
+		spec, iceberg.EntryContentPosDeletes, path, iceberg.ParquetFile, partition, nil, nil, 1, 1)
+	require.NoError(t, err)
+	file := builder.Build()
+	require.Nil(t, file.ReferencedDataFile())
+
+	return file
 }
 
 func newChangelogPartitionDeletionVector(t *testing.T, spec iceberg.PartitionSpec, path, dataPath string, partition map[int]any) iceberg.DataFile {

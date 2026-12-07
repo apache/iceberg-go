@@ -448,12 +448,14 @@ type addedDeletePartitions struct {
 
 // dataManifestsForAddedDeletes returns the data manifests that can hold a row
 // one of deletes applies to. An equality delete written with an unpartitioned
-// spec applies to every data file, so manifests is returned unchanged. Any
-// other delete applies only to the same spec and partition. A manifest of
-// another spec is dropped. A manifest of the same partitioned spec is dropped
-// when its partition summaries cannot contain one of those partitions.
-// Missing or inconclusive summaries are kept. The summary check is
-// deleteManifestEvaluator, the same one copy-on-write uses.
+// spec, or whose spec is not in metadata, applies to every data file, so
+// manifests is returned unchanged. Any other delete applies only to the same
+// spec and partition. A manifest of another spec is dropped. A manifest of
+// the same partitioned spec is dropped when its partition summaries cannot
+// contain one of those partitions. Missing or inconclusive summaries are
+// kept, and a manifest whose spec is missing is kept too. The summary check
+// is deleteManifestEvaluator, the same one copy-on-write uses. More than
+// inPredicateLimit distinct partitions keeps every manifest of that spec.
 func dataManifestsForAddedDeletes(
 	manifests []iceberg.ManifestFile,
 	deletes []iceberg.ManifestEntry,
