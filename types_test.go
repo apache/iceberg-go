@@ -1066,6 +1066,107 @@ func TestNestedFieldKeepsUnrepresentableLegacyTemporalDefault(t *testing.T) {
 	assert.ErrorIs(t, err, iceberg.ErrInvalidArgument)
 }
 
+// Per Iceberg spec Appendix D (JSON single-value serialization) and issue 2839,
+// string temporal defaults read from metadata JSON normalize to the same
+// canonical ISO-8601 form (UTC "+00:00" for timestamptz/timestamptz_ns and
+// fixed precision) that NewSchema stores, so equivalent schemas compare equal
+// and rewrite into the spec's "+00:00" form.
+func TestNestedFieldNormalizesStringTemporalDefaults(t *testing.T) {
+	tests := []struct {
+		typ      string
+		input    string
+		expected string
+	}{
+		{"timestamptz", "2017-11-16T23:31:08.123456+01:00", "2017-11-16T22:31:08.123456+00:00"},
+		{"timestamptz", "2017-11-16T22:31:08.123456Z", "2017-11-16T22:31:08.123456+00:00"},
+		{"timestamptz", "2017-11-16T22:31:08+00:00", "2017-11-16T22:31:08.000000+00:00"},
+		{"timestamptz_ns", "2017-11-16T23:31:08.123456789+01:00", "2017-11-16T22:31:08.123456789+00:00"},
+		{"timestamptz_ns", "2017-11-16T22:31:08.1Z", "2017-11-16T22:31:08.100000000+00:00"},
+		{"timestamp", "2017-11-16T22:31:08.1", "2017-11-16T22:31:08.100000"},
+		{"timestamp_ns", "2017-11-16T22:31:08.1", "2017-11-16T22:31:08.100000000"},
+		{"time", "22:31:08.1", "22:31:08.100000"},
+		{"date", "2017-11-16", "2017-11-16"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.typ+"/"+tt.input, func(t *testing.T) {
+			var field iceberg.NestedField
+			require.NoError(t, json.Unmarshal([]byte(`{"id":1,"name":"col","type":"`+tt.typ+
+				`","required":false,"initial-default":"`+tt.input+`","write-default":"`+tt.input+`"}`), &field))
+			assert.Equal(t, tt.expected, field.InitialDefault)
+			assert.Equal(t, tt.expected, field.WriteDefault)
+
+			actual, err := json.Marshal(field)
+			require.NoError(t, err)
+			assert.JSONEq(t, `{"id":1,"name":"col","type":"`+tt.typ+`","required":false,`+
+				`"initial-default":"`+tt.expected+`","write-default":"`+tt.expected+`"}`, string(actual))
+		})
+	}
+
+	// Schemas loaded from different offset spellings of the same instant must
+	// compare equal to each other and to a schema built in process.
+	var fromOffset, fromZ iceberg.Schema
+	require.NoError(t, json.Unmarshal([]byte(`{"type":"struct","schema-id":0,"fields":[`+
+		`{"id":1,"name":"ts","type":"timestamptz","required":false,`+
+		`"initial-default":"2017-11-16T23:31:08.123456+01:00","write-default":"2017-11-16T23:31:08.123456+01:00"}]}`), &fromOffset))
+	require.NoError(t, json.Unmarshal([]byte(`{"type":"struct","schema-id":0,"fields":[`+
+		`{"id":1,"name":"ts","type":"timestamptz","required":false,`+
+		`"initial-default":"2017-11-16T22:31:08.123456Z","write-default":"2017-11-16T22:31:08.123456Z"}]}`), &fromZ))
+	inProcess := iceberg.NewSchema(0, iceberg.NestedField{
+		ID: 1, Name: "ts", Type: iceberg.PrimitiveTypes.TimestampTz,
+		InitialDefault: iceberg.Timestamp(1510871468123456),
+		WriteDefault:   iceberg.Timestamp(1510871468123456),
+	})
+	assert.True(t, fromOffset.Equals(&fromZ))
+	assert.True(t, fromOffset.Equals(inProcess))
+
+	// A standalone NestedField marshaled directly without NewSchema also
+	// writes the canonical "+00:00" form required by the spec.
+	standalone := iceberg.NestedField{
+		ID: 1, Name: "ts", Type: iceberg.PrimitiveTypes.TimestampTz,
+		InitialDefault: "2017-11-16T23:31:08.123456+01:00",
+	}
+	actual, err := json.Marshal(standalone)
+	require.NoError(t, err)
+	assert.JSONEq(t, `{"id":1,"name":"ts","type":"timestamptz","required":false,`+
+		`"initial-default":"2017-11-16T22:31:08.123456+00:00"}`, string(actual))
+}
+
+// Per issue 2839, an unparseable or out-of-range temporal string default still
+// loads as read, and writing it fails with ErrInvalidArgument.
+func TestNestedFieldKeepsUnparseableStringTemporalDefault(t *testing.T) {
+	tests := []struct {
+		name    string
+		typ     string
+		value   string
+		badCast bool
+	}{
+		{"invalid string", "timestamptz", "not-a-timestamp", true},
+		{"offset shifts past year 9999", "timestamptz", "9999-12-31T23:30:00-01:00", false},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			for _, key := range []string{"initial-default", "write-default"} {
+				var field iceberg.NestedField
+				require.NoError(t, json.Unmarshal([]byte(`{"id":1,"name":"ts","type":"`+tt.typ+
+					`","required":false,"`+key+`":"`+tt.value+`"}`), &field), key)
+				if key == "initial-default" {
+					assert.Equal(t, tt.value, field.InitialDefault, key)
+				} else {
+					assert.Equal(t, tt.value, field.WriteDefault, key)
+				}
+
+				_, err := json.Marshal(field)
+				assert.ErrorIs(t, err, iceberg.ErrInvalidArgument, key)
+				if tt.badCast {
+					assert.ErrorIs(t, err, iceberg.ErrBadCast, key)
+				}
+			}
+		})
+	}
+}
+
 func TestNestedFieldRejectsNonIntegerLegacyTemporalDefault(t *testing.T) {
 	var field iceberg.NestedField
 	err := json.Unmarshal(

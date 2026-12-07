@@ -405,15 +405,27 @@ func defaultValueToJSON(typ Type, value any) (any, error) {
 // temporalDefaultString returns the spec's JSON single-value form of a date,
 // time or timestamp default: an ISO-8601 string such as "2017-11-16" or
 // "2017-11-16T22:31:08.123456+00:00", which Java's SingleValueParser requires.
-// It accepts the typed value that AddColumn stores, and the int64 that a
-// numeric default written by older iceberg-go versions decodes to, and
-// reports false for any other value.
+// It accepts the typed value that AddColumn stores, the int64 that a numeric
+// default written by older iceberg-go versions decodes to, and an ISO-8601
+// string (parsed with [StringLiteral.To] and formatted in UTC with a "+00:00"
+// offset for timestamptz/timestamptz_ns and the type's precision), and reports
+// false for any other value.
 //
-// It returns an error for a value that has no string form that reads back:
-// a date or timestamp outside the years 0000 to 9999, which Go formats
-// without the sign Java writes (such as "+10183-09-21") and
-// [StringLiteral.To] cannot parse, or a time outside a single day.
+// It returns an error for a string that cannot be parsed or a value that has
+// no string form that reads back: a date or timestamp outside the years 0000
+// to 9999, which Go formats without the sign Java writes (such as
+// "+10183-09-21") and [StringLiteral.To] cannot parse, or a time outside a
+// single day.
 func temporalDefaultString(typ Type, value any) (string, bool, error) {
+	raw := value
+	if s, isStr := value.(string); isStr && isTemporalType(typ) {
+		lit, err := StringLiteral(s).To(typ)
+		if err != nil {
+			return "", true, fmt.Errorf("%w: %w", ErrInvalidArgument, err)
+		}
+		raw = lit.Any()
+	}
+
 	var (
 		tm     time.Time
 		layout string
@@ -422,30 +434,30 @@ func temporalDefaultString(typ Type, value any) (string, bool, error) {
 	switch typ.(type) {
 	case DateType:
 		var v Date
-		v, ok = temporalDefaultValue[Date](value)
+		v, ok = temporalDefaultValue[Date](raw)
 		tm, layout = v.ToTime(), "2006-01-02"
 	case TimeType:
 		var v Time
-		v, ok = temporalDefaultValue[Time](value)
+		v, ok = temporalDefaultValue[Time](raw)
 		if ok && (v < 0 || int64(v) >= (24*time.Hour).Microseconds()) {
 			return "", true, fmt.Errorf("%w: time default %d is not a time of day", ErrInvalidArgument, v)
 		}
 		tm, layout = v.ToTime(), "15:04:05.000000"
 	case TimestampType:
 		var v Timestamp
-		v, ok = temporalDefaultValue[Timestamp](value)
+		v, ok = temporalDefaultValue[Timestamp](raw)
 		tm, layout = v.ToTime(), "2006-01-02T15:04:05.000000"
 	case TimestampTzType:
 		var v Timestamp
-		v, ok = temporalDefaultValue[Timestamp](value)
+		v, ok = temporalDefaultValue[Timestamp](raw)
 		tm, layout = v.ToTime(), "2006-01-02T15:04:05.000000+00:00"
 	case TimestampNsType:
 		var v TimestampNano
-		v, ok = temporalDefaultValue[TimestampNano](value)
+		v, ok = temporalDefaultValue[TimestampNano](raw)
 		tm, layout = v.ToTime(), "2006-01-02T15:04:05.000000000"
 	case TimestampTzNsType:
 		var v TimestampNano
-		v, ok = temporalDefaultValue[TimestampNano](value)
+		v, ok = temporalDefaultValue[TimestampNano](raw)
 		tm, layout = v.ToTime(), "2006-01-02T15:04:05.000000000+00:00"
 	}
 	if !ok {
@@ -536,6 +548,12 @@ func decodeNestedFieldDefault(raw json.RawMessage, typ Type, allowExpression boo
 	var value any
 	if err := json.Unmarshal(raw, &value); err != nil {
 		return nil, err
+	}
+	// Normalize string temporal defaults to the canonical ISO-8601 form that
+	// NewSchema stores, so equivalent offsets or fractional digits compare
+	// equal. An unparseable or out-of-range string stays as read; writing it fails.
+	if s, ok, err := temporalDefaultString(typ, value); ok && err == nil {
+		return s, nil
 	}
 
 	return value, nil

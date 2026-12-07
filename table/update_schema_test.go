@@ -3041,6 +3041,64 @@ func TestUnionByNameKeepsUnchangedBinaryWriteDefault(t *testing.T) {
 	assert.Equal(t, current.AsStruct(), applied.AsStruct())
 }
 
+// Per issue 2839, equivalent temporal defaults written with different offsets
+// or fractional precision must compare equal after normalization, so
+// UnionByNameWith and UpdateColumn report no schema change when nothing changed.
+func TestUnionByNameKeepsUnchangedTemporalWriteDefault(t *testing.T) {
+	var current iceberg.Schema
+	require.NoError(t, json.Unmarshal([]byte(`{"type":"struct","schema-id":1,"fields":[`+
+		`{"id":1,"name":"ts_tz","type":"timestamptz","required":false,"initial-default":"2017-11-16T23:31:08.123456+01:00","write-default":"2017-11-16T23:31:08.123456+01:00"},`+
+		`{"id":2,"name":"ts_tz_ns","type":"timestamptz_ns","required":false,"initial-default":"2017-11-16T22:31:08.1Z","write-default":"2017-11-16T22:31:08.1Z"},`+
+		`{"id":3,"name":"ts","type":"timestamp","required":false,"write-default":"2017-11-16T22:31:08"},`+
+		`{"id":4,"name":"tm","type":"time","required":false,"write-default":"22:31:08.1"}]}`), &current))
+
+	incoming := iceberg.NewSchema(1,
+		iceberg.NestedField{
+			ID: 1, Name: "ts_tz", Type: iceberg.PrimitiveTypes.TimestampTz,
+			InitialDefault: iceberg.Timestamp(1510871468123456),
+			WriteDefault:   "2017-11-16T22:31:08.123456Z",
+		},
+		iceberg.NestedField{
+			ID: 2, Name: "ts_tz_ns", Type: iceberg.PrimitiveTypes.TimestampTzNs,
+			InitialDefault: iceberg.TimestampNano(1510871468100000000),
+			WriteDefault:   iceberg.TimestampNano(1510871468100000000),
+		},
+		iceberg.NestedField{
+			ID: 3, Name: "ts", Type: iceberg.PrimitiveTypes.Timestamp,
+			WriteDefault: "2017-11-16T22:31:08.000000",
+		},
+		iceberg.NestedField{
+			ID: 4, Name: "tm", Type: iceberg.PrimitiveTypes.Time,
+			WriteDefault: "22:31:08.100000",
+		},
+	)
+
+	meta, err := NewMetadata(&current, iceberg.UnpartitionedSpec, UnsortedSortOrder, "",
+		iceberg.Properties{PropertyFormatVersion: "3"})
+	require.NoError(t, err)
+	tbl := New([]string{"tbl"}, meta, "", nil, nil)
+
+	upd := NewUpdateSchema(tbl.NewTransaction(), true, false).UnionByNameWith(incoming)
+	updates, _, err := upd.BuildUpdates()
+	require.NoError(t, err)
+	assert.Empty(t, updates, "equivalent temporal defaults must not produce a schema update")
+
+	applied, err := upd.Apply()
+	require.NoError(t, err)
+	assert.Equal(t, current.AsStruct(), applied.AsStruct())
+
+	// UpdateColumn with the same instant in a different offset spelling is also a no-op.
+	colUpd := NewUpdateSchema(tbl.NewTransaction(), true, false).UpdateColumn([]string{"ts_tz"}, ColumnUpdate{
+		WriteDefault: iceberg.Optional[iceberg.Literal]{
+			Valid: true,
+			Val:   iceberg.StringLiteral("2017-11-16T22:31:08.123456Z"),
+		},
+	})
+	updates, _, err = colUpd.BuildUpdates()
+	require.NoError(t, err)
+	assert.Empty(t, updates, "UpdateColumn to equivalent offset spelling must not produce a schema update")
+}
+
 func TestUnionByNameRejectsInvalidAddedColumnDefault(t *testing.T) {
 	current := iceberg.NewSchema(1,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},

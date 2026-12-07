@@ -122,8 +122,13 @@ func normalizedDefault(typ Type, value any) (string, bool) {
 	if encoded, ok := hexDefault(typ, value); ok {
 		return encoded, true
 	}
-	// A value with no string form is kept, so writing the schema reports it.
+	// A value with no string form, or an unparseable string, is kept as it is
+	// so writing the schema reports it.
 	if s, ok, err := temporalDefaultString(typ, value); ok && err == nil {
+		if existing, isStr := value.(string); isStr && existing == s {
+			return "", false
+		}
+
 		return s, true
 	}
 

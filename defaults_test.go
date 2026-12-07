@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	iceberg "github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -186,4 +187,119 @@ func TestNewSchemaKeepsUnrepresentableTemporalDefault(t *testing.T) {
 	assert.Equal(t, iceberg.Date(3000000), sc.Field(0).InitialDefault)
 	_, err := json.Marshal(sc)
 	assert.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+}
+
+// Per Iceberg spec Appendix D (JSON single-value serialization) and issue 2839,
+// string temporal defaults are normalized to one canonical ISO-8601 form: UTC
+// with a "+00:00" offset for timestamptz/timestamptz_ns and fixed microsecond
+// or nanosecond precision matching temporalDefaultString.
+func TestNewSchemaNormalizesStringTemporalDefaults(t *testing.T) {
+	tests := []struct {
+		name     string
+		typ      iceberg.Type
+		input    string
+		expected string
+	}{
+		{"timestamptz positive offset", iceberg.PrimitiveTypes.TimestampTz, "2017-11-16T23:31:08.123456+01:00", "2017-11-16T22:31:08.123456+00:00"},
+		{"timestamptz Z suffix", iceberg.PrimitiveTypes.TimestampTz, "2017-11-16T22:31:08.123456Z", "2017-11-16T22:31:08.123456+00:00"},
+		{"timestamptz negative zero offset", iceberg.PrimitiveTypes.TimestampTz, "2017-11-16T22:31:08.123456-00:00", "2017-11-16T22:31:08.123456+00:00"},
+		{"timestamptz negative sub-hour offset and short fraction", iceberg.PrimitiveTypes.TimestampTz, "2017-11-16T17:01:08.1-05:30", "2017-11-16T22:31:08.100000+00:00"},
+		{"timestamptz whole seconds", iceberg.PrimitiveTypes.TimestampTz, "2017-11-16T22:31:08+00:00", "2017-11-16T22:31:08.000000+00:00"},
+		{"timestamptz offset crosses epoch backwards", iceberg.PrimitiveTypes.TimestampTz, "1970-01-01T00:30:00+01:00", "1969-12-31T23:30:00.000000+00:00"},
+		{"timestamptz_ns positive offset", iceberg.PrimitiveTypes.TimestampTzNs, "2017-11-16T23:31:08.123456789+01:00", "2017-11-16T22:31:08.123456789+00:00"},
+		{"timestamptz_ns Z suffix short fraction", iceberg.PrimitiveTypes.TimestampTzNs, "2017-11-16T22:31:08.1Z", "2017-11-16T22:31:08.100000000+00:00"},
+		{"timestamptz_ns whole seconds", iceberg.PrimitiveTypes.TimestampTzNs, "2017-11-16T22:31:08+00:00", "2017-11-16T22:31:08.000000000+00:00"},
+		{"timestamptz_ns min int64 boundary with offset", iceberg.PrimitiveTypes.TimestampTzNs, "1677-09-21T01:12:43.145224192+01:00", "1677-09-21T00:12:43.145224192+00:00"},
+		{"timestamp short fraction", iceberg.PrimitiveTypes.Timestamp, "2017-11-16T22:31:08.1", "2017-11-16T22:31:08.100000"},
+		{"timestamp whole seconds", iceberg.PrimitiveTypes.Timestamp, "2017-11-16T22:31:08", "2017-11-16T22:31:08.000000"},
+		{"timestamp_ns short fraction", iceberg.PrimitiveTypes.TimestampNs, "2017-11-16T22:31:08.1", "2017-11-16T22:31:08.100000000"},
+		{"timestamp_ns whole seconds", iceberg.PrimitiveTypes.TimestampNs, "2017-11-16T22:31:08", "2017-11-16T22:31:08.000000000"},
+		{"time short fraction", iceberg.PrimitiveTypes.Time, "22:31:08.1", "22:31:08.100000"},
+		{"time whole seconds", iceberg.PrimitiveTypes.Time, "22:31:08", "22:31:08.000000"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fields := []iceberg.NestedField{{
+				ID: 1, Name: "col", Type: tt.typ,
+				InitialDefault: tt.input, WriteDefault: tt.input,
+			}}
+			sc := iceberg.NewSchema(0, fields...)
+			assert.Equal(t, tt.expected, sc.Field(0).InitialDefault)
+			assert.Equal(t, tt.expected, sc.Field(0).WriteDefault)
+			assert.Equal(t, tt.input, fields[0].InitialDefault, "caller's field must not change")
+		})
+	}
+
+	// Equivalent timestamptz spellings (typed, +00:00, +01:00, Z) must produce
+	// equal schemas, and nested temporal strings normalize without mutating caller types.
+	typed := iceberg.NewSchema(0, iceberg.NestedField{
+		ID: 1, Name: "ts", Type: iceberg.PrimitiveTypes.TimestampTz,
+		InitialDefault: iceberg.Timestamp(1510871468123456),
+		WriteDefault:   iceberg.Timestamp(1510871468123456),
+	})
+	withOffset := iceberg.NewSchema(0, iceberg.NestedField{
+		ID: 1, Name: "ts", Type: iceberg.PrimitiveTypes.TimestampTz,
+		InitialDefault: "2017-11-16T23:31:08.123456+01:00",
+		WriteDefault:   "2017-11-16T22:31:08.123456Z",
+	})
+	assert.True(t, typed.Equals(withOffset))
+
+	inner := iceberg.NewStructType(iceberg.NestedField{
+		ID: 2, Name: "ts", Type: iceberg.PrimitiveTypes.TimestampTz,
+		InitialDefault: "2017-11-16T23:31:08.123456+01:00",
+	})
+	nested := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "s", Type: inner})
+	nestedField, ok := nested.FindFieldByID(2)
+	require.True(t, ok)
+	assert.Equal(t, "2017-11-16T22:31:08.123456+00:00", nestedField.InitialDefault)
+	assert.Equal(t, "2017-11-16T23:31:08.123456+01:00", inner.Field(0).InitialDefault)
+
+	// Already-canonical string temporal defaults must not trigger defensive copies
+	// of nested container types during normalizeDefaults (checked via FieldsRef,
+	// since Schema.Field always returns a defensive clone).
+	canonicalInner := iceberg.NewStructType(
+		iceberg.NestedField{
+			ID: 2, Name: "d", Type: iceberg.PrimitiveTypes.Date,
+			InitialDefault: "2017-11-16", WriteDefault: "2017-11-16",
+		},
+		iceberg.NestedField{
+			ID: 3, Name: "ts", Type: iceberg.PrimitiveTypes.TimestampTz,
+			InitialDefault: "2017-11-16T22:31:08.123456+00:00",
+			WriteDefault:   "2017-11-16T22:31:08.123456+00:00",
+		},
+	)
+	canonicalSchema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "s", Type: canonicalInner})
+	assert.Same(t, canonicalInner, canonicalSchema.FieldsRef(internal.SchemaRef{})[0].Type)
+}
+
+// Per issue 2839, an unparseable temporal string or one whose UTC instant falls
+// outside the supported range is kept as it is by NewSchema, so writing the
+// schema reports it instead of silently writing an invalid value.
+func TestNewSchemaKeepsUnparseableStringTemporalDefault(t *testing.T) {
+	tests := []struct {
+		name  string
+		typ   iceberg.Type
+		value string
+	}{
+		{"invalid timestamptz", iceberg.PrimitiveTypes.TimestampTz, "not-a-timestamp"},
+		{"timestamptz missing offset", iceberg.PrimitiveTypes.TimestampTz, "2017-11-16T22:31:08"},
+		{"timestamp with unexpected offset", iceberg.PrimitiveTypes.Timestamp, "2017-11-16T22:31:08+00:00"},
+		{"timestamptz shifts past year 9999", iceberg.PrimitiveTypes.TimestampTz, "9999-12-31T23:30:00-01:00"},
+		{"timestamptz shifts before year 0000", iceberg.PrimitiveTypes.TimestampTz, "0000-01-01T00:30:00+01:00"},
+		{"timestamptz_ns overflows int64 nanos", iceberg.PrimitiveTypes.TimestampTzNs, "2262-04-11T23:47:16.854775808Z"},
+		{"invalid date", iceberg.PrimitiveTypes.Date, "not-a-date"},
+		{"invalid time", iceberg.PrimitiveTypes.Time, "25:00:00"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			sc := iceberg.NewSchema(0, iceberg.NestedField{
+				ID: 1, Name: "col", Type: tt.typ, InitialDefault: tt.value,
+			})
+			assert.Equal(t, tt.value, sc.Field(0).InitialDefault)
+			_, err := json.Marshal(sc)
+			assert.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+		})
+	}
 }
