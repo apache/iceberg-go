@@ -603,6 +603,35 @@ func (s *FanoutWriterTestSuite) TestNullAndValuesPrintedAsNullGetSeparateFiles()
 	s.testTransformPartition(iceberg.IdentityTransform{}, "data", "identity_binary", testRecord, 2)
 }
 
+// A null and the string "null" share the partition path cat=null, but an
+// append must keep them in separate partitions for filters and deletes to tell them apart.
+func (s *FanoutWriterTestSuite) TestAppendKeepsNullAndNullStringPartitionsApart() {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "cat", Type: iceberg.PrimitiveTypes.String},
+	)
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{2}, FieldID: 1000, Name: "cat", Transform: iceberg.IdentityTransform{},
+	})
+	tbl := identityPartitionTestTable(s.T(), schema, spec, nil)
+
+	arrowSchema, err := SchemaToArrowSchema(schema, nil, true, false)
+	s.Require().NoError(err)
+	data, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema,
+		[]string{`[{"id":1,"cat":null},{"id":2,"cat":"null"}]`})
+	s.Require().NoError(err)
+	defer data.Release()
+	tbl, err = tbl.AppendTable(s.T().Context(), data, data.NumRows(), nil)
+	s.Require().NoError(err)
+
+	cat := iceberg.Reference("cat")
+	s.Equal([]string{"1:<null>"}, scanIDAndColumn(s.T(), tbl, WithRowFilter(iceberg.IsNull(cat))))
+
+	tbl, err = tbl.Delete(s.T().Context(), iceberg.EqualTo(cat, "null"), nil)
+	s.Require().NoError(err)
+	s.Equal([]string{"1:<null>"}, scanIDAndColumn(s.T(), tbl))
+}
+
 func (s *FanoutWriterTestSuite) TestYearTransform() {
 	arrSchema := arrow.NewSchema([]arrow.Field{
 		{Name: "id", Type: arrow.PrimitiveTypes.Int32, Nullable: true},
