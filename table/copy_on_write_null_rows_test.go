@@ -20,8 +20,10 @@ package table_test
 import (
 	"context"
 	"math"
+	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -81,10 +83,16 @@ func TestCopyOnWriteDeleteKeepsRowsWhereFilterIsNull(t *testing.T) {
 				require.Equal(t, c.want, ids)
 
 				// the NULL row keeps the file from being deleted whole, so
-				// the file must have been rewritten rather than dropped
+				// the file must have been rewritten rather than dropped,
+				// unless no row matched and the file was kept as it is
 				summary := tbl.CurrentSnapshot().Summary.Properties
-				require.Equal(t, "1", summary["deleted-data-files"])
-				require.Equal(t, "1", summary["added-data-files"])
+				if len(c.want) == 4 {
+					require.Empty(t, summary["deleted-data-files"])
+					require.Empty(t, summary["added-data-files"])
+				} else {
+					require.Equal(t, "1", summary["deleted-data-files"])
+					require.Equal(t, "1", summary["added-data-files"])
+				}
 			})
 		}
 	}
@@ -234,6 +242,72 @@ func TestCopyOnWriteDeleteKeepsRowsOfFilesWithoutTheColumn(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A delete drops a data file without reading it when the file's bounds prove
+// that every row matches a startsWith or notStartsWith filter. The test
+// removes the file from disk first, so the delete fails if it reads the file.
+func TestCopyOnWriteDeleteDropsFileByPrefixBounds(t *testing.T) {
+	name := iceberg.Reference("name")
+
+	cases := []struct {
+		name   string
+		filter iceberg.BooleanExpression
+		want   []int64
+	}{
+		{"starts with", iceberg.StartsWith(name, "ab"), []int64{1, 2, 3, 4}},
+		{"not starts with", iceberg.NotStartsWith(name, "b"), []int64{2}},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			ctx := context.Background()
+			// ids 1 to 4 have names "a", NULL, "c" and "d"
+			tbl := newCopyOnWriteNullRowsTable(t, "2")
+			before := dataFilePaths(t, tbl)
+
+			arrowSchema, err := table.SchemaToArrowSchema(tbl.Schema(), nil, false, false)
+			require.NoError(t, err)
+			data, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema, []string{
+				`[{"id":5,"age":50,"name":"abc"},{"id":6,"age":60,"name":"abd"}]`,
+			})
+			require.NoError(t, err)
+			defer data.Release()
+			rdr := array.NewTableReader(data, -1)
+			defer rdr.Release()
+			tbl, err = tbl.Append(ctx, rdr, nil)
+			require.NoError(t, err)
+
+			added := slices.DeleteFunc(dataFilePaths(t, tbl), func(p string) bool {
+				return slices.Contains(before, p)
+			})
+			require.Len(t, added, 1)
+			require.NoError(t, os.Remove(strings.TrimPrefix(added[0], "file://")))
+
+			txn := tbl.NewTransaction()
+			require.NoError(t, txn.Delete(ctx, c.filter, nil))
+			tbl, err = txn.Commit(ctx)
+			require.NoError(t, err)
+
+			ids := scanIDs(t, tbl)
+			slices.Sort(ids)
+			require.Equal(t, c.want, ids)
+		})
+	}
+}
+
+func dataFilePaths(t *testing.T, tbl *table.Table) []string {
+	t.Helper()
+
+	tasks, err := tbl.Scan().PlanFiles(t.Context())
+	require.NoError(t, err)
+
+	paths := make([]string, 0, len(tasks))
+	for _, task := range tasks {
+		paths = append(paths, task.File.FilePath())
+	}
+
+	return paths
 }
 
 // requireDeleteMatchesScan deletes filter from tbl and checks that exactly the

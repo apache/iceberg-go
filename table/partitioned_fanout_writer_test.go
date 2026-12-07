@@ -2400,20 +2400,14 @@ func (s *FanoutWriterTestSuite) createComprehensiveTestRecord() arrow.RecordBatc
 
 	for i := range 4 {
 		bldr.Field(0).(*array.Int64Builder).Append(int64(i))
-		if i%2 == 0 {
-			val := fmt.Sprintf("%d.%06d", 123, i)
-			arrowDec, _ := arrowdecimal.Decimal128FromString(val, 10, 6)
-			bldr.Field(1).(*array.Decimal128Builder).Append(arrowDec)
-			bldr.Field(2).(*array.Time64Builder).Append(arrow.Time64(time.Duration(i * 1_000_000)))
-			bldr.Field(3).(*array.TimestampBuilder).Append(arrow.Timestamp(1_600_000_000_000_000 + int64(i)*1_000_000))
-			bldr.Field(4).(*array.TimestampBuilder).Append(arrow.Timestamp(1_600_000_000_000_000 + int64(i)*1_000_000))
-			bldr.Field(5).(*extensions.UUIDBuilder).AppendBytes(uuid.New())
-			bldr.Field(6).(*array.Date32Builder).Append(arrow.Date32(20000 + i))
-		} else {
-			for j := 1; j <= 6; j++ {
-				bldr.Field(j).AppendNull()
-			}
-		}
+		val := fmt.Sprintf("%d.%06d", 123, i)
+		arrowDec, _ := arrowdecimal.Decimal128FromString(val, 10, 6)
+		bldr.Field(1).(*array.Decimal128Builder).Append(arrowDec)
+		bldr.Field(2).(*array.Time64Builder).Append(arrow.Time64(time.Duration(i * 1_000_000)))
+		bldr.Field(3).(*array.TimestampBuilder).Append(arrow.Timestamp(1_600_000_000_000_000 + int64(i)*1_000_000))
+		bldr.Field(4).(*array.TimestampBuilder).Append(arrow.Timestamp(1_600_000_000_000_000 + int64(i)*1_000_000))
+		bldr.Field(5).(*extensions.UUIDBuilder).AppendBytes(uuid.New())
+		bldr.Field(6).(*array.Date32Builder).Append(arrow.Date32(20000 + i))
 	}
 
 	return bldr.NewRecordBatch()

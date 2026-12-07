@@ -2360,6 +2360,31 @@ func (scan *Scan) readFileTasksWithAddedDeletes(
 	return outSchema, records, nil
 }
 
+// readTasksUnordered is [Scan.ReadTasks] without task-order sequencing:
+// batches are yielded in the order workers decode them, so read-side memory
+// stays bounded by worker count and arrow batch size rather than file size.
+func (scan *Scan) readTasksUnordered(ctx context.Context, tasks []FileScanTask) (*arrow.Schema, iter.Seq2[arrow.RecordBatch, error], error) {
+	as, readTasks, releasePlanIO, err := scan.arrowScanForTasks(ctx, tasks)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	outSchema, records, err := as.GetRecordsUnordered(ctx, readTasks)
+	if err != nil {
+		if releasePlanIO != nil {
+			releasePlanIO()
+		}
+
+		return nil, nil, err
+	}
+
+	if releasePlanIO != nil {
+		records = releasePlanIOAfter(records, releasePlanIO)
+	}
+
+	return outSchema, records, nil
+}
+
 // readTasksPerTask is [Scan.ReadTasks] returning one single-use record
 // stream per task, in task order, instead of one stream for all tasks.
 // The streams share the scan's delete files, so each delete file is read
