@@ -337,21 +337,24 @@ func compileFileFilterPlan(
 		// Variant extract terms have no row-group statistics. The spec prunes them
 		// at the file level via variant bounds (format/spec.md "Bounds for Variant"),
 		// so they are excluded from the row-group stats/dictionary/bloom filter here.
-		pruneFilter := boundFilter
+		//
+		// Pruning is translated separately from the record filter because it keeps
+		// geospatial bbox predicates, which the record filter cannot express.
+		pruneBase := rowFilter
 		if len(extracts) > 0 {
-			stripped, err := stripExtractPredicates(rowFilter)
+			pruneBase, err = stripExtractPredicates(rowFilter)
 			if err != nil {
 				return nil, err
 			}
-			pruneFilter, err = iceberg.TranslateColumnNames(stripped, fileSchema)
+		}
+		pruneFilter, err := iceberg.TranslateColumnNamesForPruning(pruneBase, fileSchema)
+		if err != nil {
+			return nil, err
+		}
+		if !pruneFilter.Equals(iceberg.AlwaysFalse{}) && !pruneFilter.Equals(iceberg.AlwaysTrue{}) {
+			pruneFilter, err = iceberg.BindExpr(fileSchema, pruneFilter, caseSensitive)
 			if err != nil {
 				return nil, err
-			}
-			if !pruneFilter.Equals(iceberg.AlwaysFalse{}) && !pruneFilter.Equals(iceberg.AlwaysTrue{}) {
-				pruneFilter, err = iceberg.BindExpr(fileSchema, pruneFilter, caseSensitive)
-				if err != nil {
-					return nil, err
-				}
 			}
 		}
 

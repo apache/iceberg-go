@@ -2720,7 +2720,7 @@ func (as *arrowScan) processRecordsWithPlans(
 				return err
 			}
 
-			filePruningFilter, err := iceberg.TranslateColumnNames(pruningFilter, fileSchema)
+			filePruningFilter, err := iceberg.TranslateColumnNamesForPruning(pruningFilter, fileSchema)
 			if err != nil {
 				return err
 			}
