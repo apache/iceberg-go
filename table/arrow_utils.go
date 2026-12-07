@@ -1531,18 +1531,14 @@ func toRequestedSchema(ctx context.Context, requested, fileSchema *iceberg.Schem
 }
 
 // projectToRequestedSchema is toRequestedSchema with the identity partition
-// values of the data file being read, keyed by source field ID. A requested
-// field the file does not store takes its partition value before any default.
+// values of the data file being read, keyed by source field ID and already
+// converted to requested by convertPartitionConstants. A requested field the
+// file does not store takes its partition value before any default.
 func projectToRequestedSchema(ctx context.Context, requested, fileSchema *iceberg.Schema, batch arrow.RecordBatch, opts SchemaOptions, targetArrowSchema *arrow.Schema, partitionConstants map[int]any) (arrow.RecordBatch, error) {
 	if targetArrowSchema != nil && arrowSchemaEqual(batch.Schema(), targetArrowSchema) {
 		batch.Retain()
 
 		return batch, nil
-	}
-
-	partitionConstants, err := convertPartitionConstants(requested, partitionConstants)
-	if err != nil {
-		return nil, err
 	}
 
 	st := array.RecordToStructArray(batch)
@@ -1575,7 +1571,7 @@ func projectToRequestedSchema(ctx context.Context, requested, fileSchema *iceber
 // the requested schema: a manifest keeps the partition type the file was
 // written with, so a field promoted since still carries the narrower value.
 // It returns constants itself when there are none, and otherwise allocates a
-// new map per call, which is once per record batch.
+// new map, so callers convert once per file task rather than per record batch.
 func convertPartitionConstants(requested *iceberg.Schema, constants map[int]any) (map[int]any, error) {
 	if len(constants) == 0 {
 		return constants, nil
@@ -1607,6 +1603,126 @@ func arrowSchemaEqual(left, right *arrow.Schema) bool {
 	// Schema.Equal ignores top-level metadata. Full projection strips it, so
 	// guard it here; otherwise the fast path would preserve metadata projection drops.
 	return left.Equal(right) && left.Metadata().Equal(right.Metadata())
+}
+
+// checkRequiredNulls returns an error if a required field in sc holds a null
+// value while all of its parents are non-null. A required child of a null
+// optional struct is fine. rec must already be projected to sc, as
+// toRequestedSchema returns it. The check runs on the data rather than on
+// the Arrow schema, because an Arrow field marked non-nullable can still
+// hold nulls, and the Parquet writer would store them as zero values.
+func checkRequiredNulls(sc *iceberg.Schema, rec arrow.RecordBatch) error {
+	for i, field := range sc.Fields() {
+		if err := checkFieldNulls(field, rec.Column(i), nil, field.Name); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// checkFieldNulls checks arr against field and its children. valid is nil
+// when every parent slot is non-null; otherwise valid[i] reports whether all
+// parents of slot i are non-null.
+func checkFieldNulls(field iceberg.NestedField, arr arrow.Array, valid []bool, path string) error {
+	if field.Required && hasVisibleNull(arr, valid) {
+		return fmt.Errorf("%w: cannot write null values to required field %s",
+			iceberg.ErrInvalidArgument, path)
+	}
+
+	switch typ := field.Type.(type) {
+	case *iceberg.StructType:
+		st, ok := arr.(*array.Struct)
+		if !ok {
+			return nil
+		}
+		childValid := valid
+		if st.NullN() > 0 {
+			childValid = make([]bool, st.Len())
+			for i := range childValid {
+				childValid[i] = (valid == nil || valid[i]) && st.IsValid(i)
+			}
+		}
+		for i, child := range typ.Fields() {
+			if err := checkFieldNulls(child, st.Field(i), childValid, path+"."+child.Name); err != nil {
+				return err
+			}
+		}
+	case *iceberg.ListType:
+		list, ok := arr.(array.ListLike)
+		if !ok {
+			return nil
+		}
+		elems := list.ListValues()
+		if !dataHasNulls(elems.Data()) {
+			return nil
+		}
+		elemValid := listElementsValid(list, elems.Len(), valid)
+
+		return checkFieldNulls(typ.ElementField(), elems, elemValid, path+".element")
+	case *iceberg.MapType:
+		m, ok := arr.(*array.Map)
+		if !ok {
+			return nil
+		}
+		if !dataHasNulls(m.Keys().Data()) && !dataHasNulls(m.Items().Data()) {
+			return nil
+		}
+		entryValid := listElementsValid(m, m.Keys().Len(), valid)
+		if err := checkFieldNulls(typ.KeyField(), m.Keys(), entryValid, path+".key"); err != nil {
+			return err
+		}
+
+		return checkFieldNulls(typ.ValueField(), m.Items(), entryValid, path+".value")
+	}
+
+	return nil
+}
+
+// listElementsValid marks the child values that belong to a non-null list
+// slot whose parents are all non-null. Values outside those slots (for
+// example under a null list, or outside a sliced list) are not checked.
+func listElementsValid(list array.ListLike, n int, valid []bool) []bool {
+	elemValid := make([]bool, n)
+	for i := range list.Len() {
+		if list.IsNull(i) || (valid != nil && !valid[i]) {
+			continue
+		}
+		start, end := list.ValueOffsets(i)
+		for j := start; j < end; j++ {
+			elemValid[j] = true
+		}
+	}
+
+	return elemValid
+}
+
+// dataHasNulls reports whether d or any of its children may hold a null. It
+// looks at whole child buffers, so it may report nulls outside a slice. An
+// unknown null count (array.UnknownNullCount, as left by array.NewSlice or a
+// C Data import) counts as a possible null.
+func dataHasNulls(d arrow.ArrayData) bool {
+	if d.NullN() != 0 {
+		return true
+	}
+
+	return slices.ContainsFunc(d.Children(), dataHasNulls)
+}
+
+func hasVisibleNull(arr arrow.Array, valid []bool) bool {
+	if arr.NullN() == 0 {
+		return false
+	}
+	if valid == nil {
+		return true
+	}
+	for i := range arr.Len() {
+		if valid[i] && arr.IsNull(i) {
+			return true
+		}
+	}
+
+	return false
 }
 
 type schemaCompatVisitor struct {
@@ -1871,6 +1987,20 @@ func collectStatsPlanField(visitor *arrowStatsCollector, result map[int]tblutils
 		collector, ok := visitor.primitiveCollector(field.Type.(iceberg.PrimitiveType), isNested)
 		if ok {
 			result[collector.FieldID] = collector
+		}
+	}
+}
+
+// markPartitionSources flags the stats plan columns that partition inference
+// reads, so their footer statistics are collected whatever their metrics mode.
+func markPartitionSources(plan map[int]tblutils.StatisticsCollector, spec iceberg.PartitionSpec) {
+	for _, field := range spec.Fields() {
+		if !field.Transform.PreservesOrder() {
+			continue
+		}
+		if col, ok := plan[field.FirstSourceID()]; ok {
+			col.PartitionSource = true
+			plan[field.FirstSourceID()] = col
 		}
 	}
 }
@@ -2213,9 +2343,11 @@ func fileToDataFile(ctx context.Context, fileIO iceio.IO, filePath string, curre
 			TableProperties: props,
 		}))
 	}
+	statsPlan := must(computeStatsPlan(currentSchema, props))
+	markPartitionSources(statsPlan, currentSpec)
 	statistics := format.DataFileStatsFromMeta(
 		rdr.Metadata(),
-		must(computeStatsPlan(currentSchema, props)),
+		statsPlan,
 		must(format.PathToIDMapping(pathToIDSchema)),
 		tblutils.VariantFieldIDsFromSchema(currentSchema),
 		arrSchema,

@@ -23,7 +23,9 @@ import (
 	"fmt"
 	"maps"
 	"net/url"
+	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 
 	"github.com/apache/iceberg-go/internal/schemes"
@@ -32,6 +34,10 @@ import (
 // SchemeFactory creates an IO implementation for a URI and its properties.
 // On success, return a non-nil IO implementation. [Registry.LoadFS] returns
 // [ErrNilFileIO] when a factory returns a nil interface and no error.
+
+// Factories registered for the empty scheme receive the original location in
+// parsed.Path; host, query, and fragment fields remain unset, and percent
+// escapes remain literal.
 type SchemeFactory func(ctx context.Context, parsed *url.URL, props map[string]string) (IO, error)
 
 var (
@@ -176,9 +182,24 @@ func schemeRegistrationHint(scheme string) string {
 }
 
 func (r *Registry) inferFileIOFromScheme(ctx context.Context, path string, props map[string]string) (IO, error) {
-	parsed, err := url.Parse(path)
-	if err != nil {
-		return nil, err
+	// Pass native paths through unchanged so URL parsing does not consume
+	// literal percent escapes, question marks, or fragments.
+	parsed := &url.URL{Path: path}
+	colon := strings.IndexByte(path, ':')
+	separator := strings.IndexAny(path, `/\`)
+	hasURIScheme := colon >= 0 &&
+		(separator < 0 || colon < separator) &&
+		isValidURIScheme(path[:colon])
+	// A relative name such as `partition:2026/x` is ambiguous because its
+	// prefix is a valid URI scheme. Prefix it with `./` to select a local path.
+	// On Windows, a drive prefix is also valid URI scheme text. Keep volume
+	// paths on the native-path branch.
+	if filepath.VolumeName(path) == "" && hasURIScheme {
+		var err error
+		parsed, err = url.Parse(path)
+		if err != nil {
+			return nil, err
+		}
 	}
 
 	r.mu.RLock()
@@ -203,4 +224,22 @@ func (r *Registry) inferFileIOFromScheme(ctx context.Context, path string, props
 	}
 
 	return iofs, nil
+}
+
+func isValidURIScheme(scheme string) bool {
+	if len(scheme) == 0 || !isASCIILetter(scheme[0]) {
+		return false
+	}
+	for i := 1; i < len(scheme); i++ {
+		c := scheme[i]
+		if !isASCIILetter(c) && (c < '0' || c > '9') && c != '+' && c != '-' && c != '.' {
+			return false
+		}
+	}
+
+	return true
+}
+
+func isASCIILetter(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }

@@ -184,6 +184,42 @@ func TestOrphanCleanupRejectsRefsOnlyHistoryAfterRefresh(t *testing.T) {
 	}
 }
 
+func TestOrphanCleanupKeepsFullHistoryAcrossRefresh(t *testing.T) {
+	ctx := t.Context()
+	fs := iceio.NewMemFS()
+	const location = "mem://stale-plan/full-history"
+	const metadataLocation = location + "/metadata/v1.metadata.json"
+	const orphanPath = location + "/data/orphan.parquet"
+	meta, err := table.NewMetadata(iceberg.NewSchema(0), iceberg.UnpartitionedSpec,
+		table.UnsortedSortOrder, location, nil)
+	require.NoError(t, err)
+	fsF := func(context.Context) (iceio.IO, error) { return fs, nil }
+	// Regular loads are refs-only, as with REST snapshot-loading-mode=refs.
+	catalog := &fullHistoryOrphanCleanupCatalog{orphanCleanupTestCatalog: &orphanCleanupTestCatalog{
+		metadata: meta, location: metadataLocation, fsF: fsF, refsOnly: true,
+	}}
+	tbl, err := catalog.LoadTableWithFullSnapshotHistory(ctx, table.Identifier{"db", "full_history"})
+	require.NoError(t, err)
+	require.NoError(t, fs.WriteFile(ctx, orphanPath, []byte("orphan")))
+
+	result, err := DeleteOrphanFiles(ctx, tbl, WithCleanupFilesOlderThan(0))
+	require.NoError(t, err)
+	require.Equal(t, []string{orphanPath}, result.DeletedFiles)
+	require.Zero(t, catalog.loadCalls, "refresh must not fall back to a refs-only load")
+	require.Equal(t, 3, catalog.fullLoads)
+}
+
+type fullHistoryOrphanCleanupCatalog struct {
+	*orphanCleanupTestCatalog
+	fullLoads int
+}
+
+func (c *fullHistoryOrphanCleanupCatalog) LoadTableWithFullSnapshotHistory(_ context.Context, ident table.Identifier) (*table.Table, error) {
+	c.fullLoads++
+
+	return table.New(ident, c.metadata, c.location, c.fsF, c, table.WithSnapshotHistoryLimitedToRefs(false)), nil
+}
+
 func TestDeleteOrphanFilesRefreshesAroundPlanning(t *testing.T) {
 	for _, afterPlanning := range []bool{false, true} {
 		name := "peer commits before cleanup"
