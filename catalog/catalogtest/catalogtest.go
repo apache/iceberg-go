@@ -32,7 +32,8 @@
 // Each test gets its own catalog from Config.NewCatalog, so tests never share
 // state and may run in any order. The view tests are skipped for catalogs that
 // do not implement [catalog.ViewCatalog] or whose view calls return
-// [iceberg.ErrNotImplemented].
+// [iceberg.ErrNotImplemented], and the view rename and update tests likewise
+// for [catalog.RenamableViewCatalog] and [catalog.UpdatableViewCatalog].
 package catalogtest
 
 import (
@@ -186,10 +187,19 @@ func RunCatalogTests(t *testing.T, cfg Config) {
 	t.Run("BasicCreateView", func(t *testing.T) { testBasicCreateView(t, cfg) })
 	t.Run("CreateViewThatAlreadyExists", func(t *testing.T) { testCreateViewThatAlreadyExists(t, cfg) })
 	t.Run("LoadMissingView", func(t *testing.T) { testLoadMissingView(t, cfg) })
+	t.Run("UpdateViewSetProperties", func(t *testing.T) { testUpdateViewSetProperties(t, cfg) })
+	t.Run("UpdateViewRemoveProperties", func(t *testing.T) { testUpdateViewRemoveProperties(t, cfg) })
+	t.Run("UpdateMissingView", func(t *testing.T) { testUpdateMissingView(t, cfg) })
+	t.Run("UpdateViewWithStaleRequirement", func(t *testing.T) { testUpdateViewWithStaleRequirement(t, cfg) })
 	t.Run("ListViews", func(t *testing.T) { testListViews(t, cfg) })
 	t.Run("DropView", func(t *testing.T) { testDropView(t, cfg) })
 	t.Run("DropMissingView", func(t *testing.T) { testDropMissingView(t, cfg) })
 	t.Run("DropNamespaceWithView", func(t *testing.T) { testDropNamespaceWithView(t, cfg) })
+	t.Run("RenameView", func(t *testing.T) { testRenameView(t, cfg) })
+	t.Run("RenameViewAcrossNamespaces", func(t *testing.T) { testRenameViewAcrossNamespaces(t, cfg) })
+	t.Run("RenameMissingView", func(t *testing.T) { testRenameMissingView(t, cfg) })
+	t.Run("RenameViewToMissingNamespace", func(t *testing.T) { testRenameViewToMissingNamespace(t, cfg) })
+	t.Run("RenameViewToExisting", func(t *testing.T) { testRenameViewToExisting(t, cfg) })
 }
 
 // testBasicCreateTable asserts that a newly created table is visible to the

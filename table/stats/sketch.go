@@ -90,6 +90,9 @@ func NewSketch() *Sketch {
 // An empty value (such as the empty string or a zero-length binary) is
 // ignored and not counted as a distinct value. This matches Iceberg-Java,
 // whose DataSketches UpdateSketch.update(ByteBuffer) rejects empty input.
+//
+// Add only reads value and keeps no reference to it, so callers may pass
+// slices that alias reused or read-only memory.
 func (s *Sketch) Add(value []byte) {
 	if len(value) == 0 {
 		return

@@ -968,6 +968,117 @@ func (t *scanTranslator) VisitBound(pred BoundPredicate) BooleanExpression {
 			return AlwaysFalse{}
 		}
 		ref = Reference(fileColName)
+
+		// A file written before the column was promoted from float to double
+		// still holds floats. Compare them without narrowing the literal.
+		if fileField, ok := t.fileSchema.FindFieldByID(pred.Ref().Field().ID); ok &&
+			fileField.Type.Equals(PrimitiveTypes.Float32) &&
+			pred.Ref().Type().Equals(PrimitiveTypes.Float64) {
+			return promotedFloatPredicate(pred, ref)
+		}
+	}
+
+	return unbindPredicate(pred, ref)
+}
+
+// floatNeighbors returns the largest float below and the smallest float above
+// v when v has no exact float value. It returns ok false when v has an exact
+// float value, or is infinite or NaN.
+func floatNeighbors(v float64) (below, above float32, ok bool) {
+	switch {
+	case math.IsInf(v, 0):
+		return 0, 0, false
+	case v > math.MaxFloat32:
+		return math.MaxFloat32, float32(math.Inf(1)), true
+	case v < -math.MaxFloat32:
+		return float32(math.Inf(-1)), -math.MaxFloat32, true
+	}
+
+	f := float32(v)
+	switch {
+	case float64(f) < v:
+		return f, math.Nextafter32(f, float32(math.Inf(1))), true
+	case float64(f) > v:
+		return math.Nextafter32(f, float32(math.Inf(-1))), f, true
+	}
+
+	return 0, 0, false
+}
+
+// promotedFloatPredicate translates a predicate on a double column for a file
+// written before the column was promoted from float. A float widens to a
+// double exactly, so the predicate is rewritten to compare the float values
+// with the nearest floats around the literal instead of narrowing the literal,
+// which would round it to a float that rows can equal or exceed.
+func promotedFloatPredicate(pred BoundPredicate, ref Reference) BooleanExpression {
+	// x = v and x != v for a v with no exact float value. x equals at most one
+	// of the two floats around v, so equalsBoth is false and differsFromOne is
+	// true for every non-NULL value, NaN included. Both stay NULL for a NULL
+	// row, as the double comparison does, also when the predicate is negated.
+	equalsBoth := func(below, above float32) BooleanExpression {
+		return NewAnd(EqualTo(ref, below), EqualTo(ref, above))
+	}
+	differsFromOne := func(below, above float32) BooleanExpression {
+		return NewOr(NotEqualTo(ref, below), NotEqualTo(ref, above))
+	}
+
+	switch p := pred.(type) {
+	case BoundLiteralPredicate:
+		lit, ok := p.Literal().(Float64Literal)
+		if !ok {
+			break
+		}
+		below, above, ok := floatNeighbors(float64(lit))
+		if !ok {
+			break
+		}
+
+		switch p.Op() {
+		case OpLT, OpLTEQ:
+			return LessThanEqual(ref, below)
+		case OpGT, OpGTEQ:
+			return GreaterThanEqual(ref, above)
+		case OpEQ:
+			return equalsBoth(below, above)
+		case OpNEQ:
+			return differsFromOne(below, above)
+		}
+	case BoundSetPredicate:
+		// A member with no exact float value never equals a row, so it is
+		// dropped. When no member is left, the neighbors of a dropped member
+		// give the predicate that is false (IN) or true (NOT IN) for every value.
+		// Any of them works. The smallest one keeps the result deterministic.
+		var exact []float32
+		var below, above float32
+		inexact := false
+		for _, m := range boundSetLiteralsForVisit(p).Members() {
+			v, ok := m.(Float64Literal)
+			if !ok {
+				return unbindPredicate(pred, ref)
+			}
+			if b, a, ok := floatNeighbors(float64(v)); ok {
+				if !inexact || b < below {
+					below, above = b, a
+				}
+				inexact = true
+			} else {
+				exact = append(exact, float32(v))
+			}
+		}
+		if !inexact {
+			break
+		}
+
+		switch {
+		case p.Op() == OpIn && len(exact) > 0:
+			return IsIn(ref, exact...)
+		case p.Op() == OpIn:
+			return equalsBoth(below, above)
+		case p.Op() == OpNotIn && len(exact) > 0:
+			return NotIn(ref, exact...)
+		case p.Op() == OpNotIn:
+			return differsFromOne(below, above)
+		}
 	}
 
 	return unbindPredicate(pred, ref)
@@ -1070,7 +1181,7 @@ func (sanitizeVisitor) VisitBound(pred BoundPredicate) sanitizedResult {
 	// Rebuild over the column name as an unbound reference: the sanitized form is
 	// only serialized or logged, and an unbound predicate with a masked string
 	// literal serializes without needing the field's type.
-	ref := Reference(pred.Term().Ref().Field().Name)
+	ref := Reference(boundRefName(pred.Term().Ref()))
 	term := unboundTermForBound(pred.Term(), ref)
 	switch p := pred.(type) {
 	case BoundUnaryPredicate:

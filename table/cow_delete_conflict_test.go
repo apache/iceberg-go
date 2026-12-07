@@ -388,6 +388,34 @@ func TestCopyOnWriteConflict_ConcurrentDeleteOnUntouchedFileCommits(t *testing.T
 	}
 }
 
+// TestCopyOnWriteConflict_ConcurrentDeleteOnKeptFileCommits checks a file whose
+// bounds overlap the filter but that holds no matching row. The commit keeps
+// that file, so a concurrent delete against it must not reject the commit.
+func TestCopyOnWriteConflict_ConcurrentDeleteOnKeptFileCommits(t *testing.T) {
+	for _, version := range cowFormatVersions {
+		for _, isolation := range cowIsolations {
+			for _, op := range cowOps {
+				t.Run(fmt.Sprintf("v%s/%s/%s", version, isolation, op), func(t *testing.T) {
+					ctx := context.Background()
+					tbl := appendTenRows(t, newCoWConflictTestTable(t, version, isolation))
+					// id==12 lies inside this file's [11, 13] bounds, but no row has it.
+					tbl, err := tbl.Append(ctx, cowTestRecords(t, `[{"id":11,"data":"k"},{"id":13,"data":"m"}]`), nil)
+					require.NoError(t, err)
+
+					txn := stageCopyOnWrite(t, tbl, op, iceberg.IsIn(iceberg.Reference("id"), int64(2), int64(12)))
+
+					_, err = tbl.Delete(ctx, iceberg.EqualTo(iceberg.Reference("id"), int64(13)), nil)
+					require.NoError(t, err)
+
+					committed, err := txn.Commit(ctx)
+					require.NoError(t, err)
+					require.Equal(t, []int64{1, 3, 4, 5, 6, 7, 8, 9, 10, 11}, idsInTable(t, committed))
+				})
+			}
+		}
+	}
+}
+
 // TestCopyOnWriteConflict_ConcurrentRemovalOfSameFileDiverges pins the other
 // half of copy-on-write conflict detection: when a concurrent commit already
 // removed a data file this commit also removes, the stale commit aborts
