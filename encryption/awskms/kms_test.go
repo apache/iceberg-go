@@ -41,7 +41,7 @@ func newTestClient(t *testing.T, handler http.HandlerFunc) *Client {
 	t.Cleanup(server.Close)
 	cfg := aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""), RetryMaxAttempts: 1}
 
-	return NewClient(cfg, func(options *kms.Options) { options.BaseEndpoint = aws.String(server.URL) })
+	return NewClient(cfg, WithClientOptions(func(options *kms.Options) { options.BaseEndpoint = aws.String(server.URL) }))
 }
 
 func TestClientRequestsAndResponses(t *testing.T) {

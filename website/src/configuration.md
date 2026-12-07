@@ -69,15 +69,34 @@ Each catalog package exposes its own functional `Option` set. The lists below re
 The most option-rich surface. Source: [`catalog/rest/options.go`](https://github.com/apache/iceberg-go/blob/main/catalog/rest/options.go).
 
 When `GET /v1/config` returns a non-null `idempotency-key-lifetime`, the client
-sends fresh UUIDv7 `Idempotency-Key` headers on namespace, table, view and
-transaction mutations, including create view, and on scan cancellation. After
-negotiation, a configured default `Idempotency-Key` is dropped from all requests
-when the server advertises a lifetime; the initial `GET /v1/config` may still
-carry it because advertisement is not yet known. Scan plan and task requests
-send keys independently of this advertisement and have a separate retry policy.
-Go's standard HTTP transport may replay certain failed requests on reused
-connections with the same key. The advertised lifetime is not currently enforced,
-including zero or malformed values.
+sends a fresh UUIDv7 `Idempotency-Key` header on namespace, table, view and
+transaction mutations, including create view, and on scan cancellation, plus on
+scan plan and task requests. After negotiation, a configured default
+`Idempotency-Key` is dropped from all requests when the server advertises a
+lifetime; the initial `GET /v1/config` may still carry it because advertisement
+is not yet known.
+
+A keyed request is resent with the same key and body only after a 500, 502, 503
+or 504 response, a timeout or a connection error, never after a 4xx (including
+408 and 429). A transaction refreshed after a 409 is a new request with a new
+key. Resends use jittered backoff, honor `Retry-After` and the request context,
+and stop after three resends or when the next delay would reach the lifetime,
+counted from the first attempt. A commit that cannot be resent after an ambiguous
+failure returns `ErrCommitStateUnknown`; other calls return the last error.
+
+Resends are allowed only when the lifetime parses (ISO-8601, `PnDTnHnMnS`) and is
+positive. This is stricter than Java, which stops bounding resends when the
+lifetime is malformed. The key is still sent whenever the lifetime is present.
+Go's standard HTTP transport can also replay a keyed request on a reused
+connection that fails before any response, and follow 307/308 redirects. Those
+replays of requests with a body are held to the same window. A keyed `DELETE` has
+no body, so its transport replay cannot be bounded this way and may happen
+outside the lifetime.
+
+Scan plan and task requests send a generated key only when a lifetime is
+advertised. A caller-supplied `IdempotencyKey` is always sent; when a lifetime is
+advertised, its age (read from the UUIDv7 timestamp) counts against the window,
+and without one it is sent once and never resent.
 
 | Group | Options |
 |---|---|
@@ -437,7 +456,7 @@ Tuning properties:
 | `adls.connection-string.<account-name>` (prefix `io.ADLSConnectionStringPrefix`) | Per-account connection string. |
 | `adls.token` (`io.ADLSToken`) | Static Azure Storage access token, without the `Bearer ` prefix. Subject to the precedence above; not refreshed. |
 | `adls.client-id` (`io.ADLSClientID`) | Client ID of a user-assigned managed identity. Used only when the explicit managed-identity authentication path is selected. |
-| `adls.endpoint` (`io.ADLSEndpoint`) | Storage domain (e.g. `blob.core.windows.net`). |
+| `adls.endpoint` (`io.ADLSEndpoint`) | Storage domain (e.g. `blob.core.windows.net`). When unset, the domain comes from the location if it's a known Azure storage domain (including OneLake), otherwise `blob.core.windows.net`. |
 | `adls.protocol` (`io.ADLSProtocol`) | `http` or `https`. |
 | `adls.auth.managed-identity.enabled` (`io.ADLSManagedIdentityEnabled`) | Set to exactly `"true"` to use `ManagedIdentityCredential` directly, subject to the precedence above. |
 
@@ -515,13 +534,15 @@ fs, err := registry.LoadFS(ctx, props, "myfs://bucket/key")
 
 `io.NewRegistry()` copies schemes already registered globally (including blank-imported cloud backends) but keeps later registrations independent. `registry.Clone()` makes an isolated copy of another registry. `registry.Names()` lists the schemes registered in that instance. `registry.LoadFSFunc()` is the lazy factory equivalent. Global `io.LoadFS()` and `io.LoadFSFunc()` continue using the default registry.
 
-Pass the catalog's `WithIORegistry(registry)` option to `NewCatalog` in
-Glue, Hadoop, Hive, REST, or SQL. For direct view metadata creation or
-writes, pass `view.WithIORegistry(registry)` to the view helper.
+For DynamoDB, pass `catalog.WithIORegistry(registry)` to `catalog.Load` or
+`(*catalog.Registry).Load` to select FileIO. Glue, Hadoop, Hive, REST, and SQL
+accept the same load option and also provide their own `WithIORegistry` option
+in `NewCatalog`. View metadata helpers accept `view.WithIORegistry(registry)`.
+
 Omitting the option or passing nil uses the global registry. An empty
-non-nil registry has no registered schemes. A catalog-scoped registry does
-not affect `catalog.Load`, which uses the global registry with the built-in
-catalog registrars.
+non-nil registry has no registered schemes. A custom factory must implement
+`catalog.IORegistryRegistrar` to receive a non-nil scoped registry. Otherwise the
+loader returns an error wrapping `iceberg.ErrNotImplemented`.
 
 The catalog holds the supplied registry, so registering or unregistering a
 scheme affects future FileIO resolutions. Hadoop opens its warehouse
@@ -558,6 +579,10 @@ func init() {
 ```
 
 After registration, `catalog.Load(ctx, "default", iceberg.Properties{"type": "mycatalog", ...})` will route to the factory. Custom catalogs must implement `Close() error` to satisfy `catalog.Catalog`, and callers must close them when finished. Built-in types: `rest`, `hive`, `glue`, `sql`, `hadoop`, `dynamodb`.
+
+To opt in to `catalog.WithIORegistry`, implement `catalog.IORegistryRegistrar` or
+register a `catalog.IORegistryRegistrarFunc`. Other factories return an error
+wrapping `iceberg.ErrNotImplemented` when called with a non-nil FileIO registry.
 
 `catalog.GetRegisteredCatalogs()` returns the current list; `catalog.Unregister(catalogType)` removes one.
 

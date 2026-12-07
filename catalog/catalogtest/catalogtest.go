@@ -32,7 +32,8 @@
 // Each test gets its own catalog from Config.NewCatalog, so tests never share
 // state and may run in any order. The view tests are skipped for catalogs that
 // do not implement [catalog.ViewCatalog] or whose view calls return
-// [iceberg.ErrNotImplemented].
+// [iceberg.ErrNotImplemented], and the view rename and update tests likewise
+// for [catalog.RenamableViewCatalog] and [catalog.UpdatableViewCatalog].
 package catalogtest
 
 import (
@@ -42,8 +43,8 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -53,7 +54,7 @@ import (
 // outlive a single test, so fixed names would collide between tests and
 // between runs.
 func newIdentifiers() (namespace, tbl table.Identifier) {
-	namespace = table.Identifier{"conformance_" + strings.ReplaceAll(uuid.NewString(), "-", "_")}
+	namespace = table.Identifier{"conformance_" + strings.ReplaceAll(uuid.New().String(), "-", "_")}
 
 	return namespace, table.Identifier{namespace[0], "tbl"}
 }
@@ -107,6 +108,13 @@ type Config struct {
 	// flags it has no not-supported test: Hive and Glue reject nested
 	// namespaces with their own error, not iceberg.ErrNotImplemented.
 	SupportsNestedNamespaces bool
+
+	// SupportsCustomTableLocation reports whether the catalog honors a table
+	// location passed with catalog.WithLocation and writes the table's
+	// metadata under it, so a catalog configured with write.metadata.path
+	// should leave it false. It is false for the Hadoop catalog, whose table
+	// location is fixed by its path.
+	SupportsCustomTableLocation bool
 }
 
 // RunCatalogTests runs the conformance suite against the catalog described by
@@ -146,6 +154,11 @@ func RunCatalogTests(t *testing.T, cfg Config) {
 	t.Run("CommitToDroppedTable", func(t *testing.T) { testCommitToDroppedTable(t, cfg) })
 	t.Run("CreateTableWithPartitionSpec", func(t *testing.T) { testCreateTableWithPartitionSpec(t, cfg) })
 	t.Run("CreateTableWithSortOrder", func(t *testing.T) { testCreateTableWithSortOrder(t, cfg) })
+	if cfg.SupportsCustomTableLocation {
+		t.Run("CreateTableWithLocation", func(t *testing.T) { testCreateTableWithLocation(t, cfg) })
+	}
+	t.Run("UpdateTableSpec", func(t *testing.T) { testUpdateTableSpec(t, cfg) })
+	t.Run("UpdateTableSortOrder", func(t *testing.T) { testUpdateTableSortOrder(t, cfg) })
 
 	t.Run("CreateNamespace", func(t *testing.T) { testCreateNamespace(t, cfg) })
 	t.Run("CreateNamespaceThatAlreadyExists", func(t *testing.T) { testCreateNamespaceThatAlreadyExists(t, cfg) })
@@ -174,10 +187,19 @@ func RunCatalogTests(t *testing.T, cfg Config) {
 	t.Run("BasicCreateView", func(t *testing.T) { testBasicCreateView(t, cfg) })
 	t.Run("CreateViewThatAlreadyExists", func(t *testing.T) { testCreateViewThatAlreadyExists(t, cfg) })
 	t.Run("LoadMissingView", func(t *testing.T) { testLoadMissingView(t, cfg) })
+	t.Run("UpdateViewSetProperties", func(t *testing.T) { testUpdateViewSetProperties(t, cfg) })
+	t.Run("UpdateViewRemoveProperties", func(t *testing.T) { testUpdateViewRemoveProperties(t, cfg) })
+	t.Run("UpdateMissingView", func(t *testing.T) { testUpdateMissingView(t, cfg) })
+	t.Run("UpdateViewWithStaleRequirement", func(t *testing.T) { testUpdateViewWithStaleRequirement(t, cfg) })
 	t.Run("ListViews", func(t *testing.T) { testListViews(t, cfg) })
 	t.Run("DropView", func(t *testing.T) { testDropView(t, cfg) })
 	t.Run("DropMissingView", func(t *testing.T) { testDropMissingView(t, cfg) })
 	t.Run("DropNamespaceWithView", func(t *testing.T) { testDropNamespaceWithView(t, cfg) })
+	t.Run("RenameView", func(t *testing.T) { testRenameView(t, cfg) })
+	t.Run("RenameViewAcrossNamespaces", func(t *testing.T) { testRenameViewAcrossNamespaces(t, cfg) })
+	t.Run("RenameMissingView", func(t *testing.T) { testRenameMissingView(t, cfg) })
+	t.Run("RenameViewToMissingNamespace", func(t *testing.T) { testRenameViewToMissingNamespace(t, cfg) })
+	t.Run("RenameViewToExisting", func(t *testing.T) { testRenameViewToExisting(t, cfg) })
 }
 
 // testBasicCreateTable asserts that a newly created table is visible to the

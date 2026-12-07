@@ -451,6 +451,8 @@ func (w walkFS) Stat(name string) (fs.FileInfo, error) {
 	}, nil
 }
 
+// ReadDir lists the children of name. A directory with nothing under it reads as empty:
+// an ADLS hierarchical namespace lists a directory after its last object is deleted.
 func (w walkFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	if !fs.ValidPath(name) {
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrInvalid}
@@ -463,7 +465,6 @@ func (w walkFS) ReadDir(name string) ([]fs.DirEntry, error) {
 
 	var files []*blob.ListObject
 	dirs := map[string]bool{}
-	hasMarker := false
 	iter := w.bfs.List(&blob.ListOptions{Prefix: prefix, Delimiter: "/"})
 	for {
 		obj, err := iter.Next(w.ctx)
@@ -476,8 +477,6 @@ func (w walkFS) ReadDir(name string) ([]fs.DirEntry, error) {
 
 		if obj.Key == prefix {
 			// The "name/" marker of the directory being read, not a child of it.
-			hasMarker = true
-
 			continue
 		}
 
@@ -507,11 +506,6 @@ func (w walkFS) ReadDir(name string) ([]fs.DirEntry, error) {
 			modTime: obj.ModTime,
 			sys:     obj,
 		}})
-	}
-
-	// A directory holding only its marker is empty, not missing.
-	if len(entries) == 0 && name != "." && !hasMarker {
-		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrNotExist}
 	}
 
 	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
@@ -760,7 +754,10 @@ func (bfs *fileIO) Stat(ctx context.Context, path string) (fs.FileInfo, error) {
 	return nil, &fs.PathError{Op: "Stat", Path: path, Err: fs.ErrNotExist}
 }
 
-// Rename renames one file from oldpath to newpath, replacing newpath if it already exists.
+// Rename renames one file from oldpath to newpath, replacing newpath if it
+// already exists. When both paths resolve to the same object key, Rename
+// keeps the object in place. A missing source returns an error matching
+// [fs.ErrNotExist].
 func (bfs *fileIO) Rename(ctx context.Context, oldpath, newpath string) error {
 	if err := ctx.Err(); err != nil {
 		return &fs.PathError{Op: "Rename", Path: oldpath, Err: err}
@@ -774,6 +771,16 @@ func (bfs *fileIO) Rename(ctx context.Context, oldpath, newpath string) error {
 	newKey, err := bfs.preprocess(newpath)
 	if err != nil {
 		return &fs.PathError{Op: "Rename", Path: newpath, Err: err}
+	}
+
+	// Two different URIs can resolve to the same object. Copying and then
+	// deleting that key would remove the object instead of renaming it.
+	if oldKey == newKey {
+		if _, err := bfs.Attributes(ctx, oldKey); err != nil {
+			return blobErrToFsErr("Rename", oldpath, err)
+		}
+
+		return nil
 	}
 
 	if err := bfs.Copy(ctx, newKey, oldKey, nil); err != nil {

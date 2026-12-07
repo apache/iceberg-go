@@ -27,7 +27,7 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/config"
 	"github.com/apache/iceberg-go/internal"
-	"github.com/google/uuid"
+	"github.com/apache/iceberg-go/internal/uuid"
 )
 
 var ErrEmptyEqualityFieldIDs = errors.New("equality field IDs must not be empty")
@@ -138,10 +138,7 @@ func (t *Transaction) WriteEqualityDeletes(ctx context.Context, equalityFieldIDs
 		return nil, err
 	}
 
-	writeUUID, err := uuid.NewRandom()
-	if err != nil {
-		return nil, fmt.Errorf("failed to generate write UUID: %w", err)
-	}
+	writeUUID := uuid.New()
 
 	args := recordWritingArgs{
 		sc:        arrowSc,
@@ -230,10 +227,7 @@ func equalityDeleteRecordsToDataFiles(ctx context.Context, rootLocation string, 
 	}()
 
 	if args.writeUUID == nil {
-		u, err := uuid.NewRandom()
-		if err != nil {
-			return nil, fmt.Errorf("failed to generate write UUID: %w", err)
-		}
+		u := uuid.New()
 		args.writeUUID = &u
 	}
 

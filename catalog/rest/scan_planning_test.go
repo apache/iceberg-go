@@ -34,8 +34,8 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -377,7 +377,7 @@ func TestFetchPlanningResultResponseValidation(t *testing.T) {
 func TestPlanTableScanGeneratesIdempotencyKeyAndUsesDefaultAccessDelegation(t *testing.T) {
 	t.Parallel()
 
-	cat := newScanPlanningTestCatalog(t, []endpoint{endpointPlanTableScan}, func(mux *http.ServeMux) {
+	cat := newKeyedScanPlanningTestCatalog(t, "PT30M", []endpoint{endpointPlanTableScan}, func(mux *http.ServeMux) {
 		mux.HandleFunc("/v1/namespaces/db/tables/tbl/plan", func(w http.ResponseWriter, req *http.Request) {
 			got := req.Header.Get(headerIdempotencyKey)
 			if !assert.NotEmpty(t, got) {
@@ -388,7 +388,7 @@ func TestPlanTableScanGeneratesIdempotencyKeyAndUsesDefaultAccessDelegation(t *t
 				return
 			}
 			// The spec pins the generated key to UUIDv7.
-			assert.Equal(t, 7, int(parsed.Version()))
+			assert.Equal(t, byte(7), parsed[6]>>4)
 			assert.Equal(t, []string{defaultAccessDelegation}, req.Header.Values(headerIcebergAccessDelegation))
 
 			_, err = w.Write([]byte(`{"status":"completed","plan-id":"plan-1"}`))
@@ -970,16 +970,28 @@ func TestScanPlanningEndpointGating(t *testing.T) {
 func newScanPlanningTestCatalog(t *testing.T, endpoints []endpoint, register func(*http.ServeMux), opts ...Option) *Catalog {
 	t.Helper()
 
+	return newKeyedScanPlanningTestCatalog(t, "", endpoints, register, opts...)
+}
+
+// newKeyedScanPlanningTestCatalog is newScanPlanningTestCatalog with the server
+// advertising idempotency-key-lifetime, unless lifetime is empty.
+func newKeyedScanPlanningTestCatalog(t *testing.T, lifetime string, endpoints []endpoint, register func(*http.ServeMux), opts ...Option) *Catalog {
+	t.Helper()
+
 	mux := http.NewServeMux()
 	mux.HandleFunc("/v1/config", func(w http.ResponseWriter, req *http.Request) {
 		if !assert.Equal(t, http.MethodGet, req.Method) {
 			return
 		}
-		err := json.NewEncoder(w).Encode(map[string]any{
+		config := map[string]any{
 			"defaults":  map[string]any{},
 			"overrides": map[string]any{},
 			"endpoints": endpointStrings(endpoints),
-		})
+		}
+		if lifetime != "" {
+			config["idempotency-key-lifetime"] = lifetime
+		}
+		err := json.NewEncoder(w).Encode(config)
 		if !assert.NoError(t, err) {
 			return
 		}

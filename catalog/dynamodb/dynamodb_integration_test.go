@@ -28,6 +28,7 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -40,12 +41,13 @@ import (
 	"github.com/apache/iceberg-go/awsconfig"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/catalog/catalogtest"
+	"github.com/apache/iceberg-go/internal/uuid"
+	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/credentials"
 	sdk "github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -58,7 +60,7 @@ func localCatalog(t *testing.T) *Catalog {
 	cfg := aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("test", "test", ""), RetryMaxAttempts: 1}
 	c, err := NewCatalog(t.Context(), "test", cfg, iceberg.Properties{
 		"warehouse":  "file://" + filepath.ToSlash(t.TempDir()),
-		TableNameKey: "iceberg-go-" + uuid.NewString(), EndpointKey: endpoint,
+		TableNameKey: "iceberg-go-" + uuid.New().String(), EndpointKey: endpoint,
 	})
 	require.NoError(t, err)
 	t.Cleanup(func() {
@@ -76,6 +78,7 @@ func TestDynamoDBCatalogConformance(t *testing.T) {
 	catalogtest.RunCatalogTests(t, catalogtest.Config{
 		NewCatalog:                  func(t *testing.T) catalog.Catalog { return localCatalog(t) },
 		SupportsNamespaceProperties: true, SupportsRenameTable: true,
+		SupportsCustomTableLocation: true,
 	})
 }
 
@@ -105,7 +108,7 @@ func TestDynamoDBJavaFixtureAndRegistration(t *testing.T) {
 	fixtureID := table.Identifier{"db", "java_table"}
 	fixture := item{
 		"identifier": stringAttr("db.java_table"), "namespace": stringAttr("db"),
-		"v": stringAttr(uuid.NewString()), "p.table_type": stringAttr("ICEBERG"),
+		"v": stringAttr(uuid.New().String()), "p.table_type": stringAttr("ICEBERG"),
 		"p.metadata_location": stringAttr(tbl.MetadataLocation()),
 		"created_at":          &types.AttributeValueMemberN{Value: "123"},
 		"updated_at":          &types.AttributeValueMemberN{Value: "123"},
@@ -487,7 +490,7 @@ func TestDynamoDBNamespaceDropChildCreationRace(t *testing.T) {
 
 func TestDynamoDBRejectsNumericKeySchema(t *testing.T) {
 	c := localCatalog(t)
-	name := "incompatible-" + uuid.NewString()
+	name := "incompatible-" + uuid.New().String()
 	_, err := c.client.CreateTable(t.Context(), &sdk.CreateTableInput{
 		TableName: aws.String(name), BillingMode: types.BillingModePayPerRequest,
 		AttributeDefinitions: []types.AttributeDefinition{
@@ -532,11 +535,38 @@ func TestDynamoDBReconcilesCreateAndRenameResponses(t *testing.T) {
 
 func TestDynamoDBRegistry(t *testing.T) {
 	c := localCatalog(t)
+	const scheme = "dynamodb-private-registry"
+	privateFS := iceio.NewMemFS()
+	registry := &iceio.Registry{}
+	require.NoError(t, registry.Register(scheme, func(context.Context, *url.URL, map[string]string) (iceio.IO, error) {
+		return privateFS, nil
+	}))
+
 	props := maps.Clone(c.props)
 	props["type"] = "dynamodb"
-	loaded, err := catalog.Load(awsconfig.NewContext(t.Context(), &c.awsConfig), "registry", props)
+	props["warehouse"] = scheme + "://bucket/warehouse"
+	ctx := awsconfig.NewContext(t.Context(), &c.awsConfig)
+	loaded, err := catalog.Load(ctx, "registry", props, catalog.WithIORegistry(registry))
 	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, loaded.Close()) })
 	require.Equal(t, "registry", loaded.Name())
 	require.Equal(t, catalog.DynamoDB, loaded.CatalogType())
-	require.NoError(t, loaded.Close())
+
+	ns := table.Identifier{"db"}
+	ident := table.Identifier{"db", "scoped"}
+	require.NoError(t, loaded.CreateNamespace(ctx, ns, nil))
+	created, err := loaded.CreateTable(ctx, ident, catalogtest.Schema)
+	require.NoError(t, err)
+	_, updatedLocation, err := loaded.CommitTable(ctx, ident, nil,
+		[]table.Update{table.NewSetPropertiesUpdate(iceberg.Properties{"updated": "true"})})
+	require.NoError(t, err)
+	require.NotEqual(t, created.MetadataLocation(), updatedLocation)
+
+	reloaded, err := loaded.LoadTable(ctx, ident)
+	require.NoError(t, err)
+	require.Equal(t, updatedLocation, reloaded.MetadataLocation())
+	require.Equal(t, "true", reloaded.Properties()["updated"])
+	got, err := reloaded.FS(ctx)
+	require.NoError(t, err)
+	require.Same(t, privateFS, got)
 }

@@ -36,12 +36,12 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/catalog/rest"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/metrics"
 	"github.com/apache/iceberg-go/table"
 	"github.com/apache/iceberg-go/table/maintenance"
 	"github.com/apache/iceberg-go/view"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -2192,7 +2192,7 @@ func (r *RestCatalogSuite) TestExpireSnapshotsRequestsFullHistoryOnDemand() {
 	r.Zero(fullLoads.Load())
 
 	tx := tbl.NewTransaction()
-	r.Require().NoError(tx.ExpireSnapshotsWithContext(ctx, table.WithOlderThan(0), table.WithRetainLast(1), table.WithPostCommit(false)))
+	r.Require().NoError(tx.ExpireSnapshots(ctx, table.WithOlderThan(0), table.WithRetainLast(1), table.WithPostCommit(false)))
 	commit, err := tx.TableCommit()
 	r.Require().NoError(err)
 	r.Len(commit.Updates, 1)
@@ -2410,6 +2410,56 @@ func TestOrphanCleanupHonorsEffectiveRESTSnapshotMode(t *testing.T) {
 			require.Equal(t, []string{orphan}, plan.Files())
 		})
 	}
+}
+
+func TestOrphanCleanupRefreshKeepsRESTFullSnapshotHistory(t *testing.T) {
+	const scheme = "orphan-cleanup-full-test"
+	const location = scheme + "://warehouse/table"
+	const orphan = location + "/data/orphan.parquet"
+
+	metadata, err := table.NewMetadata(tableSchemaSimple, iceberg.UnpartitionedSpec,
+		table.UnsortedSortOrder, location, nil)
+	require.NoError(t, err)
+	response, err := json.Marshal(map[string]any{
+		"metadata-location": location + "/metadata/v1.metadata.json",
+		"metadata":          metadata,
+	})
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	fs := iceio.NewMemFS()
+	require.NoError(t, fs.WriteFile(ctx, orphan, []byte("orphan")))
+	registry := &iceio.Registry{}
+	require.NoError(t, registry.Register(scheme, func(context.Context, *url.URL, map[string]string) (iceio.IO, error) {
+		return fs, nil
+	}))
+
+	loads := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/config", func(w http.ResponseWriter, _ *http.Request) {
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"defaults":  iceberg.Properties{"snapshot-loading-mode": "refs"},
+			"endpoints": rest.AllEndpointStrings,
+		}))
+	})
+	mux.HandleFunc("GET /v1/namespaces/db/tables/tbl", func(w http.ResponseWriter, req *http.Request) {
+		loads++
+		assert.Equal(t, "all", req.URL.Query().Get("snapshots"))
+		_, err := w.Write(response)
+		assert.NoError(t, err)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	cat, err := rest.NewCatalog(ctx, "rest", srv.URL, rest.WithIORegistry(registry))
+	require.NoError(t, err)
+	tbl, err := cat.LoadTableWithFullSnapshotHistory(ctx, catalog.ToIdentifier("db", "tbl"))
+	require.NoError(t, err)
+
+	result, err := maintenance.DeleteOrphanFiles(ctx, tbl, maintenance.WithCleanupFilesOlderThan(0))
+	require.NoError(t, err)
+	require.Equal(t, []string{orphan}, result.DeletedFiles)
+	require.Equal(t, 3, loads, "the initial load and both cleanup refreshes request full history")
 }
 
 func (r *RestCatalogSuite) TestRenameTable409() {

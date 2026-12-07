@@ -1182,6 +1182,55 @@ func TestBlobFileIORename(t *testing.T) {
 	assert.False(t, exists)
 }
 
+func TestBlobFileIORenameSameObject(t *testing.T) {
+	t.Parallel()
+
+	for _, tt := range []struct {
+		name, oldPath, newPath string
+	}{
+		{"identical URI", "s3://test-bucket/data/source.parquet", "s3://test-bucket/data/source.parquet"},
+		{"S3 scheme alias", "s3://test-bucket/data/source.parquet", "s3a://test-bucket/data/source.parquet"},
+		{"URI and relative key", "s3://test-bucket/data/source.parquet", "data/source.parquet"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+
+			ctx := context.Background()
+			bucket := memblob.OpenBucket(nil)
+			t.Cleanup(func() { require.NoError(t, bucket.Close()) })
+
+			content := []byte("source")
+			require.NoError(t, bucket.WriteAll(ctx, "data/source.parquet", content, nil))
+			bfs := testBlobFileIO(ctx, "test-bucket", bucket)
+
+			require.NoError(t, bfs.Rename(ctx, tt.oldPath, tt.newPath))
+
+			data, err := bucket.ReadAll(ctx, "data/source.parquet")
+			require.NoError(t, err)
+			assert.Equal(t, content, data)
+		})
+	}
+}
+
+func TestBlobFileIORenameSameMissingObject(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	bucket := memblob.OpenBucket(nil)
+	t.Cleanup(func() { require.NoError(t, bucket.Close()) })
+	bfs := testBlobFileIO(ctx, "test-bucket", bucket)
+
+	name := "s3://test-bucket/data/missing.parquet"
+	// A same-key rename reports a missing source with the usual path error.
+	err := bfs.Rename(ctx, name, name)
+	require.ErrorIs(t, err, fs.ErrNotExist)
+
+	var pathErr *fs.PathError
+	require.ErrorAs(t, err, &pathErr)
+	assert.Equal(t, "Rename", pathErr.Op)
+	assert.Equal(t, name, pathErr.Path)
+}
+
 func TestBlobFileIORenameUsesOperationContext(t *testing.T) {
 	ctx := context.Background()
 	bucket := memblob.OpenBucket(nil)
@@ -1485,6 +1534,74 @@ func TestBlobFileIOWalkDirSkipsSubdirectoryMarkers(t *testing.T) {
 		"s3://mybucket/tbl/data/a.parquet",
 		"s3://mybucket/tbl/metadata/v1.metadata.json",
 	}, files)
+}
+
+// prefixListBucket answers each listing with the objects recorded for its prefix.
+type prefixListBucket struct {
+	driver.Bucket
+	pages map[string][]*driver.ListObject
+}
+
+func (*prefixListBucket) ErrorCode(error) gcerrors.ErrorCode { return gcerrors.Unknown }
+
+func (b *prefixListBucket) ListPaged(_ context.Context, opts *driver.ListOptions) (*driver.ListPage, error) {
+	return &driver.ListPage{Objects: b.pages[opts.Prefix]}, nil
+}
+
+func (*prefixListBucket) Close() error { return nil }
+
+// TestBlobFileIOWalkDirEmptyDirectoryWithoutMarker walks a store that keeps a
+// directory after its last object is deleted, as an ADLS Gen2 hierarchical
+// namespace does. The parent listing returns the directory as a prefix, and
+// the listing under it returns nothing, not even a "name/" marker.
+func TestBlobFileIOWalkDirEmptyDirectoryWithoutMarker(t *testing.T) {
+	ctx := context.Background()
+
+	bucket := blob.NewBucket(&prefixListBucket{pages: map[string][]*driver.ListObject{
+		"tbl/": {
+			{Key: "tbl/a.parquet", Size: 1},
+			{Key: "tbl/empty/", IsDir: true},
+			{Key: "tbl/z.parquet", Size: 1},
+		},
+	}})
+	defer bucket.Close()
+
+	bfs := testBlobFileIO(ctx, "mybucket", bucket)
+
+	var dirs, files []string
+	err := bfs.WalkDir(ctx, "s3://mybucket/tbl", func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+
+		if d.IsDir() {
+			dirs = append(dirs, path)
+		} else {
+			files = append(files, path)
+		}
+
+		return nil
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, []string{"s3://mybucket/tbl", "s3://mybucket/tbl/empty"}, dirs)
+	assert.Equal(t, []string{"s3://mybucket/tbl/a.parquet", "s3://mybucket/tbl/z.parquet"}, files)
+}
+
+// TestBlobFileIOWalkDirMissingRoot checks that a root the bucket does not hold
+// is reported as missing.
+func TestBlobFileIOWalkDirMissingRoot(t *testing.T) {
+	ctx := context.Background()
+
+	bucket := memblob.OpenBucket(nil)
+	defer bucket.Close()
+
+	bfs := testBlobFileIO(ctx, "mybucket", bucket)
+
+	err := bfs.WalkDir(ctx, "s3://mybucket/missing", func(_ string, _ fs.DirEntry, err error) error {
+		return err
+	})
+	require.ErrorIs(t, err, fs.ErrNotExist)
 }
 
 // TestBlobFileIOWalkDirTrailingSlashRoot checks that a root written with a

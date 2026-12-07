@@ -42,9 +42,9 @@ import (
 	"github.com/apache/iceberg-go"
 	iceberginternal "github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/internal/fileuri"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
-	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -340,7 +340,9 @@ func rejectPlanOption(cfg *orphanCleanupConfig, name string) {
 // Orphan cleanup, including dry runs, is rejected when garbage collection is disabled via gc.enabled.
 // It also rejects REST refs-only snapshot history, which can omit still-live files.
 // Configure the REST catalog with snapshot-loading-mode=all and reload the
-// table before cleanup. A server override can force refs mode.
+// table, or load it with [table.FullSnapshotHistoryLoader]'s
+// LoadTableWithFullSnapshotHistory. Refresh keeps such a load complete, so
+// cleanup works even when a server override forces refs mode.
 func DeleteOrphanFiles(ctx context.Context, tbl *table.Table, opts ...OrphanCleanupOption) (OrphanCleanupResult, error) {
 	cfg := newOrphanCleanupConfig(opts...)
 	if cfg.validationErr != nil {
@@ -435,7 +437,7 @@ func executeOrphanCleanupPlan(ctx context.Context, tbl *table.Table, plan Orphan
 
 	// Format v1 metadata may have no UUID. The metadata location alone
 	// cannot confirm that a legacy catalog still points to the same state.
-	if plan.tableUUID == uuid.Nil &&
+	if plan.tableUUID == (uuid.UUID{}) &&
 		(plan.metadataWithoutUUID == nil || !plan.metadataWithoutUUID.Equals(refreshed.Metadata())) {
 		return OrphanCleanupResult{}, fmt.Errorf("%w: table metadata changed without a UUID", ErrStaleOrphanCleanupPlan)
 	}
@@ -529,7 +531,7 @@ func planOrphanFiles(ctx context.Context, tbl *table.Table, cfg *orphanCleanupCo
 	}
 	plan.cutoff = cutoff
 	plan.tableUUID = tbl.Metadata().TableUUID()
-	if plan.tableUUID == uuid.Nil {
+	if plan.tableUUID == (uuid.UUID{}) {
 		plan.metadataWithoutUUID = tbl.Metadata()
 	}
 	plan.metadataLocation = tbl.MetadataLocation()

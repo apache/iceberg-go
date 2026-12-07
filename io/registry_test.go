@@ -22,6 +22,8 @@ import (
 	"errors"
 	"fmt"
 	"net/url"
+	"os"
+	"path/filepath"
 	"slices"
 	"sync"
 	"testing"
@@ -319,6 +321,34 @@ func TestRegistryPreservesFactoryErrors(t *testing.T) {
 	require.ErrorIs(t, err, want)
 }
 
+func TestRegistryRejectsNilFactoryResult(t *testing.T) {
+	t.Parallel()
+
+	reg := io.NewRegistry()
+	const scheme = "nil-io-result"
+	require.NoError(t, reg.Register(scheme, func(context.Context, *url.URL, map[string]string) (io.IO, error) {
+		return nil, nil
+	}))
+
+	loaded, err := reg.LoadFS(t.Context(), nil, scheme+"://bucket/path")
+	require.Nil(t, loaded)
+	require.ErrorIs(t, err, io.ErrNilFileIO)
+	require.ErrorContains(t, err, `scheme "nil-io-result"`)
+
+	load := reg.LoadFSFunc(nil, scheme+"://bucket/path")
+	loaded, err = load(t.Context())
+	require.Nil(t, loaded)
+	require.ErrorIs(t, err, io.ErrNilFileIO)
+
+	loaded, err = reg.LoadFS(t.Context(), nil, "file:///tmp/test")
+	require.NoError(t, err)
+	require.IsType(t, io.LocalFS{}, loaded)
+
+	loaded, err = reg.LoadFS(t.Context(), nil, "")
+	require.NoError(t, err)
+	require.IsType(t, io.LocalFS{}, loaded)
+}
+
 func TestRegistryLoadFSFuncUsesScopedFactories(t *testing.T) {
 	t.Parallel()
 
@@ -364,4 +394,85 @@ func TestRegistryConcurrentRegistrationsAndLoads(t *testing.T) {
 		require.NoError(t, err)
 	}
 	require.Len(t, reg.Names(), workers+len(io.NewRegistry().Names()))
+}
+
+func TestRegistryPreservesNativePathCharacters(t *testing.T) {
+	reg := io.NewRegistry()
+	reg.Unregister("")
+
+	var receivedPath string
+	require.NoError(t, reg.Register("", func(_ context.Context, parsed *url.URL, _ map[string]string) (io.IO, error) {
+		receivedPath = parsed.Path
+
+		return io.LocalFS{}, nil
+	}))
+
+	for _, tt := range []struct {
+		name string
+		path string
+	}{
+		{
+			name: "percent and space",
+			path: filepath.Join(t.TempDir(), "100% complete", "metadata.json"),
+		},
+		{
+			name: "literal percent escape and fragment marker",
+			path: filepath.Join(t.TempDir(), "literal%20table", "metadata#1.json"),
+		},
+		{
+			name: "question mark path component",
+			path: filepath.Join(t.TempDir(), "table?query", "metadata.json"),
+		},
+		{
+			name: "invalid URI scheme prefix",
+			path: "100% done: v2/x",
+		},
+		{
+			name: "relative path with URI scheme prefix",
+			path: "./partition:2026/data.parquet",
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := reg.LoadFS(t.Context(), nil, tt.path)
+			require.NoError(t, err)
+			require.Equal(t, tt.path, receivedPath)
+		})
+	}
+}
+
+func TestRegistryCanWriteNativePathContainingPercent(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "100% complete", "metadata.json")
+	fs, err := io.LoadFS(t.Context(), nil, path)
+	require.NoError(t, err)
+
+	writer, ok := fs.(io.WriteFileIO)
+	require.True(t, ok)
+	require.NoError(t, writer.WriteFile(t.Context(), path, []byte("metadata")))
+
+	got, err := os.ReadFile(path)
+	require.NoError(t, err)
+	require.Equal(t, []byte("metadata"), got)
+}
+
+func TestRegistryStillRecognizesOpaqueRegisteredScheme(t *testing.T) {
+	reg := io.NewRegistry()
+	var received *url.URL
+	require.NoError(t, reg.Register("custom-opaque-path", func(_ context.Context, parsed *url.URL, _ map[string]string) (io.IO, error) {
+		received = parsed
+
+		return io.LocalFS{}, nil
+	}))
+
+	_, err := reg.LoadFS(t.Context(), nil, "custom-opaque-path:resource")
+	require.NoError(t, err)
+	require.NotNil(t, received)
+	require.Equal(t, "custom-opaque-path", received.Scheme)
+	require.Equal(t, "resource", received.Opaque)
+
+	reg.Unregister("s3")
+	_, err = reg.LoadFS(t.Context(), nil, "s3:bucket/key")
+	require.ErrorIs(t, err, io.ErrIOSchemeNotFound)
+
+	_, err = reg.LoadFS(t.Context(), nil, "unregistered-scheme:resource")
+	require.ErrorIs(t, err, io.ErrIOSchemeNotFound)
 }

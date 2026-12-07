@@ -36,8 +36,8 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/internal"
+	"github.com/apache/iceberg-go/internal/uuid"
 	tblutils "github.com/apache/iceberg-go/table/internal"
-	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -1255,7 +1255,7 @@ func getArrowValueAsIcebergValue(column arrow.Array, row int, sourceType iceberg
 		return dec, nil
 	case *extensions.UUIDArray:
 
-		return arr.Value(row), nil
+		return iceberg.UUID(arr.Value(row)), nil
 
 	case *array.String:
 

@@ -26,9 +26,9 @@ import (
 	"strings"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table"
 
-	"github.com/google/uuid"
 	"github.com/pterm/pterm"
 	"github.com/pterm/pterm/putils"
 )
@@ -46,6 +46,7 @@ type Output interface {
 	SchemaWithDefaults(schema *iceberg.Schema)
 	ExpireSnapshotsResult(result ExpireSnapshotsResult)
 	CleanOrphanFilesResult(result CleanOrphanFilesResult)
+	RemoveDanglingDeletesResult(result RemoveDanglingDeletesResult)
 	UpgradeResult(result UpgradeResult)
 	RollbackResult(result RollbackResult)
 	RefCreated(result RefCreatedResult)
@@ -111,7 +112,7 @@ func (t textOutput) DescribeTable(tbl *table.Table) {
 			{"Table format version", strconv.Itoa(tbl.Metadata().FormatVersion())},
 			{"Metadata location", tbl.MetadataLocation()},
 			{"Table UUID", tbl.Metadata().TableUUID().String()},
-			{"Last updated", strconv.Itoa(int(tbl.Metadata().LastUpdatedMillis()))},
+			{"Last updated", formatTimestampMillis(tbl.Metadata().LastUpdatedMillis())},
 			{"Sort Order", tbl.SortOrder().String()},
 			{"Partition Spec", tbl.Spec().String()},
 		}).Render()

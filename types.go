@@ -378,6 +378,17 @@ func defaultValueToJSON(typ Type, value any) any {
 	if d, ok := value.(Decimal); ok {
 		return d.String()
 	}
+	// Write float and double defaults with a fraction, as Float64Literal does.
+	// Gate on the type: an int default also decodes to float64.
+	switch typ.(type) {
+	case Float32Type, Float64Type:
+		switch v := value.(type) {
+		case float32:
+			return Float32Literal(v)
+		case float64:
+			return Float64Literal(v)
+		}
+	}
 
 	return value
 }
