@@ -384,12 +384,14 @@ func (s *IncrementalChangelogScan) planDeletedRowTasks(
 		if err != nil {
 			return nil, err
 		}
-		// Each snapshot that adds deletes reads that snapshot's live data
-		// manifests. Equality deletes and position deletes without a referenced
-		// data file cannot be narrowed to one path, so those snapshots scan the
-		// manifests the partition filter keeps. Entries that fail the scan's
-		// partition or metrics evaluators are dropped while the manifest is
-		// opened, then cached by path.
+		// Equality deletes and position deletes that do not name one data file
+		// still cannot be limited to a path. They do apply to one spec and
+		// partition, except an unpartitioned equality delete, which applies to
+		// every data file. Skip manifests that cannot hold those rows before
+		// opening them. Entries are filtered while a kept manifest is opened,
+		// then cached by path.
+		dataManifests = dataManifestsForAddedDeletes(
+			dataManifests, state.added[snapshot.SnapshotID], plan.scan.metadata, plan.schema)
 		live, err := liveDataEntries(ctx, plan.fs, dataManifests, decodedManifests, sequences, partitionFilter, metricsEval)
 		if err != nil {
 			return nil, err
@@ -435,6 +437,112 @@ func (s *IncrementalChangelogScan) planDeletedRowTasks(
 	}
 
 	return tasks, nil
+}
+
+// addedDeletePartitions is the set of partitions an added delete can apply to
+// for one spec. keepAll is set when every manifest of that spec must be read.
+type addedDeletePartitions struct {
+	partitions []map[int]any
+	keepAll    bool
+}
+
+// dataManifestsForAddedDeletes returns the data manifests that can hold a row
+// one of deletes applies to. An equality delete written with an unpartitioned
+// spec applies to every data file, so manifests is returned unchanged. Any
+// other delete applies only to the same spec and partition. A manifest of
+// another spec is dropped. A manifest of the same partitioned spec is dropped
+// when its partition summaries cannot contain one of those partitions.
+// Missing or inconclusive summaries are kept. The summary check is
+// deleteManifestEvaluator, the same one copy-on-write uses.
+func dataManifestsForAddedDeletes(
+	manifests []iceberg.ManifestFile,
+	deletes []iceberg.ManifestEntry,
+	specs partitionSpecLookup,
+	schema *iceberg.Schema,
+) []iceberg.ManifestFile {
+	if len(manifests) == 0 || len(deletes) == 0 {
+		return manifests
+	}
+
+	bySpec := make(map[int32]*addedDeletePartitions)
+	for _, entry := range deletes {
+		file := entry.DataFile()
+		specID := file.SpecID()
+		spec := specs.PartitionSpecByID(int(specID))
+		if file.ContentType() == iceberg.EntryContentEqDeletes && (spec == nil || spec.IsUnpartitioned()) {
+			return manifests
+		}
+
+		group := bySpec[specID]
+		if group == nil {
+			group = &addedDeletePartitions{}
+			bySpec[specID] = group
+		}
+		if spec == nil || spec.IsUnpartitioned() {
+			group.keepAll = true
+
+			continue
+		}
+		// A position delete or deletion vector that names a data file is
+		// matched by that path. With no partition values, that match does not
+		// depend on the partition, so every manifest of this spec stays.
+		if file.ContentType() != iceberg.EntryContentEqDeletes &&
+			referencedDataFilePath(file) != "" &&
+			!completePartitionTuple(spec, file.Partition()) {
+			group.keepAll = true
+
+			continue
+		}
+		group.partitions = append(group.partitions, file.Partition())
+	}
+
+	evaluators := make(map[int32]func(iceberg.ManifestFile) (bool, error), len(bySpec))
+	kept := make([]iceberg.ManifestFile, 0, len(manifests))
+	for _, manifest := range manifests {
+		group := bySpec[manifest.PartitionSpecID()]
+		if group == nil {
+			continue
+		}
+		if group.keepAll {
+			kept = append(kept, manifest)
+
+			continue
+		}
+
+		specID := manifest.PartitionSpecID()
+		eval, ok := evaluators[specID]
+		if !ok {
+			spec := specs.PartitionSpecByID(int(specID))
+			if spec == nil {
+				kept = append(kept, manifest)
+
+				continue
+			}
+			eval = deleteManifestEvaluator(*spec, schema, group.partitions)
+			evaluators[specID] = eval
+		}
+		if mightMatch, err := eval(manifest); err != nil || mightMatch {
+			kept = append(kept, manifest)
+		}
+	}
+
+	return kept
+}
+
+// completePartitionTuple reports whether partition has a non-nil value for
+// every field of spec. A missing or null value cannot exclude a manifest.
+func completePartitionTuple(spec *iceberg.PartitionSpec, partition map[int]any) bool {
+	if spec == nil || spec.NumFields() == 0 {
+		return false
+	}
+	for _, field := range spec.Fields() {
+		value, ok := partition[field.FieldID]
+		if !ok || value == nil {
+			return false
+		}
+	}
+
+	return true
 }
 
 func (st *changelogDeleteState) deletesFor(entry iceberg.ManifestEntry) ([]iceberg.DataFile, error) {
