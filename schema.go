@@ -85,7 +85,9 @@ func NewSchema(id int, fields ...NestedField) *Schema {
 // The defaults of binary and fixed fields, including fields nested in structs,
 // lists and maps, are stored as hex strings when given as []byte,
 // [BinaryLiteral] or [FixedLiteral], the form they take in metadata JSON.
-// Byte slices inside other defaults are left as they are. The provided fields
+// Date, time and timestamp defaults are stored as ISO-8601 strings, such as
+// "2017-11-16", for the same reason. Byte slices inside other defaults are
+// left as they are. The provided fields
 // and types are not modified, and the schema keeps its own copy of
 // identifierIDs.
 func NewSchemaWithIdentifiers(id int, identifierIDs []int, fields ...NestedField) *Schema {

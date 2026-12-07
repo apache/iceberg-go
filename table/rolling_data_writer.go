@@ -88,6 +88,8 @@ type writerFactory struct {
 	// capacity; non-positive uses rollingDataWriterQueueCapacity.
 	recordBufferSize int
 
+	// writers maps canonicalPartitionKey(spec ID, partition values) to its writer.
+	// it keys by values, not path: a null value and the string "null" share the path cat=null.
 	writers            sync.Map
 	nextCount          func() (int, bool)
 	stopCount          func()
@@ -324,16 +326,11 @@ func (w *writerFactory) openFileWriter(ctx context.Context, partitionPath string
 	}, arrowSchema)
 }
 
-type rollingWriterKey struct {
-	specID int
-	path   string
-}
-
 // RollingDataWriter writes Arrow records for a specific partition, rolling to
 // new data files when the actual compressed file size reaches the target.
 type RollingDataWriter struct {
-	key             rollingWriterKey
-	partitionKey    string
+	key             string
+	partitionPath   string
 	partitionID     int
 	fileCount       atomic.Int64
 	recordCh        chan arrow.RecordBatch
@@ -369,11 +366,18 @@ func (w *writerFactory) recordQueueCapacity() int {
 }
 
 func (w *writerFactory) newRollingDataWriter(ctx context.Context, partition string, partitionValues map[int]any, outputDataFilesCh chan<- iceberg.DataFile, spec iceberg.PartitionSpec) *RollingDataWriter {
+	writer := w.buildRollingDataWriter(ctx, partition, partitionValues, spec)
+	writer.start(outputDataFilesCh)
+
+	return writer
+}
+
+func (w *writerFactory) buildRollingDataWriter(ctx context.Context, partition string, partitionValues map[int]any, spec iceberg.PartitionSpec) *RollingDataWriter {
 	ctx, cancel := context.WithCancel(ctx)
 	partitionID := int(w.partitionIDCounter.Add(1) - 1)
-	writer := &RollingDataWriter{
-		key:             rollingWriterKey{spec.ID(), partition},
-		partitionKey:    partition,
+
+	return &RollingDataWriter{
+		partitionPath:   partition,
 		partitionID:     partitionID,
 		recordCh:        make(chan arrow.RecordBatch, w.recordQueueCapacity()),
 		errorCh:         make(chan error, 1),
@@ -383,15 +387,18 @@ func (w *writerFactory) newRollingDataWriter(ctx context.Context, partition stri
 		ctx:             ctx,
 		cancel:          cancel,
 	}
+}
 
-	writer.wg.Add(1)
-	go writer.stream(outputDataFilesCh)
-
-	return writer
+func (r *RollingDataWriter) start(outputDataFilesCh chan<- iceberg.DataFile) {
+	r.wg.Add(1)
+	go r.stream(outputDataFilesCh)
 }
 
 func (w *writerFactory) getOrCreateRollingDataWriter(ctx context.Context, partition string, partitionValues map[int]any, outputDataFilesCh chan<- iceberg.DataFile, spec iceberg.PartitionSpec) (*RollingDataWriter, error) {
-	key := rollingWriterKey{spec.ID(), partition}
+	key, err := canonicalPartitionKey(int32(spec.ID()), partitionValues)
+	if err != nil {
+		return nil, fmt.Errorf("building writer key for partition %s: %w", partition, err)
+	}
 	if existing, ok := w.writers.Load(key); ok {
 		if writer, ok := existing.(*RollingDataWriter); ok {
 			return writer, nil
@@ -413,7 +420,10 @@ func (w *writerFactory) getOrCreateRollingDataWriter(ctx context.Context, partit
 		return nil, fmt.Errorf("invalid writer type for partition: %s", partition)
 	}
 
-	writer := w.newRollingDataWriter(ctx, partition, partitionValues, outputDataFilesCh, spec)
+	writer := w.buildRollingDataWriter(ctx, partition, partitionValues, spec)
+	// stream reads key as it starts, so set it first.
+	writer.key = key
+	writer.start(outputDataFilesCh)
 	w.writers.Store(key, writer)
 	w.created = append(w.created, writer)
 
@@ -560,7 +570,7 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		fileCount := int(r.fileCount.Add(1))
 		var err error
 		currentWriter, err = r.factory.openFileWriter(
-			r.ctx, r.partitionKey, r.partitionValues, r.partitionID, fileCount, fileArrowSchema, r.spec)
+			r.ctx, r.partitionPath, r.partitionValues, r.partitionID, fileCount, fileArrowSchema, r.spec)
 
 		return err
 	}
@@ -637,14 +647,15 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		return nil
 	}
 
+	projector := newRecordProjector(r.factory.fileSchema, r.factory.taskSchema, SchemaOptions{
+		DowncastTimestamp: true,
+		IncludeFieldIDs:   true,
+		UseWriteDefault:   true,
+		TableProperties:   r.factory.tableProps,
+	}, r.factory.arrowSchema)
+
 	for record := range r.recordCh {
-		converted, err := toRequestedSchema(r.ctx, r.factory.fileSchema,
-			r.factory.taskSchema, record, SchemaOptions{
-				DowncastTimestamp: true,
-				IncludeFieldIDs:   true,
-				UseWriteDefault:   true,
-				TableProperties:   r.factory.tableProps,
-			}, r.factory.arrowSchema)
+		converted, err := projector.project(r.ctx, record)
 		record.Release()
 		if err == nil {
 			if err = checkRequiredNulls(r.factory.fileSchema, converted); err != nil {
