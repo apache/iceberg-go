@@ -53,7 +53,7 @@ func writeInt64TimestampParquet(
 	t.Helper()
 	require.Equal(t, len(ids), len(tsVals))
 
-	idNode, err := parquetschema.NewPrimitiveNode("id", parquet.Repetitions.Required, parquet.Types.Int64, -1, 1)
+	idNode, err := parquetschema.NewPrimitiveNode("id", parquet.Repetitions.Required, parquet.Types.Int64, 1, -1)
 	require.NoError(t, err)
 	root, err := parquetschema.NewGroupNode("schema", parquet.Repetitions.Required,
 		parquetschema.FieldList{idNode, tsNode}, -1)
