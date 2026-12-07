@@ -766,6 +766,10 @@ func TestTranslateColumnNamesFlooredNanosecondTimestamp(t *testing.T) {
 	// range that ends at the largest int64.
 	const top = iceberg.Timestamp(math.MaxInt64 / 1000)
 	const bottom = iceberg.Timestamp(math.MinInt64 / 1000)
+	// The scan floors, so the smallest int64 floors one below bottom, to
+	// lowest, from a range that starts at the smallest int64.
+	const lowest = bottom - 1
+	lowestHi := iceberg.TimestampNano(bottom)*1000 - 1
 	never, always := equals(1, 0), differs(1, 0)
 
 	for _, tt := range []struct {
@@ -791,11 +795,20 @@ func TestTranslateColumnNamesFlooredNanosecondTimestamp(t *testing.T) {
 		{"after the nanosecond range, greater than", iceberg.GreaterThan(ts, top+1), never},
 		{"after the nanosecond range, equal", iceberg.EqualTo(ts, top+1), never},
 		{"after the nanosecond range, not equal", iceberg.NotEqualTo(ts, top+1), always},
-		{"before the nanosecond range, less than", iceberg.LessThanEqual(ts, bottom-1), never},
-		{"before the nanosecond range, greater than", iceberg.GreaterThanEqual(ts, bottom-1), always},
+		{
+			"bottom of the nanosecond range", iceberg.EqualTo(ts, lowest),
+			equals(iceberg.TimestampNano(math.MinInt64), lowestHi),
+		},
+		{"bottom of the nanosecond range, less than or equal", iceberg.LessThanEqual(ts, lowest), iceberg.LessThanEqual(ts, lowestHi)},
+		{
+			"bottom of the nanosecond range, greater than or equal", iceberg.GreaterThanEqual(ts, lowest),
+			iceberg.GreaterThanEqual(ts, iceberg.TimestampNano(math.MinInt64)),
+		},
+		{"before the nanosecond range, less than", iceberg.LessThanEqual(ts, lowest-1), never},
+		{"before the nanosecond range, greater than", iceberg.GreaterThanEqual(ts, lowest-1), always},
 		{"in drops members outside the range", iceberg.IsIn(ts, v, top+1), equals(lo, hi)},
-		{"in with no member in range", iceberg.IsIn(ts, top+1, bottom-1), never},
-		{"not in with no member in range", iceberg.NotIn(ts, top+1, bottom-1), always},
+		{"in with no member in range", iceberg.IsIn(ts, top+1, lowest-1), never},
+		{"not in with no member in range", iceberg.NotIn(ts, top+1, lowest-1), always},
 		{"null check is kept", iceberg.IsNull(ts), iceberg.IsNull(ts)},
 		// A column the table declares in nanoseconds is compared as is.
 		{

@@ -1162,7 +1162,10 @@ func flooredTimestampPredicate(pred BoundPredicate, ref Reference) BooleanExpres
 	never, always := equals(1, 0), differs(1, 0)
 
 	// bounds returns the nanoseconds that floor to v, or reports v above
-	// (+1) or below (-1) every stored value.
+	// (+1) or below (-1) every stored value. The scan floors, so the stored
+	// values span FloorDiv(MinInt64, 1000) to MaxInt64/1000 microseconds, and
+	// the interval of the lowest one is clamped at MinInt64.
+	minMicros := internal.FloorDiv(int64(math.MinInt64), 1000)
 	bounds := func(lit Literal) (lo, hi TimestampNano, outside int, ok bool) {
 		v, isTs := lit.(TimestampLiteral)
 		switch {
@@ -1170,8 +1173,10 @@ func flooredTimestampPredicate(pred BoundPredicate, ref Reference) BooleanExpres
 			return 0, 0, 0, false
 		case v > math.MaxInt64/1000:
 			return 0, 0, 1, true
-		case v < math.MinInt64/1000:
+		case int64(v) < minMicros:
 			return 0, 0, -1, true
+		case int64(v) == minMicros:
+			return math.MinInt64, TimestampNano(v+1)*1000 - 1, 0, true
 		}
 		lo = TimestampNano(v) * 1000
 		if lo > math.MaxInt64-999 {
