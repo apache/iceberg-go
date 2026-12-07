@@ -570,3 +570,109 @@ func TestDynamoDBRegistry(t *testing.T) {
 	require.NoError(t, err)
 	require.Same(t, privateFS, got)
 }
+
+// Regression test for issue 2718: direct NewCatalog construction accepts
+// WithIORegistry alongside WithClientOptions, routes table creation, commits,
+// registration, and loads through the scoped registry, isolates an empty
+// non-nil registry, and retains the global default when nil.
+func TestDynamoDBNewCatalogWithIORegistry(t *testing.T) {
+	t.Run("scoped registry", func(t *testing.T) {
+		c := localCatalog(t)
+		const scheme = "dynamodb-direct-registry"
+		privateFS := iceio.NewMemFS()
+		registry := &iceio.Registry{}
+		require.NoError(t, registry.Register(scheme, func(context.Context, *url.URL, map[string]string) (iceio.IO, error) {
+			return privateFS, nil
+		}))
+
+		ctx := t.Context()
+		endpoint := c.props[EndpointKey]
+		props := maps.Clone(c.props)
+		delete(props, EndpointKey)
+		props["warehouse"] = scheme + "://bucket/warehouse"
+
+		cat, err := NewCatalog(
+			ctx,
+			"direct",
+			c.awsConfig,
+			props,
+			WithClientOptions(func(o *sdk.Options) { o.BaseEndpoint = aws.String(endpoint) }),
+			WithIORegistry(registry),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, cat.Close()) })
+
+		ns := table.Identifier{"db"}
+		ident := table.Identifier{"db", "scoped"}
+		require.NoError(t, cat.CreateNamespace(ctx, ns, nil))
+
+		created, err := cat.CreateTable(ctx, ident, catalogtest.Schema)
+		require.NoError(t, err)
+		_, updatedLocation, err := cat.CommitTable(ctx, ident, nil,
+			[]table.Update{table.NewSetPropertiesUpdate(iceberg.Properties{"updated": "true"})})
+		require.NoError(t, err)
+		require.NotEqual(t, created.MetadataLocation(), updatedLocation)
+
+		reloaded, err := cat.LoadTable(ctx, ident)
+		require.NoError(t, err)
+		require.Equal(t, updatedLocation, reloaded.MetadataLocation())
+		require.Equal(t, "true", reloaded.Properties()["updated"])
+		got, err := reloaded.FS(ctx)
+		require.NoError(t, err)
+		require.Same(t, privateFS, got)
+
+		metadataFile, err := privateFS.Open(ctx, updatedLocation)
+		require.NoError(t, err)
+		require.NoError(t, metadataFile.Close())
+
+		registered, err := cat.RegisterTable(ctx, table.Identifier{"db", "registered"}, updatedLocation)
+		require.NoError(t, err)
+		registeredFS, err := registered.FS(ctx)
+		require.NoError(t, err)
+		require.Same(t, privateFS, registeredFS)
+
+		_, err = iceio.LoadFS(ctx, nil, updatedLocation)
+		require.ErrorIs(t, err, iceio.ErrIOSchemeNotFound)
+	})
+
+	t.Run("empty registry does not publish table", func(t *testing.T) {
+		c := localCatalog(t)
+		ctx := t.Context()
+
+		cat, err := NewCatalog(ctx, "empty", c.awsConfig, c.props, WithIORegistry(&iceio.Registry{}))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, cat.Close()) })
+
+		ns := table.Identifier{"db"}
+		ident := table.Identifier{"db", "unpublished"}
+		require.NoError(t, cat.CreateNamespace(ctx, ns, nil))
+
+		_, err = cat.CreateTable(ctx, ident, catalogtest.Schema)
+		require.ErrorIs(t, err, iceio.ErrIOSchemeNotFound)
+		exists, err := cat.CheckTableExists(ctx, ident)
+		require.NoError(t, err)
+		require.False(t, exists)
+	})
+
+	t.Run("nil registry uses global default", func(t *testing.T) {
+		c := localCatalog(t)
+		ctx := t.Context()
+
+		cat, err := NewCatalog(ctx, "default", c.awsConfig, c.props, WithIORegistry(nil))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, cat.Close()) })
+
+		ns := table.Identifier{"db"}
+		ident := table.Identifier{"db", "global_default"}
+		require.NoError(t, cat.CreateNamespace(ctx, ns, nil))
+
+		created, err := cat.CreateTable(ctx, ident, catalogtest.Schema)
+		require.NoError(t, err)
+		reloaded, err := cat.LoadTable(ctx, ident)
+		require.NoError(t, err)
+		require.Equal(t, created.MetadataLocation(), reloaded.MetadataLocation())
+		got, err := reloaded.FS(ctx)
+		require.NoError(t, err)
+		require.IsType(t, iceio.LocalFS{}, got)
+	})
+}

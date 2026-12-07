@@ -323,6 +323,10 @@ SDK default credential chain.
 | `dynamodb.endpoint` | Optional endpoint, including DynamoDB Local. |
 | `client.region` | AWS region override. |
 
+`NewCatalog` accepts `WithClientOptions` to configure the AWS SDK DynamoDB
+client and `WithIORegistry(registry *io.Registry)` to use a catalog-scoped
+FileIO registry.
+
 Use separate backing tables for separate logical catalogs. See the
 [DynamoDB catalog guide](https://github.com/apache/iceberg-go/blob/main/catalog/dynamodb/README.md)
 for namespace rules and coordination with other Iceberg clients.
@@ -534,10 +538,11 @@ fs, err := registry.LoadFS(ctx, props, "myfs://bucket/key")
 
 `io.NewRegistry()` copies schemes already registered globally (including blank-imported cloud backends) but keeps later registrations independent. `registry.Clone()` makes an isolated copy of another registry. `registry.Names()` lists the schemes registered in that instance. `registry.LoadFSFunc()` is the lazy factory equivalent. Global `io.LoadFS()` and `io.LoadFSFunc()` continue using the default registry.
 
-For DynamoDB, pass `catalog.WithIORegistry(registry)` to `catalog.Load` or
-`(*catalog.Registry).Load` to select FileIO. Glue, Hadoop, Hive, REST, and SQL
-accept the same load option and also provide their own `WithIORegistry` option
-in `NewCatalog`. View metadata helpers accept `view.WithIORegistry(registry)`.
+Pass `catalog.WithIORegistry(registry)` to `catalog.Load` or
+`(*catalog.Registry).Load` for any built-in catalog, or pass each catalog's
+`WithIORegistry(registry)` option directly to `NewCatalog` in DynamoDB, Glue,
+Hadoop, Hive, REST, or SQL. View metadata helpers accept
+`view.WithIORegistry(registry)`.
 
 Omitting the option or passing nil uses the global registry. An empty
 non-nil registry has no registered schemes. A custom factory must implement
