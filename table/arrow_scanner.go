@@ -3323,9 +3323,10 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 				// An equality delete keyed on a field the file leaves to its
 				// identity partition must compare the partition value, not null.
 				return projectToRequestedSchema(ctx, outputSchema, inputSchema, r, SchemaOptions{
-					IncludeFieldIDs: true,
-					UseLargeTypes:   as.useLargeTypes,
-					TableProperties: invariants.tableProperties,
+					DowncastTimestamp: true,
+					IncludeFieldIDs:   true,
+					UseLargeTypes:     as.useLargeTypes,
+					TableProperties:   invariants.tableProperties,
 				}, nil, equalityConstants)
 			})
 			readSchema = equalitySchema
@@ -3447,6 +3448,12 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 		}
 
 		return projectToRequestedSchema(ctx, as.projectedSchema, readSchema, r, SchemaOptions{
+			// A nanosecond file column under a microsecond table column, such
+			// as Spark's INT96 timestamps, is floored to the microsecond on
+			// every format version, as Java's Parquet readers do. A column the
+			// table declares as timestamp_ns is read as is. The row filter
+			// compares the same floored values (flooredTimestampPredicate).
+			DowncastTimestamp:  true,
 			UseLargeTypes:      as.useLargeTypes,
 			TableProperties:    invariants.tableProperties,
 			dictionaryFieldIDs: as.dictionaryFieldIDs,
