@@ -3258,8 +3258,12 @@ func (as *arrowScan) recordsFromTask(ctx context.Context, task tblutils.Enumerat
 	}
 	_, wantRowID := as.projectedSchema.FindFieldByID(iceberg.RowIDFieldID)
 	_, wantSeqNum := as.projectedSchema.FindFieldByID(iceberg.LastUpdatedSequenceNumberFieldID)
+	// A data file with a null first_row_id (any file of a snapshot written before
+	// the table was upgraded to v3) reads null for both lineage columns, so the
+	// sequence number is only inherited when a first_row_id is too.
 	synthesizeRowID := rowLineageEnabled && wantRowID && task.Value.FirstRowID != nil
-	synthesizeSeq := rowLineageEnabled && wantSeqNum && task.Value.DataSequenceNumber != nil
+	synthesizeSeq := rowLineageEnabled && wantSeqNum && task.Value.FirstRowID != nil &&
+		task.Value.DataSequenceNumber != nil
 
 	// Every position-keyed step (_row_id synthesis, positional/DV deletes) needs
 	// each row's original file position; under row-group pruning the emitted rows

@@ -179,3 +179,92 @@ func parquetRowGroupCount(t *testing.T, tbl *table.Table) int {
 
 	return rdr.NumRowGroups()
 }
+
+// TestScanRowLineageNullBeforeV3Upgrade: a snapshot written before a table was
+// upgraded to v3 has no first-row-id, so its data files have a null
+// first_row_id. Per the v3 reader requirements a reader must then produce null
+// for both _row_id and _last_updated_sequence_number, although the files do have
+// a data sequence number. The first v3 snapshot assigns first_row_id to the same
+// files, and from then on both columns are inherited.
+func TestScanRowLineageNullBeforeV3Upgrade(t *testing.T) {
+	ctx := context.Background()
+	mem := memory.DefaultAllocator
+	tbl := newV2RowLineageTestTable(t)
+
+	arrowSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+		{Name: "data", Type: arrow.BinaryTypes.String, Nullable: true},
+	}, nil)
+	appendRows := func(tbl *table.Table, rows string) *table.Table {
+		data, err := array.TableFromJSON(mem, arrowSchema, []string{rows})
+		require.NoError(t, err)
+		defer data.Release()
+		tbl, err = tbl.Append(ctx, array.NewTableReader(data, -1), nil)
+		require.NoError(t, err)
+
+		return tbl
+	}
+
+	tbl = appendRows(tbl, `[{"id": 1, "data": "a"}, {"id": 2, "data": "b"}]`)
+	v2Snapshot := tbl.CurrentSnapshot().SnapshotID
+
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.UpgradeFormatVersion(3))
+	tbl, err := tx.Commit(ctx)
+	require.NoError(t, err)
+
+	// Upgraded but not yet written: the current snapshot is still the v2 one.
+	assert.Equal(t, map[int64][2]*int64{1: {nil, nil}, 2: {nil, nil}},
+		lineageByID(t, tbl, table.WithSnapshotID(v2Snapshot)),
+		"a snapshot without first-row-id must read null for both lineage columns")
+
+	tbl = appendRows(tbl, `[{"id": 3, "data": "c"}]`)
+
+	assert.Equal(t, map[int64][2]*int64{1: {nil, nil}, 2: {nil, nil}},
+		lineageByID(t, tbl, table.WithSnapshotID(v2Snapshot)),
+		"the pre-upgrade snapshot must still read null after a v3 commit")
+
+	// The v3 manifest comes first in the manifest list, so id 3 inherits 0 and
+	// the carried-over v2-era file 1 and 2; each keeps its data sequence number.
+	ptr := func(v int64) *int64 { return &v }
+	assert.Equal(t, map[int64][2]*int64{
+		1: {ptr(1), ptr(1)},
+		2: {ptr(2), ptr(1)},
+		3: {ptr(0), ptr(2)},
+	}, lineageByID(t, tbl))
+}
+
+// lineageByID scans tbl with row lineage and returns each row's _row_id and
+// _last_updated_sequence_number keyed by id, with nil for a null value.
+func lineageByID(t *testing.T, tbl *table.Table, opts ...table.ScanOption) map[int64][2]*int64 {
+	t.Helper()
+
+	opts = append(opts, table.WithRowLineage())
+	_, itr, err := tbl.Scan(opts...).ToArrowRecords(context.Background())
+	require.NoError(t, err)
+
+	got := map[int64][2]*int64{}
+	for rec, err := range itr {
+		require.NoError(t, err)
+		ids := rec.Column(rec.Schema().FieldIndices("id")[0]).(*array.Int64)
+		var cols [2]*array.Int64
+		for i, name := range []string{iceberg.RowIDColumnName, iceberg.LastUpdatedSequenceNumberColumnName} {
+			idx := rec.Schema().FieldIndices(name)
+			require.NotEmptyf(t, idx, "%s must be projected", name)
+			cols[i] = rec.Column(idx[0]).(*array.Int64)
+		}
+		for r := range int(rec.NumRows()) {
+			var row [2]*int64
+			for i, col := range cols {
+				if !col.IsNull(r) {
+					v := col.Value(r)
+					row[i] = &v
+				}
+			}
+			got[ids.Value(r)] = row
+		}
+		rec.Release()
+	}
+
+	return got
+}
