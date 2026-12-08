@@ -24,6 +24,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"math"
 	"reflect"
@@ -156,7 +157,7 @@ type requestedArrowFieldResolver struct {
 	pathBuf   [8]int
 }
 
-func (r *requestedArrowFieldResolver) visit(fields []iceberg.NestedField) {
+func (r *requestedArrowFieldResolver) visit(fields iter.Seq2[int, iceberg.NestedField]) {
 	for i, field := range fields {
 		parentLen := len(r.path)
 		r.path = append(r.path, i)
@@ -166,7 +167,7 @@ func (r *requestedArrowFieldResolver) visit(fields []iceberg.NestedField) {
 		}
 
 		if nested, ok := field.Type.(iceberg.StructType); ok {
-			r.visit(nested.Fields())
+			r.visit(nested.All())
 		}
 
 		r.path = r.path[:parentLen]
@@ -174,7 +175,7 @@ func (r *requestedArrowFieldResolver) visit(fields []iceberg.NestedField) {
 }
 
 // resolveArrowFieldsByID resolves paths only for the requested field IDs.
-// It walks the schema using borrowed fields and keeps one reusable path stack,
+// It walks the schema without copying field lists and keeps one reusable path stack,
 // copying a path only when it matches an equality field.
 func resolveArrowFieldsByID(schema *iceberg.Schema, fieldIDs []int) arrowFieldRefsByID {
 	refs := make(arrowFieldRefsByID, len(fieldIDs))
@@ -192,7 +193,7 @@ func resolveArrowFieldsByID(schema *iceberg.Schema, fieldIDs []int) arrowFieldRe
 		refs:      refs,
 	}
 	resolver.path = resolver.pathBuf[:0]
-	resolver.visit(schema.Fields())
+	resolver.visit(schema.All())
 
 	return refs
 }

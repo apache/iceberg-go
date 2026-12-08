@@ -52,9 +52,6 @@ func UnifiedPartitionType(
 		for idx, field := range spec.Fields() {
 			active := true
 			for _, sourceID := range field.SourceIDs {
-				// This is an existence check only. FindTypeByID clones the
-				// complete nested type on every call, which is wasteful while
-				// building the union of position-delete partition fields.
 				if _, ok := currentSchema.FindFieldByID(sourceID); !ok {
 					active = false
 

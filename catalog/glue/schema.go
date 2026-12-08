@@ -74,7 +74,7 @@ func schemasToGlueColumns(metadata table.Metadata, existingColumns []types.Colum
 	// Preserve nil for fields that have never had an Iceberg doc, but keep an
 	// explicit empty string when a documented field was cleared in a later schema.
 	clearedComments := make(map[string]struct{})
-	for _, field := range currentSchema.Fields() {
+	for _, field := range currentSchema.All() {
 		if field.Doc != "" {
 			continue
 		}
@@ -113,7 +113,7 @@ func schemasToGlueColumns(metadata table.Metadata, existingColumns []types.Colum
 // schemaToGlueColumns converts an Iceberg schema to a list of Glue columns.
 func schemaToGlueColumns(schema *iceberg.Schema, isCurrent bool) []types.Column {
 	var columns []types.Column
-	for _, field := range schema.Fields() {
+	for _, field := range schema.All() {
 		columns = append(columns, fieldToGlueColumn(field, isCurrent))
 	}
 

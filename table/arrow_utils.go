@@ -1889,8 +1889,8 @@ func buildFieldRelabelNode(inField, tgtField arrow.Field, reqField, fileField ic
 
 func buildTypeRelabelNode(inType, tgtType arrow.DataType, reqType, fileType iceberg.Type) (*relabelNode, bool) {
 	switch reqT := reqType.(type) {
-	case *iceberg.StructType:
-		fileT, ok := fileType.(*iceberg.StructType)
+	case iceberg.StructType:
+		fileT, ok := fileType.(iceberg.StructType)
 		if !ok {
 			return nil, false
 		}
@@ -1928,8 +1928,8 @@ func buildTypeRelabelNode(inType, tgtType arrow.DataType, reqType, fileType iceb
 
 		return &relabelNode{targetType: tgtSt, children: children}, true
 
-	case *iceberg.ListType:
-		fileT, ok := fileType.(*iceberg.ListType)
+	case iceberg.ListType:
+		fileT, ok := fileType.(iceberg.ListType)
 		if !ok || reqT.ElementID() != fileT.ElementID() {
 			return nil, false
 		}
@@ -1965,8 +1965,8 @@ func buildTypeRelabelNode(inType, tgtType arrow.DataType, reqType, fileType iceb
 
 		return &relabelNode{targetType: tgtType, children: []*relabelNode{elemNode}}, true
 
-	case *iceberg.MapType:
-		fileT, ok := fileType.(*iceberg.MapType)
+	case iceberg.MapType:
+		fileT, ok := fileType.(iceberg.MapType)
 		if !ok || reqT.KeyID() != fileT.KeyID() || reqT.ValueID() != fileT.ValueID() {
 			return nil, false
 		}
@@ -2537,14 +2537,13 @@ func computeStatsPlan(sc *iceberg.Schema, props iceberg.Properties) (result map[
 		columnModeErrors: columnModeErrors,
 	}
 
-	fields := sc.Fields()
 	resultCount := 0
-	for _, field := range fields {
+	for _, field := range sc.All() {
 		resultCount += statsPlanFieldCount(field)
 	}
 
 	result = make(map[int]tblutils.StatisticsCollector, resultCount)
-	for _, field := range fields {
+	for _, field := range sc.All() {
 		collectStatsPlanField(visitor, result, field, strings.Contains(field.Name, "."))
 	}
 

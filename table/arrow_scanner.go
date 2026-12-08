@@ -3158,12 +3158,11 @@ func canReuseFlatProjection(requested, fileSchema *iceberg.Schema, input, output
 		return false
 	}
 
-	fields := requested.Fields()
-	if len(fields) != input.NumFields() || len(fields) != output.NumFields() {
+	if n := requested.NumFields(); n != input.NumFields() || n != output.NumFields() {
 		return false
 	}
 
-	for i, field := range fields {
+	for i, field := range requested.All() {
 		if _, ok := field.Type.(iceberg.PrimitiveType); !ok {
 			return false
 		}

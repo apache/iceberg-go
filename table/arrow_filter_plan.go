@@ -179,7 +179,7 @@ func physicalSchemaKey(fileSchema *iceberg.Schema) (key string, err error) {
 	// The key includes field names, IDs, requiredness, and type details. Schema
 	// IDs, docs, and defaults do not affect filter translation or compilation.
 	var builder strings.Builder
-	for _, field := range fileSchema.Fields() {
+	for _, field := range fileSchema.All() {
 		writePhysicalFieldKey(&builder, field)
 	}
 

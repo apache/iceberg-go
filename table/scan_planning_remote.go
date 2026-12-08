@@ -52,7 +52,7 @@ func remotePlanningSelectedFields(scan *Scan, schema *iceberg.Schema) ([]string,
 	}
 
 	ids := make([]int, 0, schema.NumFields())
-	for _, field := range schema.Fields() {
+	for _, field := range schema.All() {
 		appendRemoteProjectedFieldIDs(&ids, field)
 	}
 	slices.Sort(ids)
