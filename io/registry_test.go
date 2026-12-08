@@ -154,6 +154,41 @@ func TestScopedRegistryDuplicateDoesNotReplaceFactory(t *testing.T) {
 	assert.IsType(t, io.LocalFS{}, fs)
 }
 
+func TestScopedRegistryNormalizesSchemeCase(t *testing.T) {
+	t.Parallel()
+
+	reg := io.NewRegistry()
+	const scheme = "Custom-Mixed-Case"
+	const normalizedScheme = "custom-mixed-case"
+	var receivedScheme string
+	factory := func(_ context.Context, parsed *url.URL, _ map[string]string) (io.IO, error) {
+		receivedScheme = parsed.Scheme
+
+		return io.LocalFS{}, nil
+	}
+
+	require.NoError(t, reg.Register(scheme, factory))
+	assert.Contains(t, reg.Names(), normalizedScheme)
+	assert.NotContains(t, reg.Names(), scheme)
+
+	for _, location := range []string{
+		normalizedScheme + "://bucket/key",
+		"CUSTOM-MIXED-CASE://bucket/key",
+	} {
+		_, err := reg.LoadFS(t.Context(), nil, location)
+		require.NoError(t, err, "location %q", location)
+		require.Equal(t, normalizedScheme, receivedScheme)
+	}
+
+	err := reg.Register(normalizedScheme, factory)
+	require.ErrorIs(t, err, io.ErrSchemeAlreadyRegistered)
+
+	reg.Unregister("CUSTOM-MIXED-CASE")
+	assert.NotContains(t, reg.Names(), normalizedScheme)
+	_, err = reg.LoadFS(t.Context(), nil, normalizedScheme+"://bucket/key")
+	require.ErrorIs(t, err, io.ErrIOSchemeNotFound)
+}
+
 func TestLoadFS(t *testing.T) {
 	ctx := context.Background()
 
