@@ -91,7 +91,12 @@ func init() {
 			cfg.Region = region
 		}
 
-		return NewCatalog(ctx, name, cfg, props, WithIORegistry(registry))
+		cat, err := NewCatalog(ctx, name, cfg, props, WithIORegistry(registry))
+		if err != nil {
+			return nil, err
+		}
+
+		return cat, nil
 	}))
 }
 

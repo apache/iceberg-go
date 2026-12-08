@@ -230,3 +230,27 @@ func TestDynamoDBLoaderUsesScopedIORegistry(t *testing.T) {
 	require.Positive(t, hits.Load())
 	require.Same(t, registry, loaded.(*Catalog).ioRegistry)
 }
+
+// Failed catalog.Load returns an untyped nil catalog interface rather than a typed-nil *Catalog.
+func TestDynamoDBLoaderReturnsNilOnError(t *testing.T) {
+	cfg := aws.Config{Region: "us-east-1", Credentials: aws.AnonymousCredentials{}}
+	ctx := awsconfig.NewContext(t.Context(), &cfg)
+
+	for _, tc := range []struct {
+		name string
+		opts []catalog.LoadOption
+	}{
+		{name: "default registry"},
+		{name: "scoped registry", opts: []catalog.LoadOption{catalog.WithIORegistry(&iceio.Registry{})}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			loaded, err := catalog.Load(ctx, "loader", iceberg.Properties{
+				"type":      "dynamodb",
+				"warehouse": "",
+			}, tc.opts...)
+			require.ErrorContains(t, err, "requires a warehouse")
+			// Use == nil directly; testify's require.Nil treats a typed-nil *Catalog as nil.
+			require.Truef(t, loaded == nil, "expected untyped nil catalog interface, got %T", loaded)
+		})
+	}
+}
