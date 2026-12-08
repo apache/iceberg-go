@@ -627,6 +627,58 @@ func detachFields(fields []NestedField) []NestedField {
 	return out
 }
 
+// ownFields is detachFields for constructors: it also replaces pointers to
+// composite types with the values they point to (see normalizeType).
+func ownFields(fields []NestedField) []NestedField {
+	out := detachFields(fields)
+	for i := range out {
+		out[i].Type = normalizeType(out[i].Type)
+	}
+
+	return out
+}
+
+// compositePointer is implemented only by *StructType, *ListType and
+// *MapType: deref has a pointer receiver, so the value types lack it.
+type compositePointer interface{ deref() Type }
+
+func (s *StructType) deref() Type {
+	if s == nil {
+		return StructType{}
+	}
+
+	return *s
+}
+
+func (l *ListType) deref() Type {
+	if l == nil {
+		return ListType{}
+	}
+
+	return *l
+}
+
+func (m *MapType) deref() Type {
+	if m == nil {
+		return MapType{}
+	}
+
+	return *m
+}
+
+// normalizeType replaces a pointer to a StructType, ListType or MapType with
+// the value it points to; a nil pointer becomes the zero value. The pointer
+// types still implement Type through the value method set, but every type
+// switch in this module matches the values, so a pointer kept in a schema
+// would break field lookups without any error.
+func normalizeType(t Type) Type {
+	if p, ok := t.(compositePointer); ok {
+		return p.deref()
+	}
+
+	return t
+}
+
 // StructType is a struct type. It is an immutable value: build one with
 // NewStructType and read its fields with NumFields, Field, All or Fields.
 // Copies of a StructType share their fields, which nothing can change. The
@@ -642,13 +694,14 @@ func newStructType(fields []NestedField) StructType {
 
 // NewStructType returns a struct type with the given fields. The fields are
 // copied, so later changes to a slice passed with fields... do not affect the
-// returned type.
+// returned type. A field type given as a pointer, such as *StructType, is
+// stored as the value it points to.
 func NewStructType(fields ...NestedField) StructType {
 	if fields == nil {
 		return StructType{}
 	}
 
-	return newStructType(detachFields(fields))
+	return newStructType(ownFields(fields))
 }
 
 // fieldList returns the struct's own fields, for read-only use inside this
@@ -661,8 +714,10 @@ func (s StructType) fieldList() []NestedField {
 	return s.p.fields
 }
 
+// Equals reports whether other is an equal struct type. A *StructType argument is
+// compared by the value it points to, so a.Equals(&b) and (&b).Equals(a) agree.
 func (s StructType) Equals(other Type) bool {
-	st, ok := other.(StructType)
+	st, ok := normalizeType(other).(StructType)
 	if !ok {
 		return false
 	}
@@ -756,7 +811,8 @@ func (s StructType) String() string {
 }
 
 // ListType is a list type. It is an immutable value: build one with
-// NewListType.
+// NewListType. The zero ListType has no element type and is not a valid list
+// type: it equals only another zero ListType and does not marshal to JSON.
 type ListType struct{ p *listType }
 
 type listType struct {
@@ -766,9 +822,10 @@ type listType struct {
 }
 
 // NewListType returns a list type whose element field has the given ID, type
-// and required flag.
+// and required flag. An element type given as a pointer, such as *StructType,
+// is stored as the value it points to.
 func NewListType(elementID int, element Type, required bool) ListType {
-	return ListType{p: &listType{elementID: elementID, element: element, elementRequired: required}}
+	return ListType{p: &listType{elementID: elementID, element: normalizeType(element), elementRequired: required}}
 }
 
 func (l ListType) data() listType {
@@ -802,16 +859,28 @@ func (l ListType) MarshalJSON() ([]byte, error) {
 	})
 }
 
+// Equals reports whether other is an equal list type. A *ListType argument is
+// compared by the value it points to, so a.Equals(&b) and (&b).Equals(a) agree.
 func (l ListType) Equals(other Type) bool {
-	rhs, ok := other.(ListType)
+	rhs, ok := normalizeType(other).(ListType)
 	if !ok {
 		return false
 	}
 	a, b := l.data(), rhs.data()
 
 	return a.elementID == b.elementID &&
-		a.element.Equals(b.element) &&
+		typesEqual(a.element, b.element) &&
 		a.elementRequired == b.elementRequired
+}
+
+// typesEqual reports whether a and b are equal types. A nil type, as held by
+// a zero ListType or MapType, equals only another nil type.
+func typesEqual(a, b Type) bool {
+	if a == nil || b == nil {
+		return a == nil && b == nil
+	}
+
+	return a.Equals(b)
 }
 
 func (l ListType) Fields() []NestedField {
@@ -860,6 +929,8 @@ func (l *ListType) UnmarshalJSON(b []byte) error {
 }
 
 // MapType is a map type. It is an immutable value: build one with NewMapType.
+// The zero MapType has no key or value type and is not a valid map type: it
+// equals only another zero MapType and does not marshal to JSON.
 type MapType struct{ p *mapType }
 
 type mapType struct {
@@ -871,11 +942,12 @@ type mapType struct {
 }
 
 // NewMapType returns a map type with the given key and value fields. Map keys
-// are always required.
+// are always required. Key and value types given as pointers, such as
+// *StructType, are stored as the values they point to.
 func NewMapType(keyID int, key Type, valueID int, value Type, valueRequired bool) MapType {
 	return MapType{p: &mapType{
-		keyID: keyID, keyType: key,
-		valueID: valueID, valueType: value, valueRequired: valueRequired,
+		keyID: keyID, keyType: normalizeType(key),
+		valueID: valueID, valueType: normalizeType(value), valueRequired: valueRequired,
 	}}
 }
 
@@ -919,17 +991,19 @@ func (m MapType) MarshalJSON() ([]byte, error) {
 	})
 }
 
+// Equals reports whether other is an equal map type. A *MapType argument is
+// compared by the value it points to, so a.Equals(&b) and (&b).Equals(a) agree.
 func (m MapType) Equals(other Type) bool {
-	rhs, ok := other.(MapType)
+	rhs, ok := normalizeType(other).(MapType)
 	if !ok {
 		return false
 	}
 	a, b := m.data(), rhs.data()
 
 	return a.keyID == b.keyID &&
-		a.keyType.Equals(b.keyType) &&
+		typesEqual(a.keyType, b.keyType) &&
 		a.valueID == b.valueID &&
-		a.valueType.Equals(b.valueType) &&
+		typesEqual(a.valueType, b.valueType) &&
 		a.valueRequired == b.valueRequired
 }
 

@@ -36,6 +36,11 @@ import (
 // multiple fields. The fields are only exported via accessor methods
 // rather than exposing the slice directly in order to ensure a schema
 // as immutable.
+//
+// A *Schema shared with other code must not be overwritten, whether by
+// assigning to *s or by decoding into it with json.Unmarshal: the change
+// reaches every holder of the pointer and races with concurrent readers.
+// Decode into a new Schema instead.
 type Schema struct {
 	ID int `json:"schema-id"`
 
@@ -85,11 +90,12 @@ func NewSchema(id int, fields ...NestedField) *Schema {
 // [BinaryLiteral] or [FixedLiteral], the form they take in metadata JSON.
 // Date, time and timestamp defaults are stored as ISO-8601 strings, such as
 // "2017-11-16", for the same reason. Byte slices inside other defaults are
-// left as they are. The provided fields
-// and types are not modified, and the schema keeps its own copy of
-// identifierIDs.
+// left as they are. The provided fields and types are not modified, and the
+// schema keeps its own copy of fields, of their container defaults and of
+// identifierIDs. A field type given as a pointer, such as *StructType, is
+// stored as the value it points to.
 func NewSchemaWithIdentifiers(id int, identifierIDs []int, fields ...NestedField) *Schema {
-	fields, _ = normalizeDefaults(detachFields(fields))
+	fields, _ = normalizeDefaults(ownFields(fields))
 	s := &Schema{ID: id, fields: fields, identifierFieldIDs: slices.Clone(identifierIDs)}
 	s.init()
 
@@ -415,6 +421,8 @@ func (s *Schema) FieldIDs() []int {
 	return slices.Collect(maps.Values(idx))
 }
 
+// UnmarshalJSON replaces s with the decoded schema. Decode only into a Schema
+// no other code holds; see [Schema].
 func (s *Schema) UnmarshalJSON(b []byte) error {
 	aux := struct {
 		Type               *string         `json:"type"`
@@ -1035,7 +1043,7 @@ func visitStructPreOrder[T any](obj StructType, visitor PreOrderSchemaVisitor[T]
 
 	for i, f := range obj.fieldList() {
 		results[i] = func() T {
-			return visitFieldPreOrder(f, visitor)
+			return visitFieldPreOrder(f.detached(), visitor)
 		}
 	}
 
@@ -1795,6 +1803,7 @@ func visitStructWithPartner[T, P any](st StructType, partner P, visitor SchemaWi
 	fieldResults := make([]T, len(st.fieldList()))
 
 	for i, f := range st.fieldList() {
+		f = f.detached()
 		fieldPartner := accessor.FieldPartner(partner, f.ID, f.Name)
 		if bf != nil {
 			bf.BeforeField(f, fieldPartner)
