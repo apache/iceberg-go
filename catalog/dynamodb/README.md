@@ -19,7 +19,9 @@
 
 Import `github.com/apache/iceberg-go/catalog/dynamodb` to register the catalog.
 The AWS SDK default credential chain is used by `catalog.Load`. `NewCatalog`
-accepts an `aws.Config` for custom credentials, transports, and retry settings.
+accepts an `aws.Config` for custom credentials, transports, and retry settings,
+along with `WithClientOptions` for SDK client overrides and `WithIORegistry` for
+a catalog-scoped FileIO registry.
 
 | Property | Meaning |
 | --- | --- |
