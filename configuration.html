@@ -492,6 +492,9 @@ SDK default credential chain.</p>
 <tr><td><code>client.region</code></td><td>AWS region override.</td></tr>
 </tbody></table>
 </div>
+<p><code>NewCatalog</code> accepts <code>WithClientOptions</code> to configure the AWS SDK DynamoDB
+client and <code>WithIORegistry(registry *io.Registry)</code> to use a catalog-scoped
+FileIO registry.</p>
 <p>Use separate backing tables for separate logical catalogs. See the
 <a href="https://github.com/apache/iceberg-go/blob/main/catalog/dynamodb/README.md">DynamoDB catalog guide</a>
 for namespace rules and coordination with other Iceberg clients.</p>
@@ -664,10 +667,11 @@ if err := registry.Register(&quot;myfs&quot;, myFactory); err != nil {
 fs, err := registry.LoadFS(ctx, props, &quot;myfs://bucket/key&quot;)
 </code></pre>
 <p><code>io.NewRegistry()</code> copies schemes already registered globally (including blank-imported cloud backends) but keeps later registrations independent. <code>registry.Clone()</code> makes an isolated copy of another registry. <code>registry.Names()</code> lists the schemes registered in that instance. <code>registry.LoadFSFunc()</code> is the lazy factory equivalent. Global <code>io.LoadFS()</code> and <code>io.LoadFSFunc()</code> continue using the default registry.</p>
-<p>For DynamoDB, pass <code>catalog.WithIORegistry(registry)</code> to <code>catalog.Load</code> or
-<code>(*catalog.Registry).Load</code> to select FileIO. Glue, Hadoop, Hive, REST, and SQL
-accept the same load option and also provide their own <code>WithIORegistry</code> option
-in <code>NewCatalog</code>. View metadata helpers accept <code>view.WithIORegistry(registry)</code>.</p>
+<p>Pass <code>catalog.WithIORegistry(registry)</code> to <code>catalog.Load</code> or
+<code>(*catalog.Registry).Load</code> for any built-in catalog, or pass each catalog's
+<code>WithIORegistry(registry)</code> option directly to <code>NewCatalog</code> in DynamoDB, Glue,
+Hadoop, Hive, REST, or SQL. View metadata helpers accept
+<code>view.WithIORegistry(registry)</code>.</p>
 <p>Omitting the option or passing nil uses the global registry. An empty
 non-nil registry has no registered schemes. A custom factory must implement
 <code>catalog.IORegistryRegistrar</code> to receive a non-nil scoped registry. Otherwise the
