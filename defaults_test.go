@@ -273,15 +273,20 @@ func TestNewSchemaNormalizesStringTemporalDefaults(t *testing.T) {
 	assert.Same(t, canonicalInner, canonicalSchema.FieldsRef(internal.SchemaRef{})[0].Type)
 }
 
-// Per issue 2839, an unparseable temporal string or one whose UTC instant falls
-// outside the supported range is kept as it is by NewSchema, so writing the
-// schema reports it instead of silently writing an invalid value.
+// Per issue 2839 and Iceberg Java's DateTimeUtil (which uses ISO_LOCAL_DATE and
+// formats years outside 0000 to 9999 with an explicit sign such as "+10000-01-01"
+// or "-0001-01-01"), a string temporal default that StringLiteral.To cannot parse
+// or whose UTC instant falls outside 0000 to 9999 is kept as written across
+// NewSchema, MarshalJSON, and UnmarshalJSON so existing tables remain writable.
 func TestNewSchemaKeepsUnparseableStringTemporalDefault(t *testing.T) {
 	tests := []struct {
 		name  string
 		typ   iceberg.Type
 		value string
 	}{
+		{"java date after 9999", iceberg.PrimitiveTypes.Date, "+10000-01-01"},
+		{"java negative year date", iceberg.PrimitiveTypes.Date, "-0001-01-01"},
+		{"java timestamptz after 9999", iceberg.PrimitiveTypes.TimestampTz, "+10000-01-01T00:00:00+00:00"},
 		{"invalid timestamptz", iceberg.PrimitiveTypes.TimestampTz, "not-a-timestamp"},
 		{"timestamptz missing offset", iceberg.PrimitiveTypes.TimestampTz, "2017-11-16T22:31:08"},
 		{"timestamp with unexpected offset", iceberg.PrimitiveTypes.Timestamp, "2017-11-16T22:31:08+00:00"},
@@ -295,11 +300,31 @@ func TestNewSchemaKeepsUnparseableStringTemporalDefault(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			sc := iceberg.NewSchema(0, iceberg.NestedField{
-				ID: 1, Name: "col", Type: tt.typ, InitialDefault: tt.value,
+				ID: 1, Name: "col", Type: tt.typ,
+				InitialDefault: tt.value, WriteDefault: tt.value,
 			})
 			assert.Equal(t, tt.value, sc.Field(0).InitialDefault)
-			_, err := json.Marshal(sc)
-			assert.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+			assert.Equal(t, tt.value, sc.Field(0).WriteDefault)
+
+			data, err := json.Marshal(sc)
+			require.NoError(t, err)
+
+			var raw struct {
+				Fields []struct {
+					InitialDefault string `json:"initial-default"`
+					WriteDefault   string `json:"write-default"`
+				} `json:"fields"`
+			}
+			require.NoError(t, json.Unmarshal(data, &raw))
+			require.Len(t, raw.Fields, 1)
+			assert.Equal(t, tt.value, raw.Fields[0].InitialDefault)
+			assert.Equal(t, tt.value, raw.Fields[0].WriteDefault)
+
+			var decoded iceberg.Schema
+			require.NoError(t, json.Unmarshal(data, &decoded))
+			assert.Equal(t, tt.value, decoded.Field(0).InitialDefault)
+			assert.Equal(t, tt.value, decoded.Field(0).WriteDefault)
+			assert.True(t, sc.Equals(&decoded))
 		})
 	}
 }

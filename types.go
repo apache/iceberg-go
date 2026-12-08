@@ -411,17 +411,21 @@ func defaultValueToJSON(typ Type, value any) (any, error) {
 // offset for timestamptz/timestamptz_ns and the type's precision), and reports
 // false for any other value.
 //
-// It returns an error for a string that cannot be parsed or a value that has
-// no string form that reads back: a date or timestamp outside the years 0000
-// to 9999, which Go formats without the sign Java writes (such as
+// For a string that [StringLiteral.To] cannot parse (such as Java's
+// "+10000-01-01" for years after 9999) or whose UTC value falls outside the
+// years 0000 to 9999, it reports false with a nil error so callers keep the
+// string as written. It returns an error for a typed or legacy numeric value
+// that has no string form that reads back: a date or timestamp outside the
+// years 0000 to 9999, which Go formats without the sign Java writes (such as
 // "+10183-09-21") and [StringLiteral.To] cannot parse, or a time outside a
 // single day.
 func temporalDefaultString(typ Type, value any) (string, bool, error) {
 	raw := value
-	if s, isStr := value.(string); isStr && isTemporalType(typ) {
+	s, isStr := value.(string)
+	if isStr && isTemporalType(typ) {
 		lit, err := StringLiteral(s).To(typ)
 		if err != nil {
-			return "", true, fmt.Errorf("%w: %w", ErrInvalidArgument, err)
+			return "", false, nil
 		}
 		raw = lit.Any()
 	}
@@ -464,6 +468,10 @@ func temporalDefaultString(typ Type, value any) (string, bool, error) {
 		return "", false, nil
 	}
 	if year := tm.Year(); year < 0 || year > 9999 {
+		if isStr {
+			return "", false, nil
+		}
+
 		return "", true, fmt.Errorf("%w: %s default %v is in year %d, outside the supported years 0000 to 9999",
 			ErrInvalidArgument, typ, value, year)
 	}
@@ -551,7 +559,8 @@ func decodeNestedFieldDefault(raw json.RawMessage, typ Type, allowExpression boo
 	}
 	// Normalize string temporal defaults to the canonical ISO-8601 form that
 	// NewSchema stores, so equivalent offsets or fractional digits compare
-	// equal. An unparseable or out-of-range string stays as read; writing it fails.
+	// equal. An unparseable or out-of-range string (such as Java's "+10000-01-01")
+	// stays as written across decode and marshal.
 	if s, ok, err := temporalDefaultString(typ, value); ok && err == nil {
 		return s, nil
 	}

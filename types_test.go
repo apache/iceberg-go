@@ -1132,36 +1132,42 @@ func TestNestedFieldNormalizesStringTemporalDefaults(t *testing.T) {
 		`"initial-default":"2017-11-16T22:31:08.123456+00:00"}`, string(actual))
 }
 
-// Per issue 2839, an unparseable or out-of-range temporal string default still
-// loads as read, and writing it fails with ErrInvalidArgument.
+// Per issue 2839 and Iceberg Java's DateTimeUtil (which formats years outside
+// 0000 to 9999 with a sign, such as "+10000-01-01" or "-0001-01-01"), a string
+// temporal default that StringLiteral.To cannot parse or whose UTC instant
+// falls outside 0000 to 9999 is kept as written across UnmarshalJSON and
+// MarshalJSON so tables with such defaults still commit.
 func TestNestedFieldKeepsUnparseableStringTemporalDefault(t *testing.T) {
 	tests := []struct {
-		name    string
-		typ     string
-		value   string
-		badCast bool
+		name  string
+		typ   string
+		value string
 	}{
-		{"invalid string", "timestamptz", "not-a-timestamp", true},
-		{"offset shifts past year 9999", "timestamptz", "9999-12-31T23:30:00-01:00", false},
+		{"java date after 9999", "date", "+10000-01-01"},
+		{"java negative year date", "date", "-0001-01-01"},
+		{"java timestamptz after 9999", "timestamptz", "+10000-01-01T00:00:00+00:00"},
+		{"offset shifts past year 9999", "timestamptz", "9999-12-31T23:30:00-01:00"},
+		{"offset shifts before year 0000", "timestamptz", "0000-01-01T00:30:00+01:00"},
+		{"timestamptz_ns overflows int64 nanos", "timestamptz_ns", "2262-04-11T23:47:16.854775808Z"},
+		{"invalid string", "timestamptz", "not-a-timestamp"},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			for _, key := range []string{"initial-default", "write-default"} {
+				input := `{"id":1,"name":"col","type":"` + tt.typ +
+					`","required":false,"` + key + `":"` + tt.value + `"}`
 				var field iceberg.NestedField
-				require.NoError(t, json.Unmarshal([]byte(`{"id":1,"name":"ts","type":"`+tt.typ+
-					`","required":false,"`+key+`":"`+tt.value+`"}`), &field), key)
+				require.NoError(t, json.Unmarshal([]byte(input), &field), key)
 				if key == "initial-default" {
 					assert.Equal(t, tt.value, field.InitialDefault, key)
 				} else {
 					assert.Equal(t, tt.value, field.WriteDefault, key)
 				}
 
-				_, err := json.Marshal(field)
-				assert.ErrorIs(t, err, iceberg.ErrInvalidArgument, key)
-				if tt.badCast {
-					assert.ErrorIs(t, err, iceberg.ErrBadCast, key)
-				}
+				actual, err := json.Marshal(field)
+				require.NoError(t, err, key)
+				assert.JSONEq(t, input, string(actual), key)
 			}
 		})
 	}

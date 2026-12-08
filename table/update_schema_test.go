@@ -3099,6 +3099,40 @@ func TestUnionByNameKeepsUnchangedTemporalWriteDefault(t *testing.T) {
 	assert.Empty(t, updates, "UpdateColumn to equivalent offset spelling must not produce a schema update")
 }
 
+// Per issue 2839 and Iceberg Java's DateTimeUtil (which writes years after 9999
+// as "+10000-01-01"), a table whose historical schema carries a Java-formatted
+// extended-year temporal string default must keep serializing cleanly when
+// metadata is committed, even after that column is dropped.
+func TestMetadataPreservesJavaExtendedYearTemporalDefaultAfterDrop(t *testing.T) {
+	var initial iceberg.Schema
+	require.NoError(t, json.Unmarshal([]byte(`{"type":"struct","schema-id":0,"fields":[`+
+		`{"id":1,"name":"id","type":"int","required":true},`+
+		`{"id":2,"name":"far_future","type":"date","required":false,"initial-default":"+10000-01-01","write-default":"+10000-01-01"}]}`), &initial))
+
+	meta, err := NewMetadata(&initial, iceberg.UnpartitionedSpec, UnsortedSortOrder, "s3://bucket/tbl",
+		iceberg.Properties{PropertyFormatVersion: "3"})
+	require.NoError(t, err)
+	txn := New([]string{"tbl"}, meta, "", nil, nil).NewTransaction()
+
+	require.NoError(t, txn.UpdateSchema(true, false).DeleteColumn([]string{"far_future"}).Commit())
+
+	built, err := txn.meta.Build()
+	require.NoError(t, err)
+
+	raw, err := json.Marshal(built)
+	require.NoError(t, err)
+
+	reloaded, err := ParseMetadataBytes(raw)
+	require.NoError(t, err)
+	require.Len(t, reloaded.Schemas(), 2)
+	historicalField, ok := reloaded.Schemas()[0].FindFieldByID(2)
+	require.True(t, ok)
+	assert.Equal(t, "+10000-01-01", historicalField.InitialDefault)
+	assert.Equal(t, "+10000-01-01", historicalField.WriteDefault)
+	_, ok = reloaded.CurrentSchema().FindFieldByID(2)
+	assert.False(t, ok)
+}
+
 func TestUnionByNameRejectsInvalidAddedColumnDefault(t *testing.T) {
 	current := iceberg.NewSchema(1,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
