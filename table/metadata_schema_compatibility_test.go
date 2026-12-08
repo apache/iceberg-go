@@ -70,21 +70,21 @@ func TestUnknownTypeValidatorRetainsErrorBehavior(t *testing.T) {
 		{
 			name: "list element requires optional unknown",
 			validate: func() error {
-				return validator.List(*iceberg.NewListType(2, iceberg.UnknownType{}, true), nil)
+				return validator.List(iceberg.NewListType(2, iceberg.UnknownType{}, true), nil)
 			},
 			want: "unknown type field 'element' (id: 2) must be optional, but was marked required",
 		},
 		{
 			name: "map key requires optional unknown",
 			validate: func() error {
-				return validator.Map(*iceberg.NewMapType(3, iceberg.UnknownType{}, 4, iceberg.StringType{}, false), nil, nil)
+				return validator.Map(iceberg.NewMapType(3, iceberg.UnknownType{}, 4, iceberg.StringType{}, false), nil, nil)
 			},
 			want: "unknown type field 'key' (id: 3) must be optional, but was marked required",
 		},
 		{
 			name: "map value requires optional unknown",
 			validate: func() error {
-				return validator.Map(*iceberg.NewMapType(3, iceberg.StringType{}, 4, iceberg.UnknownType{}, true), nil, nil)
+				return validator.Map(iceberg.NewMapType(3, iceberg.StringType{}, 4, iceberg.UnknownType{}, true), nil, nil)
 			},
 			want: "unknown type field 'value' (id: 4) must be optional, but was marked required",
 		},
@@ -160,9 +160,9 @@ func TestUnknownTypeValidatorPreservesChildErrorPriority(t *testing.T) {
 	require.ErrorIs(t, validator.Field(iceberg.NestedField{
 		ID: 1, Name: "field", Type: iceberg.UnknownType{}, Required: true,
 	}, childErr), childErr)
-	require.ErrorIs(t, validator.List(*iceberg.NewListType(2, iceberg.UnknownType{}, true), childErr), childErr)
+	require.ErrorIs(t, validator.List(iceberg.NewListType(2, iceberg.UnknownType{}, true), childErr), childErr)
 
-	mapType := *iceberg.NewMapType(3, iceberg.UnknownType{}, 4, iceberg.UnknownType{}, true)
+	mapType := iceberg.NewMapType(3, iceberg.UnknownType{}, 4, iceberg.UnknownType{}, true)
 	require.ErrorIs(t, validator.Map(mapType, childErr, nil), childErr)
 	require.ErrorIs(t, validator.Map(mapType, nil, childErr), childErr)
 }

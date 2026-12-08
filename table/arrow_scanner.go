@@ -1738,14 +1738,14 @@ type arrowScanInvariants struct {
 // collectLeafIDs recursively collects leaf field IDs from a type
 func collectLeafIDs(typ iceberg.Type, fieldID int, idset set[int]) {
 	switch t := typ.(type) {
-	case *iceberg.MapType:
+	case iceberg.MapType:
 		// For maps, collect leaf IDs from both key and value
 		collectLeafIDs(t.KeyType(), t.KeyID(), idset)
 		collectLeafIDs(t.ValueType(), t.ValueID(), idset)
-	case *iceberg.ListType:
+	case iceberg.ListType:
 		// For lists, collect leaf IDs from the element
 		collectLeafIDs(t.Element(), t.ElementID(), idset)
-	case *iceberg.StructType:
+	case iceberg.StructType:
 		// For structs, collect leaf IDs from all fields
 		for _, field := range t.Fields() {
 			collectLeafIDs(field.Type, field.ID, idset)
@@ -2097,7 +2097,7 @@ func (as *arrowScan) projectEqualityDeleteFields(
 
 	for _, projectedField := range missingFields {
 		projectedIDs[projectedField.ID] = struct{}{}
-		if _, isStruct := projectedField.Type.(*iceberg.StructType); !isStruct {
+		if _, isStruct := projectedField.Type.(iceberg.StructType); !isStruct {
 			continue
 		}
 
@@ -2178,7 +2178,7 @@ func positionDeleteFallbackNumericField(fields []iceberg.NestedField) (iceberg.N
 		switch typ := field.Type.(type) {
 		case iceberg.BooleanType, iceberg.Int32Type, iceberg.Int64Type, iceberg.Float32Type, iceberg.Float64Type:
 			return field, true
-		case *iceberg.StructType:
+		case iceberg.StructType:
 			if nested, found := positionDeleteFallbackNumericField(typ.Fields()); found {
 				return nested, true
 			}
@@ -3158,16 +3158,15 @@ func canReuseFlatProjection(requested, fileSchema *iceberg.Schema, input, output
 		return false
 	}
 
-	fields := requested.FieldsRef(iceinternal.SchemaRef{})
-	if len(fields) != input.NumFields() || len(fields) != output.NumFields() {
+	if n := requested.NumFields(); n != input.NumFields() || n != output.NumFields() {
 		return false
 	}
 
-	for i, field := range fields {
+	for i, field := range requested.All() {
 		if _, ok := field.Type.(iceberg.PrimitiveType); !ok {
 			return false
 		}
-		fileField, ok := fileSchema.FindFieldByIDRef(field.ID, iceinternal.SchemaRef{})
+		fileField, ok := fileSchema.FindFieldByID(field.ID)
 		if !ok || fileField.Name != field.Name || !fileField.Type.Equals(field.Type) {
 			return false
 		}

@@ -606,8 +606,9 @@ func TestManifestEntrySchemaForRejectsInvalidTypesAfterCacheHit(t *testing.T) {
 	for _, typ := range []Type{
 		unsupportedCodecPartitionType{},
 		VariantType{},
-		&StructType{}, &ListType{elementID: 2, element: Int64Type{}},
-		&MapType{keyID: 2, keyType: StringType{}, valueID: 3, valueType: Int64Type{}},
+		StructType{},
+		NewListType(2, Int64Type{}, false),
+		NewMapType(2, StringType{}, 3, Int64Type{}, false),
 	} {
 		schema := NewSchema(1, NestedField{ID: 1, Name: "source", Type: typ})
 		_, wantErr := partitionTypeToAvroSchema(spec.PartitionType(schema))

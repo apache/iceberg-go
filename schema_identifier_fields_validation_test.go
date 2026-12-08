@@ -35,9 +35,9 @@ func TestValidateIdentifierFields(t *testing.T) {
 		{"root", []int{1}, []NestedField{requiredID}, ""},
 		{"nested required struct", []int{2}, []NestedField{{
 			ID: 1, Name: "outer", Required: true,
-			Type: &StructType{fields: []NestedField{{
+			Type: newStructType([]NestedField{{
 				ID: 2, Name: "id", Type: PrimitiveTypes.Int64, Required: true,
-			}}},
+			}}),
 		}}, ""},
 		{"unknown field", []int{99}, []NestedField{requiredID}, "does not exist"},
 		{"optional field", []int{1}, []NestedField{{
@@ -59,24 +59,21 @@ func TestValidateIdentifierFields(t *testing.T) {
 			ID: 1, Name: "id", Type: &Int64Type{}, Required: true,
 		}}, ""},
 		{"struct", []int{1}, []NestedField{{
-			ID: 1, Name: "id", Type: &StructType{fields: nil}, Required: true,
+			ID: 1, Name: "id", Type: newStructType(nil), Required: true,
 		}}, "must be primitive"},
 		{"optional struct parent", []int{2}, []NestedField{{
 			ID: 1, Name: "outer",
-			Type: &StructType{fields: []NestedField{{
+			Type: newStructType([]NestedField{{
 				ID: 2, Name: "id", Type: PrimitiveTypes.Int64, Required: true,
-			}}},
+			}}),
 		}}, "optional field"},
 		{"list element", []int{2}, []NestedField{{
 			ID: 1, Name: "items", Required: true,
-			Type: &ListType{elementID: 2, element: PrimitiveTypes.Int64, elementRequired: true},
+			Type: NewListType(2, PrimitiveTypes.Int64, true),
 		}}, "cannot be nested"},
 		{"map value", []int{3}, []NestedField{{
 			ID: 1, Name: "tags", Required: true,
-			Type: &MapType{
-				keyID: 2, keyType: PrimitiveTypes.String,
-				valueID: 3, valueType: PrimitiveTypes.Int64, valueRequired: true,
-			},
+			Type: NewMapType(2, PrimitiveTypes.String, 3, PrimitiveTypes.Int64, true),
 		}}, "cannot be nested"},
 		{"duplicate identifier", []int{1, 1}, []NestedField{requiredID}, "duplicate identifier"},
 	}

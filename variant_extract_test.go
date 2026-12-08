@@ -202,8 +202,6 @@ func TestColumnPathSegments(t *testing.T) {
 	topLevel := NewSchema(0, NestedField{ID: 2, Name: "a.b", Type: VariantType{}})
 	assert.Equal(t, []string{"a.b"}, topLevel.columnPathSegments(2))
 
-	nested := NewSchema(0, NestedField{ID: 2, Name: "wrap.per", Type: &StructType{
-		fields: []NestedField{{ID: 3, Name: "pay.load", Type: VariantType{}}},
-	}})
+	nested := NewSchema(0, NestedField{ID: 2, Name: "wrap.per", Type: newStructType([]NestedField{{ID: 3, Name: "pay.load", Type: VariantType{}}})})
 	assert.Equal(t, []string{"wrap.per", "pay.load"}, nested.columnPathSegments(3))
 }

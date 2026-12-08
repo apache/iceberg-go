@@ -545,7 +545,7 @@ func TestInspectSnapshotsSchema(t *testing.T) {
 	require.False(t, fields[4].Required, "manifest_list is optional")
 	require.False(t, fields[5].Required, "summary is optional")
 
-	m, ok := fields[5].Type.(*iceberg.MapType)
+	m, ok := fields[5].Type.(iceberg.MapType)
 	require.True(t, ok, "summary must be a map")
 	require.Equal(t, 7, m.KeyID())
 	require.Equal(t, 8, m.ValueID())
@@ -1148,8 +1148,8 @@ func TestInspectManifestsSchema(t *testing.T) {
 		require.False(t, fields[idx].Required)
 	}
 	require.True(t, fields[11].Required)
-	require.True(t, fields[11].Type.(*iceberg.ListType).ElementRequired())
-	require.Equal(t, 9, fields[11].Type.(*iceberg.ListType).ElementID())
+	require.True(t, fields[11].Type.(iceberg.ListType).ElementRequired())
+	require.Equal(t, 9, fields[11].Type.(iceberg.ListType).ElementID())
 
 	arrowSchema, err := table.SchemaToArrowSchema(sc, nil, true, false)
 	require.NoError(t, err)
@@ -1159,7 +1159,7 @@ func TestInspectManifestsSchema(t *testing.T) {
 	}
 	require.False(t, arrowSchema.Field(11).Nullable)
 
-	partitionSummary := fields[11].Type.(*iceberg.ListType).Element().(*iceberg.StructType)
+	partitionSummary := fields[11].Type.(iceberg.ListType).Element().(iceberg.StructType)
 	require.Equal(t,
 		[]string{"contains_null", "contains_nan", "lower_bound", "upper_bound"},
 		testFieldNames(iceberg.NewSchema(0, partitionSummary.Fields()...)))
@@ -2780,7 +2780,7 @@ func TestEntriesSchema(t *testing.T) {
 	require.Equal(t, 2, sc.Fields()[4].ID)
 	require.True(t, sc.Fields()[4].Required)
 
-	dataFile := sc.Fields()[4].Type.(*iceberg.StructType)
+	dataFile := sc.Fields()[4].Type.(iceberg.StructType)
 	require.Equal(t, 134, dataFile.Field(0).ID)
 	require.Equal(t, "file_path", dataFile.Field(1).Name)
 	require.Equal(t, 145, dataFile.Field(dataFile.NumFields()-1).ID)

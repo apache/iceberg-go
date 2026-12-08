@@ -502,7 +502,7 @@ func (p *PartitionSpec) addSpecFieldInternal(schema *Schema, targetName string, 
 				if !found {
 					return fmt.Errorf("%w: cannot find parent field %d for %s", ErrInvalidArgument, parentID, field.Name)
 				}
-				if _, ok := parent.Type.(*StructType); !ok {
+				if _, ok := parent.Type.(StructType); !ok {
 					return fmt.Errorf("%w: partition source field %s cannot be nested in %s", ErrInvalidArgument, field.Name, parent.Name)
 				}
 			}
@@ -978,7 +978,7 @@ func (ps *PartitionSpec) resolvedPartitionFields(schema *Schema) []resolvedParti
 	fields := make([]resolvedPartitionField, 0, len(ps.fields))
 	for _, field := range ps.fields {
 		sourceType := Type(UnknownType{})
-		if sourceField, ok := schema.FindFieldByIDRef(field.FirstSourceID(), internal.SchemaRef{}); ok {
+		if sourceField, ok := schema.FindFieldByID(field.FirstSourceID()); ok {
 			sourceType = sourceField.Type
 		}
 
@@ -1006,7 +1006,7 @@ func (ps *PartitionSpec) resolvedPartitionFields(schema *Schema) []resolvedParti
 // If a source column is missing, UnknownType is passed to the transform. This
 // retains the field's position and lets transforms with fixed result types,
 // such as bucket, continue to resolve their result type.
-func (ps *PartitionSpec) PartitionType(schema *Schema) *StructType {
+func (ps *PartitionSpec) PartitionType(schema *Schema) StructType {
 	nestedFields := make([]NestedField, len(ps.fields))
 	for i, field := range ps.fields {
 		sourceType := Type(UnknownType{})
@@ -1022,7 +1022,7 @@ func (ps *PartitionSpec) PartitionType(schema *Schema) *StructType {
 		}
 	}
 
-	return &StructType{fields: nestedFields}
+	return newStructType(nestedFields)
 }
 
 // PartitionToPath produces a proper partition path from the data and schema by

@@ -27,24 +27,18 @@ import (
 
 func TestIndexByNameNestedListAliases(t *testing.T) {
 	schema := NewSchema(1,
-		NestedField{ID: 1, Name: "payload", Type: &StructType{fields: []NestedField{
-			{ID: 2, Name: "list", Type: &ListType{
-				elementID: 3,
-				element: &StructType{fields: []NestedField{
-					{ID: 4, Name: "alpha", Type: PrimitiveTypes.Int64},
-					{ID: 5, Name: "hidden", Type: &StructType{fields: []NestedField{
-						{ID: 6, Name: "beta", Type: PrimitiveTypes.String},
-					}}},
-				}},
-			}},
-		}}},
+		NestedField{ID: 1, Name: "payload", Type: newStructType([]NestedField{
+			{ID: 2, Name: "list", Type: NewListType(3, newStructType([]NestedField{
+				{ID: 4, Name: "alpha", Type: PrimitiveTypes.Int64},
+				{ID: 5, Name: "hidden", Type: newStructType([]NestedField{
+					{ID: 6, Name: "beta", Type: PrimitiveTypes.String},
+				})},
+			}), false)},
+		})},
 		NestedField{ID: 7, Name: "sibling", Type: PrimitiveTypes.String},
-		NestedField{ID: 8, Name: "lookup", Type: &MapType{
-			keyID: 9, keyType: PrimitiveTypes.String,
-			valueID: 10, valueType: &StructType{fields: []NestedField{
-				{ID: 11, Name: "東京", Type: PrimitiveTypes.Int32},
-			}},
-		}},
+		NestedField{ID: 8, Name: "lookup", Type: NewMapType(9, PrimitiveTypes.String, 10, newStructType([]NestedField{
+			{ID: 11, Name: "東京", Type: PrimitiveTypes.Int32},
+		}), false)},
 	)
 
 	got, err := IndexByName(schema)
@@ -89,7 +83,7 @@ func TestIndexByNameDeepSiblingRestoration(t *testing.T) {
 	for depth := range 32 {
 		name := "nested_" + strconv.Itoa(depth)
 		fields = []NestedField{{
-			ID: depth + 2, Name: name, Type: &StructType{fields: fields},
+			ID: depth + 2, Name: name, Type: newStructType(fields),
 		}}
 		parts = append([]string{name}, parts...)
 	}

@@ -675,7 +675,7 @@ type snapshotPartitionPathKey struct {
 }
 
 type snapshotPartitionPathPlan struct {
-	partitionType *iceberg.StructType
+	partitionType iceberg.StructType
 	pathPlan      partitionPathPlan
 }
 

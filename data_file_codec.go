@@ -331,9 +331,7 @@ func partitionSchemaFingerprint(spec PartitionSpec, schema *Schema) (string, err
 	var key strings.Builder
 	for _, field := range spec.fields {
 		sourceType := Type(UnknownType{})
-		// ResultType only inspects the source type here; borrow it to avoid
-		// cloning nested source types on every schema-cache hit.
-		if sourceField, ok := schema.FindFieldByIDRef(field.FirstSourceID(), internal.SchemaRef{}); ok {
+		if sourceField, ok := schema.FindFieldByID(field.FirstSourceID()); ok {
 			sourceType = sourceField.Type
 		}
 		resultType := field.Transform.ResultType(sourceType)

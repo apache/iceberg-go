@@ -133,7 +133,7 @@ type partitionRecord = tblutils.PartitionRecord
 // binary values. It is only valid for the current evaluator call.
 type borrowedPartitionRecord struct {
 	partition     map[int]any
-	partitionType *iceberg.StructType
+	partitionType iceberg.StructType
 }
 
 func (p borrowedPartitionRecord) Size() int {
@@ -356,7 +356,7 @@ func flattenClassifiedManifestEntries(results []classifiedManifestEntries) *mani
 
 // GetPartitionRecord converts a DataFile's partition map into a positional
 // record ordered by the fields of the given partition struct type.
-func GetPartitionRecord(dataFile iceberg.DataFile, partitionType *iceberg.StructType) iceberg.StructLike {
+func GetPartitionRecord(dataFile iceberg.DataFile, partitionType iceberg.StructType) iceberg.StructLike {
 	return tblutils.NewPartitionRecord(dataFilePartition(dataFile), partitionType)
 }
 

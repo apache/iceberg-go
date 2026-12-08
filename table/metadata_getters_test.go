@@ -187,10 +187,10 @@ func TestMetadataSchemaGetterCopiesNestedValues(t *testing.T) {
 	originalFields := schema.Fields()
 
 	cloned := metadata.CurrentSchema()
-	fields := cloned.FieldsRef(iceinternal.SchemaRef{})
-	payload := fields[0].Type.(*iceberg.StructType)
-	payload.Field(1).Type.(*iceberg.ListType).Element().(*iceberg.StructType).Field(0).InitialDefault.([]any)[0].(map[string]any)["bytes"].([]byte)[0] = 99
-	payload.Field(2).Type.(*iceberg.MapType).ValueType().(*iceberg.StructType).Field(0).WriteDefault.(map[string]any)["values"].([]any)[0] = "changed"
+	fields := cloned.Fields()
+	payload := fields[0].Type.(iceberg.StructType)
+	payload.Field(1).Type.(iceberg.ListType).Element().(iceberg.StructType).Field(0).InitialDefault.([]any)[0].(map[string]any)["bytes"].([]byte)[0] = 99
+	payload.Field(2).Type.(iceberg.MapType).ValueType().(iceberg.StructType).Field(0).WriteDefault.(map[string]any)["values"].([]any)[0] = "changed"
 
 	require.Equal(t, originalFields, schema.Fields())
 }

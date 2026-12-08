@@ -206,7 +206,7 @@ func TestPhysicalSchemaKeyIgnoresMetadata(t *testing.T) {
 
 	fields = original.Fields()
 	fields[0].Doc = "root documentation"
-	children := fields[0].Type.(*iceberg.StructType).Fields()
+	children := fields[0].Type.(iceberg.StructType).Fields()
 	children[0].Doc = "value documentation"
 	children[0].InitialDefault = int64(7)
 	children[0].WriteDefault = int64(9)
@@ -275,7 +275,7 @@ func TestPhysicalSchemaKeyDistinguishesNestedLayouts(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			fields := schema.Fields()
-			children := fields[0].Type.(*iceberg.StructType).Fields()
+			children := fields[0].Type.(iceberg.StructType).Fields()
 			tc.change(&children)
 			fields[0].Type = iceberg.NewStructType(children...)
 			key, err := physicalSchemaKey(iceberg.NewSchema(1, fields...))
@@ -291,9 +291,8 @@ func TestPhysicalSchemaKeyInvalidSchema(t *testing.T) {
 		typ  iceberg.Type
 	}{
 		{"nil_type", nil},
-		{"nil_struct", (*iceberg.StructType)(nil)},
-		{"nil_list", (*iceberg.ListType)(nil)},
-		{"nil_map", (*iceberg.MapType)(nil)},
+		{"nil_list", iceberg.ListType{}},
+		{"nil_map", iceberg.MapType{}},
 		{"nil_struct_field", iceberg.NewStructType(iceberg.NestedField{ID: 2, Name: "child"})},
 		{"nil_list_element", iceberg.NewListType(2, nil, false)},
 		{"nil_map_key", iceberg.NewMapType(2, nil, 3, iceberg.PrimitiveTypes.String, false)},

@@ -36,7 +36,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/decimal"
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/iceberg-go"
-	iceberginternal "github.com/apache/iceberg-go/internal"
 	"github.com/twmb/avro/atype"
 	"golang.org/x/sync/errgroup"
 )
@@ -251,7 +250,7 @@ func (d *DataFileStatistics) PartitionValue(field iceberg.PartitionField, sc *ic
 		return nil
 	}
 
-	sourceField, ok := sc.FindFieldByIDRef(field.FirstSourceID(), iceberginternal.SchemaRef{})
+	sourceField, ok := sc.FindFieldByID(field.FirstSourceID())
 	if !ok {
 		panic(fmt.Errorf("%w: could not find source field in schema for %s",
 			iceberg.ErrInvalidSchema, field.String()))
@@ -324,8 +323,7 @@ func (d *DataFileStatistics) ToDataFile(opts DataFileOpts) iceberg.DataFile {
 	if !opts.Spec.Equals(*iceberg.UnpartitionedSpec) {
 		fieldIDToPartitionData = make(map[int]any, opts.Spec.NumFields())
 		for _, field := range opts.Spec.Fields() {
-			sourceField, sourceFieldFound := opts.Schema.FindFieldByIDRef(
-				field.FirstSourceID(), iceberginternal.SchemaRef{})
+			sourceField, sourceFieldFound := opts.Schema.FindFieldByID(field.FirstSourceID())
 			partitionVal, supplied := opts.PartitionValues[field.FieldID]
 			switch {
 			case partitionVal != nil || (supplied && opts.PreserveNullPartitionValues):

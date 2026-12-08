@@ -57,7 +57,7 @@ func BenchmarkInspectPartitionAggregation(b *testing.B) {
 
 func benchmarkInspectPartitionAggregation(
 	b *testing.B,
-	partitionType *iceberg.StructType,
+	partitionType iceberg.StructType,
 	files []iceberg.DataFile,
 	materialize bool,
 ) {
@@ -105,7 +105,7 @@ func benchmarkInspectPartitionAggregation(
 func benchmarkInspectPartitionFiles(
 	b *testing.B,
 	benchmark inspectPartitionAggregationBenchmarkCase,
-) (*iceberg.StructType, []iceberg.DataFile) {
+) (iceberg.StructType, []iceberg.DataFile) {
 	b.Helper()
 
 	schemaFields := make([]iceberg.NestedField, benchmark.fieldCount)
