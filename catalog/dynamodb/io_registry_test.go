@@ -68,10 +68,7 @@ func tableMetadataServer(t *testing.T, metadataLocation string) *httptest.Server
 	return server
 }
 
-// Regression test for issue 2718: NewCatalog accepts WithIORegistry alongside
-// WithClientOptions (ignoring nil options), uses only the supplied registry for
-// table FileIO lookups, and shares the registry so later Register and Unregister
-// calls apply.
+// Direct NewCatalog shares a scoped FileIO registry alongside WithClientOptions.
 func TestDynamoDBLoadTableWithScopedIORegistry(t *testing.T) {
 	const scheme = "dynamodb-unit-private-registry"
 	const metadataLocation = scheme + "://bucket/table/metadata.json"
@@ -92,10 +89,8 @@ func TestDynamoDBLoadTableWithScopedIORegistry(t *testing.T) {
 		"isolated",
 		cfg,
 		iceberg.Properties{"warehouse": scheme + "://bucket/wh"},
-		nil,
 		WithClientOptions(func(o *sdk.Options) { o.BaseEndpoint = aws.String(server.URL) }),
 		WithIORegistry(registry),
-		nil,
 	)
 	require.NoError(t, err)
 	t.Cleanup(func() { require.NoError(t, cat.Close()) })
@@ -130,9 +125,7 @@ func TestDynamoDBLoadTableWithScopedIORegistry(t *testing.T) {
 	require.Same(t, replacementFS, reloadedFS)
 }
 
-// Regression test for issue 2718: omitting WithIORegistry or passing nil keeps
-// the process-wide default registry, while an empty non-nil registry does not
-// fall back to global schemes.
+// Nil or omitted registries use the global default; an empty registry stays isolated.
 func TestDynamoDBCatalogDefaultAndEmptyIORegistry(t *testing.T) {
 	contents, err := os.ReadFile("../../table/testdata/TableMetadataV2Valid.json")
 	require.NoError(t, err)
@@ -144,44 +137,27 @@ func TestDynamoDBCatalogDefaultAndEmptyIORegistry(t *testing.T) {
 	cfg := aws.Config{Region: "us-east-1", Credentials: aws.AnonymousCredentials{}}
 	props := iceberg.Properties{"warehouse": "file://" + filepath.ToSlash(t.TempDir()), EndpointKey: server.URL}
 
-	t.Run("omitted uses global default", func(t *testing.T) {
-		cat, err := NewCatalog(t.Context(), "default", cfg, props)
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, cat.Close()) })
-		require.Nil(t, cat.ioRegistry)
+	for _, tc := range []struct {
+		name string
+		opts []Option
+	}{
+		{name: "omitted uses global default"},
+		{name: "nil uses global default", opts: []Option{WithIORegistry(nil)}},
+		{name: "later nil overrides earlier registry", opts: []Option{WithIORegistry(&iceio.Registry{}), WithIORegistry(nil)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cat, err := NewCatalog(t.Context(), "default", cfg, props, tc.opts...)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, cat.Close()) })
+			require.Nil(t, cat.ioRegistry)
 
-		tbl, err := cat.LoadTable(t.Context(), table.Identifier{"db", "tbl"})
-		require.NoError(t, err)
-		loaded, err := tbl.FS(t.Context())
-		require.NoError(t, err)
-		require.IsType(t, iceio.LocalFS{}, loaded)
-	})
-
-	t.Run("nil uses global default", func(t *testing.T) {
-		cat, err := NewCatalog(t.Context(), "nil-reg", cfg, props, WithIORegistry(nil))
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, cat.Close()) })
-		require.Nil(t, cat.ioRegistry)
-
-		tbl, err := cat.LoadTable(t.Context(), table.Identifier{"db", "tbl"})
-		require.NoError(t, err)
-		loaded, err := tbl.FS(t.Context())
-		require.NoError(t, err)
-		require.IsType(t, iceio.LocalFS{}, loaded)
-	})
-
-	t.Run("later nil overrides earlier registry", func(t *testing.T) {
-		cat, err := NewCatalog(t.Context(), "reset", cfg, props, WithIORegistry(&iceio.Registry{}), WithIORegistry(nil))
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, cat.Close()) })
-		require.Nil(t, cat.ioRegistry)
-
-		tbl, err := cat.LoadTable(t.Context(), table.Identifier{"db", "tbl"})
-		require.NoError(t, err)
-		loaded, err := tbl.FS(t.Context())
-		require.NoError(t, err)
-		require.IsType(t, iceio.LocalFS{}, loaded)
-	})
+			tbl, err := cat.LoadTable(t.Context(), table.Identifier{"db", "tbl"})
+			require.NoError(t, err)
+			loaded, err := tbl.FS(t.Context())
+			require.NoError(t, err)
+			require.IsType(t, iceio.LocalFS{}, loaded)
+		})
+	}
 
 	t.Run("empty non-nil registry rejects global file scheme", func(t *testing.T) {
 		cat, err := NewCatalog(t.Context(), "empty", cfg, props, WithIORegistry(&iceio.Registry{}))
@@ -193,9 +169,7 @@ func TestDynamoDBCatalogDefaultAndEmptyIORegistry(t *testing.T) {
 	})
 }
 
-// Regression test for issue 2718: separate DynamoDB catalogs built with
-// NewCatalog and distinct scoped registries stay isolated even when they use
-// the same URI scheme.
+// Separate NewCatalog instances keep distinct factories for the same URI scheme.
 func TestDynamoDBCatalogsWithSameSchemeStayIsolated(t *testing.T) {
 	const scheme = "dynamodb-shared-scheme"
 	const metadataLocation = scheme + "://bucket/table/metadata.json"
@@ -239,7 +213,7 @@ func TestDynamoDBCatalogsWithSameSchemeStayIsolated(t *testing.T) {
 	}
 }
 
-// Regression test for issue 2718: catalog.Load binds catalog.WithIORegistry on the DynamoDB catalog.
+// catalog.Load forwards catalog.WithIORegistry through the DynamoDB registrar.
 func TestDynamoDBLoaderUsesScopedIORegistry(t *testing.T) {
 	server, hits := describeTableServer(t)
 	registry := &iceio.Registry{}

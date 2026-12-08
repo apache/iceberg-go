@@ -571,10 +571,7 @@ func TestDynamoDBRegistry(t *testing.T) {
 	require.Same(t, privateFS, got)
 }
 
-// Regression test for issue 2718: direct NewCatalog construction accepts
-// WithIORegistry alongside WithClientOptions, routes table creation, commits,
-// registration, and loads through the scoped registry, isolates an empty
-// non-nil registry, and retains the global default when nil.
+// End-to-end DynamoDB Local table operations with scoped, empty, and nil registries.
 func TestDynamoDBNewCatalogWithIORegistry(t *testing.T) {
 	t.Run("scoped registry", func(t *testing.T) {
 		c := localCatalog(t)

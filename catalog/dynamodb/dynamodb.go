@@ -100,7 +100,7 @@ type options struct {
 	ioRegistry    *icebergio.Registry
 }
 
-// Option configures a DynamoDB catalog. NewCatalog ignores nil options.
+// Option configures a DynamoDB catalog.
 type Option func(*options)
 
 // WithClientOptions passes optFns to the DynamoDB SDK service client, for
@@ -131,9 +131,7 @@ func NewCatalog(ctx context.Context, name string, cfg aws.Config, props iceberg.
 	}
 	var o options
 	for _, opt := range opts {
-		if opt != nil {
-			opt(&o)
-		}
+		opt(&o)
 	}
 	clientOptions := o.clientOptions
 	if endpoint := props[EndpointKey]; endpoint != "" {
