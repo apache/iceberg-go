@@ -129,7 +129,7 @@ func inspectTableWithManifestList(t *testing.T, spec iceberg.PartitionSpec, vers
 	return inspectTableWithManifestListAndSchemas(t, simpleSchema(), nil, spec, version, manifests)
 }
 
-func inspectTableWithManifestListAndSchemas(t *testing.T, initialSchema, currentSchema *iceberg.Schema,
+func inspectTableWithManifestListAndSchemas(t testing.TB, initialSchema, currentSchema *iceberg.Schema,
 	spec iceberg.PartitionSpec, version int, manifests []iceberg.ManifestFile,
 ) *table.Table {
 	t.Helper()
