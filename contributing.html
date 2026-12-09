@@ -250,6 +250,7 @@
 <ul>
 <li>Reference the issue number in your PR description (e.g., &quot;Fixes #123&quot;).</li>
 <li>Keep PRs focused — one issue per PR.</li>
+<li>Users without write access are limited to <strong>5 open, non-draft PRs</strong> at a time. See the <a href="https://iceberg.apache.org/contribute/#open-pull-request-limit">Open Pull Request Limit</a> section on the Iceberg website for details. The exemptions for iceberg-go are listed under <code>bypass_users</code> in <a href="https://github.com/apache/iceberg-go/blob/main/.asf.yaml"><code>.asf.yaml</code></a>.</li>
 <li>Run <code>make test</code> and <code>make lint</code> before pushing. CI runs all of these too, but catching issues locally saves a round-trip. <code>make lint-install</code> will install the linter if you don't have it yet.</li>
 <li>All commits must have a <code>Signed-off-by</code> line (<a href="https://developercertificate.org/">DCO</a>).</li>
 <li>CI checks the exported API against the base branch with <code>apidiff</code>. If your PR changes it incompatibly on purpose, mark the PR title as breaking with a <code>!</code>, for example <code>refactor(io)!: add context to IO.Open</code>. You can run the same check locally with <code>dev/check-api-compat.sh</code> after installing the <code>apidiff</code> version it names.</li>
