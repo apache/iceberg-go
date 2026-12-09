@@ -1268,13 +1268,13 @@ func getArrowValueAsIcebergValue(column arrow.Array, row int, sourceType iceberg
 		return arr.Value(row), nil
 	case *array.Int32:
 
-		return arr.Value(row), nil
+		return widenArrowInt(arr.Value(row), sourceType), nil
 	case *array.Int16:
 
-		return int32(arr.Value(row)), nil
+		return widenArrowInt(int32(arr.Value(row)), sourceType), nil
 	case *array.Int8:
 
-		return int32(arr.Value(row)), nil
+		return widenArrowInt(int32(arr.Value(row)), sourceType), nil
 	case *array.Uint64:
 		value := arr.Value(row)
 		if value > math.MaxInt64 {
@@ -1295,10 +1295,10 @@ func getArrowValueAsIcebergValue(column arrow.Array, row int, sourceType iceberg
 		return int32(value), nil
 	case *array.Uint16:
 
-		return int32(arr.Value(row)), nil
+		return widenArrowInt(int32(arr.Value(row)), sourceType), nil
 	case *array.Uint8:
 
-		return int32(arr.Value(row)), nil
+		return widenArrowInt(int32(arr.Value(row)), sourceType), nil
 	case *array.Float32:
 
 		return arr.Value(row), nil
@@ -1333,6 +1333,14 @@ func getArrowValueAsIcebergValue(column arrow.Array, row int, sourceType iceberg
 
 		return nil, fmt.Errorf("unsupported value type: %T", val)
 	}
+}
+
+func widenArrowInt(value int32, sourceType iceberg.Type) any {
+	if _, ok := sourceType.(iceberg.Int64Type); ok {
+		return int64(value)
+	}
+
+	return value
 }
 
 func timestampValueFromArrow(arr *array.Timestamp, row int, sourceType iceberg.Type) (any, error) {
