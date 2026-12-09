@@ -29,9 +29,19 @@ import (
 	"github.com/apache/iceberg-go"
 )
 
+// IsUTCAlias reports whether Iceberg accepts this Arrow time zone as UTC.
+func IsUTCAlias(zone string) bool {
+	switch zone {
+	case "UTC", "+00:00", "Etc/UTC", "Z":
+		return true
+	default:
+		return false
+	}
+}
+
 // normalizeParquetTimestampType widens millisecond timestamps and canonicalizes
-// the zero-offset label on microsecond timestamps so Arrow filters can compare
-// them to Iceberg's UTC timestamps. It also visits nested and dictionary types.
+// UTC aliases so Arrow filters can compare them to Iceberg's UTC timestamps.
+// It also visits nested and dictionary types.
 func normalizeParquetTimestampType(dt arrow.DataType) (arrow.DataType, bool) {
 	switch t := dt.(type) {
 	case *arrow.TimestampType:
@@ -39,7 +49,7 @@ func normalizeParquetTimestampType(dt arrow.DataType) (arrow.DataType, bool) {
 		if unit == arrow.Millisecond {
 			unit = arrow.Microsecond
 		}
-		if unit == arrow.Microsecond && zone == "+00:00" {
+		if IsUTCAlias(zone) {
 			zone = "UTC"
 		}
 		if unit == t.Unit && zone == t.TimeZone {

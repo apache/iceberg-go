@@ -86,9 +86,15 @@ func writeInt64TimestampParquet(
 func newTimestampMillisTestTable(t *testing.T, iceSchema *iceberg.Schema, spec *iceberg.PartitionSpec) *table.Table {
 	t.Helper()
 
+	return newTimestampTestTable(t, iceSchema, spec, "2")
+}
+
+func newTimestampTestTable(t *testing.T, iceSchema *iceberg.Schema, spec *iceberg.PartitionSpec, version string) *table.Table {
+	t.Helper()
+
 	location := filepath.ToSlash(t.TempDir())
 	meta, err := table.NewMetadata(iceSchema, spec, table.UnsortedSortOrder, location, iceberg.Properties{
-		table.PropertyFormatVersion: "2",
+		table.PropertyFormatVersion: version,
 	})
 	require.NoError(t, err)
 
@@ -235,55 +241,82 @@ func writeArrowParquetFile(
 		pqarrow.NewArrowWriterProperties(pqarrow.WithAllocator(alloc))))
 }
 
-func TestScanTimestampUTCOffsetRowFilter(t *testing.T) {
-	schema := iceberg.NewSchema(0,
-		iceberg.NestedField{ID: 1, Name: "ts", Type: iceberg.PrimitiveTypes.TimestampTz, Required: true},
-	)
+func TestScanTimestampUTCAliasRowFilter(t *testing.T) {
 	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
 		SourceIDs: []int{1}, FieldID: 1000, Name: "ts_day", Transform: iceberg.DayTransform{},
 	})
 	day := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
-	values := []arrow.Timestamp{
-		arrow.Timestamp(day.Add(time.Hour).UnixMicro()),
-		arrow.Timestamp(day.Add(12*time.Hour + 123*time.Microsecond).UnixMicro()),
-		arrow.Timestamp(day.Add(23 * time.Hour).UnixMicro()),
-	}
 	ref := iceberg.Reference("ts")
+	for _, tc := range []struct {
+		input, output arrow.TimeUnit
+		version       string
+		iceType       iceberg.PrimitiveType
+	}{
+		{arrow.Millisecond, arrow.Microsecond, "2", iceberg.PrimitiveTypes.TimestampTz},
+		{arrow.Microsecond, arrow.Microsecond, "2", iceberg.PrimitiveTypes.TimestampTz},
+		{arrow.Nanosecond, arrow.Nanosecond, "3", iceberg.PrimitiveTypes.TimestampTzNs},
+	} {
+		for _, zone := range []string{"UTC", "+00:00", "Etc/UTC", "Z"} {
+			t.Run(tc.input.String()+"/"+zone, func(t *testing.T) {
+				schema := iceberg.NewSchema(0,
+					iceberg.NestedField{ID: 1, Name: "ts", Type: tc.iceType, Required: true})
+				tbl := newTimestampTestTable(t, schema, &spec, tc.version)
+				typ := &arrow.TimestampType{Unit: tc.input, TimeZone: zone}
+				arrowSchema := arrow.NewSchema([]arrow.Field{
+					{Name: "ts", Type: typ, Metadata: arrow.MetadataFrom(map[string]string{"PARQUET:field_id": "1"})},
+				}, nil)
+				builder := array.NewTimestampBuilder(memory.DefaultAllocator, typ)
+				defer builder.Release()
+				instants := []time.Time{
+					day.Add(time.Hour),
+					day.Add(12*time.Hour + 123456789*time.Nanosecond),
+					day.Add(23 * time.Hour),
+				}
+				want := make([]arrow.Timestamp, len(instants))
+				for i, instant := range instants {
+					v, err := arrow.TimestampFromTime(instant, tc.input)
+					require.NoError(t, err)
+					builder.Append(v)
+					want[i], err = arrow.TimestampFromTime(instant.Truncate(tc.input.Multiplier()), tc.output)
+					require.NoError(t, err)
+				}
+				col := builder.NewArray()
+				defer col.Release()
+				record := array.NewRecordBatch(arrowSchema, []arrow.Array{col}, int64(col.Len()))
+				defer record.Release()
+				data := array.NewTableFromRecords(arrowSchema, []arrow.RecordBatch{record})
+				defer data.Release()
 
-	for _, zone := range []string{"UTC", "+00:00"} {
-		t.Run(zone, func(t *testing.T) {
-			tbl := newTimestampMillisTestTable(t, schema, &spec)
-			typ := &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: zone}
-			arrowSchema := arrow.NewSchema([]arrow.Field{
-				{Name: "ts", Type: typ, Metadata: arrow.MetadataFrom(map[string]string{"PARQUET:field_id": "1"})},
-			}, nil)
-			builder := array.NewTimestampBuilder(memory.DefaultAllocator, typ)
-			defer builder.Release()
-			builder.AppendValues(values, nil)
-			col := builder.NewArray()
-			defer col.Release()
-			record := array.NewRecordBatch(arrowSchema, []arrow.Array{col}, int64(len(values)))
-			defer record.Release()
-			data := array.NewTableFromRecords(arrowSchema, []arrow.RecordBatch{record})
-			defer data.Release()
+				path := filepath.Join(tbl.Location(), "timestamps.parquet")
+				f, err := os.Create(path)
+				require.NoError(t, err)
+				require.NoError(t, pqarrow.WriteTable(data, f, data.NumRows(), parquet.NewWriterProperties(),
+					pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema())))
 
-			path := filepath.Join(tbl.Location(), "timestamps.parquet")
-			f, err := os.Create(path)
-			require.NoError(t, err)
-			require.NoError(t, pqarrow.WriteTable(data, f, data.NumRows(), parquet.NewWriterProperties(),
-				pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema())))
+				ctx := t.Context()
+				tx := tbl.NewTransaction()
+				require.NoError(t, tx.AddDataFilesByPath(ctx, []string{filepath.ToSlash(path)}, nil, false))
+				tbl, err = tx.Commit(ctx)
+				require.NoError(t, err)
 
-			ctx := t.Context()
-			tx := tbl.NewTransaction()
-			require.NoError(t, tx.AddDataFilesByPath(ctx, []string{filepath.ToSlash(path)}, nil, false))
-			tbl, err = tx.Commit(ctx)
-			require.NoError(t, err)
+				scan := func(cutoff time.Time) []arrow.Timestamp {
+					t.Helper()
+					filter := iceberg.GreaterThanEqual(ref, iceberg.Timestamp(cutoff.UnixMicro()))
+					if tc.output == arrow.Nanosecond {
+						filter = iceberg.GreaterThanEqual(ref, iceberg.TimestampNano(cutoff.UnixNano()))
+					}
+					got, err := tbl.Scan(table.WithRowFilter(filter)).ToArrowTable(ctx)
+					require.NoError(t, err)
+					defer got.Release()
+					fieldType := got.Schema().Field(0).Type
+					assert.True(t, arrow.TypeEqual(&arrow.TimestampType{Unit: tc.output, TimeZone: "UTC"}, fieldType), "got %s", fieldType)
 
-			atBoundary := iceberg.GreaterThanEqual(ref, iceberg.Timestamp(day.UnixMicro()))
-			withinDay := iceberg.GreaterThanEqual(ref, iceberg.Timestamp(day.Add(6*time.Hour).UnixMicro()))
-			assert.Equal(t, values, scanTimestamps(t, tbl, atBoundary))
-			assert.Equal(t, values[1:], scanTimestamps(t, tbl, withinDay))
-		})
+					return timestampValues(t, got.Column(0))
+				}
+				assert.Equal(t, want, scan(day))
+				assert.Equal(t, want[1:], scan(day.Add(6*time.Hour)))
+			})
+		}
 	}
 }
 

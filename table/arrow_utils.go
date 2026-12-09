@@ -353,8 +353,6 @@ func (c convertToIceberg) currentFieldID() (int, bool) {
 	return *id, true
 }
 
-var utcAliases = []string{"UTC", "+00:00", "Etc/UTC", "Z"}
-
 func (c convertToIceberg) Primitive(dt arrow.DataType) (result iceberg.NestedField) {
 	switch dt := dt.(type) {
 	case *arrow.DictionaryType:
@@ -401,7 +399,7 @@ func (c convertToIceberg) Primitive(dt arrow.DataType) (result iceberg.NestedFie
 		if dt.Unit == arrow.Nanosecond {
 			if !c.downcastTimestamp {
 				switch {
-				case slices.Contains(utcAliases, dt.TimeZone):
+				case tblutils.IsUTCAlias(dt.TimeZone):
 					result.Type = iceberg.PrimitiveTypes.TimestampTzNs
 				case dt.TimeZone == "":
 					result.Type = iceberg.PrimitiveTypes.TimestampNs
@@ -414,7 +412,7 @@ func (c convertToIceberg) Primitive(dt arrow.DataType) (result iceberg.NestedFie
 			slog.Warn("downcasting nanosecond timestamp to microsecond, precision loss may occur")
 		}
 
-		if slices.Contains(utcAliases, dt.TimeZone) {
+		if tblutils.IsUTCAlias(dt.TimeZone) {
 			result.Type = iceberg.PrimitiveTypes.TimestampTz
 		} else if dt.TimeZone == "" {
 			result.Type = iceberg.PrimitiveTypes.Timestamp
@@ -1193,7 +1191,7 @@ func (a *arrowProjectionVisitor) castIfNeeded(field iceberg.NestedField, vals ar
 			vt, valok := vals.DataType().(*arrow.TimestampType)
 
 			if tgtok && valok && tt.TimeZone == "UTC" &&
-				slices.Contains(utcAliases, vt.TimeZone) && tt.Unit == arrow.Microsecond {
+				tblutils.IsUTCAlias(vt.TimeZone) && tt.Unit == arrow.Microsecond {
 				if vt.Unit == arrow.Nanosecond && a.downcastNsTimestamp {
 					return floorTimestampNanosecondsToMicroseconds(
 						compute.GetAllocator(a.ctx), vals.(*array.Timestamp), tt)
