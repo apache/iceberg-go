@@ -21,6 +21,7 @@ import (
 	"context"
 	"encoding/json"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1834,6 +1835,41 @@ func TestDeleteDefaultPartitionSourceColumn(t *testing.T) {
 		field := spec.Field(0)
 		assert.Equal(t, iceberg.VoidTransform{}, field.Transform)
 		assert.Equal(t, 3, field.FirstSourceID())
+	})
+
+	t.Run("table written before the check", func(t *testing.T) {
+		meta, err := NewMetadata(originalSchema, &ageSpec, UnsortedSortOrder, "mem://default/table",
+			iceberg.Properties{PropertyFormatVersion: "2"})
+		require.NoError(t, err)
+
+		// Older versions accepted the drop and wrote a current schema without
+		// age, while the default spec still used it.
+		fields := slices.DeleteFunc(originalSchema.Fields(), func(f iceberg.NestedField) bool { return f.ID == 3 })
+		data, err := json.Marshal(meta)
+		require.NoError(t, err)
+		var raw map[string]any
+		require.NoError(t, json.Unmarshal(data, &raw))
+		raw["schemas"] = append(raw["schemas"].([]any), iceberg.NewSchema(2, fields...))
+		raw["current-schema-id"] = 2
+		data, err = json.Marshal(raw)
+		require.NoError(t, err)
+		meta, err = ParseMetadataBytes(data)
+		require.NoError(t, err)
+		tbl := New([]string{"id"}, meta, "", nil, nil)
+
+		_, err = tbl.NewTransaction().Scan()
+		require.NoError(t, err)
+
+		txn := tbl.NewTransaction()
+		require.NoError(t, txn.SetProperties(iceberg.Properties{"key": "value"}))
+		_, err = txn.StagedTable()
+		require.NoError(t, err)
+
+		txn = tbl.NewTransaction()
+		require.NoError(t, txn.UpdateSpec(true).RemoveField("age").Commit())
+		staged, err := txn.StagedTable()
+		require.NoError(t, err)
+		assert.True(t, staged.Spec().IsUnpartitioned())
 	})
 }
 

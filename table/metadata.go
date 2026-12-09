@@ -1820,8 +1820,14 @@ func (b *MetadataBuilder) Build() (Metadata, error) {
 		return nil, err
 	}
 
-	if err := common.checkDefaultSpecSources(); err != nil {
-		return nil, err
+	// Builds that keep the base's current schema and default spec are not
+	// checked. Tables written before this check may already fail it, and they
+	// must stay writable so that their default spec can be fixed.
+	if b.base == nil || b.base.CurrentSchema().ID != b.currentSchemaID ||
+		b.base.DefaultPartitionSpec() != b.defaultSpecID {
+		if err := common.checkDefaultSpecSources(); err != nil {
+			return nil, err
+		}
 	}
 
 	switch b.formatVersion {
@@ -3041,11 +3047,11 @@ func (c *commonMetadata) checkPartitionSpecs() error {
 		ErrInvalidMetadata, c.DefaultSpecID)
 }
 
-// checkDefaultSpecSources rejects a default partition spec whose source
-// columns are missing from the current schema, as Java does when it builds
-// metadata. Void fields are skipped because v1 keeps them for removed
-// partition fields, and older specs may still reference dropped columns.
-// Only Build runs this check, so metadata written before it stays readable.
+// checkDefaultSpecSources returns an error when a field of the default
+// partition spec has a source column that the current schema does not have,
+// as Java does when it builds metadata. Void fields are skipped, because v1
+// keeps a removed partition field as void with its old source ID. Older specs
+// are not checked, because they may still use dropped columns.
 func (c *commonMetadata) checkDefaultSpecSources() error {
 	schema := c.CurrentSchema()
 	for _, spec := range c.Specs {
