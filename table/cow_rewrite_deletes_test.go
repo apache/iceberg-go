@@ -18,11 +18,15 @@
 package table_test
 
 import (
+	"context"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
+	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -481,6 +485,34 @@ func TestCoWRewriteOnlyRewritesFilesWithMatchingRows(t *testing.T) {
 	}
 }
 
+// TestCoWRewriteCheckSkipsRowGroups checks that the check for matching rows skips the row groups
+// whose statistics show that none of their rows match.
+// Row groups hold 5 rows, so the file has a group with ids 1 to 6 and a group with ids 8 to 12.
+// Both filters fall inside the file's bounds and match no row, so the file is kept.
+// id = 3 falls inside the first group's bounds and id = 7 falls inside no group's bounds,
+// so the check reads the first group for id = 3 and no group for id = 7.
+func TestCoWRewriteCheckSkipsRowGroups(t *testing.T) {
+	for _, version := range []string{"2", "3"} {
+		t.Run("v"+version, func(t *testing.T) {
+			bytesRead := func(id int64) int64 {
+				tbl := newMergeOnReadTestTableVersion(t, version)
+				tbl = appendRowsOnRef(t, tbl, table.MainBranch, 1, 2, 4, 5, 6, 8, 9, 10, 11, 12)
+				before, _ := liveFilesOnRef(t, tbl, table.MainBranch)
+				tbl, counter := withCountingIO(t, tbl)
+
+				tbl = copyOnWriteDelete(t, tbl, iceberg.EqualTo(iceberg.Reference("id"), id))
+
+				after, _ := liveFilesOnRef(t, tbl, table.MainBranch)
+				assert.Equal(t, before, after)
+
+				return counter.parquetBytes.Load()
+			}
+
+			assert.Less(t, bytesRead(7), bytesRead(3))
+		})
+	}
+}
+
 // TestCoWRewriteChecksRowsLikeTheRewrite checks files that the check for matching rows must still rewrite.
 // It must judge the rows of a file as the rewrite does: after type promotion and initial defaults for a rewrite
 // that preserves row lineage, and for a filter that binds to a constant on a nullable column.
@@ -543,6 +575,30 @@ func TestCoWRewriteChecksRowsLikeTheRewrite(t *testing.T) {
 			},
 			filter:  iceberg.EqualTo(iceberg.Reference("loc.country"), "DE"),
 			wantIDs: []int64{2},
+		},
+		{
+			// The filter also reads id, so the check must still read loc's other fields to know which loc structs are null.
+			name: "nested initial default with another column", formatVersion: "3",
+			setup: withNestedInitialDefault,
+			filter: iceberg.NewAnd(
+				iceberg.EqualTo(iceberg.Reference("loc.country"), "DE"),
+				iceberg.EqualTo(iceberg.Reference("id"), int64(1))),
+			wantIDs: []int64{2, 3},
+		},
+		{
+			// st.r is required, but st is optional, so st.r can still be NULL.
+			name: "required field in an optional struct", formatVersion: "3",
+			setup: func(t *testing.T, tbl *table.Table) *table.Table {
+				t.Helper()
+				tbl = evolveSchema(t, tbl, func(u *table.UpdateSchema) *table.UpdateSchema {
+					return u.AddColumn([]string{"st"}, iceberg.NewStructType(
+						iceberg.NestedField{ID: 100, Name: "r", Type: iceberg.PrimitiveTypes.Int32, Required: true}), "", false, nil)
+				})
+
+				return appendRows(t, tbl, `[{"id": 1, "st": {"r": 5}}, {"id": 2, "st": null}, {"id": 3, "st": {"r": 7}}]`)
+			},
+			filter:  iceberg.EqualTo(iceberg.Reference("st.r"), int32(5)),
+			wantIDs: []int64{2, 3},
 		},
 		{
 			// Row groups hold 5 rows, so every row of the second group matches and none of the first.
@@ -635,6 +691,60 @@ func withNullableIntColumn(t *testing.T, tbl *table.Table) *table.Table {
 	})
 
 	return appendRows(t, tbl, `[{"id": 1, "i": 5}, {"id": 2, "i": null}, {"id": 3, "i": 7}]`)
+}
+
+// withNestedInitialDefault adds a struct column loc with a city field and appends ids 1 to 3, where id 2 has a NULL loc.
+// It then adds loc.country with the initial default "DE", so the file has no country field.
+func withNestedInitialDefault(t *testing.T, tbl *table.Table) *table.Table {
+	t.Helper()
+
+	tbl = evolveSchema(t, tbl, func(u *table.UpdateSchema) *table.UpdateSchema {
+		return u.AddColumn([]string{"loc"}, iceberg.NewStructType(
+			iceberg.NestedField{ID: 100, Name: "city", Type: iceberg.PrimitiveTypes.String}), "", false, nil)
+	})
+	tbl = appendRows(t, tbl, `[{"id": 1, "loc": {"city": "Berlin"}}, {"id": 2, "loc": null}, {"id": 3, "loc": {"city": "Seoul"}}]`)
+
+	return evolveSchema(t, tbl, func(u *table.UpdateSchema) *table.UpdateSchema {
+		return u.AddColumn([]string{"loc", "country"}, iceberg.PrimitiveTypes.String, "", false, iceberg.StringLiteral("DE"))
+	})
+}
+
+// countingIO counts the bytes read from Parquet files.
+type countingIO struct {
+	iceio.LocalFS
+	parquetBytes atomic.Int64
+}
+
+func (c *countingIO) Open(ctx context.Context, name string) (iceio.File, error) {
+	f, err := c.LocalFS.Open(ctx, name)
+	if err != nil || !strings.HasSuffix(name, ".parquet") {
+		return f, err
+	}
+
+	return &countingFile{File: f, parent: c}, nil
+}
+
+type countingFile struct {
+	iceio.File
+	parent *countingIO
+}
+
+func (f *countingFile) ReadAt(p []byte, off int64) (int, error) {
+	n, err := f.File.ReadAt(p, off)
+	f.parent.parquetBytes.Add(int64(n))
+
+	return n, err
+}
+
+// withCountingIO returns tbl with an IO that counts the bytes read from Parquet files from now on.
+func withCountingIO(t *testing.T, tbl *table.Table) (*table.Table, *countingIO) {
+	t.Helper()
+
+	counter := &countingIO{}
+	fsF := func(context.Context) (iceio.IO, error) { return counter, nil }
+	cat := &concurrentTestCatalog{metadata: tbl.Metadata(), location: tbl.MetadataLocation(), fsF: fsF}
+
+	return table.New(tbl.Identifier(), tbl.Metadata(), tbl.MetadataLocation(), fsF, cat), counter
 }
 
 // evolveSchema commits the schema change that update makes.

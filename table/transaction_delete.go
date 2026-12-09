@@ -756,6 +756,10 @@ func newRewriteDropCheck(fs io.IO, builtMeta Metadata, meta *MetadataBuilder, co
 	if err != nil {
 		return nil, err
 	}
+	dropProjection, err = readWholeColumnsForNestedDefaults(schema, dropProjection, filterIDs)
+	if err != nil {
+		return nil, err
+	}
 
 	// A filter that uses no column is always true or always false.
 	// dropsRows answers such a filter without reading the file, so postFilter is not needed.
@@ -781,6 +785,49 @@ func newRewriteDropCheck(fs io.IO, builtMeta Metadata, meta *MetadataBuilder, co
 		dropFilter:     dropFilter,
 		dropProjection: dropProjection,
 	}, nil
+}
+
+// readWholeColumnsForNestedDefaults puts back the whole top-level column for each nested filter field that has an initial default.
+//
+// Such a field may be missing from an old file. Then its value is the default in rows where its parent struct is not null,
+// and null in rows where the parent is null. The reader learns which parents are null only from the struct fields that the file has.
+// If the projection keeps only the missing field, the reader sees no field of the parent and reads every parent as null.
+// Reading the whole top-level column keeps the fields that the file has, so the default is applied to the right rows.
+// Other nested filter fields still read only their own column.
+func readWholeColumnsForNestedDefaults(schema, projection *iceberg.Schema, filterIDs []int) (*iceberg.Schema, error) {
+	var parents map[int]int
+	wholeColumns := make(map[int]iceberg.Void)
+	for _, id := range filterIDs {
+		field, ok := schema.FindFieldByID(id)
+		if !ok || field.InitialDefault == nil {
+			continue
+		}
+		if parents == nil {
+			var err error
+			if parents, err = iceberg.IndexParents(schema); err != nil {
+				return nil, err
+			}
+		}
+		top, nested := id, false
+		for parent, ok := parents[top]; ok; parent, ok = parents[top] {
+			top, nested = parent, true
+		}
+		if nested {
+			wholeColumns[top] = iceberg.Void{}
+		}
+	}
+	if len(wholeColumns) == 0 {
+		return projection, nil
+	}
+
+	fields := slices.Clone(projection.Fields())
+	for i, field := range fields {
+		if _, ok := wholeColumns[field.ID]; ok {
+			fields[i], _ = schema.FindFieldByID(field.ID)
+		}
+	}
+
+	return iceberg.NewSchemaWithIdentifiers(projection.ID, projection.IdentifierFieldIDs(), fields...), nil
 }
 
 // dropsRows reports whether rewriting task's file would drop any row that its deletes leave live.
