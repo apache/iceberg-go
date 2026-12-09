@@ -91,11 +91,10 @@ func init() {
 			cfg.Region = region
 		}
 
-		cat, err := NewCatalog(ctx, name, cfg, props)
+		cat, err := NewCatalog(ctx, name, cfg, props, WithIORegistry(registry))
 		if err != nil {
 			return nil, err
 		}
-		cat.ioRegistry = registry
 
 		return cat, nil
 	}))
@@ -103,6 +102,7 @@ func init() {
 
 type options struct {
 	clientOptions []func(*dynamodb.Options)
+	ioRegistry    *icebergio.Registry
 }
 
 // Option configures a DynamoDB catalog.
@@ -116,10 +116,20 @@ func WithClientOptions(optFns ...func(*dynamodb.Options)) Option {
 	}
 }
 
+// WithIORegistry selects the FileIO factories used by this DynamoDB catalog.
+// A nil registry uses the global default. The registry is shared, not copied,
+// so subsequent Register and Unregister calls affect this catalog.
+func WithIORegistry(registry *icebergio.Registry) Option {
+	return func(o *options) {
+		o.ioRegistry = registry
+	}
+}
+
 // NewCatalog opens a catalog and creates its backing DynamoDB table if absent.
 // cfg supplies AWS credentials, region, and transport. The warehouse property is
 // required; dynamodb.table-name defaults to "iceberg". Use WithClientOptions to
-// configure the SDK service client.
+// configure the SDK service client and WithIORegistry to select a catalog-scoped
+// FileIO registry.
 func NewCatalog(ctx context.Context, name string, cfg aws.Config, props iceberg.Properties, opts ...Option) (*Catalog, error) {
 	if strings.TrimSpace(props["warehouse"]) == "" {
 		return nil, errors.New("DynamoDB catalog requires a warehouse")
@@ -132,7 +142,14 @@ func NewCatalog(ctx context.Context, name string, cfg aws.Config, props iceberg.
 	if endpoint := props[EndpointKey]; endpoint != "" {
 		clientOptions = append(clientOptions, func(o *dynamodb.Options) { o.BaseEndpoint = aws.String(endpoint) })
 	}
-	c := &Catalog{name: name, tableName: props.Get(TableNameKey, "iceberg"), props: maps.Clone(props), awsConfig: cfg.Copy(), client: dynamodb.NewFromConfig(cfg, clientOptions...)}
+	c := &Catalog{
+		name:       name,
+		tableName:  props.Get(TableNameKey, "iceberg"),
+		props:      maps.Clone(props),
+		ioRegistry: o.ioRegistry,
+		awsConfig:  cfg.Copy(),
+		client:     dynamodb.NewFromConfig(cfg, clientOptions...),
+	}
 	if _, err := c.reporter.Get(props); err != nil {
 		return nil, err
 	}
