@@ -1173,6 +1173,107 @@ func TestNestedFieldKeepsUnparseableStringTemporalDefault(t *testing.T) {
 	}
 }
 
+// Per issue 2839 and StringLiteral.To, normalizing string temporal defaults
+// inherits StringLiteral.To's fractional-second handling:
+//   - timestamp, timestamptz, timestamp_ns, and timestamptz_ns accept extra
+//     fractional digits via time.Parse and truncate them to the type's
+//     precision (the one case where normalization changes the text's value
+//     rather than only its spelling).
+//   - time rejects more than 6 fractional digits via arrow.Time64FromString,
+//     so those strings are kept as written.
+func TestTemporalStringDefaultExtraFractionalDigits(t *testing.T) {
+	tests := []struct {
+		name        string
+		typ         iceberg.Type
+		input       string
+		expected    string
+		keptWritten bool
+	}{
+		{
+			name:     "timestamptz truncates 9 fractional digits to micros",
+			typ:      iceberg.PrimitiveTypes.TimestampTz,
+			input:    "2017-11-16T22:31:08.123456789+00:00",
+			expected: "2017-11-16T22:31:08.123456+00:00",
+		},
+		{
+			name:     "timestamptz with offset truncates 9 fractional digits to UTC micros",
+			typ:      iceberg.PrimitiveTypes.TimestampTz,
+			input:    "2017-11-16T23:31:08.123456789+01:00",
+			expected: "2017-11-16T22:31:08.123456+00:00",
+		},
+		{
+			name:     "timestamp truncates 7 fractional digits without rounding",
+			typ:      iceberg.PrimitiveTypes.Timestamp,
+			input:    "2017-11-16T22:31:08.9999999",
+			expected: "2017-11-16T22:31:08.999999",
+		},
+		{
+			name:     "timestamp_ns truncates 10 fractional digits without rounding",
+			typ:      iceberg.PrimitiveTypes.TimestampNs,
+			input:    "2017-11-16T22:31:08.9999999999",
+			expected: "2017-11-16T22:31:08.999999999",
+		},
+		{
+			name:     "timestamptz_ns truncates 10 fractional digits to nanos",
+			typ:      iceberg.PrimitiveTypes.TimestampTzNs,
+			input:    "2017-11-16T22:31:08.1234567899+00:00",
+			expected: "2017-11-16T22:31:08.123456789+00:00",
+		},
+		{
+			name:        "time with 7 fractional digits is rejected by StringLiteral.To and kept as written",
+			typ:         iceberg.PrimitiveTypes.Time,
+			input:       "22:31:08.1234567",
+			expected:    "22:31:08.1234567",
+			keptWritten: true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if tt.keptWritten {
+				_, err := iceberg.StringLiteral(tt.input).To(tt.typ)
+				assert.ErrorIs(t, err, iceberg.ErrBadCast)
+			} else {
+				gotLit, err := iceberg.StringLiteral(tt.input).To(tt.typ)
+				require.NoError(t, err)
+				wantLit, err := iceberg.StringLiteral(tt.expected).To(tt.typ)
+				require.NoError(t, err)
+				assert.True(t, gotLit.Equals(wantLit))
+			}
+
+			sc := iceberg.NewSchema(0, iceberg.NestedField{
+				ID: 1, Name: "col", Type: tt.typ,
+				InitialDefault: tt.input, WriteDefault: tt.input,
+			})
+			assert.Equal(t, tt.expected, sc.Field(0).InitialDefault)
+			assert.Equal(t, tt.expected, sc.Field(0).WriteDefault)
+
+			rawJSON := `{"id":1,"name":"col","type":"` + tt.typ.String() +
+				`","required":false,"initial-default":"` + tt.input +
+				`","write-default":"` + tt.input + `"}`
+			expectedJSON := `{"id":1,"name":"col","type":"` + tt.typ.String() +
+				`","required":false,"initial-default":"` + tt.expected +
+				`","write-default":"` + tt.expected + `"}`
+
+			var decoded iceberg.NestedField
+			require.NoError(t, json.Unmarshal([]byte(rawJSON), &decoded))
+			assert.Equal(t, tt.expected, decoded.InitialDefault)
+			assert.Equal(t, tt.expected, decoded.WriteDefault)
+
+			marshaled, err := json.Marshal(decoded)
+			require.NoError(t, err)
+			assert.JSONEq(t, expectedJSON, string(marshaled))
+
+			standalone, err := json.Marshal(iceberg.NestedField{
+				ID: 1, Name: "col", Type: tt.typ,
+				InitialDefault: tt.input, WriteDefault: tt.input,
+			})
+			require.NoError(t, err)
+			assert.JSONEq(t, expectedJSON, string(standalone))
+		})
+	}
+}
+
 func TestNestedFieldRejectsNonIntegerLegacyTemporalDefault(t *testing.T) {
 	var field iceberg.NestedField
 	err := json.Unmarshal(

@@ -411,12 +411,17 @@ func defaultValueToJSON(typ Type, value any) (any, error) {
 // offset for timestamptz/timestamptz_ns and the type's precision), and reports
 // false for any other value.
 //
-// For a string that [StringLiteral.To] cannot parse (such as Java's
-// "+10000-01-01" for years after 9999) or whose UTC value falls outside the
-// years 0000 to 9999, it reports false with a nil error so callers keep the
-// string as written. It returns an error for a typed or legacy numeric value
-// that has no string form that reads back: a date or timestamp outside the
-// years 0000 to 9999, which Go formats without the sign Java writes (such as
+// String defaults follow [StringLiteral.To]: timestamp strings with more
+// fractional digits than the type holds are truncated to the type's precision
+// (microseconds for timestamp/timestamptz, nanoseconds for
+// timestamp_ns/timestamptz_ns), whereas time strings with more than 6
+// fractional digits fail to parse. For any string that [StringLiteral.To]
+// cannot parse (such as those over-precision times or Java's "+10000-01-01"
+// for years after 9999) or whose UTC value falls outside the years 0000 to
+// 9999, it reports false with a nil error so callers keep the string as
+// written. It returns an error for a typed or legacy numeric value that has
+// no string form that reads back: a date or timestamp outside the years 0000
+// to 9999, which Go formats without the sign Java writes (such as
 // "+10183-09-21") and [StringLiteral.To] cannot parse, or a time outside a
 // single day.
 func temporalDefaultString(typ Type, value any) (string, bool, error) {
