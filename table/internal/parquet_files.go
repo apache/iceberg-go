@@ -2505,7 +2505,7 @@ func (w wrapPqArrowReader) Schema() (*arrow.Schema, error) {
 	if err != nil {
 		return nil, err
 	}
-	norm, _ := normalizeTimestampMillisSchema(sc)
+	norm, _ := normalizeParquetTimestampSchema(sc)
 
 	return norm, nil
 }
@@ -2515,7 +2515,7 @@ func (w wrapPqArrowReader) PrunedSchema(projectedIDs map[int]struct{}, mapping i
 	if err != nil {
 		return nil, nil, err
 	}
-	norm, _ := normalizeTimestampMillisSchema(sc)
+	norm, _ := normalizeParquetTimestampSchema(sc)
 
 	return norm, cols, nil
 }
@@ -2680,7 +2680,7 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 		return nil, err
 	}
 
-	normSchema, needsNorm := normalizeTimestampMillisSchema(rr.Schema())
+	normSchema, needsNorm := normalizeParquetTimestampSchema(rr.Schema())
 	if !needsNorm {
 		return rr, nil
 	}
@@ -2690,7 +2690,7 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 		alloc = compute.GetAllocator(ctx)
 	}
 
-	return newTimestampMillisRecordReader(rr, normSchema, alloc), nil
+	return newParquetTimestampRecordReader(rr, normSchema, alloc), nil
 }
 
 // selectRowGroups returns the row groups that survive range, stats, dictionary,
