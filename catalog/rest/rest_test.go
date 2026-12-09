@@ -2340,7 +2340,7 @@ func (r *RestCatalogSuite) TestLoadTableWithSnapshotModeAll() {
 
 // TestSnapshotLoadingModeIgnoresCase checks that snapshot-loading-mode accepts
 // any letter case, like the Java client, and that the value sent to the server
-// is lower case.
+// is lower case. An unknown value is still rejected.
 func TestSnapshotLoadingModeIgnoresCase(t *testing.T) {
 	const modeKey = "snapshot-loading-mode"
 
@@ -2358,10 +2358,12 @@ func TestSnapshotLoadingModeIgnoresCase(t *testing.T) {
 		defaults    iceberg.Properties
 		clientProps iceberg.Properties
 		wantMode    string
+		wantErr     string
 	}{
 		{name: "server default REFS", defaults: iceberg.Properties{modeKey: "REFS"}, wantMode: "refs"},
 		{name: "client Refs", clientProps: iceberg.Properties{modeKey: "Refs"}, wantMode: "refs"},
 		{name: "client ALL", clientProps: iceberg.Properties{modeKey: "ALL"}, wantMode: "all"},
+		{name: "client Bogus", clientProps: iceberg.Properties{modeKey: "Bogus"}, wantErr: `invalid snapshot-loading-mode "Bogus"`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			mux := http.NewServeMux()
@@ -2381,6 +2383,12 @@ func TestSnapshotLoadingModeIgnoresCase(t *testing.T) {
 
 			cat, err := rest.NewCatalog(t.Context(), "rest", srv.URL,
 				rest.WithAdditionalProps(tc.clientProps))
+			if tc.wantErr != "" {
+				require.ErrorIs(t, err, rest.ErrRESTError)
+				require.ErrorContains(t, err, tc.wantErr)
+
+				return
+			}
 			require.NoError(t, err)
 			tbl, err := cat.LoadTable(t.Context(), catalog.ToIdentifier("db", "tbl"))
 			require.NoError(t, err)
