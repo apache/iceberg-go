@@ -315,6 +315,18 @@ func (u *UpdateSchema) findParentID(fieldID int) int {
 	return parentID
 }
 
+// isInside reports whether the field with ID fieldID is ancestorID itself or
+// is nested anywhere inside it.
+func (u *UpdateSchema) isInside(fieldID, ancestorID int) bool {
+	for id := fieldID; id != TableRootID; id = u.findParentID(id) {
+		if id == ancestorID {
+			return true
+		}
+	}
+
+	return false
+}
+
 // nameTaken reports whether the struct with the given parent ID already has a
 // column called name, or will have one after this update. selfID is the column
 // being renamed, which may keep its own name with different case, or
@@ -361,6 +373,16 @@ func (u *UpdateSchema) sameName(a, b string) bool {
 	}
 
 	return strings.EqualFold(a, b)
+}
+
+// recordAddedField stages field as a new column under parentID and records its
+// name and parent, so later operations in the same update can find it.
+func (u *UpdateSchema) recordAddedField(parentID int, fullName string, field iceberg.NestedField) {
+	u.adds[parentID] = append(u.adds[parentID], field)
+	u.addedNameToID[u.addedNameKey(fullName)] = field.ID
+	if parentID != TableRootID {
+		u.parentID[field.ID] = parentID
+	}
 }
 
 func (u *UpdateSchema) AddColumn(path []string, fieldType iceberg.Type, doc string, required bool, defaultValue iceberg.Literal) *UpdateSchema {
@@ -445,8 +467,7 @@ func (u *UpdateSchema) addColumn(path []string, fieldType iceberg.Type, doc stri
 	if err != nil {
 		return fmt.Errorf("failed to assign field id: %w", err)
 	}
-	u.adds[parentID] = append(u.adds[parentID], sch.Field(0))
-	u.addedNameToID[u.addedNameKey(fullName)] = sch.Field(0).ID
+	u.recordAddedField(parentID, fullName, sch.Field(0))
 
 	return nil
 }
@@ -466,8 +487,10 @@ func (u *UpdateSchema) deleteColumn(path []string) error {
 		return fmt.Errorf("field not found: %s", fullName)
 	}
 
-	if _, ok := u.adds[field.ID]; ok {
-		return fmt.Errorf("field that has additions cannot be deleted: %s", fullName)
+	for parentID := range u.adds {
+		if u.isInside(parentID, field.ID) {
+			return fmt.Errorf("field that has additions cannot be deleted: %s", fullName)
+		}
 	}
 
 	// u.updates is keyed by parent ID, then by the field's own ID, so a
@@ -953,8 +976,7 @@ func (u *UpdateSchema) unionAddColumn(path []string, newField iceberg.NestedFiel
 	if err != nil {
 		return fmt.Errorf("failed to assign field id: %w", err)
 	}
-	u.adds[parentID] = append(u.adds[parentID], sch.Field(0))
-	u.addedNameToID[u.addedNameKey(fullName)] = sch.Field(0).ID
+	u.recordAddedField(parentID, fullName, sch.Field(0))
 
 	return nil
 }

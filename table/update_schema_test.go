@@ -1190,6 +1190,28 @@ func TestAddColumnUnderDeletedParent(t *testing.T) {
 		{"add then delete", func(u *UpdateSchema) *UpdateSchema {
 			return u.AddColumn([]string{"address", "country"}, iceberg.PrimitiveTypes.String, "", false, nil).DeleteColumn([]string{"address"})
 		}, "field that has additions cannot be deleted: address"},
+		{"add and move then delete grandparent", func(u *UpdateSchema) *UpdateSchema {
+			return u.AddColumn([]string{"address", "geo", "lon"}, iceberg.PrimitiveTypes.Float64, "", false, nil).
+				MoveFirst([]string{"address", "geo", "lon"}).
+				DeleteColumn([]string{"address"})
+		}, "field that has additions cannot be deleted: address"},
+		{"add then delete grandparent", func(u *UpdateSchema) *UpdateSchema {
+			return u.AddColumn([]string{"address", "geo", "lon"}, iceberg.PrimitiveTypes.Float64, "", false, nil).
+				DeleteColumn([]string{"address"})
+		}, "field that has additions cannot be deleted: address"},
+		{"add in list then delete list", func(u *UpdateSchema) *UpdateSchema {
+			return u.AddColumn([]string{"points", "y"}, iceberg.PrimitiveTypes.Int32, "", false, nil).
+				DeleteColumn([]string{"points"})
+		}, "field that has additions cannot be deleted: points"},
+		{"add in map value then delete map", func(u *UpdateSchema) *UpdateSchema {
+			return u.AddColumn([]string{"props", "size"}, iceberg.PrimitiveTypes.Int32, "", false, nil).
+				DeleteColumn([]string{"props"})
+		}, "field that has additions cannot be deleted: props"},
+		{"add then delete grandparent then move", func(u *UpdateSchema) *UpdateSchema {
+			return u.AddColumn([]string{"address", "geo", "lon"}, iceberg.PrimitiveTypes.Float64, "", false, nil).
+				DeleteColumn([]string{"address"}).
+				MoveFirst([]string{"address", "geo", "lon"})
+		}, "field that has additions cannot be deleted: address"},
 	}
 
 	for _, tt := range tests {
@@ -1199,6 +1221,17 @@ func TestAddColumnUnderDeletedParent(t *testing.T) {
 			require.ErrorContains(t, err, tt.wantErr)
 		})
 	}
+
+	t.Run("move existing column then delete parent", func(t *testing.T) {
+		txn := New([]string{"t"}, meta, "", nil, nil).NewTransaction()
+		s, err := NewUpdateSchema(txn, true, false).
+			MoveFirst([]string{"address", "geo"}).
+			DeleteColumn([]string{"address"}).
+			Apply()
+		require.NoError(t, err)
+		_, ok := s.FindFieldByName("address")
+		assert.False(t, ok)
+	})
 
 	t.Run("sibling deleted", func(t *testing.T) {
 		txn := New([]string{"t"}, meta, "", nil, nil).NewTransaction()
@@ -1484,6 +1517,161 @@ func TestMoveColumn(t *testing.T) {
 		_, err := NewUpdateSchema(txn, true, true).MoveFirst([]string{"non_existent"}).Apply()
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "field not found")
+	})
+
+	t.Run("move added nested column", func(t *testing.T) {
+		addressFieldNames := func(t *testing.T, sc *iceberg.Schema) []string {
+			t.Helper()
+			address, ok := sc.FindFieldByName("address")
+			require.True(t, ok)
+			fields := address.Type.(*iceberg.StructType).Fields()
+			names := make([]string, len(fields))
+			for i, f := range fields {
+				names[i] = f.Name
+			}
+
+			return names
+		}
+
+		tests := []struct {
+			name   string
+			update func(*UpdateSchema) *UpdateSchema
+			want   []string
+		}{
+			{
+				name: "first",
+				update: func(u *UpdateSchema) *UpdateSchema {
+					return u.AddColumn([]string{"address", "country"}, iceberg.PrimitiveTypes.String, "", false, nil).
+						MoveFirst([]string{"address", "country"})
+				},
+				want: []string{"country", "city", "zip"},
+			},
+			{
+				name: "before existing sibling",
+				update: func(u *UpdateSchema) *UpdateSchema {
+					return u.AddColumn([]string{"address", "country"}, iceberg.PrimitiveTypes.String, "", false, nil).
+						MoveBefore([]string{"address", "country"}, []string{"address", "zip"})
+				},
+				want: []string{"city", "country", "zip"},
+			},
+			{
+				name: "after another added column",
+				update: func(u *UpdateSchema) *UpdateSchema {
+					return u.AddColumn([]string{"address", "country"}, iceberg.PrimitiveTypes.String, "", false, nil).
+						AddColumn([]string{"address", "state"}, iceberg.PrimitiveTypes.String, "", false, nil).
+						MoveAfter([]string{"address", "country"}, []string{"address", "state"})
+				},
+				want: []string{"city", "zip", "state", "country"},
+			},
+			{
+				name: "union by name",
+				update: func(u *UpdateSchema) *UpdateSchema {
+					return u.UnionByNameWith(iceberg.NewSchema(0,
+						iceberg.NestedField{ID: 1, Name: "address", Type: iceberg.NewStructType(
+							iceberg.NestedField{ID: 2, Name: "country", Type: iceberg.PrimitiveTypes.String},
+						)},
+					)).MoveFirst([]string{"address", "country"})
+				},
+				want: []string{"country", "city", "zip"},
+			},
+			{
+				name: "existing column after added column",
+				update: func(u *UpdateSchema) *UpdateSchema {
+					return u.AddColumn([]string{"address", "country"}, iceberg.PrimitiveTypes.String, "", false, nil).
+						MoveAfter([]string{"address", "city"}, []string{"address", "country"})
+				},
+				want: []string{"zip", "country", "city"},
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				tbl := New([]string{"id"}, testMetadata, "", nil, nil)
+				newSchema, err := tt.update(NewUpdateSchema(tbl.NewTransaction(), true, true)).Apply()
+				require.NoError(t, err)
+				assert.Equal(t, tt.want, addressFieldNames(t, newSchema))
+			})
+		}
+	})
+
+	t.Run("move added column in nested types", func(t *testing.T) {
+		nested := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "outer", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 2, Name: "inner", Type: iceberg.NewStructType(
+					iceberg.NestedField{ID: 3, Name: "a", Type: iceberg.PrimitiveTypes.String},
+				)},
+			)},
+			iceberg.NestedField{ID: 4, Name: "points", Type: iceberg.NewListType(5, iceberg.NewStructType(
+				iceberg.NestedField{ID: 6, Name: "x", Type: iceberg.PrimitiveTypes.String},
+			), false)},
+			iceberg.NestedField{ID: 7, Name: "attrs", Type: iceberg.NewMapType(8, iceberg.PrimitiveTypes.String, 9, iceberg.NewStructType(
+				iceberg.NestedField{ID: 10, Name: "k", Type: iceberg.PrimitiveTypes.String},
+			), false)},
+		)
+		meta, err := NewMetadata(nested, nil, UnsortedSortOrder, "", nil)
+		require.NoError(t, err)
+
+		tests := []struct {
+			name   string
+			update func(*UpdateSchema) *UpdateSchema
+			parent string
+			want   []string
+		}{
+			{
+				name: "list",
+				update: func(u *UpdateSchema) *UpdateSchema {
+					return u.AddColumn([]string{"points", "element", "y"}, iceberg.PrimitiveTypes.String, "", false, nil).
+						MoveFirst([]string{"points", "element", "y"})
+				},
+				parent: "points.element",
+				want:   []string{"y", "x"},
+			},
+			{
+				name: "map",
+				update: func(u *UpdateSchema) *UpdateSchema {
+					return u.AddColumn([]string{"attrs", "value", "v"}, iceberg.PrimitiveTypes.String, "", false, nil).
+						MoveFirst([]string{"attrs", "value", "v"})
+				},
+				parent: "attrs.value",
+				want:   []string{"v", "k"},
+			},
+			{
+				name: "union by name on a list",
+				update: func(u *UpdateSchema) *UpdateSchema {
+					return u.UnionByNameWith(iceberg.NewSchema(0,
+						iceberg.NestedField{ID: 1, Name: "points", Type: iceberg.NewListType(2, iceberg.NewStructType(
+							iceberg.NestedField{ID: 3, Name: "y", Type: iceberg.PrimitiveTypes.String},
+						), false)},
+					)).MoveFirst([]string{"points", "element", "y"})
+				},
+				parent: "points.element",
+				want:   []string{"y", "x"},
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				tbl := New([]string{"id"}, meta, "", nil, nil)
+				newSchema, err := tt.update(NewUpdateSchema(tbl.NewTransaction(), true, true)).Apply()
+				require.NoError(t, err)
+				parent, ok := newSchema.FindFieldByName(tt.parent)
+				require.True(t, ok)
+				var names []string
+				for _, f := range parent.Type.(*iceberg.StructType).Fields() {
+					names = append(names, f.Name)
+				}
+				assert.Equal(t, tt.want, names)
+			})
+		}
+	})
+
+	t.Run("move added nested column beside top-level column fails", func(t *testing.T) {
+		tbl := New([]string{"id"}, testMetadata, "", nil, nil)
+		_, err := NewUpdateSchema(tbl.NewTransaction(), true, true).
+			AddColumn([]string{"address", "country"}, iceberg.PrimitiveTypes.String, "", false, nil).
+			MoveAfter([]string{"address", "country"}, []string{"id"}).
+			Apply()
+		require.ErrorContains(t, err, "relative to field is not a child of the parent: id")
 	})
 }
 
