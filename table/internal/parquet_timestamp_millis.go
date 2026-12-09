@@ -29,24 +29,30 @@ import (
 	"github.com/apache/iceberg-go"
 )
 
-// normalizeTimestampMillisType replaces any Arrow timestamp[ms] type (including
-// nested struct, list, map, and dictionary children) with timestamp[us] while
-// preserving time zones, nullability, and field metadata. It returns (dt, false)
-// without allocating when no millisecond timestamp is present.
-func normalizeTimestampMillisType(dt arrow.DataType) (arrow.DataType, bool) {
+// normalizeParquetTimestampType widens millisecond timestamps and canonicalizes
+// the zero-offset label on microsecond timestamps so Arrow filters can compare
+// them to Iceberg's UTC timestamps. It also visits nested and dictionary types.
+func normalizeParquetTimestampType(dt arrow.DataType) (arrow.DataType, bool) {
 	switch t := dt.(type) {
 	case *arrow.TimestampType:
-		if t.Unit != arrow.Millisecond {
+		unit, zone := t.Unit, t.TimeZone
+		if unit == arrow.Millisecond {
+			unit = arrow.Microsecond
+		}
+		if unit == arrow.Microsecond && zone == "+00:00" {
+			zone = "UTC"
+		}
+		if unit == t.Unit && zone == t.TimeZone {
 			return dt, false
 		}
 
-		return &arrow.TimestampType{Unit: arrow.Microsecond, TimeZone: t.TimeZone}, true
+		return &arrow.TimestampType{Unit: unit, TimeZone: zone}, true
 
 	case *arrow.StructType:
 		var fields []arrow.Field
 		for i := range t.NumFields() {
 			f := t.Field(i)
-			newT, changed := normalizeTimestampMillisType(f.Type)
+			newT, changed := normalizeParquetTimestampType(f.Type)
 			if !changed {
 				continue
 			}
@@ -64,7 +70,7 @@ func normalizeTimestampMillisType(dt arrow.DataType) (arrow.DataType, bool) {
 
 	case *arrow.ListType:
 		elem := t.ElemField()
-		newT, changed := normalizeTimestampMillisType(elem.Type)
+		newT, changed := normalizeParquetTimestampType(elem.Type)
 		if !changed {
 			return dt, false
 		}
@@ -74,7 +80,7 @@ func normalizeTimestampMillisType(dt arrow.DataType) (arrow.DataType, bool) {
 
 	case *arrow.LargeListType:
 		elem := t.ElemField()
-		newT, changed := normalizeTimestampMillisType(elem.Type)
+		newT, changed := normalizeParquetTimestampType(elem.Type)
 		if !changed {
 			return dt, false
 		}
@@ -84,7 +90,7 @@ func normalizeTimestampMillisType(dt arrow.DataType) (arrow.DataType, bool) {
 
 	case *arrow.FixedSizeListType:
 		elem := t.ElemField()
-		newT, changed := normalizeTimestampMillisType(elem.Type)
+		newT, changed := normalizeParquetTimestampType(elem.Type)
 		if !changed {
 			return dt, false
 		}
@@ -94,7 +100,7 @@ func normalizeTimestampMillisType(dt arrow.DataType) (arrow.DataType, bool) {
 
 	case *arrow.ListViewType:
 		elem := t.ElemField()
-		newT, changed := normalizeTimestampMillisType(elem.Type)
+		newT, changed := normalizeParquetTimestampType(elem.Type)
 		if !changed {
 			return dt, false
 		}
@@ -104,7 +110,7 @@ func normalizeTimestampMillisType(dt arrow.DataType) (arrow.DataType, bool) {
 
 	case *arrow.LargeListViewType:
 		elem := t.ElemField()
-		newT, changed := normalizeTimestampMillisType(elem.Type)
+		newT, changed := normalizeParquetTimestampType(elem.Type)
 		if !changed {
 			return dt, false
 		}
@@ -115,8 +121,8 @@ func normalizeTimestampMillisType(dt arrow.DataType) (arrow.DataType, bool) {
 	case *arrow.MapType:
 		keyField := t.KeyField()
 		itemField := t.ItemField()
-		newKey, keyChanged := normalizeTimestampMillisType(keyField.Type)
-		newItem, itemChanged := normalizeTimestampMillisType(itemField.Type)
+		newKey, keyChanged := normalizeParquetTimestampType(keyField.Type)
+		newItem, itemChanged := normalizeParquetTimestampType(itemField.Type)
 		if !keyChanged && !itemChanged {
 			return dt, false
 		}
@@ -128,7 +134,7 @@ func normalizeTimestampMillisType(dt arrow.DataType) (arrow.DataType, bool) {
 		return out, true
 
 	case *arrow.DictionaryType:
-		newVal, changed := normalizeTimestampMillisType(t.ValueType)
+		newVal, changed := normalizeParquetTimestampType(t.ValueType)
 		if !changed {
 			return dt, false
 		}
@@ -141,12 +147,12 @@ func normalizeTimestampMillisType(dt arrow.DataType) (arrow.DataType, bool) {
 
 	default:
 		// Parquet-to-Arrow and Iceberg schema mapping do not produce union,
-		// run-end-encoded, or extension types wrapping timestamp[ms].
+		// run-end-encoded, or extension types wrapping timestamps.
 		return dt, false
 	}
 }
 
-func normalizeTimestampMillisSchema(sc *arrow.Schema) (*arrow.Schema, bool) {
+func normalizeParquetTimestampSchema(sc *arrow.Schema) (*arrow.Schema, bool) {
 	if sc == nil {
 		return nil, false
 	}
@@ -154,7 +160,7 @@ func normalizeTimestampMillisSchema(sc *arrow.Schema) (*arrow.Schema, bool) {
 	var fields []arrow.Field
 	for i := range sc.NumFields() {
 		f := sc.Field(i)
-		newT, changed := normalizeTimestampMillisType(f.Type)
+		newT, changed := normalizeParquetTimestampType(f.Type)
 		if !changed {
 			continue
 		}
@@ -244,8 +250,8 @@ func normalizeTimestampMillisLeaf(
 	return array.NewTimestampData(newData), nil
 }
 
-func normalizeTimestampMillisArray(alloc memory.Allocator, arr arrow.Array) (arrow.Array, error) {
-	newType, changed := normalizeTimestampMillisType(arr.DataType())
+func normalizeParquetTimestampArray(alloc memory.Allocator, arr arrow.Array) (arrow.Array, error) {
+	newType, changed := normalizeParquetTimestampType(arr.DataType())
 	if !changed {
 		arr.Retain()
 
@@ -254,10 +260,20 @@ func normalizeTimestampMillisArray(alloc memory.Allocator, arr arrow.Array) (arr
 
 	switch a := arr.(type) {
 	case *array.Timestamp:
-		return normalizeTimestampMillisLeaf(alloc, a, newType.(*arrow.TimestampType))
+		targetType := newType.(*arrow.TimestampType)
+		if a.DataType().(*arrow.TimestampType).Unit != targetType.Unit {
+			return normalizeTimestampMillisLeaf(alloc, a, targetType)
+		}
+
+		// A zone-label change keeps the original value and validity buffers.
+		data := a.Data()
+		relabeled := array.NewData(targetType, data.Len(), data.Buffers(), nil, data.NullN(), data.Offset())
+		defer relabeled.Release()
+
+		return array.NewTimestampData(relabeled), nil
 
 	case *array.Dictionary:
-		newDict, err := normalizeTimestampMillisArray(alloc, a.Dictionary())
+		newDict, err := normalizeParquetTimestampArray(alloc, a.Dictionary())
 		if err != nil {
 			return nil, err
 		}
@@ -291,7 +307,7 @@ func normalizeTimestampMillisArray(alloc memory.Allocator, arr arrow.Array) (arr
 
 		for i, cd := range srcChildren {
 			srcChild := array.MakeFromData(cd)
-			normChild, err := normalizeTimestampMillisArray(alloc, srcChild)
+			normChild, err := normalizeParquetTimestampArray(alloc, srcChild)
 			srcChild.Release()
 			if err != nil {
 				releaseChildren(i)
@@ -310,7 +326,7 @@ func normalizeTimestampMillisArray(alloc memory.Allocator, arr arrow.Array) (arr
 	}
 }
 
-func normalizeTimestampMillisRecord(alloc memory.Allocator, schema *arrow.Schema, rec arrow.RecordBatch) (arrow.RecordBatch, error) {
+func normalizeParquetTimestampRecord(alloc memory.Allocator, schema *arrow.Schema, rec arrow.RecordBatch) (arrow.RecordBatch, error) {
 	cols := make([]arrow.Array, rec.NumCols())
 	releaseCols := func(n int) {
 		for i := range n {
@@ -321,7 +337,7 @@ func normalizeTimestampMillisRecord(alloc memory.Allocator, schema *arrow.Schema
 	}
 
 	for i := range int(rec.NumCols()) {
-		col, err := normalizeTimestampMillisArray(alloc, rec.Column(i))
+		col, err := normalizeParquetTimestampArray(alloc, rec.Column(i))
 		if err != nil {
 			releaseCols(i)
 
@@ -334,7 +350,7 @@ func normalizeTimestampMillisRecord(alloc memory.Allocator, schema *arrow.Schema
 	return array.NewRecordBatch(schema, cols, rec.NumRows()), nil
 }
 
-type timestampMillisRecordReader struct {
+type parquetTimestampRecordReader struct {
 	inner   array.RecordReader
 	schema  *arrow.Schema
 	alloc   memory.Allocator
@@ -343,12 +359,12 @@ type timestampMillisRecordReader struct {
 	refs    atomic.Int64
 }
 
-func newTimestampMillisRecordReader(
+func newParquetTimestampRecordReader(
 	inner array.RecordReader,
 	schema *arrow.Schema,
 	alloc memory.Allocator,
-) *timestampMillisRecordReader {
-	r := &timestampMillisRecordReader{
+) *parquetTimestampRecordReader {
+	r := &parquetTimestampRecordReader{
 		inner:  inner,
 		schema: schema,
 		alloc:  alloc,
@@ -358,11 +374,11 @@ func newTimestampMillisRecordReader(
 	return r
 }
 
-func (r *timestampMillisRecordReader) Retain() {
+func (r *parquetTimestampRecordReader) Retain() {
 	r.refs.Add(1)
 }
 
-func (r *timestampMillisRecordReader) Release() {
+func (r *parquetTimestampRecordReader) Release() {
 	if r.refs.Add(-1) == 0 {
 		if r.current != nil {
 			r.current.Release()
@@ -375,19 +391,19 @@ func (r *timestampMillisRecordReader) Release() {
 	}
 }
 
-func (r *timestampMillisRecordReader) Schema() *arrow.Schema {
+func (r *parquetTimestampRecordReader) Schema() *arrow.Schema {
 	return r.schema
 }
 
-func (r *timestampMillisRecordReader) Record() arrow.RecordBatch {
+func (r *parquetTimestampRecordReader) Record() arrow.RecordBatch {
 	return r.current
 }
 
-func (r *timestampMillisRecordReader) RecordBatch() arrow.RecordBatch {
+func (r *parquetTimestampRecordReader) RecordBatch() arrow.RecordBatch {
 	return r.current
 }
 
-func (r *timestampMillisRecordReader) Err() error {
+func (r *parquetTimestampRecordReader) Err() error {
 	if r.err != nil {
 		return r.err
 	}
@@ -398,7 +414,7 @@ func (r *timestampMillisRecordReader) Err() error {
 	return nil
 }
 
-func (r *timestampMillisRecordReader) Next() bool {
+func (r *parquetTimestampRecordReader) Next() bool {
 	if r.err != nil {
 		return false
 	}
@@ -410,7 +426,7 @@ func (r *timestampMillisRecordReader) Next() bool {
 		return false
 	}
 
-	converted, err := normalizeTimestampMillisRecord(r.alloc, r.schema, r.inner.RecordBatch())
+	converted, err := normalizeParquetTimestampRecord(r.alloc, r.schema, r.inner.RecordBatch())
 	if err != nil {
 		r.err = err
 
