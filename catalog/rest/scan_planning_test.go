@@ -1497,6 +1497,60 @@ func TestCollectScanTasksReturnsFirstErrorInHandleOrder(t *testing.T) {
 	assert.Nil(t, envelopes)
 }
 
+func TestCollectScanTasksSkipsCanceledQueuedHandles(t *testing.T) {
+	t.Parallel()
+
+	handles := make([]string, 1000)
+	for i := range handles {
+		handles[i] = strconv.Itoa(i)
+	}
+	for _, tc := range []struct {
+		name      string
+		preCancel bool
+		wantErr   error
+		wantCalls int64
+	}{
+		{name: "first fetch fails", wantErr: ErrNoSuchPlanTask, wantCalls: 1},
+		{name: "caller already canceled", preCancel: true, wantErr: context.Canceled},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.preCancel {
+				cancel()
+			}
+
+			var calls atomic.Int64
+			transport := roundTripFunc(func(req *http.Request) (*http.Response, error) {
+				defer req.Body.Close()
+				calls.Add(1)
+				if err := req.Context().Err(); err != nil {
+					return nil, err
+				}
+				const body = `{"error":{"message":"expired","type":"NoSuchPlanTaskException","code":404}}`
+
+				return &http.Response{
+					StatusCode:    http.StatusNotFound,
+					Header:        http.Header{"Content-Type": {"application/json"}},
+					Body:          io.NopCloser(strings.NewReader(body)),
+					ContentLength: int64(len(body)),
+				}, nil
+			})
+			cat := &Catalog{
+				baseURI:   &url.URL{Scheme: "http", Host: "example.com", Path: "/v1"},
+				cl:        &http.Client{Transport: transport},
+				endpoints: newEndpointSet([]endpoint{endpointFetchScanTasks}),
+			}
+			envelopes, err := cat.collectScanTasksWithConcurrency(ctx, table.Identifier{"db", "tbl"}, ScanTasks{
+				PlanTasks: handles,
+			}, 1)
+			require.ErrorIs(t, err, tc.wantErr)
+			assert.Nil(t, envelopes)
+			assert.Equal(t, tc.wantCalls, calls.Load())
+		})
+	}
+}
+
 func TestCollectScanTasksBoundsFrontierConcurrency(t *testing.T) {
 	t.Parallel()
 

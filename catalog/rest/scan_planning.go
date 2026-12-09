@@ -42,7 +42,6 @@ import (
 	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
-	"golang.org/x/sync/errgroup"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -362,9 +361,9 @@ func (r *Catalog) collectScanTasksWithConcurrency(
 }
 
 // fetchScanTaskFrontier fetches one breadth-first frontier concurrently while
-// placing responses back into handle order. When a handle fails, unfinished
-// later handles are canceled, but earlier handles are allowed to finish so the
-// first error in the old serial handle order remains deterministic.
+// placing responses back into handle order. When a handle fails, workers stop
+// claiming new handles and cancel later requests in flight. Earlier requests
+// can finish so the first error in handle order remains deterministic.
 func (r *Catalog) fetchScanTaskFrontier(
 	ctx context.Context,
 	ident table.Identifier,
@@ -372,7 +371,6 @@ func (r *Catalog) fetchScanTaskFrontier(
 	maxConcurrency int,
 ) ([]FetchScanTasksResponse, error) {
 	responses := make([]FetchScanTasksResponse, len(handles))
-	errs := make([]error, len(handles))
 	if len(handles) == 0 {
 		return responses, nil
 	}
@@ -381,74 +379,61 @@ func (r *Catalog) fetchScanTaskFrontier(
 	}
 	maxConcurrency = min(maxConcurrency, len(handles))
 
-	requestCtxs := make([]context.Context, len(handles))
-	requestCancels := make([]context.CancelFunc, len(handles))
-	for i := range handles {
-		requestCtxs[i], requestCancels[i] = context.WithCancel(ctx)
-	}
-	defer func() {
-		for _, cancel := range requestCancels {
-			cancel()
-		}
-	}()
-
 	var (
-		mu               sync.Mutex
-		completed        = make([]bool, len(handles))
-		siblingCanceled  = make([]bool, len(handles))
-		lowestFailureIdx = -1
+		workers      sync.WaitGroup
+		mu           sync.Mutex
+		next         int
+		firstErr     error
+		firstFailure = len(handles)
+		inFlight     = make(map[int]context.CancelFunc, maxConcurrency)
 	)
 
-	var group errgroup.Group
-	group.SetLimit(maxConcurrency)
+	for range maxConcurrency {
+		workers.Go(func() {
+			for {
+				mu.Lock()
+				if next == len(handles) || firstErr != nil || ctx.Err() != nil {
+					mu.Unlock()
 
-	for i, handle := range handles {
-		group.Go(func() error {
-			response, fetchErr := r.FetchScanTasks(requestCtxs[i], ident, FetchScanTasksRequest{PlanTask: handle})
-
-			mu.Lock()
-			defer mu.Unlock()
-			completed[i] = true
-			if fetchErr == nil {
-				responses[i] = response
-
-				return nil
-			}
-
-			errs[i] = fmt.Errorf("fetching scan tasks for handle %q: %w", handle, fetchErr)
-			if siblingCanceled[i] || (lowestFailureIdx >= 0 && i > lowestFailureIdx) {
-				return fetchErr
-			}
-
-			if lowestFailureIdx < 0 || i < lowestFailureIdx {
-				lowestFailureIdx = i
-				for j := i + 1; j < len(handles); j++ {
-					if completed[j] || siblingCanceled[j] {
-						continue
-					}
-					siblingCanceled[j] = true
-					requestCancels[j]()
+					return
 				}
-			}
+				i := next
+				next++
+				requestCtx, cancel := context.WithCancel(ctx)
+				inFlight[i] = cancel
+				mu.Unlock()
 
-			return fetchErr
+				var response FetchScanTasksResponse
+				fetchErr := requestCtx.Err()
+				if fetchErr == nil {
+					response, fetchErr = r.FetchScanTasks(requestCtx, ident, FetchScanTasksRequest{PlanTask: handles[i]})
+				}
+				cancel()
+
+				mu.Lock()
+				delete(inFlight, i)
+				if fetchErr == nil {
+					responses[i] = response
+				} else if i < firstFailure {
+					firstFailure = i
+					firstErr = fetchErr
+					for sibling, cancelSibling := range inFlight {
+						if sibling > i {
+							cancelSibling()
+						}
+					}
+				}
+				mu.Unlock()
+			}
 		})
 	}
+	workers.Wait()
 
-	if waitErr := group.Wait(); waitErr != nil {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
-
-		mu.Lock()
-		defer mu.Unlock()
-		for i, err := range errs {
-			if err != nil && !siblingCanceled[i] {
-				return nil, err
-			}
-		}
-
-		return nil, waitErr
+	if err := ctx.Err(); err != nil && (firstErr != nil || next < len(handles)) {
+		return nil, err
+	}
+	if firstErr != nil {
+		return nil, fmt.Errorf("fetching scan tasks for handle %q: %w", handles[firstFailure], firstErr)
 	}
 
 	return responses, nil
