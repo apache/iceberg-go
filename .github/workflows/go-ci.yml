@@ -47,7 +47,7 @@ jobs:
       max-parallel: 15
       fail-fast: false
       matrix:
-        go: [ '1.26.8', '1.27.1' ]
+        go: [ '1.26.12', '1.27.5' ]
         os:
           - 'ubuntu-latest'
           - 'macos-latest'
@@ -92,15 +92,15 @@ jobs:
     - name: Run tests with race detector 
       run: make test-race
     - name: Run Arrow ownership assertions
-      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.1'
+      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.5'
       run: make test-assert
     - name: Vet (including integration-tagged files)
-      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.1'
+      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.5'
       run: make vet
     # Bump the ref to adopt new iceberg-verification fixtures.
     - name: Check out iceberg-verification
       id: verification-checkout
-      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.1'
+      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.5'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: apache/iceberg-verification
@@ -108,7 +108,7 @@ jobs:
         path: .iceberg-verification
         persist-credentials: false
     - name: Read iceberg-verification reference tables
-      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.1'
+      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.5'
       env:
         ICEBERG_VERIFICATION_DIR: ${{ github.workspace }}/.iceberg-verification
       run: |
@@ -152,7 +152,7 @@ jobs:
     - name: Install Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: '1.27.1'
+        go-version: '1.27.5'
         cache: false
     - name: Restore Go module and build cache
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
