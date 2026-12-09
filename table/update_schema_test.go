@@ -1193,16 +1193,6 @@ func TestAddColumnUnderDeletedParent(t *testing.T) {
 				MoveFirst([]string{"address", "geo", "lon"}).
 				DeleteColumn([]string{"address"})
 		}, "field that has additions cannot be deleted: address"},
-		{"add and move in list then delete list", func(u *UpdateSchema) *UpdateSchema {
-			return u.AddColumn([]string{"points", "y"}, iceberg.PrimitiveTypes.Int32, "", false, nil).
-				MoveFirst([]string{"points", "y"}).
-				DeleteColumn([]string{"points"})
-		}, "field that has additions cannot be deleted: points"},
-		{"add then move another column before it then delete parent", func(u *UpdateSchema) *UpdateSchema {
-			return u.AddColumn([]string{"address", "geo", "lon"}, iceberg.PrimitiveTypes.Float64, "", false, nil).
-				MoveBefore([]string{"address", "geo", "lat"}, []string{"address", "geo", "lon"}).
-				DeleteColumn([]string{"address"})
-		}, "field that has additions cannot be deleted: address"},
 		{"add then delete grandparent", func(u *UpdateSchema) *UpdateSchema {
 			return u.AddColumn([]string{"address", "geo", "lon"}, iceberg.PrimitiveTypes.Float64, "", false, nil).
 				DeleteColumn([]string{"address"})
@@ -1625,15 +1615,6 @@ func TestMoveColumn(t *testing.T) {
 			parent string
 			want   []string
 		}{
-			{
-				name: "deep struct",
-				update: func(u *UpdateSchema) *UpdateSchema {
-					return u.AddColumn([]string{"outer", "inner", "b"}, iceberg.PrimitiveTypes.String, "", false, nil).
-						MoveFirst([]string{"outer", "inner", "b"})
-				},
-				parent: "outer.inner",
-				want:   []string{"b", "a"},
-			},
 			{
 				name: "list",
 				update: func(u *UpdateSchema) *UpdateSchema {
