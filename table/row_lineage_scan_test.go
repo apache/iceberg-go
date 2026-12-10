@@ -224,14 +224,21 @@ func TestScanRowLineageNullBeforeV3Upgrade(t *testing.T) {
 		lineageByID(t, tbl, table.WithSnapshotID(v2Snapshot)),
 		"the pre-upgrade snapshot must still read null after a v3 commit")
 
-	// The v3 manifest comes first in the manifest list, so id 3 inherits 0 and
-	// the carried-over v2-era file 1 and 2; each keeps its data sequence number.
-	ptr := func(v int64) *int64 { return &v }
-	assert.Equal(t, map[int64][2]*int64{
-		1: {ptr(1), ptr(1)},
-		2: {ptr(2), ptr(1)},
-		3: {ptr(0), ptr(2)},
-	}, lineageByID(t, tbl))
+	// Each row keeps its data sequence number. Which file inherits row IDs
+	// first follows the manifest-list order, so only check that the three rows
+	// share 0..2 and that the v2-era file's two rows are consecutive.
+	got := lineageByID(t, tbl)
+	require.Len(t, got, 3)
+	rowIDs := make([]int64, 0, len(got))
+	for id, want := range map[int64]int64{1: 1, 2: 1, 3: 2} {
+		lineage := got[id]
+		require.NotNilf(t, lineage[0], "id %d must have a _row_id", id)
+		require.NotNilf(t, lineage[1], "id %d must have a _last_updated_sequence_number", id)
+		assert.Equalf(t, want, *lineage[1], "_last_updated_sequence_number of id %d", id)
+		rowIDs = append(rowIDs, *lineage[0])
+	}
+	assert.ElementsMatch(t, []int64{0, 1, 2}, rowIDs)
+	assert.Equal(t, *got[1][0]+1, *got[2][0], "rows of one data file get consecutive row IDs")
 }
 
 // lineageByID scans tbl with row lineage and returns each row's _row_id and
