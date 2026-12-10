@@ -18,12 +18,16 @@
 package table
 
 import (
+	"maps"
+	"slices"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/io"
+	tblutils "github.com/apache/iceberg-go/table/internal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -286,4 +290,121 @@ func TestMetricsPropsFor(t *testing.T) {
 			assert.Equal(t, tt.want, metricsPropsFor(tt.content, tableProps))
 		})
 	}
+}
+
+func TestWriterInvariantsParityAndValidation(t *testing.T) {
+	t.Parallel()
+
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "payload", Type: iceberg.VariantType{}, Required: false},
+	)
+
+	newMeta := func(t *testing.T, props iceberg.Properties) *MetadataBuilder {
+		t.Helper()
+		b, err := NewMetadataBuilder(3)
+		require.NoError(t, err)
+		require.NoError(t, b.AddSchema(schema))
+		require.NoError(t, b.SetCurrentSchemaID(0))
+		unpartitioned := *iceberg.UnpartitionedSpec
+		require.NoError(t, b.AddPartitionSpec(&unpartitioned, true))
+		require.NoError(t, b.SetDefaultSpecID(0))
+		unsorted := UnsortedSortOrder
+		require.NoError(t, b.AddSortOrder(&unsorted))
+		require.NoError(t, b.SetDefaultSortOrderID(UnsortedSortOrderID))
+		require.NoError(t, b.SetProperties(props))
+
+		return b
+	}
+
+	t.Run("matching invariants for data and delete content", func(t *testing.T) {
+		props := iceberg.Properties{
+			ParquetRowGroupSizeBytesKey:                               "4194304",
+			tblutils.ParquetBloomFilterColumnEnabledKeyPrefix + ".id": "true",
+			tblutils.ParquetColumnStatsEnabledKeyPrefix + ".id":       "true",
+			DefaultWriteMetricsModeKey:                                "counts",
+		}
+		meta := newMeta(t, props)
+		id := uuid.New()
+
+		for _, content := range []iceberg.ManifestEntryContent{
+			iceberg.EntryContentData,
+			iceberg.EntryContentPosDeletes,
+			iceberg.EntryContentEqDeletes,
+		} {
+			fileSchema := schema
+			if content == iceberg.EntryContentPosDeletes {
+				fileSchema = iceberg.PositionalDeleteSchema
+			}
+			writer, err := newDataFileWriter(t.TempDir(), io.NewMemFS(), meta, props,
+				withContent(content), withFileSchema(fileSchema))
+			require.NoError(t, err)
+
+			factory, err := newWriterFactory(t.TempDir(), recordWritingArgs{
+				fs:        io.NewMemFS(),
+				writeUUID: &id,
+				counter:   internal.Counter(0),
+			}, meta, fileSchema, 1024*1024,
+				withContentType(content), withFactoryFileSchema(fileSchema))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = factory.closeAll() })
+
+			assert.Equal(t, writer.invariants.rowGroupBytes, factory.rowGroupBytes)
+			assert.Equal(t, writer.invariants.colMapping, factory.colMapping)
+			assert.Equal(t, writer.invariants.variantFieldIDs, factory.variantFieldIDs)
+			assert.Equal(t, writer.invariants.extension, factory.extension)
+			assert.Equal(t, writer.invariants.currentSpec, factory.currentSpec)
+			assert.Equal(t, writer.invariants.schemaOpts, factory.schemaOpts)
+			assert.True(t, writer.invariants.arrowSchema.Equal(factory.arrowSchema))
+			assert.Equal(t,
+				slices.Sorted(maps.Keys(writer.invariants.statsCols)),
+				slices.Sorted(maps.Keys(factory.statsCols)))
+		}
+	})
+
+	t.Run("invalid parquet properties rejected by both paths", func(t *testing.T) {
+		for _, props := range []iceberg.Properties{
+			{ParquetRowGroupSizeBytesKey: "0"},
+			{tblutils.ParquetBloomFilterMaxBytesKey: "1"},
+		} {
+			meta := newMeta(t, props)
+			id := uuid.New()
+
+			_, err := newDataFileWriter(t.TempDir(), io.NewMemFS(), meta, props)
+			require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+
+			var capturedNext func() (int, bool)
+			_, err = newWriterFactory(t.TempDir(), recordWritingArgs{
+				fs:        io.NewMemFS(),
+				writeUUID: &id,
+				counter:   internal.Counter(0),
+			}, meta, schema, 1024*1024, func(f *writerFactory) error {
+				capturedNext = f.nextCount
+
+				return nil
+			})
+			require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+			require.NotNil(t, capturedNext)
+			_, more := capturedNext()
+			assert.False(t, more, "stopCount must stop the counter pull iterator on error")
+		}
+	})
+
+	t.Run("missing current spec rejected by both paths", func(t *testing.T) {
+		meta, err := NewMetadataBuilder(3)
+		require.NoError(t, err)
+		require.NoError(t, meta.AddSchema(schema))
+		require.NoError(t, meta.SetCurrentSchemaID(0))
+
+		id := uuid.New()
+		_, err = newDataFileWriter(t.TempDir(), io.NewMemFS(), meta, iceberg.Properties{})
+		require.ErrorContains(t, err, "cannot write files without a current spec")
+
+		_, err = newWriterFactory(t.TempDir(), recordWritingArgs{
+			fs:        io.NewMemFS(),
+			writeUUID: &id,
+			counter:   internal.Counter(0),
+		}, meta, schema, 1024*1024)
+		require.ErrorContains(t, err, "cannot write files without a current spec")
+	})
 }
