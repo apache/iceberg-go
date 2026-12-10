@@ -240,6 +240,26 @@ catalog:
 			Warehouse:   "my_wh",
 		},
 	},
+	// properties map passed through to the REST catalog
+	{
+		[]byte(`
+catalog:
+  default:
+    type: rest
+    uri: http://localhost:8181/
+    properties:
+      rest.auth.type: google
+      header.x-goog-user-project: my-project
+`), "default",
+		&CatalogConfig{
+			CatalogType: "rest",
+			URI:         "http://localhost:8181/",
+			Properties: map[string]string{
+				"rest.auth.type":             "google",
+				"header.x-goog-user-project": "my-project",
+			},
+		},
+	},
 	// explicit name takes precedence over the file's default-catalog
 	{
 		[]byte(`

@@ -60,6 +60,7 @@ Catalog connection flags are global and apply to every subcommand:
 | `--catalog` | Catalog type: `rest` (default), `glue`, `hive`, `hadoop`, `sql`, `dynamodb`. |
 | `--uri` | Catalog URI (REST/Hive), SQL DSN, or DynamoDB endpoint override |
 | `--warehouse` | Warehouse location |
+| `--catalog-property` | Extra catalog properties as comma-separated `key=value` pairs (REST catalogs) |
 | `--dynamodb-table-name` | DynamoDB backing table name (default `iceberg`) |
 | `--credential` | Credentials for the catalog |
 | `--token` | OAuth token (skips OAuth flow) |
