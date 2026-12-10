@@ -492,11 +492,14 @@ func collectCompactionPartitions(
 		}
 
 		if plan == nil {
-			if plan, err = newPartitionExtractionPlan(spec, schema, rec.Schema()); err != nil {
-				rec.Release()
+			plan, err = newPartitionExtractionPlan(spec, schema, rec.Schema())
+		} else {
+			plan, err = plan.forSchema(rec.Schema())
+		}
+		if err != nil {
+			rec.Release()
 
-				return parts, nil, err
-			}
+			return parts, nil, err
 		}
 		if uniform, ok, err := plan.tryUniformPartition(rec); err != nil {
 			rec.Release()

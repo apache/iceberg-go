@@ -332,7 +332,7 @@ func (p *partitionedFanoutWriter) ensurePlan(recordSchema *arrow.Schema) (*parti
 		return nil, p.planErr
 	}
 
-	return p.plan, nil
+	return p.plan.forSchema(recordSchema)
 }
 
 func (p *partitionedFanoutWriter) getPartitions(record arrow.RecordBatch) ([]*partitionInfo, error) {
@@ -623,6 +623,14 @@ func (p *partitionExtractionPlan) getRecordPartitions(record arrow.RecordBatch) 
 
 func (p *partitionExtractionPlan) matchesSchema(recordSchema *arrow.Schema) bool {
 	return recordSchema == p.recordSchema || recordSchema.Equal(p.recordSchema)
+}
+
+func (p *partitionExtractionPlan) forSchema(recordSchema *arrow.Schema) (*partitionExtractionPlan, error) {
+	if p.matchesSchema(recordSchema) {
+		return p, nil
+	}
+
+	return newPartitionExtractionPlan(p.spec, p.schema, recordSchema)
 }
 
 func bindPartitionValue(transform iceberg.Transform, sourceType iceberg.Type) func(arrow.Array, int) (any, error) {

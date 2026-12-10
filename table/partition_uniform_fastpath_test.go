@@ -19,6 +19,7 @@ package table
 
 import (
 	"context"
+	"encoding/binary"
 	"iter"
 	"math"
 	"path/filepath"
@@ -39,6 +40,46 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func assertUniformSoundness(
+	tb testing.TB,
+	plan *partitionExtractionPlan,
+	record arrow.RecordBatch,
+) (ok, hadErr bool) {
+	tb.Helper()
+
+	uniform, ok, uErr := plan.tryUniformPartition(record)
+	general, gErr := plan.getRecordPartitions(record)
+
+	if uErr != nil {
+		require.Error(tb, gErr, "tryUniformPartition returned error %v but getRecordPartitions succeeded", uErr)
+
+		return false, true
+	}
+	if gErr != nil {
+		require.False(tb, ok, "getRecordPartitions returned error %v but tryUniformPartition returned ok=true", gErr)
+
+		return false, true
+	}
+	if !ok {
+		return false, false
+	}
+
+	require.Len(tb, general, 1, "tryUniformPartition returned ok=true on multi-partition batch")
+	require.NotNil(tb, uniform, "tryUniformPartition returned ok=true with nil partitionInfo")
+	require.Nil(tb, uniform.rows, "uniform partition must not allocate row index slice")
+	require.True(tb, partitionRecordsEqual(uniform.partitionRec, general[0].partitionRec),
+		"partitionRec mismatch: got %#v, want %#v", uniform.partitionRec, general[0].partitionRec)
+	require.Len(tb, uniform.partitionValues, len(general[0].partitionValues))
+	for k, wantVal := range general[0].partitionValues {
+		gotVal, exists := uniform.partitionValues[k]
+		require.True(tb, exists, "missing partitionValues key %d", k)
+		require.True(tb, partitionValuesEqual(gotVal, wantVal),
+			"partitionValues[%d] mismatch: got %#v, want %#v", k, gotVal, wantVal)
+	}
+
+	return true, false
+}
+
 func assertUniformMatchesGeneral(
 	t *testing.T,
 	plan *partitionExtractionPlan,
@@ -47,36 +88,12 @@ func assertUniformMatchesGeneral(
 ) {
 	t.Helper()
 
-	uniform, ok, uErr := plan.tryUniformPartition(record)
-	general, gErr := plan.getRecordPartitions(record)
-
-	if uErr != nil {
-		require.Error(t, gErr, "tryUniformPartition returned error %v but getRecordPartitions succeeded", uErr)
-
-		return
-	}
-	if gErr != nil {
-		require.False(t, ok, "getRecordPartitions returned error %v but tryUniformPartition returned ok=true", gErr)
-
+	ok, hadErr := assertUniformSoundness(t, plan, record)
+	if hadErr {
 		return
 	}
 
 	require.Equal(t, expectUniform, ok, "unexpected tryUniformPartition ok result")
-	if !ok {
-		return
-	}
-
-	require.Len(t, general, 1, "tryUniformPartition returned ok=true on multi-partition batch")
-	require.Nil(t, uniform.rows, "uniform partition must not allocate row index slice")
-	require.True(t, partitionRecordsEqual(uniform.partitionRec, general[0].partitionRec),
-		"partitionRec mismatch: got %#v, want %#v", uniform.partitionRec, general[0].partitionRec)
-	require.Len(t, uniform.partitionValues, len(general[0].partitionValues))
-	for k, wantVal := range general[0].partitionValues {
-		gotVal, exists := uniform.partitionValues[k]
-		require.True(t, exists, "missing partitionValues key %d", k)
-		require.True(t, partitionValuesEqual(gotVal, wantVal),
-			"partitionValues[%d] mismatch: got %#v, want %#v", k, gotVal, wantVal)
-	}
 }
 
 func timeToArrowTS(tm time.Time, unit arrow.TimeUnit) arrow.Timestamp {
@@ -1261,7 +1278,12 @@ func TestTryUniformPartitionTruncateEdgeCases(t *testing.T) {
 	})
 }
 
-func buildUniformBenchmarkBatch(tb testing.TB, mem memory.Allocator, numRows int) (*partitionExtractionPlan, arrow.RecordBatch) {
+func buildUniformBenchmarkBatch(
+	tb testing.TB,
+	mem memory.Allocator,
+	numRows int,
+	mismatchLastRow bool,
+) (*partitionExtractionPlan, arrow.RecordBatch) {
 	tb.Helper()
 
 	const microsPerDay = 86_400_000_000
@@ -1286,7 +1308,11 @@ func buildUniformBenchmarkBatch(tb testing.TB, mem memory.Allocator, numRows int
 	baseTS := int64(20000) * microsPerDay
 	for i := range numRows {
 		ob.Append("org-prod-0001")
-		tsb.Append(arrow.Timestamp(baseTS + int64(i)*1000))
+		if mismatchLastRow && i == numRows-1 {
+			tsb.Append(arrow.Timestamp(baseTS + microsPerDay))
+		} else {
+			tsb.Append(arrow.Timestamp(baseTS + int64(i)*1000))
+		}
 	}
 	oa, ta := ob.NewArray(), tsb.NewArray()
 	ob.Release()
@@ -1302,7 +1328,7 @@ func TestTryUniformPartitionConstantAllocs(t *testing.T) {
 	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 	defer mem.AssertSize(t, 0)
 
-	plan, rec := buildUniformBenchmarkBatch(t, mem, 65536)
+	plan, rec := buildUniformBenchmarkBatch(t, mem, 65536, false)
 	defer rec.Release()
 
 	allocs := testing.AllocsPerRun(20, func() {
@@ -1367,7 +1393,7 @@ func BenchmarkUniformPartitionExtraction(b *testing.B) {
 	})
 
 	b.Run("identity_org_day_ts", func(b *testing.B) {
-		plan, rec := buildUniformBenchmarkBatch(b, memory.DefaultAllocator, numRows)
+		plan, rec := buildUniformBenchmarkBatch(b, memory.DefaultAllocator, numRows, false)
 		defer rec.Release()
 
 		b.Run("tryUniformPartition", func(b *testing.B) {
@@ -1389,5 +1415,471 @@ func BenchmarkUniformPartitionExtraction(b *testing.B) {
 				}
 			}
 		})
+	})
+
+	b.Run("identity_org_day_ts_fallback_last_row", func(b *testing.B) {
+		plan, rec := buildUniformBenchmarkBatch(b, memory.DefaultAllocator, numRows, true)
+		defer rec.Release()
+
+		b.Run("tryUniformPartition_then_fallback", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				part, ok, err := plan.tryUniformPartition(rec)
+				if err != nil || ok || part != nil {
+					b.Fatal("expected fallback on last-row mismatch")
+				}
+				parts, err := plan.getRecordPartitions(rec)
+				if err != nil || len(parts) != 2 {
+					b.Fatal("expected two partitions")
+				}
+			}
+		})
+
+		b.Run("getRecordPartitions", func(b *testing.B) {
+			b.ReportAllocs()
+			for b.Loop() {
+				parts, err := plan.getRecordPartitions(rec)
+				if err != nil || len(parts) != 2 {
+					b.Fatal("expected two partitions")
+				}
+			}
+		})
+	})
+}
+
+func TestPartitionExtractionPlanForSchema(t *testing.T) {
+	t.Parallel()
+
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+
+	iceSchema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "k", Type: iceberg.PrimitiveTypes.Int32, Required: false},
+		iceberg.NestedField{ID: 2, Name: "v", Type: iceberg.PrimitiveTypes.String, Required: false},
+	)
+	spec := iceberg.NewPartitionSpec(
+		iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "k", Transform: iceberg.IdentityTransform{}},
+	)
+
+	schemaA := arrow.NewSchema([]arrow.Field{
+		{Name: "k", Type: arrow.PrimitiveTypes.Int32, Nullable: true},
+		{Name: "v", Type: arrow.BinaryTypes.String, Nullable: true},
+	}, nil)
+	schemaAEqual := arrow.NewSchema([]arrow.Field{
+		{Name: "k", Type: arrow.PrimitiveTypes.Int32, Nullable: true},
+		{Name: "v", Type: arrow.BinaryTypes.String, Nullable: true},
+	}, nil)
+	schemaB := arrow.NewSchema([]arrow.Field{
+		{Name: "v", Type: arrow.BinaryTypes.String, Nullable: true},
+		{Name: "k", Type: arrow.PrimitiveTypes.Int32, Nullable: true},
+	}, nil)
+
+	planA, err := newPartitionExtractionPlan(spec, iceSchema, schemaA)
+	require.NoError(t, err)
+
+	gotSame, err := planA.forSchema(schemaA)
+	require.NoError(t, err)
+	require.Same(t, planA, gotSame)
+
+	gotEqual, err := planA.forSchema(schemaAEqual)
+	require.NoError(t, err)
+	require.Same(t, planA, gotEqual)
+
+	planB, err := planA.forSchema(schemaB)
+	require.NoError(t, err)
+	require.NotSame(t, planA, planB)
+	require.Equal(t, schemaB, planB.recordSchema)
+
+	vb := array.NewStringBuilder(mem)
+	kb := array.NewInt32Builder(mem)
+	vb.AppendValues([]string{"a", "b"}, nil)
+	kb.AppendValues([]int32{1, 2}, nil)
+	va, ka := vb.NewArray(), kb.NewArray()
+	vb.Release()
+	kb.Release()
+	recB := array.NewRecordBatch(schemaB, []arrow.Array{va, ka}, 2)
+	va.Release()
+	ka.Release()
+	defer recB.Release()
+
+	// Both fast path and fallback match planB.recordSchema directly.
+	assertUniformMatchesGeneral(t, planB, recB, false)
+
+	w := &partitionedFanoutWriter{
+		partitionSpec: spec,
+		schema:        iceSchema,
+	}
+	ensuredA, err := w.ensurePlan(schemaA)
+	require.NoError(t, err)
+	require.Equal(t, schemaA, ensuredA.recordSchema)
+
+	ensuredB, err := w.ensurePlan(schemaB)
+	require.NoError(t, err)
+	require.NotSame(t, ensuredA, ensuredB)
+	require.Equal(t, schemaB, ensuredB.recordSchema)
+	require.Same(t, ensuredA, w.plan)
+}
+
+type fuzzCursor []byte
+
+func (c *fuzzCursor) u8() byte {
+	if len(*c) == 0 {
+		return 0
+	}
+	b := (*c)[0]
+	*c = (*c)[1:]
+
+	return b
+}
+
+func (c *fuzzCursor) i32() int32 {
+	var buf [4]byte
+	n := copy(buf[:], *c)
+	*c = (*c)[n:]
+
+	return int32(binary.LittleEndian.Uint32(buf[:]))
+}
+
+func (c *fuzzCursor) i64() int64 {
+	var buf [8]byte
+	n := copy(buf[:], *c)
+	*c = (*c)[n:]
+
+	return int64(binary.LittleEndian.Uint64(buf[:]))
+}
+
+func (c *fuzzCursor) bytes(maxLen int) []byte {
+	n := min(int(c.u8())%(maxLen+1), len(*c))
+	out := (*c)[:n]
+	*c = (*c)[n:]
+
+	return out
+}
+
+func buildFuzzColumn[T any, B interface {
+	Append(T)
+	AppendNull()
+	NewArray() arrow.Array
+	Release()
+}](b B, rows int, shouldNull func() bool, next func() T) arrow.Array {
+	defer b.Release()
+	for range rows {
+		if shouldNull() {
+			b.AppendNull()
+
+			continue
+		}
+		b.Append(next())
+	}
+
+	return b.NewArray()
+}
+
+func FuzzUniformPartitionMatchesGeneral(f *testing.F) {
+	// Targeted seeds covering all 8 scenarios, every supported transform
+	// (including VoidTransform), all 4 timestamp units & source types,
+	// and empty / single-row / uniform / delta / mixed-null / all-null modes.
+	seeds := []struct {
+		scenario, trSel, numRows, mode, param uint8
+		data                                  []byte
+	}{
+		// Scenario 0 (int32): identity, truncate, bucket, void, empty batch
+		{0, 0, 4, 0, 3, []byte{1, 2, 3, 4, 5, 6}},
+		{0, 1, 4, 1, 5, []byte{0xff, 0xff, 0xff, 0xff, 2, 3, 4}},
+		{0, 2, 4, 2, 4, []byte{10, 0, 0, 0, 0, 1, 2, 3}},
+		{0, 3, 4, 3, 1, []byte{1, 2, 3, 4}},
+		{0, 0, 0, 0, 1, nil},
+		// Scenario 1 (int64): identity, truncate, bucket
+		{1, 0, 4, 0, 3, []byte{1, 2, 3, 4, 5, 6, 7, 8}},
+		{1, 1, 4, 1, 7, []byte{0xf0, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 1, 2, 3}},
+		{1, 2, 4, 2, 8, []byte{1, 0, 0, 0, 0, 0, 0, 0, 0, 1, 2}},
+		// Scenario 2 (string): identity, truncate (UTF-8 / invalid UTF-8), void
+		{2, 0, 4, 0, 3, []byte{3, 'a', 'b', 'c'}},
+		{2, 1, 4, 1, 3, []byte{4, 0xff, 0xfe, 'a', 'b', 2, 'x', 'y', 2, 'z', 'w'}},
+		{2, 3, 3, 2, 2, []byte{2, 'k', '1', 0, 1}},
+		// Scenario 3 (binary): truncate, bucket
+		{3, 1, 4, 1, 3, []byte{3, 0xaa, 0xbb, 0xcc, 2, 1, 2, 2, 3, 4}},
+		{3, 2, 4, 0, 5, []byte{4, 1, 2, 3, 4}},
+		// Scenario 4 (date32): year, month, day, void
+		{4, 1, 4, 1, 1, []byte{0x10, 0x27, 0, 0, 4, 8, 12}},
+		{4, 2, 4, 1, 1, []byte{0x10, 0x27, 0, 0, 4, 8, 12}},
+		{4, 3, 4, 0, 1, []byte{0x20, 0x4e, 0, 0}},
+		{4, 5, 3, 2, 1, []byte{0x10, 0, 0, 0, 0, 1, 2}},
+		// Scenario 5 (timestamp): all 7 transforms + all 4 units & 4 source types
+		// First data byte selects (unit = b%4, srcKind = (b/4)%4).
+		{5, 1, 4, 1, 2, []byte{0, 0x80, 0x51, 0x01, 0, 0, 0, 0, 0, 1, 2}},  // s, Timestamp, year
+		{5, 2, 4, 1, 3, []byte{5, 0x00, 0xca, 0x9a, 0x3b, 0, 0, 0, 0, 1}},  // ms, TimestampTz, month
+		{5, 3, 4, 0, 4, []byte{10, 0x00, 0x80, 0xc6, 0xa4, 0x7e, 0, 0, 0}}, // us, TimestampNs, day
+		{5, 4, 4, 1, 5, []byte{15, 0x00, 0x00, 0x64, 0xa7, 0xb3, 0, 0, 0}}, // ns, TimestampTzNs, hour
+		{5, 0, 4, 1, 1, []byte{3, 0x00, 0x00, 0x00, 0x01, 0, 0, 0, 0, 1}},  // ns, Timestamp, identity
+		{5, 5, 4, 2, 6, []byte{6, 0x10, 0x20, 0x30, 0x40, 0, 0, 0, 0, 0}},  // us, TimestampTz, bucket
+		{5, 6, 1, 0, 1, []byte{9, 0x10, 0x20, 0x30, 0x40, 0, 0, 0, 0}},     // ms, TimestampNs, void (1 row)
+		// Scenario 6 (float64): identity (special floats), void
+		{6, 0, 4, 1, 1, []byte{0, 1, 2, 3, 4}},
+		{6, 1, 4, 0, 1, []byte{2}},
+		// Scenario 7 (multi-field): uniform, delta, all-null
+		{7, 0, 4, 0, 1, []byte{3, 'o', 'r', 'g', 0x10, 0x27, 0, 0}},
+		{7, 0, 4, 1, 1, []byte{3, 'o', 'r', 'g', 0x10, 0x27, 0, 0, 1, 2, 3}},
+		{7, 0, 5, 3, 1, []byte{2, 'a', 'b'}},
+	}
+	for _, s := range seeds {
+		f.Add(s.scenario, s.trSel, s.numRows, s.mode, s.param, s.data)
+	}
+
+	tsUnits := []arrow.TimeUnit{arrow.Second, arrow.Millisecond, arrow.Microsecond, arrow.Nanosecond}
+	tsKinds := []struct {
+		typ iceberg.Type
+		tz  string
+	}{
+		{iceberg.PrimitiveTypes.Timestamp, ""},
+		{iceberg.PrimitiveTypes.TimestampTz, "UTC"},
+		{iceberg.PrimitiveTypes.TimestampNs, ""},
+		{iceberg.PrimitiveTypes.TimestampTzNs, "UTC"},
+	}
+	specialFloats := []float64{
+		0.0,
+		math.Copysign(0, -1),
+		math.NaN(),
+		math.Float64frombits(0x7ff8000000000001),
+		math.Inf(1),
+		math.Inf(-1),
+		1.5,
+		-1.5,
+	}
+
+	f.Fuzz(func(t *testing.T, scenario, trSel, rawRows, rawMode, rawParam uint8, data []byte) {
+		mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+		defer mem.AssertSize(t, 0)
+
+		cur := fuzzCursor(data)
+		numRows := int(rawRows) % 17
+		mode := rawMode % 4
+		param := int(rawParam)%16 + 1
+		shouldNull := func() bool {
+			return mode == 3 || (mode == 2 && cur.u8()%3 == 0)
+		}
+
+		var (
+			arrowSchema *arrow.Schema
+			iceSchema   *iceberg.Schema
+			spec        iceberg.PartitionSpec
+			cols        []arrow.Array
+		)
+
+		if scenario%8 < 7 {
+			var (
+				arrowType  arrow.DataType
+				iceType    iceberg.Type
+				transforms []iceberg.Transform
+				col        arrow.Array
+			)
+
+			switch scenario % 8 {
+			case 0: // int32
+				arrowType, iceType = arrow.PrimitiveTypes.Int32, iceberg.PrimitiveTypes.Int32
+				transforms = []iceberg.Transform{
+					iceberg.IdentityTransform{},
+					iceberg.TruncateTransform{Width: param},
+					iceberg.BucketTransform{NumBuckets: param},
+					iceberg.VoidTransform{},
+				}
+				base := cur.i32()
+				col = buildFuzzColumn(array.NewInt32Builder(mem), numRows, shouldNull, func() int32 {
+					switch mode {
+					case 0:
+						return base
+					case 1:
+						return base + int32(int8(cur.u8()))
+					default:
+						return cur.i32()
+					}
+				})
+
+			case 1: // int64
+				arrowType, iceType = arrow.PrimitiveTypes.Int64, iceberg.PrimitiveTypes.Int64
+				transforms = []iceberg.Transform{
+					iceberg.IdentityTransform{},
+					iceberg.TruncateTransform{Width: param},
+					iceberg.BucketTransform{NumBuckets: param},
+					iceberg.VoidTransform{},
+				}
+				base := cur.i64()
+				col = buildFuzzColumn(array.NewInt64Builder(mem), numRows, shouldNull, func() int64 {
+					switch mode {
+					case 0:
+						return base
+					case 1:
+						return base + int64(int8(cur.u8()))
+					default:
+						return cur.i64()
+					}
+				})
+
+			case 2: // string
+				arrowType, iceType = arrow.BinaryTypes.String, iceberg.PrimitiveTypes.String
+				transforms = []iceberg.Transform{
+					iceberg.IdentityTransform{},
+					iceberg.TruncateTransform{Width: param},
+					iceberg.BucketTransform{NumBuckets: param},
+					iceberg.VoidTransform{},
+				}
+				prefix := string(cur.bytes(6))
+				col = buildFuzzColumn(array.NewStringBuilder(mem), numRows, shouldNull, func() string {
+					switch mode {
+					case 0:
+						return prefix
+					case 1:
+						return prefix + string(cur.bytes(4))
+					default:
+						return string(cur.bytes(10))
+					}
+				})
+
+			case 3: // binary
+				arrowType, iceType = arrow.BinaryTypes.Binary, iceberg.PrimitiveTypes.Binary
+				transforms = []iceberg.Transform{
+					iceberg.IdentityTransform{},
+					iceberg.TruncateTransform{Width: param},
+					iceberg.BucketTransform{NumBuckets: param},
+					iceberg.VoidTransform{},
+				}
+				prefix := cur.bytes(6)
+				col = buildFuzzColumn(array.NewBinaryBuilder(mem, arrow.BinaryTypes.Binary), numRows, shouldNull, func() []byte {
+					switch mode {
+					case 0:
+						return prefix
+					case 1:
+						suffix := cur.bytes(4)
+						val := make([]byte, 0, len(prefix)+len(suffix))
+
+						return append(append(val, prefix...), suffix...)
+					default:
+						return cur.bytes(10)
+					}
+				})
+
+			case 4: // date32
+				arrowType, iceType = arrow.FixedWidthTypes.Date32, iceberg.PrimitiveTypes.Date
+				transforms = []iceberg.Transform{
+					iceberg.IdentityTransform{},
+					iceberg.YearTransform{},
+					iceberg.MonthTransform{},
+					iceberg.DayTransform{},
+					iceberg.BucketTransform{NumBuckets: param},
+					iceberg.VoidTransform{},
+				}
+				base := cur.i32() % 200_000
+				col = buildFuzzColumn(array.NewDate32Builder(mem), numRows, shouldNull, func() arrow.Date32 {
+					switch mode {
+					case 0:
+						return arrow.Date32(base)
+					case 1:
+						return arrow.Date32(base + int32(int8(cur.u8()))/4)
+					default:
+						return arrow.Date32(cur.i32())
+					}
+				})
+
+			case 5: // timestamp (unit & source type independent of param/NumBuckets)
+				tsSel := cur.u8()
+				kind := tsKinds[int(tsSel/4)%len(tsKinds)]
+				tsType := &arrow.TimestampType{Unit: tsUnits[int(tsSel)%len(tsUnits)], TimeZone: kind.tz}
+				arrowType, iceType = tsType, kind.typ
+				transforms = []iceberg.Transform{
+					iceberg.IdentityTransform{},
+					iceberg.YearTransform{},
+					iceberg.MonthTransform{},
+					iceberg.DayTransform{},
+					iceberg.HourTransform{},
+					iceberg.BucketTransform{NumBuckets: param},
+					iceberg.VoidTransform{},
+				}
+				base := cur.i64()
+				col = buildFuzzColumn(array.NewTimestampBuilder(mem, tsType), numRows, shouldNull, func() arrow.Timestamp {
+					switch mode {
+					case 0:
+						return arrow.Timestamp(base)
+					case 1:
+						return arrow.Timestamp(base + int64(int8(cur.u8()))*1000)
+					default:
+						return arrow.Timestamp(cur.i64())
+					}
+				})
+
+			case 6: // float64
+				arrowType, iceType = arrow.PrimitiveTypes.Float64, iceberg.PrimitiveTypes.Float64
+				transforms = []iceberg.Transform{
+					iceberg.IdentityTransform{},
+					iceberg.VoidTransform{},
+				}
+				base := specialFloats[int(cur.u8())%len(specialFloats)]
+				col = buildFuzzColumn(array.NewFloat64Builder(mem), numRows, shouldNull, func() float64 {
+					switch mode {
+					case 0:
+						return base
+					case 1:
+						return specialFloats[int(cur.u8())%len(specialFloats)]
+					default:
+						return math.Float64frombits(uint64(cur.i64()))
+					}
+				})
+			}
+
+			arrowSchema = arrow.NewSchema([]arrow.Field{{Name: "c", Type: arrowType, Nullable: true}}, nil)
+			iceSchema = iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "c", Type: iceType, Required: false})
+			spec = iceberg.NewPartitionSpec(iceberg.PartitionField{
+				SourceIDs: []int{1},
+				FieldID:   1000,
+				Name:      "p",
+				Transform: transforms[int(trSel)%len(transforms)],
+			})
+			cols = []arrow.Array{col}
+		} else { // scenario 7: multi-field identity(string) + day(timestamp)
+			tsType := &arrow.TimestampType{Unit: arrow.Microsecond}
+			arrowSchema = arrow.NewSchema([]arrow.Field{
+				{Name: "k", Type: arrow.BinaryTypes.String, Nullable: true},
+				{Name: "ts", Type: tsType, Nullable: true},
+			}, nil)
+			iceSchema = iceberg.NewSchema(0,
+				iceberg.NestedField{ID: 1, Name: "k", Type: iceberg.PrimitiveTypes.String, Required: false},
+				iceberg.NestedField{ID: 2, Name: "ts", Type: iceberg.PrimitiveTypes.Timestamp, Required: false},
+			)
+			spec = iceberg.NewPartitionSpec(
+				iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "k", Transform: iceberg.IdentityTransform{}},
+				iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1001, Name: "day", Transform: iceberg.DayTransform{}},
+			)
+
+			baseKey := string(cur.bytes(4))
+			baseTS := int64(cur.i32()) * 1_000_000
+			kCol := buildFuzzColumn(array.NewStringBuilder(mem), numRows, shouldNull, func() string {
+				if mode == 0 || mode == 1 {
+					return baseKey
+				}
+
+				return string(cur.bytes(4))
+			})
+			tsCol := buildFuzzColumn(array.NewTimestampBuilder(mem, tsType), numRows, shouldNull, func() arrow.Timestamp {
+				switch mode {
+				case 0:
+					return arrow.Timestamp(baseTS)
+				case 1:
+					return arrow.Timestamp(baseTS + int64(int8(cur.u8()))*3_600_000_000)
+				default:
+					return arrow.Timestamp(cur.i64())
+				}
+			})
+			cols = []arrow.Array{kCol, tsCol}
+		}
+
+		rec := array.NewRecordBatch(arrowSchema, cols, int64(numRows))
+		for _, c := range cols {
+			c.Release()
+		}
+		defer rec.Release()
+
+		plan, err := newPartitionExtractionPlan(spec, iceSchema, arrowSchema)
+		require.NoError(t, err)
+
+		assertUniformSoundness(t, plan, rec)
 	})
 }

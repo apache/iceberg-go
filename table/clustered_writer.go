@@ -152,11 +152,13 @@ func clusteredPartitionedWrite(
 
 			if extractionPlan == nil {
 				extractionPlan, err = newPartitionExtractionPlan(spec, schema, rec.Schema())
-				if err != nil {
-					fail(err)
+			} else {
+				extractionPlan, err = extractionPlan.forSchema(rec.Schema())
+			}
+			if err != nil {
+				fail(err)
 
-					return
-				}
+				return
 			}
 
 			if uniform, ok, err := extractionPlan.tryUniformPartition(rec); err != nil {
