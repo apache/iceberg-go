@@ -507,20 +507,22 @@ func collectCompactionPartitions(
 	records iter.Seq2[arrow.RecordBatch, error],
 ) ([]compactionPartition, rowComparator, error) {
 	var (
-		parts  []compactionPartition
-		rows   rowComparator
-		plan   *partitionExtractionPlan
-		takeFn = partitionBatchByKey(ctx)
+		parts []compactionPartition
+		rows  rowComparator
+		plan  *partitionExtractionPlan
 	)
-	appendPartitionBatch := func(partRec partitionRecord, batch arrow.RecordBatch) {
+	appendPartitionBatch := func(batch arrow.RecordBatch, part *partitionInfo) error {
+		batch.Retain()
 		idx := slices.IndexFunc(parts, func(p compactionPartition) bool {
-			return partitionRecordsEqual(p.rec, partRec)
+			return partitionRecordsEqual(p.rec, part.partitionRec)
 		})
 		if idx < 0 {
-			parts = append(parts, compactionPartition{rec: partRec})
+			parts = append(parts, compactionPartition{rec: part.partitionRec})
 			idx = len(parts) - 1
 		}
 		parts[idx].batches = append(parts[idx].batches, batch)
+
+		return nil
 	}
 
 	for rec, err := range records {
@@ -549,45 +551,17 @@ func collectCompactionPartitions(
 			continue
 		}
 
-		if plan == nil {
-			plan, err = newPartitionExtractionPlan(spec, schema, rec.Schema())
-		} else {
-			plan, err = plan.forSchema(rec.Schema())
-		}
+		plan, err = partitionPlanForSchema(plan, spec, schema, rec.Schema())
 		if err != nil {
 			rec.Release()
 
 			return parts, nil, err
 		}
-		if uniform, ok, err := plan.tryUniformPartition(rec); err != nil {
-			rec.Release()
-
-			return parts, nil, err
-		} else if ok {
-			appendPartitionBatch(uniform.partitionRec, rec)
-
-			continue
-		}
-		infos, err := plan.getRecordPartitions(rec)
-		if err != nil {
-			rec.Release()
-
-			return parts, nil, err
-		}
-		slices.SortFunc(infos, func(a, b *partitionInfo) int {
-			return cmp.Compare(a.rows[0], b.rows[0])
-		})
-
-		for _, info := range infos {
-			sub, err := takeFn(rec, info.rows)
-			if err != nil {
-				rec.Release()
-
-				return parts, nil, err
-			}
-			appendPartitionBatch(info.partitionRec, sub)
-		}
+		err = plan.forEachPartition(ctx, rec, appendPartitionBatch)
 		rec.Release()
+		if err != nil {
+			return parts, nil, err
+		}
 	}
 
 	return parts, rows, nil
