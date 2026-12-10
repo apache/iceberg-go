@@ -118,6 +118,10 @@ func (parquetFormat) Open(ctx context.Context, fs iceio.IO, path string) (_ File
 	if err != nil {
 		return nil, err
 	}
+	preAllocBinary, err := parquetPreAllocBinaryData(ctx)
+	if err != nil {
+		return nil, err
+	}
 	inputfile, err := fs.Open(ctx, path)
 	if err != nil {
 		return nil, err
@@ -136,7 +140,9 @@ func (parquetFormat) Open(ctx context.Context, fs iceio.IO, path string) (_ File
 		return nil, err
 	}
 
-	arrRdr, err := pqarrow.NewFileReader(rdr, pqarrow.ArrowReadProperties{}, alloc)
+	arrRdr, err := pqarrow.NewFileReader(rdr, pqarrow.ArrowReadProperties{
+		PreAllocBinaryData: preAllocBinary,
+	}, alloc)
 	if err != nil {
 		return nil, err
 	}
@@ -2471,6 +2477,11 @@ type ParquetRowGroupTester struct {
 	Survivors *[]RowGroupSpan
 }
 
+func (t *ParquetRowGroupTester) hasPruning() bool {
+	return t != nil && (t.RangeSet || t.StatsFn != nil ||
+		len(t.DictionaryPreds) > 0 || len(t.BloomPreds) > 0)
+}
+
 // RowGroupSpan locates a surviving row group within the data file: the absolute
 // position of its first row and the number of rows it holds.
 type RowGroupSpan struct {
@@ -2645,37 +2656,16 @@ func validParquetRowGroupOffsets(offsets []int64, numRowGroups int, fileSize int
 	return true
 }
 
-func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester any) (array.RecordReader, error) {
-	var rowGroupTester *ParquetRowGroupTester
+func (w wrapPqArrowReader) GetRowGroupRecords(ctx context.Context, cols []int, rowGroups []int, parallelColumns bool) (array.RecordReader, error) {
+	prev := w.Props.Parallel
+	w.Props.Parallel = parallelColumns
+	defer func() { w.Props.Parallel = prev }()
 
-	if tester != nil {
-		var ok bool
-		rowGroupTester, ok = tester.(*ParquetRowGroupTester)
-		if !ok {
-			return nil, fmt.Errorf("%w: invalid tester type", iceberg.ErrInvalidArgument)
-		}
-	}
+	return w.getRowGroupRecords(ctx, cols, rowGroups)
+}
 
-	rangeSet := rowGroupTester != nil && rowGroupTester.RangeSet
-	if rangeSet {
-		if err := validateParquetRowGroupRange(
-			w.SourceFileSize(), rowGroupTester.Start, rowGroupTester.Length); err != nil {
-			return nil, err
-		}
-	}
-
-	var rgList []int
-	if rowGroupTester != nil && (rangeSet ||
-		rowGroupTester.StatsFn != nil || len(rowGroupTester.DictionaryPreds) > 0 ||
-		len(rowGroupTester.BloomPreds) > 0) {
-		var err error
-		rgList, err = w.selectRowGroups(cols, rowGroupTester)
-		if err != nil {
-			return nil, err
-		}
-	}
-
-	rr, err := w.GetRecordReader(ctx, cols, rgList)
+func (w wrapPqArrowReader) getRowGroupRecords(ctx context.Context, cols []int, rowGroups []int) (array.RecordReader, error) {
+	rr, err := w.GetRecordReader(ctx, cols, rowGroups)
 	if err != nil {
 		return nil, err
 	}
@@ -2693,11 +2683,117 @@ func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester an
 	return newParquetTimestampRecordReader(rr, normSchema, alloc), nil
 }
 
+func (w wrapPqArrowReader) validateRowGroupTester(rowGroupTester *ParquetRowGroupTester) (bool, error) {
+	if !rowGroupTester.hasPruning() {
+		return false, nil
+	}
+	if rowGroupTester.RangeSet {
+		if err := validateParquetRowGroupRange(
+			w.SourceFileSize(), rowGroupTester.Start, rowGroupTester.Length); err != nil {
+			return false, err
+		}
+	}
+
+	return true, nil
+}
+
+func (w wrapPqArrowReader) SelectRowGroups(cols []int, rowGroupTester *ParquetRowGroupTester) ([]SelectedRowGroup, error) {
+	hasPruning, err := w.validateRowGroupTester(rowGroupTester)
+	if err != nil {
+		return nil, err
+	}
+	if hasPruning {
+		return w.selectRowGroupsWithSpans(cols, rowGroupTester)
+	}
+
+	fileMeta := w.ParquetReader().MetaData()
+	numRg := w.ParquetReader().NumRowGroups()
+	selected := make([]SelectedRowGroup, numRg)
+	var firstRowPos int64
+	for rg := range numRg {
+		var numRows int64
+		if len(w.rowGroupInfos) == numRg {
+			numRows = w.rowGroupInfos[rg].numRows
+		} else {
+			numRows = fileMeta.RowGroup(rg).NumRows()
+		}
+		selected[rg] = SelectedRowGroup{
+			Index:       rg,
+			FirstRowPos: firstRowPos,
+			NumRows:     numRows,
+		}
+		firstRowPos += numRows
+	}
+
+	return selected, nil
+}
+
+func (w wrapPqArrowReader) GetRecords(ctx context.Context, cols []int, tester any) (array.RecordReader, error) {
+	var rowGroupTester *ParquetRowGroupTester
+
+	if tester != nil {
+		var ok bool
+		rowGroupTester, ok = tester.(*ParquetRowGroupTester)
+		if !ok {
+			return nil, fmt.Errorf("%w: invalid tester type", iceberg.ErrInvalidArgument)
+		}
+	}
+
+	hasPruning, err := w.validateRowGroupTester(rowGroupTester)
+	if err != nil {
+		return nil, err
+	}
+
+	var rgList []int
+	if hasPruning {
+		rgList, err = w.selectRowGroups(cols, rowGroupTester)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return w.getRowGroupRecords(ctx, cols, rgList)
+}
+
 // selectRowGroups returns the row groups that survive range, stats, dictionary,
 // and bloom pruning, updating rowGroupTester.Survivors with the retained spans.
 func (w wrapPqArrowReader) selectRowGroups(
 	cols []int, rowGroupTester *ParquetRowGroupTester,
 ) ([]int, error) {
+	selected, err := w.selectRowGroupsWithSpans(cols, rowGroupTester)
+	if err != nil {
+		return nil, err
+	}
+
+	numRg := w.ParquetReader().NumRowGroups()
+	rgList := make([]int, len(selected))
+	if rowGroupTester.Survivors != nil {
+		if len(selected) == numRg {
+			// No group was skipped: emitted rows are contiguous from zero, so drop
+			// the spans and let position cursors take their contiguous fast path.
+			*rowGroupTester.Survivors = nil
+		} else {
+			spans := (*rowGroupTester.Survivors)[:0]
+			for i, s := range selected {
+				rgList[i] = s.Index
+				spans = append(spans, RowGroupSpan{FirstRowPos: s.FirstRowPos, NumRows: s.NumRows})
+			}
+			*rowGroupTester.Survivors = spans
+
+			return rgList, nil
+		}
+	}
+
+	for i, s := range selected {
+		rgList[i] = s.Index
+	}
+
+	return rgList, nil
+}
+
+func (w wrapPqArrowReader) selectRowGroupsWithSpans(
+	cols []int, rowGroupTester *ParquetRowGroupTester,
+) ([]SelectedRowGroup, error) {
 	rangeSet := rowGroupTester.RangeSet
 	fileMeta := w.ParquetReader().MetaData()
 	numRg := w.ParquetReader().NumRowGroups()
@@ -2728,15 +2824,7 @@ func (w wrapPqArrowReader) selectRowGroups(
 	}
 
 	if dictUnsatisfiable || bloomUnsatisfiable {
-		if rowGroupTester.Survivors != nil {
-			if numRg == 0 {
-				*rowGroupTester.Survivors = nil
-			} else {
-				*rowGroupTester.Survivors = (*rowGroupTester.Survivors)[:0]
-			}
-		}
-
-		return make([]int, 0), nil
+		return make([]SelectedRowGroup, 0), nil
 	}
 
 	statsCols := cols
@@ -2772,13 +2860,9 @@ func (w wrapPqArrowReader) selectRowGroups(
 		bfReader = w.ParquetReader().GetBloomFilterReader()
 	}
 
-	if rowGroupTester.Survivors != nil {
-		*rowGroupTester.Survivors = (*rowGroupTester.Survivors)[:0]
-	}
-
 	rangeStart := rowGroupTester.Start
 	rangeEnd := rangeStart + rowGroupTester.Length
-	rgList := make([]int, 0)
+	selected := make([]SelectedRowGroup, 0)
 	var firstRowPos int64
 	for rg := range numRg {
 		pos := firstRowPos
@@ -2835,20 +2919,14 @@ func (w wrapPqArrowReader) selectRowGroups(
 			continue
 		}
 
-		rgList = append(rgList, rg)
-		if rowGroupTester.Survivors != nil {
-			*rowGroupTester.Survivors = append(*rowGroupTester.Survivors,
-				RowGroupSpan{FirstRowPos: pos, NumRows: numRows})
-		}
+		selected = append(selected, SelectedRowGroup{
+			Index:       rg,
+			FirstRowPos: pos,
+			NumRows:     numRows,
+		})
 	}
 
-	// No group was skipped: emitted rows are contiguous from zero, so drop
-	// the spans and let position cursors take their contiguous fast path.
-	if rowGroupTester.Survivors != nil && len(rgList) == numRg {
-		*rowGroupTester.Survivors = nil
-	}
-
-	return rgList, nil
+	return selected, nil
 }
 
 // nonClosingReaderAtSeeker gives a temporary Parquet reader access to a shared
@@ -3425,6 +3503,10 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 	if err != nil {
 		return nil, err
 	}
+	preAllocBinary, err := parquetPreAllocBinaryData(ctx)
+	if err != nil {
+		return nil, err
+	}
 	pf, err := pfs.fs.Open(ctx, pfs.file.FilePath())
 	if err != nil {
 		return nil, err
@@ -3477,8 +3559,9 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 
 	props := TablePropertiesFromContext(ctx)
 	arrProps := pqarrow.ArrowReadProperties{
-		Parallel:  true,
-		BatchSize: int64(props.GetInt(ParquetBatchSizeKey, ParquetBatchSizeDefault)),
+		Parallel:           true,
+		BatchSize:          int64(props.GetInt(ParquetBatchSizeKey, ParquetBatchSizeDefault)),
+		PreAllocBinaryData: preAllocBinary,
 	}
 
 	if pfs.file.ContentType() == iceberg.EntryContentPosDeletes {
