@@ -1982,7 +1982,10 @@ func (r *Catalog) CommitTransaction(ctx context.Context, commits []table.TableCo
 		ctx, r.baseURI, path,
 		payload{TableChanges: changes}, r.cl,
 		map[int]error{
-			http.StatusNotFound:            catalog.ErrNoSuchTable,
+			http.StatusBadRequest:          errCommitBadRequest,
+			http.StatusUnauthorized:        errCommitUnauthorized,
+			http.StatusForbidden:           errCommitForbidden,
+			http.StatusNotFound:            errCommitNoSuchTable,
 			http.StatusConflict:            ErrCommitFailed,
 			http.StatusInternalServerError: ErrCommitStateUnknown,
 			http.StatusBadGateway:          ErrCommitStateUnknown,
