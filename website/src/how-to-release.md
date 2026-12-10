@@ -86,9 +86,10 @@ After publishing, complete these steps:
 
 1. Add the release to ASF's report database at the [Apache Committee Report Helper](https://reporter.apache.org/addrelease.html?iceberg).
 2. Verify the GitHub Release at `https://github.com/apache/iceberg-go/releases` is correctly tagged, has generated release notes against the prior tag, and is marked as latest. `release.sh` runs `gh release create ... --generate-notes --verify-tag` so the release should already exist; double-check the notes and the "Latest" badge.
-3. Update [Getting Started](./getting-started.md#install) to pin the new release. Check the Go minimum and dependency versions against the tag's `go.mod`, then run the walkthrough in a fresh module. Update the release-tag link and version-specific flag notes in the [CLI guide](./cli.md).
-4. Send the `[ANNOUNCE]` email to `dev@iceberg.apache.org` and `announce@apache.org`.
-5. File a release blog post in [`apache/iceberg`](https://github.com/apache/iceberg) under `site/docs/blog/posts/`. See the prior 0.5.0 post (`2026-03-05-iceberg-go-0.5.0-release.md`) for the frontmatter and structure.
+3. Update the [Download](./download.md) page to the new version. `release.sh` removes the previous release from `https://downloads.apache.org/iceberg/`, so the old links stop working.
+4. Update [Getting Started](./getting-started.md#install) to pin the new release. Check the Go minimum and dependency versions against the tag's `go.mod`, then run the walkthrough in a fresh module. Update the release-tag link and version-specific flag notes in the [CLI guide](./cli.md).
+5. Send the `[ANNOUNCE]` email to `dev@iceberg.apache.org` and `announce@apache.org`, with a link to `https://go.iceberg.apache.org/download.html`. [ASF release policy](https://www.apache.org/legal/release-policy.html#release-announcements) requires announcements to link to the project's download page for the source.
+6. File a release blog post in [`apache/iceberg`](https://github.com/apache/iceberg) under `site/docs/blog/posts/`. See the prior 0.5.0 post (`2026-03-05-iceberg-go-0.5.0-release.md`) for the frontmatter and structure.
 
 ## Patch releases
 
