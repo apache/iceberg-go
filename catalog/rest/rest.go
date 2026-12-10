@@ -125,6 +125,21 @@ var (
 	errCommitForbidden    = fmt.Errorf("%w: %w", ErrForbidden, table.ErrCommitRejected)
 	errCommitNoSuchTable  = fmt.Errorf("%w: %w", catalog.ErrNoSuchTable, table.ErrCommitRejected)
 
+	// commitStatusErrors maps the status codes returned by table commit
+	// endpoints to their sentinel errors. These statuses mean the catalog did
+	// not apply the commit.
+	commitStatusErrors = map[int]error{
+		http.StatusBadRequest:          errCommitBadRequest,
+		http.StatusUnauthorized:        errCommitUnauthorized,
+		http.StatusForbidden:           errCommitForbidden,
+		http.StatusNotFound:            errCommitNoSuchTable,
+		http.StatusConflict:            ErrCommitFailed,
+		http.StatusInternalServerError: ErrCommitStateUnknown,
+		http.StatusBadGateway:          ErrCommitStateUnknown,
+		http.StatusServiceUnavailable:  ErrCommitStateUnknown,
+		http.StatusGatewayTimeout:      ErrCommitStateUnknown,
+	}
+
 	// errNotSupported is a 406 or 501. It keeps ErrRESTError, which a 406
 	// matched before it also became iceberg.ErrNotImplemented. A 501 gains
 	// ErrRESTError here, like every other 5xx.
@@ -1890,17 +1905,7 @@ func (r *Catalog) CommitTable(ctx context.Context, ident table.Identifier, requi
 
 	ret, err := doPost[payload, commitTableResponse](ctx, r.baseURI, path,
 		payload{Identifier: restIdentifier, Requirements: requirements, Updates: updates}, r.cl,
-		map[int]error{
-			http.StatusBadRequest:          errCommitBadRequest,
-			http.StatusUnauthorized:        errCommitUnauthorized,
-			http.StatusForbidden:           errCommitForbidden,
-			http.StatusNotFound:            errCommitNoSuchTable,
-			http.StatusConflict:            ErrCommitFailed,
-			http.StatusInternalServerError: ErrCommitStateUnknown,
-			http.StatusBadGateway:          ErrCommitStateUnknown,
-			http.StatusServiceUnavailable:  ErrCommitStateUnknown,
-			http.StatusGatewayTimeout:      ErrCommitStateUnknown,
-		}, r.mutationHeaders(), withCommitState())
+		commitStatusErrors, r.mutationHeaders(), withCommitState())
 	if err != nil {
 		return nil, "", err
 	}
@@ -1981,14 +1986,7 @@ func (r *Catalog) CommitTransaction(ctx context.Context, commits []table.TableCo
 	_, err = doPost[payload, struct{}](
 		ctx, r.baseURI, path,
 		payload{TableChanges: changes}, r.cl,
-		map[int]error{
-			http.StatusNotFound:            catalog.ErrNoSuchTable,
-			http.StatusConflict:            ErrCommitFailed,
-			http.StatusInternalServerError: ErrCommitStateUnknown,
-			http.StatusBadGateway:          ErrCommitStateUnknown,
-			http.StatusServiceUnavailable:  ErrCommitStateUnknown,
-			http.StatusGatewayTimeout:      ErrCommitStateUnknown,
-		},
+		commitStatusErrors,
 		allowNoContent(),
 		r.mutationHeaders(), withCommitState())
 
@@ -2137,14 +2135,7 @@ func (r *Catalog) UpdateTable(ctx context.Context, ident table.Identifier, requi
 
 	ret, err := doPost[payload, commitTableResponse](ctx, r.baseURI, path,
 		payload{Identifier: restIdentifier, Requirements: requirements, Updates: updates}, r.cl,
-		map[int]error{
-			http.StatusNotFound:            catalog.ErrNoSuchTable,
-			http.StatusConflict:            ErrCommitFailed,
-			http.StatusInternalServerError: ErrCommitStateUnknown,
-			http.StatusBadGateway:          ErrCommitStateUnknown,
-			http.StatusServiceUnavailable:  ErrCommitStateUnknown,
-			http.StatusGatewayTimeout:      ErrCommitStateUnknown,
-		}, r.mutationHeaders(), withCommitState())
+		commitStatusErrors, r.mutationHeaders(), withCommitState())
 	if err != nil {
 		return nil, err
 	}
