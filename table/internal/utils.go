@@ -123,13 +123,18 @@ func u64FromBigEndianShifted(buf []byte) uint64 {
 	return binary.BigEndian.Uint64(bytes[:])
 }
 
-func BigEndianToDecimal(buf []byte) (decimal.Decimal128, error) {
-	const (
-		minDecBytes = 1
-		maxDecBytes = 16
-	)
+const (
+	minDecBytes = 1
+	maxDecBytes = 16
+)
 
-	if len(buf) < minDecBytes || len(buf) > maxDecBytes {
+// isDecimalByteLen reports whether n bytes can hold a big-endian decimal128.
+func isDecimalByteLen(n int) bool {
+	return n >= minDecBytes && n <= maxDecBytes
+}
+
+func BigEndianToDecimal(buf []byte) (decimal.Decimal128, error) {
+	if !isDecimalByteLen(len(buf)) {
 		return decimal.Decimal128{},
 			fmt.Errorf("invalid length for conversion to decimal: %d, must be between %d and %d",
 				len(buf), minDecBytes, maxDecBytes)
