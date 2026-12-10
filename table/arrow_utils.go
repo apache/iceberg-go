@@ -532,7 +532,8 @@ func ArrowSchemaToIcebergWithOptions(sc *arrow.Schema, opts ArrowToIcebergOption
 // that is being read. A file that has a field ID at any depth is resolved by
 // ID only: its fields without an ID, its lists without an element ID and its
 // maps without a key or value ID are absent, and the name mapping is not used.
-// The name mapping applies to a file with no field IDs.
+// For a file with no field IDs, the name mapping is used and unmapped fields
+// (including their children) are absent.
 //
 // ArrowSchemaToIcebergWithOptions keeps rejecting such a schema, because
 // dropping a field is only correct for a file that is read, not for data that
@@ -541,6 +542,8 @@ func dataFileSchemaToIceberg(sc *arrow.Schema, opts ArrowToIcebergOptions) (*ice
 	if tblutils.HasAnyFieldID(sc) {
 		sc = tblutils.DropFieldsWithoutIDs(sc)
 		opts.NameMapping = nil
+	} else if opts.NameMapping != nil {
+		sc = tblutils.DropUnmappedFields(sc, opts.NameMapping)
 	}
 
 	return ArrowSchemaToIcebergWithOptions(sc, opts)

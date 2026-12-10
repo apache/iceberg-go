@@ -3608,6 +3608,7 @@ func pruneParquetColumns(manifest *pqarrow.SchemaManifest, selected map[int]stru
 		}
 	}
 
+	visitor.hasNameMapping = mapping != nil
 	result, err := visitParquetManifest(manifest, visitor, &iceberg.MappedField{Fields: mapping})
 	if err != nil {
 		return nil, nil, err
@@ -3677,22 +3678,63 @@ func absentWithoutID(f arrow.Field) bool {
 	return false
 }
 
+// absentWithNameMapping reports whether a field in an ID-less file is absent
+// from the name mapping. A list or map is absent if any of its required
+// element, key or value mappings are absent, including nested containers.
+func absentWithNameMapping(f arrow.Field, mapping *iceberg.MappedField) bool {
+	if mapping == nil || mapping.ID() <= 0 {
+		return true
+	}
+
+	switch dt := f.Type.(type) {
+	case *arrow.MapType:
+		key, _ := mapping.FindFieldByName("key")
+		value, _ := mapping.FindFieldByName("value")
+
+		return absentWithNameMapping(dt.KeyField(), key) || absentWithNameMapping(dt.ItemField(), value)
+	case arrow.ListLikeType:
+		element, _ := mapping.FindFieldByName("element")
+
+		return absentWithNameMapping(dt.ElemField(), element)
+	}
+
+	return false
+}
+
+func absentResolvedField(f arrow.Field, mapping *iceberg.MappedField, byName bool) bool {
+	if byName {
+		return absentWithNameMapping(f, mapping)
+	}
+
+	return absentWithoutID(f)
+}
+
 // DropFieldsWithoutIDs removes from the schema of a file that has field IDs
 // every field that is absent because of a missing ID, at any depth. A list or
 // map is removed as a whole when its element, key or value is.
 func DropFieldsWithoutIDs(sc *arrow.Schema) *arrow.Schema {
 	md := sc.Metadata()
 
-	return arrow.NewSchema(keepFieldsWithIDs(sc.Fields()), &md)
+	return arrow.NewSchema(keepResolvedFields(sc.Fields(), nil, false), &md)
 }
 
-func keepFieldsWithIDs(fields []arrow.Field) []arrow.Field {
+// DropUnmappedFields removes fields not resolved by the name mapping from
+// the schema of an ID-less file. It preserves the physical field names for
+// record projection and never changes the table's mapping.
+func DropUnmappedFields(sc *arrow.Schema, mapping iceberg.NameMapping) *arrow.Schema {
+	md := sc.Metadata()
+
+	return arrow.NewSchema(keepResolvedFields(sc.Fields(), &iceberg.MappedField{Fields: mapping}, true), &md)
+}
+
+func keepResolvedFields(fields []arrow.Field, mapping *iceberg.MappedField, byName bool) []arrow.Field {
 	kept := make([]arrow.Field, 0, len(fields))
 	for _, f := range fields {
-		if absentWithoutID(f) {
+		mapped, _ := mapping.FindFieldByName(f.Name)
+		if absentResolvedField(f, mapped, byName) {
 			continue
 		}
-		if f.Type = keepTypeWithIDs(f.Type); f.Type != nil {
+		if f.Type = keepResolvedType(f.Type, mapped, byName); f.Type != nil {
 			kept = append(kept, f)
 		}
 	}
@@ -3700,20 +3742,22 @@ func keepFieldsWithIDs(fields []arrow.Field) []arrow.Field {
 	return kept
 }
 
-// keepTypeWithIDs returns nil when the type cannot be kept.
-func keepTypeWithIDs(dt arrow.DataType) arrow.DataType {
+// keepResolvedType returns nil when the type cannot be kept.
+func keepResolvedType(dt arrow.DataType, mapping *iceberg.MappedField, byName bool) arrow.DataType {
 	switch dt := dt.(type) {
 	case *arrow.StructType:
-		return arrow.StructOf(keepFieldsWithIDs(dt.Fields())...)
+		return arrow.StructOf(keepResolvedFields(dt.Fields(), mapping, byName)...)
 	case *arrow.MapType:
 		key, item := dt.KeyField(), dt.ItemField()
-		if absentWithoutID(key) || absentWithoutID(item) {
+		keyMapping, _ := mapping.FindFieldByName("key")
+		itemMapping, _ := mapping.FindFieldByName("value")
+		if absentResolvedField(key, keyMapping, byName) || absentResolvedField(item, itemMapping, byName) {
 			return nil
 		}
-		if key.Type = keepTypeWithIDs(key.Type); key.Type == nil {
+		if key.Type = keepResolvedType(key.Type, keyMapping, byName); key.Type == nil {
 			return nil
 		}
-		if item.Type = keepTypeWithIDs(item.Type); item.Type == nil {
+		if item.Type = keepResolvedType(item.Type, itemMapping, byName); item.Type == nil {
 			return nil
 		}
 		if arrow.TypeEqual(key.Type, dt.KeyType()) && arrow.TypeEqual(item.Type, dt.ItemType()) {
@@ -3725,10 +3769,11 @@ func keepTypeWithIDs(dt arrow.DataType) arrow.DataType {
 		return result
 	case arrow.ListLikeType:
 		elem := dt.ElemField()
-		if absentWithoutID(elem) {
+		elemMapping, _ := mapping.FindFieldByName("element")
+		if absentResolvedField(elem, elemMapping, byName) {
 			return nil
 		}
-		if elem.Type = keepTypeWithIDs(elem.Type); elem.Type == nil {
+		if elem.Type = keepResolvedType(elem.Type, elemMapping, byName); elem.Type == nil {
 			return nil
 		}
 		if arrow.TypeEqual(elem.Type, dt.Elem()) {
@@ -3760,7 +3805,8 @@ type pruneParquetSchema struct {
 	manifest  *pqarrow.SchemaManifest
 	// fileHasIDs is set when the file has a field ID at any depth. Fields
 	// without an ID are then absent, and no name mapping is applied.
-	fileHasIDs bool
+	fileHasIDs     bool
+	hasNameMapping bool
 
 	indices []int
 }
@@ -3829,7 +3875,7 @@ func (p *pruneParquetSchema) Struct(field pqarrow.SchemaField, children []arrow.
 }
 
 func (p *pruneParquetSchema) Field(field pqarrow.SchemaField, result arrow.Field, mapping *iceberg.MappedField) arrow.Field {
-	if p.fileHasIDs && absentWithoutID(*field.Field) {
+	if (p.fileHasIDs || p.hasNameMapping) && absentResolvedField(*field.Field, mapping, p.hasNameMapping) {
 		return p.dropAbsent(field)
 	}
 
@@ -3874,7 +3920,8 @@ func (p *pruneParquetSchema) List(field pqarrow.SchemaField, elemResult arrow.Fi
 		elemMapping, _ = mapping.FindFieldByName("element")
 	}
 
-	if p.fileHasIDs && getFieldID(*field.Children[0].Field) == nil {
+	if (p.fileHasIDs && getFieldID(*field.Children[0].Field) == nil) ||
+		(p.hasNameMapping && absentWithNameMapping(*field.Field, mapping)) {
 		return p.dropAbsent(field)
 	}
 
@@ -3918,8 +3965,9 @@ func (p *pruneParquetSchema) Map(field pqarrow.SchemaField, keyResult, valResult
 		valMapping, _ = mapping.FindFieldByName("value")
 	}
 
-	if p.fileHasIDs && (getFieldID(*field.Children[0].Children[0].Field) == nil ||
-		getFieldID(*field.Children[0].Children[1].Field) == nil) {
+	if (p.fileHasIDs && (getFieldID(*field.Children[0].Children[0].Field) == nil ||
+		getFieldID(*field.Children[0].Children[1].Field) == nil)) ||
+		(p.hasNameMapping && absentWithNameMapping(*field.Field, mapping)) {
 		return p.dropAbsent(field)
 	}
 
