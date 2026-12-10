@@ -3083,45 +3083,6 @@ func (r partitionConstantRow) Size() int       { return len(r) }
 func (r partitionConstantRow) Get(pos int) any { return r[pos] }
 func (partitionConstantRow) Set(int, any)      {}
 
-// canReuseFlatProjection detects the common case of flat, already-typed
-// batches. Full schema projection still handles nested types, schema evolution,
-// promotions, defaults, and changed column ordering. A matching Arrow type alone
-// is not enough: the file field ID and Iceberg type must also agree.
-func canReuseFlatProjection(requested, fileSchema *iceberg.Schema, input, output *arrow.Schema) bool {
-	if requested == nil || fileSchema == nil || input == nil || output == nil {
-		return false
-	}
-
-	fields := requested.FieldsRef(iceinternal.SchemaRef{})
-	if len(fields) != input.NumFields() || len(fields) != output.NumFields() {
-		return false
-	}
-
-	for i, field := range fields {
-		if _, ok := field.Type.(iceberg.PrimitiveType); !ok {
-			return false
-		}
-		fileField, ok := fileSchema.FindFieldByIDRef(field.ID, iceinternal.SchemaRef{})
-		if !ok || fileField.Name != field.Name || !fileField.Type.Equals(field.Type) {
-			return false
-		}
-
-		source, target := input.Field(i), output.Field(i)
-		if source.Name != field.Name || target.Name != field.Name ||
-			!arrow.TypeEqual(source.Type, target.Type) || len(input.FieldIndices(field.Name)) != 1 {
-			return false
-		}
-		if id, ok := source.Metadata.GetValue(ArrowParquetFieldIDKey); ok {
-			parsed, err := strconv.Atoi(id)
-			if err != nil || parsed != field.ID {
-				return false
-			}
-		}
-	}
-
-	return true
-}
-
 func (as *arrowScan) streamUnorderedRecords(
 	ctx context.Context,
 	task tblutils.Enumerated[FileScanTask],
@@ -3453,31 +3414,22 @@ func (p *preparedTaskPipeline) buildPipeline(
 		}
 	}
 
-	var lastInputSchema *arrow.Schema
-	var reuseFlatProjection bool
+	projector := newRecordProjector(as.projectedSchema, readSchema, SchemaOptions{
+		// A nanosecond file column under a microsecond table column, such
+		// as Spark's INT96 timestamps, is floored to the microsecond on
+		// every format version, as Java's Parquet readers do. A column the
+		// table declares as timestamp_ns is read as is. The row filter
+		// compares the same floored values (flooredTimestampPredicate).
+		DowncastTimestamp:  true,
+		UseLargeTypes:      as.useLargeTypes,
+		TableProperties:    invariants.tableProperties,
+		dictionaryFieldIDs: as.dictionaryFieldIDs,
+	}, invariants.outputArrowSchema)
+	projector.partitionConstants = p.projectedConstants
 	pipeline = append(pipeline, func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
 		defer r.Release()
 
-		if r.Schema() != lastInputSchema {
-			lastInputSchema = r.Schema()
-			reuseFlatProjection = canReuseFlatProjection(
-				as.projectedSchema, readSchema, lastInputSchema, invariants.outputArrowSchema)
-		}
-		if reuseFlatProjection {
-			return array.NewRecordBatch(invariants.outputArrowSchema, r.Columns(), r.NumRows()), nil
-		}
-
-		return projectToRequestedSchema(ctx, as.projectedSchema, readSchema, r, SchemaOptions{
-			// A nanosecond file column under a microsecond table column, such
-			// as Spark's INT96 timestamps, is floored to the microsecond on
-			// every format version, as Java's Parquet readers do. A column the
-			// table declares as timestamp_ns is read as is. The row filter
-			// compares the same floored values (flooredTimestampPredicate).
-			DowncastTimestamp:  true,
-			UseLargeTypes:      as.useLargeTypes,
-			TableProperties:    invariants.tableProperties,
-			dictionaryFieldIDs: as.dictionaryFieldIDs,
-		}, nil, p.projectedConstants)
+		return projector.project(ctx, r)
 	})
 
 	return pipeline, nil
