@@ -196,7 +196,18 @@ func (p *partitionedFanoutWriter) fanout(ctx context.Context, writerCtx context.
 func (p *partitionedFanoutWriter) processRecord(ctx context.Context, writerCtx context.Context, record arrow.RecordBatch, dataFilesChannel chan<- iceberg.DataFile) error {
 	defer record.Release()
 
-	partitions, err := p.getPartitions(record)
+	plan, err := p.ensurePlan(record.Schema())
+	if err != nil {
+		return err
+	}
+
+	if uniform, ok, err := plan.tryUniformPartition(record); err != nil {
+		return err
+	} else if ok {
+		return p.writePartitionBatch(ctx, writerCtx, record, uniform, dataFilesChannel)
+	}
+
+	partitions, err := plan.getRecordPartitions(record)
 	if err != nil {
 		return err
 	}
@@ -213,22 +224,36 @@ func (p *partitionedFanoutWriter) processRecord(ctx context.Context, writerCtx c
 			return err
 		}
 
-		partitionPath := p.partitionPath(val.partitionRec)
-		rollingDataWriter, err := p.writerFactory.getOrCreateRollingDataWriter(writerCtx, partitionPath, val.partitionValues, dataFilesChannel, p.writerFactory.currentSpec)
-		if err != nil {
-			partitionRecord.Release()
-
-			return err
-		}
-
-		addErr := rollingDataWriter.Add(partitionRecord)
+		writeErr := p.writePartitionBatch(ctx, writerCtx, partitionRecord, val, dataFilesChannel)
 		partitionRecord.Release()
-		if addErr != nil {
-			return addErr
+		if writeErr != nil {
+			return writeErr
 		}
 	}
 
 	return nil
+}
+
+func (p *partitionedFanoutWriter) writePartitionBatch(
+	ctx context.Context,
+	writerCtx context.Context,
+	batch arrow.RecordBatch,
+	part *partitionInfo,
+	dataFilesChannel chan<- iceberg.DataFile,
+) error {
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	default:
+	}
+
+	partitionPath := p.partitionPath(part.partitionRec)
+	rollingDataWriter, err := p.writerFactory.getOrCreateRollingDataWriter(writerCtx, partitionPath, part.partitionValues, dataFilesChannel, p.writerFactory.currentSpec)
+	if err != nil {
+		return err
+	}
+
+	return rollingDataWriter.Add(batch)
 }
 
 func (p *partitionedFanoutWriter) yieldDataFiles(fanoutWorkers *errgroup.Group, inputRecordsCh <-chan arrow.RecordBatch, outputDataFilesCh chan iceberg.DataFile, cancel context.CancelFunc) iter.Seq2[iceberg.DataFile, error] {
@@ -299,15 +324,24 @@ func yieldDataFiles(
 	}
 }
 
-func (p *partitionedFanoutWriter) getPartitions(record arrow.RecordBatch) ([]*partitionInfo, error) {
+func (p *partitionedFanoutWriter) ensurePlan(recordSchema *arrow.Schema) (*partitionExtractionPlan, error) {
 	p.planOnce.Do(func() {
-		p.plan, p.planErr = newPartitionExtractionPlan(p.partitionSpec, p.schema, record.Schema())
+		p.plan, p.planErr = newPartitionExtractionPlan(p.partitionSpec, p.schema, recordSchema)
 	})
 	if p.planErr != nil {
 		return nil, p.planErr
 	}
 
-	return p.plan.getRecordPartitions(record)
+	return p.plan.forSchema(recordSchema)
+}
+
+func (p *partitionedFanoutWriter) getPartitions(record arrow.RecordBatch) ([]*partitionInfo, error) {
+	plan, err := p.ensurePlan(record.Schema())
+	if err != nil {
+		return nil, err
+	}
+
+	return plan.getRecordPartitions(record)
 }
 
 func getRecordPartitions(spec iceberg.PartitionSpec, schema *iceberg.Schema, record arrow.RecordBatch) ([]*partitionInfo, error) {
@@ -589,6 +623,14 @@ func (p *partitionExtractionPlan) getRecordPartitions(record arrow.RecordBatch) 
 
 func (p *partitionExtractionPlan) matchesSchema(recordSchema *arrow.Schema) bool {
 	return recordSchema == p.recordSchema || recordSchema.Equal(p.recordSchema)
+}
+
+func (p *partitionExtractionPlan) forSchema(recordSchema *arrow.Schema) (*partitionExtractionPlan, error) {
+	if p.matchesSchema(recordSchema) {
+		return p, nil
+	}
+
+	return newPartitionExtractionPlan(p.spec, p.schema, recordSchema)
 }
 
 func bindPartitionValue(transform iceberg.Transform, sourceType iceberg.Type) func(arrow.Array, int) (any, error) {

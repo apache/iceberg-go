@@ -512,6 +512,16 @@ func collectCompactionPartitions(
 		plan   *partitionExtractionPlan
 		takeFn = partitionBatchByKey(ctx)
 	)
+	appendPartitionBatch := func(partRec partitionRecord, batch arrow.RecordBatch) {
+		idx := slices.IndexFunc(parts, func(p compactionPartition) bool {
+			return partitionRecordsEqual(p.rec, partRec)
+		})
+		if idx < 0 {
+			parts = append(parts, compactionPartition{rec: partRec})
+			idx = len(parts) - 1
+		}
+		parts[idx].batches = append(parts[idx].batches, batch)
+	}
 
 	for rec, err := range records {
 		if err != nil {
@@ -540,11 +550,23 @@ func collectCompactionPartitions(
 		}
 
 		if plan == nil {
-			if plan, err = newPartitionExtractionPlan(spec, schema, rec.Schema()); err != nil {
-				rec.Release()
+			plan, err = newPartitionExtractionPlan(spec, schema, rec.Schema())
+		} else {
+			plan, err = plan.forSchema(rec.Schema())
+		}
+		if err != nil {
+			rec.Release()
 
-				return parts, nil, err
-			}
+			return parts, nil, err
+		}
+		if uniform, ok, err := plan.tryUniformPartition(rec); err != nil {
+			rec.Release()
+
+			return parts, nil, err
+		} else if ok {
+			appendPartitionBatch(uniform.partitionRec, rec)
+
+			continue
 		}
 		infos, err := plan.getRecordPartitions(rec)
 		if err != nil {
@@ -563,14 +585,7 @@ func collectCompactionPartitions(
 
 				return parts, nil, err
 			}
-			idx := slices.IndexFunc(parts, func(p compactionPartition) bool {
-				return partitionRecordsEqual(p.rec, info.partitionRec)
-			})
-			if idx < 0 {
-				parts = append(parts, compactionPartition{rec: info.partitionRec})
-				idx = len(parts) - 1
-			}
-			parts[idx].batches = append(parts[idx].batches, sub)
+			appendPartitionBatch(info.partitionRec, sub)
 		}
 		rec.Release()
 	}
