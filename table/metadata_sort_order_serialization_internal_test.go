@@ -125,6 +125,16 @@ func TestLegacyBuiltInSortOrderWithExtraSourcesSurvivesMetadataCommit(t *testing
 
 			builder, err := MetadataBuilderFromBase(metadata, "")
 			require.NoError(t, err)
+			// Reusing an existing legacy order must not validate it as a new order
+			// or emit an add-sort-order update.
+			existing, err := builder.GetSortOrderByID(9)
+			require.NoError(t, err)
+			order := *existing
+			before := len(builder.updates)
+			require.NoError(t, builder.AddSortOrder(&order))
+			require.Equal(t, 9, order.OrderID())
+			require.Len(t, builder.updates, before)
+
 			require.NoError(t, builder.SetProperties(iceberg.Properties{"test.sort-order-compatibility": "true"}))
 			updated, err := builder.Build()
 			require.NoError(t, err)

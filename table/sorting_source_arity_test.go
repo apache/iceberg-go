@@ -83,6 +83,28 @@ func TestSingleArgumentSortTransformsRejectMultipleSources(t *testing.T) {
 	}
 }
 
+func TestDecodedSortOrderRejectsMultipleSourcesOnWrite(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "first", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 2, Name: "second", Type: iceberg.PrimitiveTypes.Int64},
+	)
+	var order table.SortOrder
+	require.NoError(t, json.Unmarshal([]byte(`{"order-id":1,"fields":[{"source-ids":[1,2],"transform":"bucket[16]","direction":"asc","null-order":"nulls-first"}]}`), &order))
+
+	loc := t.TempDir()
+	_, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec, order, loc, nil)
+	require.ErrorIs(t, err, table.ErrInvalidSortSourceID)
+
+	metadata, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, loc, nil)
+	require.NoError(t, err)
+	tbl := table.New(table.Identifier{"test", "sort_arity"}, metadata, "", nil, nil)
+	require.ErrorIs(t, tbl.NewTransaction().ReplaceSortOrder(order), table.ErrInvalidSortSourceID)
+
+	builder, err := table.MetadataBuilderFromBase(metadata, "")
+	require.NoError(t, err)
+	require.ErrorIs(t, table.NewAddSortOrderUpdate(&order).Apply(builder), table.ErrInvalidSortSourceID)
+}
+
 func TestUnknownMultiSourceSortTransformRoundTrip(t *testing.T) {
 	unknown, err := iceberg.ParseTransform("future_multi")
 	require.NoError(t, err)

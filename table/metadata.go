@@ -1168,6 +1168,13 @@ func (b *MetadataBuilder) AddSortOrder(sortOrder *SortOrder) error {
 
 		return nil
 	}
+
+	for idx, field := range sortOrder.fields {
+		if err := validateSortTransformSources(field); err != nil {
+			return fmt.Errorf("sort field at index %d: %w", idx, err)
+		}
+	}
+
 	sortOrder.orderID = newOrderID
 
 	sortOrders := b.sortOrderList
