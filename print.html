@@ -1894,7 +1894,7 @@ if err != nil { /* ... */ }
 if err := txn.ReplaceSortOrder(order); err != nil { /* ... */ }
 </code></pre>
 <p>Replacing the default sort order affects future writes; it does not rewrite existing data files. To physically reorder existing data, run a separate sort compaction.</p>
-<p>The Go writers currently support only top-level sort columns. A nested-field order can be registered, as in Java, but a later append fails until the default order is replaced.</p>
+<p>Go writers sort each batch they write by the default sort order. Batches are sorted independently, so written files are not sorted as a whole and record no <code>sort_order_id</code>; run a sort compaction to sort and tag them. Sort columns may be nested in structs, where a null struct sorts as a null value. Floats sort as the spec orders them (<code>-NaN &lt; -Inf &lt; -0 &lt; 0 &lt; Inf &lt; NaN</code>).</p>
 <p>Use <code>SortOrder.Satisfies(required)</code> to compare sort metadata using Iceberg's
 transform ordering rules.</p>
 <h2 id="snapshots-and-refs"><a class="header" href="#snapshots-and-refs">Snapshots and refs</a></h2>
