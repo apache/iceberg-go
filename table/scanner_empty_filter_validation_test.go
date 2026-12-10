@@ -28,7 +28,9 @@ import (
 )
 
 func TestPlanFilesValidatesRowFilterWithoutSnapshot(t *testing.T) {
-	tbl := newRowFilterValidationTable(t, newRowFilterValidationMetadata(t))
+	metadata := newRowFilterValidationMetadata(t)
+	fs := newMemIO(1<<20, nil)
+	tbl := newRowFilterValidationTable(t, metadata, fs)
 	filter := iceberg.EqualTo(iceberg.Reference("missing"), int64(1))
 
 	tasks, err := tbl.Scan(WithRowFilter(filter)).PlanFiles(t.Context())
@@ -40,8 +42,9 @@ func TestPlanFilesValidatesRowFilterWithoutSnapshot(t *testing.T) {
 
 func TestPlanFilesValidatesRowFilterWithEmptyManifestList(t *testing.T) {
 	metadata := newRowFilterValidationMetadata(t)
-	emptySnapshotMetadata, snapshotID, _ := addEmptyManifestListSnapshot(t, metadata, nil)
-	tbl := newRowFilterValidationTable(t, emptySnapshotMetadata)
+	fs := newMemIO(1<<20, nil)
+	emptySnapshotMetadata, snapshotID, _ := addEmptyManifestListSnapshot(t, metadata, nil, fs)
+	tbl := newRowFilterValidationTable(t, emptySnapshotMetadata, fs)
 	filter := iceberg.EqualTo(iceberg.Reference("missing"), int64(1))
 
 	tasks, err := tbl.Scan(WithRowFilter(filter)).PlanFiles(t.Context())
@@ -54,8 +57,9 @@ func TestPlanFilesValidatesRowFilterWithEmptyManifestList(t *testing.T) {
 
 func TestPlanFilesValidatesRowFilterWithSnapshotAsOf(t *testing.T) {
 	metadata := newRowFilterValidationMetadata(t)
-	emptySnapshotMetadata, _, timestampMs := addEmptyManifestListSnapshot(t, metadata, nil)
-	tbl := newRowFilterValidationTable(t, emptySnapshotMetadata)
+	fs := newMemIO(1<<20, nil)
+	emptySnapshotMetadata, _, timestampMs := addEmptyManifestListSnapshot(t, metadata, nil, fs)
+	tbl := newRowFilterValidationTable(t, emptySnapshotMetadata, fs)
 	filter := iceberg.EqualTo(iceberg.Reference("missing"), int64(1))
 
 	tasks, err := tbl.Scan(WithSnapshotAsOf(timestampMs), WithRowFilter(filter)).PlanFiles(t.Context())
@@ -69,6 +73,7 @@ func TestPlanFilesValidatesRowFilterAgainstSnapshotSchema(t *testing.T) {
 	oldSchema := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
 	)
+	fs := newMemIO(1<<20, nil)
 	metadata, err := NewMetadata(oldSchema, iceberg.UnpartitionedSpec, UnsortedSortOrder,
 		"s3://test-bucket/row-filter-validation", nil)
 	require.NoError(t, err)
@@ -85,8 +90,8 @@ func TestPlanFilesValidatesRowFilterAgainstSnapshotSchema(t *testing.T) {
 	require.NoError(t, err)
 
 	oldSchemaID := oldSchema.ID
-	metadata, snapshotID, _ := addEmptyManifestListSnapshot(t, metadata, &oldSchemaID)
-	tbl := newRowFilterValidationTable(t, metadata)
+	metadata, snapshotID, _ := addEmptyManifestListSnapshot(t, metadata, &oldSchemaID, fs)
+	tbl := newRowFilterValidationTable(t, metadata, fs)
 	filter := iceberg.EqualTo(iceberg.Reference("added"), int64(1))
 
 	tasks, err := tbl.Scan(WithSnapshotID(snapshotID), WithRowFilter(filter)).PlanFiles(t.Context())
@@ -98,7 +103,8 @@ func TestPlanFilesValidatesRowFilterAgainstSnapshotSchema(t *testing.T) {
 
 func TestPlanFilesAcceptsValidRowFilterOnEmptyScans(t *testing.T) {
 	metadata := newRowFilterValidationMetadata(t)
-	emptySnapshotMetadata, _, _ := addEmptyManifestListSnapshot(t, metadata, nil)
+	fs := newMemIO(1<<20, nil)
+	emptySnapshotMetadata, _, _ := addEmptyManifestListSnapshot(t, metadata, nil, fs)
 	validFilter := iceberg.EqualTo(iceberg.Reference("id"), int64(1))
 
 	for _, tc := range []struct {
@@ -109,7 +115,7 @@ func TestPlanFilesAcceptsValidRowFilterOnEmptyScans(t *testing.T) {
 		{name: "empty manifest list", metadata: emptySnapshotMetadata},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			tbl := newRowFilterValidationTable(t, tc.metadata)
+			tbl := newRowFilterValidationTable(t, tc.metadata, fs)
 
 			tasks, err := tbl.Scan(WithRowFilter(validFilter)).PlanFiles(t.Context())
 
@@ -157,18 +163,26 @@ func addEmptyManifestListSnapshot(
 	t *testing.T,
 	metadata Metadata,
 	schemaID *int,
+	fs iceio.WriteFileIO,
 ) (Metadata, int64, int64) {
 	t.Helper()
 
 	const snapshotID = int64(1)
 	timestampMs := metadata.LastUpdatedMillis() + 1
+	manifestListPath := metadata.Location() + "/metadata/snap-1.avro"
+	manifestList, err := fs.Create(t.Context(), manifestListPath)
+	require.NoError(t, err)
+	sequenceNumber := int64(1)
+	require.NoError(t, iceberg.WriteManifestList(2, manifestList, snapshotID, nil, &sequenceNumber, 0, nil))
+	require.NoError(t, manifestList.Close())
+
 	builder, err := MetadataBuilderFromBase(metadata, "")
 	require.NoError(t, err)
 	require.NoError(t, builder.AddSnapshot(&Snapshot{
 		SnapshotID:     snapshotID,
 		SequenceNumber: 1,
 		TimestampMs:    timestampMs,
-		ManifestList:   "",
+		ManifestList:   manifestListPath,
 		Summary:        &Summary{Operation: OpAppend},
 		SchemaID:       schemaID,
 	}))
@@ -180,10 +194,10 @@ func addEmptyManifestListSnapshot(
 	return metadata, snapshotID, timestampMs
 }
 
-func newRowFilterValidationTable(t *testing.T, metadata Metadata) *Table {
+func newRowFilterValidationTable(t *testing.T, metadata Metadata, fs iceio.IO) *Table {
 	t.Helper()
 
 	return New(Identifier{"db", "row-filter-validation"}, metadata,
 		"s3://test-bucket/row-filter-validation/metadata/v1.metadata.json",
-		func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, nil)
+		func(context.Context) (iceio.IO, error) { return fs, nil }, nil)
 }
