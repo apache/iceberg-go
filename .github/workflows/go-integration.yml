@@ -66,7 +66,21 @@ jobs:
           restore-keys: |
             go-integration-
 
+      - name: Pull integration images
+        run: |
+          for attempt in 1 2 3; do
+            if docker compose -f internal/recipe/docker-compose.yml pull --ignore-buildable; then
+              exit 0
+            fi
+            echo "docker compose pull failed (attempt ${attempt}/3), retrying in $((attempt * 15))s" >&2
+            sleep $((attempt * 15))
+          done
+          echo "docker compose pull failed after 3 attempts" >&2
+          exit 1
+
       - name: Integration setup (Spark ${{ matrix.spark.version }})
+        env:
+          COMPOSE_UP_FLAGS: --pull never
         run: make ${{ matrix.spark.setup }}
 
       - name: Setup environment variables

@@ -17,6 +17,8 @@
 # golangci-lint version (keep in sync with CI and README)
 GOLANGCI_LINT_VERSION := v2.14.0
 
+COMPOSE_UP_FLAGS ?=
+
 .PHONY: test test-assert test-race vet lint lint-install integration-setup integration-setup-spark4 integration-test integration-scanner integration-io integration-rest integration-rest-scan-planning integration-setup-polaris integration-external-rest integration-spark integration-hadoop integration-dynamodb integration-down integration-logs docs-gen
 
 test:
@@ -46,13 +48,13 @@ lint-install:
 
 integration-setup:
 	mkdir -p /tmp/iceberg-hadoop-warehouse
-	docker compose -f internal/recipe/docker-compose.yml up -d --build --wait
+	docker compose -f internal/recipe/docker-compose.yml up -d --build --wait $(COMPOSE_UP_FLAGS)
 	docker compose -f internal/recipe/docker-compose.yml exec -T spark-iceberg ipython ./provision.py
 
 integration-setup-spark4:
 	mkdir -p /tmp/iceberg-hadoop-warehouse
 	SPARK_IMAGE=pyiceberg-spark4 SPARK_DOCKERFILE=Dockerfile.spark4 docker compose -f internal/recipe/docker-compose.yml build spark-iceberg
-	SPARK_IMAGE=pyiceberg-spark4 SPARK_DOCKERFILE=Dockerfile.spark4 docker compose -f internal/recipe/docker-compose.yml up -d --wait
+	SPARK_IMAGE=pyiceberg-spark4 SPARK_DOCKERFILE=Dockerfile.spark4 docker compose -f internal/recipe/docker-compose.yml up -d --wait $(COMPOSE_UP_FLAGS)
 	docker compose -f internal/recipe/docker-compose.yml exec -T spark-iceberg ipython ./provision.py
 
 integration-down:
