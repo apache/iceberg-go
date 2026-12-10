@@ -46,10 +46,7 @@ func TestWriteStatisticsEndToEnd(t *testing.T) {
 	snap := updated.CurrentSnapshot()
 	require.NotNil(t, snap)
 
-	var files []table.StatisticsFile
-	for sf := range updated.Metadata().Statistics() {
-		files = append(files, sf)
-	}
+	files := statisticsFiles(updated)
 	require.Len(t, files, 1)
 
 	sf := files[0]
@@ -211,6 +208,8 @@ func TestWriteStatisticsReplacesPrevious(t *testing.T) {
 	require.Len(t, after, 1)
 	assert.NotEqual(t, before[0].StatisticsPath, after[0].StatisticsPath)
 	assert.Len(t, after[0].BlobMetadata, 2)
+	// The replaced file stays on storage.
+	assert.Len(t, statsFilesOnDisk(t, second), 2)
 }
 
 // failingCommitCatalog fails every commit with err.
