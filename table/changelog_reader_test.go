@@ -19,12 +19,15 @@ package table
 
 import (
 	"context"
+	"path/filepath"
 	"testing"
+	"testing/synctest"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
+	iceio "github.com/apache/iceberg-go/io"
 	"github.com/stretchr/testify/require"
 )
 
@@ -83,4 +86,57 @@ func TestChangelogArrowSchemaRejectsReservedName(t *testing.T) {
 	_, _, err = changelogArrowSchema(tbl.NewIncrementalChangelogScan().scan)
 	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
 	require.ErrorContains(t, err, ChangelogChangeTypeColumn)
+}
+
+func TestChangelogReadParallelReadsAheadOfHeadTask(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		dir := filepath.ToSlash(t.TempDir())
+		gateIO := &reorderGateIO{}
+
+		schema := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+			iceberg.NestedField{ID: 2, Name: "data", Type: iceberg.PrimitiveTypes.String, Required: true},
+		)
+		arrowSchema, err := SchemaToArrowSchemaWithOptions(schema, ArrowSchemaOptions{IncludeFieldIDs: true})
+		require.NoError(t, err)
+
+		meta, err := NewMetadata(schema, iceberg.UnpartitionedSpec, UnsortedSortOrder, dir,
+			iceberg.Properties{PropertyFormatVersion: "2", ParquetCompressionKey: "uncompressed"})
+		require.NoError(t, err)
+
+		first := writeReorderDataFile(t, arrowSchema, dir+"/data/0.parquet", 0, 2, "a")
+		second := writeReorderDataFile(t, arrowSchema, dir+"/data/1.parquet", 2, 2, "b")
+
+		task0, err := NewAddedRowsScanTask(first, nil, 0, 1)
+		require.NoError(t, err)
+		task1, err := NewAddedRowsScanTask(second, nil, 1, 2)
+		require.NoError(t, err)
+
+		tbl := New(Identifier{"db", "changelog"}, meta, dir+"/metadata/v1.metadata.json",
+			func(context.Context) (iceio.IO, error) { return gateIO, nil }, nil)
+
+		gateIO.arm(first.FilePath(), nil)
+
+		_, records, err := tbl.NewIncrementalChangelogScan(WithMaxConcurrency(2)).Read(
+			context.Background(), []ChangelogScanTask{task0, task1})
+		require.NoError(t, err)
+
+		done := make(chan error, 1)
+		go func() {
+			for rec, err := range records {
+				if err != nil {
+					done <- err
+
+					return
+				}
+				rec.Release()
+			}
+			done <- nil
+		}()
+
+		synctest.Wait()
+		require.GreaterOrEqual(t, gateIO.gatedCloses(), 1, "second task should be read while the first is gated")
+		gateIO.release()
+		require.NoError(t, <-done)
+	})
 }
