@@ -114,14 +114,8 @@ type parquetFormat struct{}
 
 func (parquetFormat) Open(ctx context.Context, fs iceio.IO, path string) (_ FileReader, err error) {
 	alloc := compute.GetAllocator(ctx)
-	readProps, err := newParquetReaderProperties(ctx, alloc)
-	if err != nil {
-		return nil, err
-	}
-	preAllocBinary, err := parquetPreAllocBinaryData(ctx)
-	if err != nil {
-		return nil, err
-	}
+	cfg := parquetReadConfigFromContext(ctx)
+	readProps := cfg.readerProperties(alloc)
 	inputfile, err := fs.Open(ctx, path)
 	if err != nil {
 		return nil, err
@@ -141,7 +135,7 @@ func (parquetFormat) Open(ctx context.Context, fs iceio.IO, path string) (_ File
 	}
 
 	arrRdr, err := pqarrow.NewFileReader(rdr, pqarrow.ArrowReadProperties{
-		PreAllocBinaryData: preAllocBinary,
+		PreAllocBinaryData: cfg.PreAllocBinaryData,
 	}, alloc)
 	if err != nil {
 		return nil, err
@@ -2946,6 +2940,9 @@ func newParquetDictionaryReader(
 	readProps := parquet.NewReaderProperties(mem)
 	if configured != nil {
 		props := *configured
+		if !configured.BufferedStreamEnabled {
+			props.BufferSize = parquet.DefaultBufSize
+		}
 		readProps = &props
 	}
 	readProps.BufferedStreamEnabled = true
@@ -3499,14 +3496,8 @@ func checkRowGroupBloomFilters(
 }
 
 func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader, err error) {
-	readProps, err := newParquetReaderProperties(ctx, pfs.mem)
-	if err != nil {
-		return nil, err
-	}
-	preAllocBinary, err := parquetPreAllocBinaryData(ctx)
-	if err != nil {
-		return nil, err
-	}
+	cfg := parquetReadConfigFromContext(ctx)
+	readProps := cfg.readerProperties(pfs.mem)
 	pf, err := pfs.fs.Open(ctx, pfs.file.FilePath())
 	if err != nil {
 		return nil, err
@@ -3557,11 +3548,10 @@ func (pfs *ParquetFileSource) GetReader(ctx context.Context) (result FileReader,
 		}
 	}
 
-	props := TablePropertiesFromContext(ctx)
 	arrProps := pqarrow.ArrowReadProperties{
 		Parallel:           true,
-		BatchSize:          int64(props.GetInt(ParquetBatchSizeKey, ParquetBatchSizeDefault)),
-		PreAllocBinaryData: preAllocBinary,
+		BatchSize:          cfg.BatchSize,
+		PreAllocBinaryData: cfg.PreAllocBinaryData,
 	}
 
 	if pfs.file.ContentType() == iceberg.EntryContentPosDeletes {

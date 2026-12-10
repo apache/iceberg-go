@@ -30,7 +30,6 @@ import (
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
-	tblutils "github.com/apache/iceberg-go/table/internal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -199,9 +198,7 @@ func TestPositionDeleteTargetFileSize(t *testing.T) {
 				dataFiles = 2
 			}
 			tbl := appendDeleteTargetData(t, newDeleteTargetTestTable(t, partitioned, props), dataFiles)
-			// Small scan batches give the position-delete writer several batches to roll.
-			ctx := tblutils.WithTableProperties(t.Context(), props)
-			tbl, err := tbl.Delete(ctx, iceberg.LessThan(iceberg.Reference("id"), int64(4)), nil)
+			tbl, err := tbl.Delete(t.Context(), iceberg.LessThan(iceberg.Reference("id"), int64(4)), nil)
 			require.NoError(t, err)
 			assert.Equal(t, "4", tbl.CurrentSnapshot().Summary.Properties["added-position-delete-files"])
 			tasks, err := tbl.Scan().PlanFiles(t.Context())

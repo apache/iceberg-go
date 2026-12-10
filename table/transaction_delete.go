@@ -214,10 +214,11 @@ func (t *Transaction) performMergeOnReadDeletion(ctx context.Context, snapshotPr
 	// foldPositionDeletes is the first Parquet reader here, so apply the table's
 	// reader properties (after rejecting invalid ones) before it runs.
 	if len(withPartialDeletions) > 0 {
-		if err := tblutils.ValidateParquetReadProperties(meta.props); err != nil {
+		parquetCfg, err := tblutils.ParseParquetReadConfig(meta.props)
+		if err != nil {
 			return nil, err
 		}
-		ctx = tblutils.WithTableProperties(ctx, meta.props)
+		ctx = tblutils.WithParquetReadConfig(ctx, parquetCfg)
 	}
 
 	// On v3 every removed file takes its deletion vector with it, and a partially deleted file's vector is
@@ -1672,10 +1673,11 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 		return nil, err
 	}
 
-	if err := tblutils.ValidateParquetReadProperties(meta.props); err != nil {
+	parquetCfg, err := tblutils.ParseParquetReadConfig(meta.props)
+	if err != nil {
 		return nil, err
 	}
-	ctx = tblutils.WithTableProperties(ctx, meta.props)
+	ctx = tblutils.WithParquetReadConfig(ctx, parquetCfg)
 
 	// Rows that existing position deletes already removed must not be deleted
 	// again, so each task carries its file's position delete files from scan

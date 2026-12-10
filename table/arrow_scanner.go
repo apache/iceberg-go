@@ -4054,22 +4054,14 @@ func (as *arrowScan) prepareTaskReads(ctx context.Context, tasks []FileScanTask)
 	}
 
 	tableProperties := as.metadata.Properties()
-	batchSize := as.options.Get(ParquetBatchSizeKey, "")
-	if as.arrowBatchSize > 0 {
-		batchSize = strconv.Itoa(as.arrowBatchSize)
-	}
-	if batchSize != "" {
-		tableProperties = maps.Clone(tableProperties)
-		if tableProperties == nil {
-			tableProperties = iceberg.Properties{}
-		}
-		tableProperties[ParquetBatchSizeKey] = batchSize
-	}
-	tableProperties = tblutils.ApplyParquetReadOptionOverrides(tableProperties, as.options)
-	if err := tblutils.ValidateParquetReadProperties(tableProperties); err != nil {
+	parquetCfg, err := tblutils.ParseParquetReadConfigWithOverrides(tableProperties, as.options)
+	if err != nil {
 		return nil, nil, err
 	}
-	ctx = tblutils.WithTableProperties(ctx, tableProperties)
+	if as.arrowBatchSize > 0 {
+		parquetCfg.BatchSize = int64(as.arrowBatchSize)
+	}
+	ctx = tblutils.WithParquetReadConfig(ctx, parquetCfg)
 
 	resultSchema, err := SchemaToArrowSchemaWithOptions(as.projectedSchema, ArrowSchemaOptions{
 		UseLargeTypes:      as.useLargeTypes,
