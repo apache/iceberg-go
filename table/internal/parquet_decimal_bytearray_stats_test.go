@@ -215,3 +215,43 @@ func decimalBoundString(t *testing.T, typ iceberg.DecimalType, bound []byte) str
 
 	return lit.(iceberg.TypedLiteral[iceberg.Decimal]).Value().String()
 }
+
+// A bound that is empty or longer than a decimal128 is not a decimal: the
+// column's bounds are dropped and its counts kept, as for a malformed
+// fixed-length decimal.
+func TestDataFileStatsFromMetaWithMalformedDecimalByteArrayStats(t *testing.T) {
+	tests := []struct {
+		name string
+		min  []byte
+		max  []byte
+	}{
+		{name: "empty", min: []byte{}, max: []byte{}},
+		{name: "17 bytes", min: bytes.Repeat([]byte{0x01}, 17), max: bytes.Repeat([]byte{0x01}, 17)},
+		{name: "valid min with 17 byte max", min: []byte{0x30, 0x39}, max: bytes.Repeat([]byte{0x01}, 17)},
+		{name: "17 byte min with valid max", min: bytes.Repeat([]byte{0x01}, 17), max: []byte{0x30, 0x39}},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			typ := iceberg.MustDecimalTypeOf(20, 2)
+			meta := writeDecimalByteArrayFile(t, 20, 2, []decimalByteArrayRowGroup{
+				{values: []parquet.ByteArray{{0x30, 0x39}}, defLevels: []int16{1, 0}},
+			})
+			st := meta.RowGroups[0].Columns[0].MetaData.Statistics
+			st.Min, st.MinValue = tt.min, tt.min
+			st.Max, st.MaxValue = tt.max, tt.max
+
+			format := internal.GetFileFormat(iceberg.ParquetFile)
+			var stats *internal.DataFileStatistics
+			require.NotPanics(t, func() {
+				stats = format.DataFileStatsFromMeta(internal.Metadata(meta), map[int]internal.StatisticsCollector{
+					1: {FieldID: 1, ColName: "value", IcebergTyp: typ, Mode: internal.MetricsMode{Typ: internal.MetricModeFull}},
+				}, map[string]int{"value": 1}, nil, nil)
+			})
+			require.NotNil(t, stats)
+			assert.NotContains(t, stats.ColAggs, 1)
+			assert.Equal(t, int64(2), stats.ValueCounts[1])
+			assert.Equal(t, int64(1), stats.NullValueCounts[1])
+		})
+	}
+}
