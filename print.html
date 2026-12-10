@@ -3364,6 +3364,9 @@ make integration-external-rest
 <h3 id="unreleased-compatibility-notes"><a class="header" href="#unreleased-compatibility-notes">Unreleased compatibility notes</a></h3>
 <ul>
 <li>
+<p><strong>New sort orders reject extra sources for built-in transforms.</strong> <code>NewSortOrder</code>, table creation, sort-order replacement, and add-sort-order updates now return <code>ErrInvalidSortSourceID</code> when a built-in transform such as <code>identity</code> or <code>bucket[16]</code> has multiple source IDs. Existing table metadata containing these legacy definitions can still be loaded, serialized and committed without changing them; replace the malformed order with a valid one when updating the sort configuration.</p>
+</li>
+<li>
 <p><strong><code>UpdateSchema.AddColumn</code> rejects required <code>list</code>, <code>map</code>, and <code>struct</code> columns unless incompatible changes are allowed.</strong> Adding a required <code>list</code>, <code>map</code>, or <code>struct</code> column without <code>allowIncompatibleChanges</code> used to succeed and now fails, matching primitive columns and the Iceberg specification. To keep the previous behavior, pass <code>allowIncompatibleChanges</code> as <code>true</code> (to <code>Transaction.UpdateSchema</code> or <code>table.NewUpdateSchema</code>), or add the column as optional (<code>required=false</code>).</p>
 </li>
 <li>
