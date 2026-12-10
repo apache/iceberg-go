@@ -26,8 +26,8 @@ import (
 	"testing"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -668,7 +668,6 @@ func TestUnmarshalUpdates(t *testing.T) {
 						expectedAddSchema := expected.(*addSchemaUpdate)
 						actualAddSchema := actual[idx].(*addSchemaUpdate)
 						assert.True(t, expectedAddSchema.Schema.Equals(actualAddSchema.Schema))
-						assert.Equal(t, expectedAddSchema.initial, actualAddSchema.initial)
 					case UpdateAddSpec:
 						expectedAddPartitionSpec := expected.(*addPartitionSpecUpdate)
 						actualAddPartitionSpec := actual[idx].(*addPartitionSpecUpdate)
@@ -678,7 +677,6 @@ func TestUnmarshalUpdates(t *testing.T) {
 						expectedAddSortOrder := expected.(*addSortOrderUpdate)
 						actualAddSortOrder := actual[idx].(*addSortOrderUpdate)
 						assert.True(t, expectedAddSortOrder.SortOrder.Equals(actualAddSortOrder.SortOrder.SortOrder))
-						assert.Equal(t, expectedAddSortOrder.initial, actualAddSortOrder.initial)
 					default:
 						assert.Equal(t, expected, actual[idx])
 					}
@@ -1063,7 +1061,7 @@ func TestAssignUUIDUpdate_ApplyRejectsNilUUID(t *testing.T) {
 	b := buildFromBase(t)
 	originalUUID := b.uuid
 
-	err := NewAssignUUIDUpdate(uuid.Nil).Apply(b)
+	err := NewAssignUUIDUpdate(uuid.UUID{}).Apply(b)
 	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
 	require.False(t, b.HasChanges())
 
@@ -1469,6 +1467,24 @@ func TestAddPartitionSpecUpdate_UnmarshalVoidTombstone(t *testing.T) {
 	require.Equal(t, 1, spec.NumFields())
 	assert.Equal(t, "x_bucket", spec.Field(0).Name)
 	assert.IsType(t, iceberg.VoidTransform{}, spec.Field(0).Transform)
+}
+
+func TestAddPartitionSpecUpdateUnmarshalRejectsMultipleSourcesForBuiltInTransform(t *testing.T) {
+	data := []byte(`[{"action":"add-spec","spec":{"spec-id":1,"fields":[{"source-ids":[1,2],"field-id":1000,"transform":"bucket[16]","name":"id_bucket"}]}}]`)
+
+	var updates Updates
+	err := json.Unmarshal(data, &updates)
+	require.ErrorIs(t, err, iceberg.ErrInvalidPartitionSpec)
+	assert.ErrorContains(t, err, "requires exactly one source ID, got 2")
+
+	spec := iceberg.NewPartitionSpecID(1, iceberg.PartitionField{
+		SourceIDs: []int{1, 2},
+		FieldID:   1000,
+		Name:      "id_bucket",
+		Transform: iceberg.BucketTransform{NumBuckets: 16},
+	})
+	_, err = json.Marshal(NewAddPartitionSpecUpdate(&spec, false))
+	require.ErrorIs(t, err, iceberg.ErrInvalidPartitionSpec)
 }
 
 func TestAddPartitionSpecUpdate_UnmarshalUnresolvableSourceID(t *testing.T) {

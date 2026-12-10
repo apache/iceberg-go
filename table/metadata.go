@@ -33,7 +33,8 @@ import (
 
 	"github.com/apache/iceberg-go"
 	iceinternal "github.com/apache/iceberg-go/internal"
-	"github.com/google/uuid"
+	"github.com/apache/iceberg-go/internal/uuid"
+	tblutils "github.com/apache/iceberg-go/table/internal"
 )
 
 const (
@@ -586,6 +587,7 @@ func MetadataBuilderFromBase(metadata Metadata, currentFileLocation string) (*Me
 		b.partitionStatsList = slices.Collect(metadata.PartitionStatistics())
 		b.encryptionKeyList = slices.Collect(metadata.EncryptionKeys())
 	}
+	b.lastColumnId = columnIDFloor(b.lastColumnId, b.schemaList)
 	b.schemaIndex = buildSchemaIndex(b.schemaList)
 
 	b.partitionSpecIndex = buildPartitionSpecIndex(b.specs)
@@ -809,6 +811,11 @@ func (b *MetadataBuilder) currentSnapshotForRef(ref string) *Snapshot {
 
 func (b *MetadataBuilder) AddSchema(schema *iceberg.Schema) error {
 	if err := checkSchemaCompatibility(schema, b.formatVersion); err != nil {
+		return err
+	}
+	// The schema is stored with the caller's IDs, and reading metadata rejects
+	// duplicate IDs, including 0 and negatives, so reject them here too.
+	if err := validateUniqueFieldIDs(schema); err != nil {
 		return err
 	}
 
@@ -1516,7 +1523,7 @@ func (b *MetadataBuilder) RemoveSnapshotRef(name string) error {
 }
 
 func (b *MetadataBuilder) SetUUID(newUUID uuid.UUID) error {
-	if newUUID == uuid.Nil {
+	if newUUID == (uuid.UUID{}) {
 		return fmt.Errorf("%w: cannot set uuid to nil", iceberg.ErrInvalidArgument)
 	}
 
@@ -1778,11 +1785,7 @@ func (b *MetadataBuilder) NameMapping() iceberg.NameMapping {
 }
 
 func validateNameMappingProperty(props iceberg.Properties, mapping iceberg.NameMapping) error {
-	if _, exists := props[DefaultNameMappingKey]; exists && mapping == nil {
-		return fmt.Errorf("%w: invalid %s", ErrInvalidMetadata, DefaultNameMappingKey)
-	}
-
-	return nil
+	return tblutils.ValidateNameMappingProperty(props, DefaultNameMappingKey, mapping, ErrInvalidMetadata)
 }
 
 func (b *MetadataBuilder) TrimMetadataLogs(maxEntries int) *MetadataBuilder {
@@ -2178,12 +2181,23 @@ func ParseMetadataString(s string) (Metadata, error) {
 
 // ParseMetadataBytes is like [ParseMetadataString] but for a byte slice.
 func ParseMetadataBytes(b []byte) (Metadata, error) {
+	if meta, ok := parseEagerMetadataV2(b); ok {
+		return meta, nil
+	}
+
+	return parseMetadataBytes(b)
+}
+
+func parseMetadataBytes(b []byte) (Metadata, error) {
 	metadata, formatVersion, err := preflightMetadataBytes(b)
 	if err != nil {
 		return nil, err
 	}
 
-	var ret Metadata
+	var ret interface {
+		Metadata
+		json.Unmarshaler
+	}
 	switch formatVersion {
 	case 1:
 		ret = &metadataV1{}
@@ -2200,7 +2214,10 @@ func ParseMetadataBytes(b []byte) (Metadata, error) {
 		return nil, err
 	}
 
-	if err := json.Unmarshal(normalized, ret); err != nil {
+	// Preflight already checked JSON syntax. Call the decoder directly to avoid
+	// scanning the entire document again before entering UnmarshalJSON.
+	start, end := trimJSONSpan(normalized, 0, len(normalized))
+	if err := ret.UnmarshalJSON(normalized[start:end]); err != nil {
 		if errors.Is(err, ErrInvalidMetadata) {
 			return nil, err
 		}
@@ -2250,29 +2267,6 @@ func preflightMetadataBytes(b []byte) (map[string]json.RawMessage, int, error) {
 	}
 
 	return metadata, formatVersion, nil
-}
-
-func requirePartitionSpecIDs(b []byte) error {
-	var metadata map[string]json.RawMessage
-	if err := json.Unmarshal(b, &metadata); err != nil {
-		return fmt.Errorf("%w: %w", ErrInvalidMetadata, err)
-	}
-
-	return requirePartitionSpecIDsFromMetadata(metadata)
-}
-
-func requirePartitionSpecIDsFromMetadata(metadata map[string]json.RawMessage) error {
-	rawSpecs, ok := metadata["partition-specs"]
-	if !ok {
-		return nil
-	}
-
-	var specs []rawPartitionSpec
-	if err := json.Unmarshal(rawSpecs, &specs); err != nil {
-		return fmt.Errorf("%w: invalid partition-specs: %w", ErrInvalidMetadata, err)
-	}
-
-	return validatePartitionSpecIDs(specs)
 }
 
 type rawPartitionSpec struct {
@@ -2453,7 +2447,7 @@ func requireLastUpdatedMS(fields map[string]json.RawMessage) error {
 // builders with an empty staging location. Location becomes optional in format
 // v4, so the location check must be version-gated when v4 support is added.
 func (c *commonMetadata) checkRequiredFields() error {
-	if c.UUID == uuid.Nil && c.FormatVersion > 1 {
+	if c.UUID == (uuid.UUID{}) && c.FormatVersion > 1 {
 		return fmt.Errorf("%w: table-uuid is required for format version %d", ErrInvalidMetadata, c.FormatVersion)
 	}
 	if c.Loc == "" {
@@ -2766,7 +2760,7 @@ func cloneSchema(schema *iceberg.Schema) *iceberg.Schema {
 
 	return iceberg.NewSchemaWithIdentifiers(
 		schema.ID,
-		slices.Clone(schema.IdentifierFieldIDs),
+		schema.IdentifierFieldIDs(),
 		schema.Fields()...,
 	)
 }
@@ -3376,7 +3370,7 @@ func (m *metadataV1) ToV2() metadataV2 {
 	commonOut.deferredSnapshots = nil
 	commonOut.snapshotOverlay = nil
 	commonOut.FormatVersion = 2
-	if commonOut.UUID == uuid.Nil {
+	if commonOut.UUID == (uuid.UUID{}) {
 		commonOut.UUID = uuid.New()
 	}
 
@@ -3416,11 +3410,8 @@ func (m *metadataV2) Equals(other Metadata) bool {
 }
 
 func (m *metadataV2) UnmarshalJSON(b []byte) error {
-	type Alias metadataV2
-	next := initMetadataV2Deser()
-	aux := (*Alias)(next)
-
-	if err := json.Unmarshal(b, aux); err != nil {
+	next, err := decodeMetadataV2(b)
+	if err != nil {
 		return err
 	}
 	if err := next.finishUnmarshal(); err != nil {
@@ -3430,6 +3421,18 @@ func (m *metadataV2) UnmarshalJSON(b []byte) error {
 	*m = *next
 
 	return nil
+}
+
+// decodeMetadataV2 reads the wire fields. The eager path fills in the snapshot
+// history before running finishUnmarshal.
+func decodeMetadataV2(b []byte) (*metadataV2, error) {
+	type Alias metadataV2
+	next := initMetadataV2Deser()
+	if err := json.Unmarshal(b, (*Alias)(next)); err != nil {
+		return nil, err
+	}
+
+	return next, nil
 }
 
 func (m *metadataV2) finishUnmarshal() error {
@@ -3676,12 +3679,12 @@ const DefaultFormatVersion = 2
 // The constructor stays permissive because catalog create-via-commit paths seed
 // a location-less base and supply the location as a set-location update.
 func NewMetadata(sc *iceberg.Schema, partitions *iceberg.PartitionSpec, sortOrder SortOrder, location string, props iceberg.Properties) (Metadata, error) {
-	return NewMetadataWithUUID(sc, partitions, sortOrder, location, props, uuid.Nil)
+	return NewMetadataWithUUID(sc, partitions, sortOrder, location, props, uuid.UUID{})
 }
 
 // NewMetadataWithUUID is like NewMetadata, but allows the caller to specify the UUID of the table rather than creating a new one.
 func NewMetadataWithUUID(sc *iceberg.Schema, partitions *iceberg.PartitionSpec, sortOrder SortOrder, location string, props iceberg.Properties, tableUuid uuid.UUID) (Metadata, error) {
-	if tableUuid == uuid.Nil {
+	if tableUuid == (uuid.UUID{}) {
 		tableUuid = uuid.New()
 	}
 	var inputProps iceberg.Properties
@@ -3763,13 +3766,13 @@ func NewMetadataWithUUID(sc *iceberg.Schema, partitions *iceberg.PartitionSpec, 
 	return builder.Build()
 }
 
-type ReassignedIds struct {
+type ReassignedIDs struct {
 	schema        *iceberg.Schema
 	partitionSpec *iceberg.PartitionSpec
 	sortOrder     SortOrder
 }
 
-func reassignIDs(sc *iceberg.Schema, partitions *iceberg.PartitionSpec, sortOrder SortOrder) (*ReassignedIds, error) {
+func reassignIDs(sc *iceberg.Schema, partitions *iceberg.PartitionSpec, sortOrder SortOrder) (*ReassignedIDs, error) {
 	previousMapFn := sc.FindColumnName
 	freshSc, err := iceberg.AssignFreshSchemaIDs(sc, nil)
 	if err != nil {
@@ -3806,7 +3809,7 @@ func reassignIDs(sc *iceberg.Schema, partitions *iceberg.PartitionSpec, sortOrde
 		return nil, fmt.Errorf("%w: %w", ErrInvalidMetadata, err)
 	}
 
-	return &ReassignedIds{
+	return &ReassignedIDs{
 		schema:        freshSc,
 		partitionSpec: &freshPartitions,
 		sortOrder:     freshSortOrder,

@@ -213,6 +213,7 @@ type Args struct {
 	Tag              *TagCmd              `arg:"subcommand:tag" help:"manage table tags"`
 	ExpireSnaps      *ExpireSnapshotsCmd  `arg:"subcommand:expire-snapshots" help:"expire old snapshots"`
 	CleanOrphans     *CleanOrphanFilesCmd `arg:"subcommand:clean-orphan-files" help:"remove orphan files"`
+	DanglingDeletes  *DanglingDeletesCmd  `arg:"subcommand:remove-dangling-deletes" help:"remove delete files that apply to no data file"`
 	Upgrade          *UpgradeCmd          `arg:"subcommand:upgrade" help:"upgrade table format version"`
 	Rollback         *RollbackCmd         `arg:"subcommand:rollback" help:"roll back to a previous snapshot"`
 
@@ -298,7 +299,7 @@ func main() {
 	case "json":
 		output = jsonOutput{}
 	default:
-		logFatal("unimplemented output type")
+		logFatalf("unsupported output value %q (supported values: json, text)", args.Output)
 	}
 
 	// Validate the rollback selector before catalog init so invalid flags fail
@@ -368,6 +369,8 @@ func main() {
 		runExpireSnapshots(ctx, output, cat, args.ExpireSnaps)
 	case args.CleanOrphans != nil:
 		runCleanOrphanFiles(ctx, output, cat, args.CleanOrphans)
+	case args.DanglingDeletes != nil:
+		runRemoveDanglingDeletes(ctx, output, cat, args.DanglingDeletes)
 	case args.Upgrade != nil:
 		runUpgrade(ctx, output, cat, args.Upgrade)
 	case args.Rollback != nil:
@@ -456,7 +459,7 @@ func initCatalog(ctx context.Context, args Args) catalog.Catalog {
 			props[hive.Warehouse] = args.Warehouse
 		}
 
-		if cat, err = hive.NewCatalog(props); err != nil {
+		if cat, err = hive.NewCatalog(ctx, props); err != nil {
 			logFatal(err)
 		}
 	case catalog.Hadoop:
@@ -875,7 +878,11 @@ func describe(ctx context.Context, output Output, cat catalog.Catalog, id string
 }
 
 func loadTable(ctx context.Context, output Output, cat catalog.Catalog, id string) *table.Table {
-	tbl, err := cat.LoadTable(ctx, catalog.ToIdentifier(id))
+	return loadTableUsing(ctx, output, cat.LoadTable, id)
+}
+
+func loadTableUsing(ctx context.Context, output Output, load func(context.Context, table.Identifier) (*table.Table, error), id string) *table.Table {
+	tbl, err := load(ctx, catalog.ToIdentifier(id))
 	if err != nil {
 		output.Error(err)
 		osExit(1)

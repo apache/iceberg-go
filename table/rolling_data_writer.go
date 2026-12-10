@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"iter"
 	"log/slog"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -32,9 +33,9 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	tblutils "github.com/apache/iceberg-go/table/internal"
-	"github.com/google/uuid"
 )
 
 // ErrWriterClosed is returned when records are added to a writer after its
@@ -87,12 +88,19 @@ type writerFactory struct {
 	// capacity; non-positive uses rollingDataWriterQueueCapacity.
 	recordBufferSize int
 
+	// writers maps canonicalPartitionKey(spec ID, partition values) to its writer.
+	// it keys by values, not path: a null value and the string "null" share the path cat=null.
 	writers            sync.Map
 	nextCount          func() (int, bool)
 	stopCount          func()
 	countMu            sync.Mutex
 	partitionIDCounter atomic.Int64
 	mu                 sync.Mutex
+
+	// created holds every writer getOrCreateRollingDataWriter made, guarded by
+	// mu. A writer whose stream fails leaves writers, but closeAll and
+	// abortAll still join it and only closeAll reads its error.
+	created []*RollingDataWriter
 }
 
 type writerFactoryOption func(*writerFactory) error
@@ -284,7 +292,7 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 }
 
 func (w *writerFactory) openFileWriter(ctx context.Context, partitionPath string,
-	partitionValues map[int]any, partitionID int, fileCount int, arrowSchema *arrow.Schema,
+	partitionValues map[int]any, partitionID int, fileCount int, arrowSchema *arrow.Schema, spec iceberg.PartitionSpec,
 ) (tblutils.FileWriter, error) {
 	if arrowSchema == nil {
 		arrowSchema = w.arrowSchema
@@ -311,7 +319,7 @@ func (w *writerFactory) openFileWriter(ctx context.Context, partitionPath string
 		VariantFieldIDs:  w.variantFieldIDs,
 		WriteProps:       w.writeProps,
 		RowGroupBytes:    w.rowGroupBytes,
-		Spec:             w.currentSpec,
+		Spec:             spec,
 		Content:          w.content,
 		EqualityFieldIDs: w.equalityFieldIDs,
 		SortOrderID:      w.sortOrderID,
@@ -321,13 +329,15 @@ func (w *writerFactory) openFileWriter(ctx context.Context, partitionPath string
 // RollingDataWriter writes Arrow records for a specific partition, rolling to
 // new data files when the actual compressed file size reaches the target.
 type RollingDataWriter struct {
-	partitionKey    string
+	key             string
+	partitionPath   string
 	partitionID     int
 	fileCount       atomic.Int64
 	recordCh        chan arrow.RecordBatch
 	errorCh         chan error
 	factory         *writerFactory
 	partitionValues map[int]any
+	spec            iceberg.PartitionSpec
 	ctx             context.Context
 	cancel          context.CancelFunc
 	wg              sync.WaitGroup
@@ -341,6 +351,10 @@ type RollingDataWriter struct {
 	// that will ever reach recordCh.
 	sendMu      sync.RWMutex
 	noMoreSends bool
+
+	// firstErr keeps the first error stream reported, so that Add can return
+	// it after the stream stops instead of ErrWriterClosed or ctx.Err().
+	firstErr atomic.Pointer[error]
 }
 
 func (w *writerFactory) recordQueueCapacity() int {
@@ -351,28 +365,41 @@ func (w *writerFactory) recordQueueCapacity() int {
 	return rollingDataWriterQueueCapacity
 }
 
-func (w *writerFactory) newRollingDataWriter(ctx context.Context, partition string, partitionValues map[int]any, outputDataFilesCh chan<- iceberg.DataFile) *RollingDataWriter {
+func (w *writerFactory) newRollingDataWriter(ctx context.Context, partition string, partitionValues map[int]any, outputDataFilesCh chan<- iceberg.DataFile, spec iceberg.PartitionSpec) *RollingDataWriter {
+	writer := w.buildRollingDataWriter(ctx, partition, partitionValues, spec)
+	writer.start(outputDataFilesCh)
+
+	return writer
+}
+
+func (w *writerFactory) buildRollingDataWriter(ctx context.Context, partition string, partitionValues map[int]any, spec iceberg.PartitionSpec) *RollingDataWriter {
 	ctx, cancel := context.WithCancel(ctx)
 	partitionID := int(w.partitionIDCounter.Add(1) - 1)
-	writer := &RollingDataWriter{
-		partitionKey:    partition,
+
+	return &RollingDataWriter{
+		partitionPath:   partition,
 		partitionID:     partitionID,
 		recordCh:        make(chan arrow.RecordBatch, w.recordQueueCapacity()),
 		errorCh:         make(chan error, 1),
 		factory:         w,
 		partitionValues: partitionValues,
+		spec:            spec,
 		ctx:             ctx,
 		cancel:          cancel,
 	}
-
-	writer.wg.Add(1)
-	go writer.stream(outputDataFilesCh)
-
-	return writer
 }
 
-func (w *writerFactory) getOrCreateRollingDataWriter(ctx context.Context, partition string, partitionValues map[int]any, outputDataFilesCh chan<- iceberg.DataFile) (*RollingDataWriter, error) {
-	if existing, ok := w.writers.Load(partition); ok {
+func (r *RollingDataWriter) start(outputDataFilesCh chan<- iceberg.DataFile) {
+	r.wg.Add(1)
+	go r.stream(outputDataFilesCh)
+}
+
+func (w *writerFactory) getOrCreateRollingDataWriter(ctx context.Context, partition string, partitionValues map[int]any, outputDataFilesCh chan<- iceberg.DataFile, spec iceberg.PartitionSpec) (*RollingDataWriter, error) {
+	key, err := canonicalPartitionKey(int32(spec.ID()), partitionValues)
+	if err != nil {
+		return nil, fmt.Errorf("building writer key for partition %s: %w", partition, err)
+	}
+	if existing, ok := w.writers.Load(key); ok {
 		if writer, ok := existing.(*RollingDataWriter); ok {
 			return writer, nil
 		}
@@ -385,7 +412,7 @@ func (w *writerFactory) getOrCreateRollingDataWriter(ctx context.Context, partit
 
 	// Recheck after acquiring the lock in case another goroutine created the
 	// writer while this goroutine was waiting.
-	if existing, ok := w.writers.Load(partition); ok {
+	if existing, ok := w.writers.Load(key); ok {
 		if writer, ok := existing.(*RollingDataWriter); ok {
 			return writer, nil
 		}
@@ -393,8 +420,12 @@ func (w *writerFactory) getOrCreateRollingDataWriter(ctx context.Context, partit
 		return nil, fmt.Errorf("invalid writer type for partition: %s", partition)
 	}
 
-	writer := w.newRollingDataWriter(ctx, partition, partitionValues, outputDataFilesCh)
-	w.writers.Store(partition, writer)
+	writer := w.buildRollingDataWriter(ctx, partition, partitionValues, spec)
+	// stream reads key as it starts, so set it first.
+	writer.key = key
+	writer.start(outputDataFilesCh)
+	w.writers.Store(key, writer)
+	w.created = append(w.created, writer)
 
 	return writer, nil
 }
@@ -408,7 +439,7 @@ func (r *RollingDataWriter) Add(record arrow.RecordBatch) error {
 	defer r.sendMu.RUnlock()
 
 	if r.noMoreSends {
-		return ErrWriterClosed
+		return r.stoppedErr(ErrWriterClosed)
 	}
 
 	record.Retain()
@@ -418,21 +449,31 @@ func (r *RollingDataWriter) Add(record arrow.RecordBatch) error {
 	case err, ok := <-r.errorCh:
 		record.Release()
 		if !ok {
-			return ErrWriterClosed
+			return r.stoppedErr(ErrWriterClosed)
 		}
 
 		return err
 	case <-r.ctx.Done():
 		record.Release()
 
-		return r.ctx.Err()
+		return r.stoppedErr(r.ctx.Err())
 	}
+}
+
+// stoppedErr returns the error that stopped the stream, or fallback when the
+// stream did not report one.
+func (r *RollingDataWriter) stoppedErr(fallback error) error {
+	if err := r.firstErr.Load(); err != nil {
+		return *err
+	}
+
+	return fallback
 }
 
 func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 	defer r.wg.Done()
 	defer close(r.errorCh)
-	defer r.factory.writers.CompareAndDelete(r.partitionKey, r)
+	defer r.factory.writers.CompareAndDelete(r.key, r)
 
 	alloc := compute.GetAllocator(r.ctx)
 
@@ -529,7 +570,7 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		fileCount := int(r.fileCount.Add(1))
 		var err error
 		currentWriter, err = r.factory.openFileWriter(
-			r.ctx, r.partitionKey, r.partitionValues, r.partitionID, fileCount, fileArrowSchema)
+			r.ctx, r.partitionPath, r.partitionValues, r.partitionID, fileCount, fileArrowSchema, r.spec)
 
 		return err
 	}
@@ -606,15 +647,21 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		return nil
 	}
 
+	projector := newRecordProjector(r.factory.fileSchema, r.factory.taskSchema, SchemaOptions{
+		DowncastTimestamp: true,
+		IncludeFieldIDs:   true,
+		UseWriteDefault:   true,
+		TableProperties:   r.factory.tableProps,
+	}, r.factory.arrowSchema)
+
 	for record := range r.recordCh {
-		converted, err := toRequestedSchema(r.ctx, r.factory.fileSchema,
-			r.factory.taskSchema, record, SchemaOptions{
-				DowncastTimestamp: true,
-				IncludeFieldIDs:   true,
-				UseWriteDefault:   true,
-				TableProperties:   r.factory.tableProps,
-			}, r.factory.arrowSchema)
+		converted, err := projector.project(r.ctx, record)
 		record.Release()
+		if err == nil {
+			if err = checkRequiredNulls(r.factory.fileSchema, converted); err != nil {
+				converted.Release()
+			}
+		}
 		if err != nil {
 			r.sendError(err)
 
@@ -764,6 +811,7 @@ func inferShreddingFromBatches(buf []arrow.RecordBatch, limit int) map[int]arrow
 }
 
 func (r *RollingDataWriter) sendError(err error) {
+	r.firstErr.CompareAndSwap(nil, &err)
 	select {
 	case r.errorCh <- err:
 	default:
@@ -786,7 +834,7 @@ func (r *RollingDataWriter) abort() {
 
 func (r *RollingDataWriter) closeAndWait() error {
 	r.closeInput()
-	r.factory.writers.Delete(r.partitionKey)
+	r.factory.writers.CompareAndDelete(r.key, r)
 	r.wg.Wait()
 
 	if err := <-r.errorCh; err != nil {
@@ -802,7 +850,7 @@ func (r *RollingDataWriter) closeAndWait() error {
 
 func (r *RollingDataWriter) abortAndWait() {
 	r.abort()
-	r.factory.writers.Delete(r.partitionKey)
+	r.factory.writers.CompareAndDelete(r.key, r)
 	r.wg.Wait()
 }
 
@@ -827,15 +875,9 @@ func (w *writerFactory) abortAll() {
 	}
 }
 
-func (w *writerFactory) writerList() (writers []*RollingDataWriter) {
-	w.writers.Range(func(key, value any) bool {
-		writer, ok := value.(*RollingDataWriter)
-		if ok {
-			writers = append(writers, writer)
-		}
+func (w *writerFactory) writerList() []*RollingDataWriter {
+	w.mu.Lock()
+	defer w.mu.Unlock()
 
-		return true
-	})
-
-	return
+	return slices.Clone(w.created)
 }

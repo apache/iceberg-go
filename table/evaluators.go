@@ -23,14 +23,15 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/metadata"
 	parquetschema "github.com/apache/arrow-go/v18/parquet/schema"
 	"github.com/apache/iceberg-go"
 	iceberginternal "github.com/apache/iceberg-go/internal"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table/internal"
-	"github.com/google/uuid"
 )
 
 const (
@@ -750,8 +751,11 @@ func (m *manifestEvalVisitor) VisitBound(pred iceberg.BoundPredicate) bool {
 		return rowsMightMatch
 	}
 
-	return iceberg.VisitBoundPredicateRef(pred, m, iceberginternal.BoundPredicateRef{})
+	return iceberg.VisitBoundPredicate(pred, m)
 }
+
+// BorrowBoundSets lets VisitBoundPredicate pass the predicate's own sets.
+func (*manifestEvalVisitor) BorrowBoundSets(iceberginternal.BoundPredicateRef) {}
 
 func (m *manifestEvalVisitor) VisitNot(child bool) bool       { return !child }
 func (m *manifestEvalVisitor) VisitAnd(left, right bool) bool { return left && right }
@@ -803,6 +807,13 @@ func (p *inclusiveProjection) VisitBound(pred iceberg.BoundPredicate) iceberg.Bo
 
 	var result iceberg.BooleanExpression = iceberg.AlwaysTrue{}
 	for _, part := range parts {
+		if part.HasMultipleSourcesForBuiltInTransform() {
+			// Historical malformed fields remain readable, but their unary
+			// transform semantics are unknown. Do not let them prune manifests or
+			// files based on a projection that assumes only the first source.
+			continue
+		}
+
 		// consider (d = 2019-01-01) with bucket(7, d) and bucket(5, d)
 		// projections: b1 = bucket(7, '2019-01-01') = 5, b2 = bucket(5, '2019-01-01') = 0
 		// any value where b1 != 5 or any value where b2 != 0 cannot be the '2019-01-01'
@@ -926,7 +937,7 @@ func newInclusiveMetricsEvaluator(s *iceberg.Schema, expr iceberg.BooleanExpress
 
 func newParquetRowGroupStatsEvaluator(fileSchema *iceberg.Schema, expr iceberg.BooleanExpression,
 	includeEmptyFiles bool,
-) (func(*metadata.RowGroupMetaData, []int) (bool, error), error) {
+) (internal.ParquetRowGroupStatsFn, error) {
 	rewritten, err := iceberg.RewriteNotExpr(expr)
 	if err != nil {
 		return nil, err
@@ -937,7 +948,7 @@ func newParquetRowGroupStatsEvaluator(fileSchema *iceberg.Schema, expr iceberg.B
 
 func newParquetRowGroupStatsEvaluatorFromRewritten(
 	expr iceberg.BooleanExpression, includeEmptyFiles bool,
-) func(*metadata.RowGroupMetaData, []int) (bool, error) {
+) internal.ParquetRowGroupStatsFn {
 	return (&inclusiveMetricsEval{
 		includeEmptyFiles: includeEmptyFiles,
 		expr:              expr,
@@ -948,6 +959,43 @@ type inclusiveMetricsEval struct {
 	metricsEvaluator
 	expr              iceberg.BooleanExpression
 	includeEmptyFiles bool
+	fieldTypes        map[int]iceberg.Type
+}
+
+type exprFieldTypesVisitor struct {
+	types map[int]iceberg.Type
+}
+
+func (exprFieldTypesVisitor) VisitTrue() struct{}                  { return struct{}{} }
+func (exprFieldTypesVisitor) VisitFalse() struct{}                 { return struct{}{} }
+func (exprFieldTypesVisitor) VisitNot(struct{}) struct{}           { return struct{}{} }
+func (exprFieldTypesVisitor) VisitAnd(struct{}, struct{}) struct{} { return struct{}{} }
+func (exprFieldTypesVisitor) VisitOr(struct{}, struct{}) struct{}  { return struct{}{} }
+func (exprFieldTypesVisitor) VisitUnbound(iceberg.UnboundPredicate) struct{} {
+	return struct{}{}
+}
+
+func (v exprFieldTypesVisitor) VisitBound(pred iceberg.BoundPredicate) struct{} {
+	field := pred.Ref().Field()
+	if prev, exists := v.types[field.ID]; exists {
+		if prev != nil && !prev.Equals(field.Type) {
+			v.types[field.ID] = nil
+		}
+
+		return struct{}{}
+	}
+	v.types[field.ID] = field.Type
+
+	return struct{}{}
+}
+
+func (m *inclusiveMetricsEval) fieldType(fieldID int) iceberg.Type {
+	if m.fieldTypes == nil {
+		m.fieldTypes = make(map[int]iceberg.Type)
+		_, _ = iceberg.VisitExpr(m.expr, exprFieldTypesVisitor{types: m.fieldTypes})
+	}
+
+	return m.fieldTypes[fieldID]
 }
 
 // intBackedDecimal reports whether a column's statistics are a decimal that
@@ -969,10 +1017,16 @@ func intBackedDecimal(descr *parquetschema.Column) bool {
 }
 
 // parquetStatsBounds converts a Parquet column chunk's min/max statistics into
-// Iceberg bound bytes. Any evaluator that populates bounds from raw Parquet
-// statistics must go through here rather than calling EncodeMin/EncodeMax
-// directly, or int-backed decimals silently prune rows that match.
-func parquetStatsBounds(stats metadata.TypedStatistics) (lower, upper []byte) {
+// Iceberg bound bytes, reporting false when the statistics carry no usable min
+// and max. Any evaluator that populates bounds from raw Parquet statistics must
+// go through here rather than calling EncodeMin/EncodeMax directly, or
+// int-backed decimals and millisecond timestamps silently prune rows that match.
+func parquetStatsBounds(stats metadata.TypedStatistics, fieldType iceberg.Type) (lower, upper []byte, ok bool) {
+	stats = internal.TimestampMillisStatsForType(stats, fieldType)
+	if !stats.HasMinMax() {
+		return nil, nil, false
+	}
+
 	lower, upper = stats.EncodeMin(), stats.EncodeMax()
 	if intBackedDecimal(stats.Descr()) {
 		// EncodeMin/EncodeMax return fresh buffers, so reversing in place is safe.
@@ -982,10 +1036,34 @@ func parquetStatsBounds(stats metadata.TypedStatistics) (lower, upper []byte) {
 		slices.Reverse(upper)
 	}
 
-	return lower, upper
+	return lower, upper, true
 }
 
-func (m *inclusiveMetricsEval) TestRowGroup(rgmeta *metadata.RowGroupMetaData, colIndices []int) (bool, error) {
+// geoBBoxStats is the subset of metadata.GeoStatistics that row-group
+// pruning reads.
+type geoBBoxStats interface {
+	Valid() bool
+	HasBoundingBox() bool
+	XMin() float64
+	XMax() float64
+	YMin() float64
+	YMax() float64
+}
+
+// usableGeoBBoxXY reports whether a Parquet GeospatialStatistics bbox can be
+// used to prune a row group. The statistic must be valid and carry a bbox, and
+// both axes must be ordered: the Parquet geospatial spec uses xmin > xmax to
+// mark a box wrapping the antimeridian, which the planar intersection test
+// would misread as disjoint. Every comparison with NaN is false, so the <=
+// checks also reject NaN bounds. Rejecting a bbox keeps the row group, the
+// same as having no statistics.
+func usableGeoBBoxXY(gs geoBBoxStats) bool {
+	return gs.Valid() && gs.HasBoundingBox() &&
+		gs.XMin() <= gs.XMax() && gs.YMin() <= gs.YMax()
+}
+
+func (m *inclusiveMetricsEval) TestRowGroup(meta *metadata.FileMetaData, rowGroup int, colIndices []int) (bool, error) {
+	rgmeta := meta.RowGroup(rowGroup)
 	if !m.includeEmptyFiles && rgmeta.NumRows() == 0 {
 		return rowsCannotMatch, nil
 	}
@@ -1014,6 +1092,23 @@ func (m *inclusiveMetricsEval) TestRowGroup(rgmeta *metadata.RowGroupMetaData, c
 			return false, err
 		}
 
+		// GEOMETRY chunks carry their bbox in GeospatialStatistics, not in the
+		// min/max Statistics block, whose sort order is undefined for WKB. Feed it
+		// through the same bound maps VisitBBoxIntersects reads. Only a usable
+		// bbox (see usableGeoBBoxXY) is used; anything else leaves the group
+		// unprunable. GeoStatistics is nil for GEOGRAPHY (no bbox is written), so
+		// geography never gets bounds here.
+		if gs := colMeta.GeoStatistics(); gs != nil && usableGeoBBoxXY(gs) {
+			fieldID := int(meta.Schema.Column(c).SchemaNode().FieldID())
+			lower, upper := internal.EncodeGeoBoundsXY(gs.XMin(), gs.YMin(), gs.XMax(), gs.YMax())
+			if m.lowerBounds == nil {
+				m.lowerBounds = make(map[int][]byte, len(colIndices))
+				m.upperBounds = make(map[int][]byte, len(colIndices))
+			}
+			m.lowerBounds[fieldID] = lower
+			m.upperBounds[fieldID] = upper
+		}
+
 		if ok, err := colMeta.StatsSet(); !ok || err != nil {
 			continue
 		}
@@ -1029,19 +1124,25 @@ func (m *inclusiveMetricsEval) TestRowGroup(rgmeta *metadata.RowGroupMetaData, c
 
 		fieldID := int(stats.Descr().SchemaNode().FieldID())
 		m.valueCounts[fieldID] = colMeta.NumValues()
-		if stats.HasNullCount() {
+		hasNullCount, hasBounds := internal.ParquetColumnStatsPresence(meta, rowGroup, c)
+		if hasNullCount {
 			m.nullCounts[fieldID] = stats.NullCount()
 		}
-		if stats.HasMinMax() {
-			if m.lowerBounds == nil {
-				// Lower and upper bounds are always allocated together.
-				m.lowerBounds = make(map[int][]byte, len(colIndices))
-				m.upperBounds = make(map[int][]byte, len(colIndices))
+		if hasBounds && stats.HasMinMax() {
+			var fieldType iceberg.Type
+			if internal.IsTimestampMillis(stats.Descr()) {
+				fieldType = m.fieldType(fieldID)
 			}
+			if lower, upper, ok := parquetStatsBounds(stats, fieldType); ok {
+				if m.lowerBounds == nil {
+					// Lower and upper bounds are always allocated together.
+					m.lowerBounds = make(map[int][]byte, len(colIndices))
+					m.upperBounds = make(map[int][]byte, len(colIndices))
+				}
 
-			lower, upper := parquetStatsBounds(stats)
-			m.lowerBounds[fieldID] = lower
-			m.upperBounds[fieldID] = upper
+				m.lowerBounds[fieldID] = lower
+				m.upperBounds[fieldID] = upper
+			}
 		}
 	}
 
@@ -1093,8 +1194,11 @@ func (m *inclusiveMetricsEval) VisitBound(pred iceberg.BoundPredicate) bool {
 		return rowsMightMatch
 	}
 
-	return iceberg.VisitBoundPredicateRef(pred, m, iceberginternal.BoundPredicateRef{})
+	return iceberg.VisitBoundPredicate(pred, m)
 }
+
+// BorrowBoundSets lets VisitBoundPredicate pass the predicate's own sets.
+func (*inclusiveMetricsEval) BorrowBoundSets(iceberginternal.BoundPredicateRef) {}
 
 func (m *inclusiveMetricsEval) VisitIsNull(t iceberg.BoundTerm) bool {
 	if _, ok := t.(iceberg.BoundExtract); ok {
@@ -1295,7 +1399,11 @@ func (m *inclusiveMetricsEval) VisitEqual(t iceberg.BoundTerm, lit iceberg.Liter
 	return rowsMightMatch
 }
 
-func (m *inclusiveMetricsEval) VisitNotEqual(iceberg.BoundTerm, iceberg.Literal) bool {
+func (m *inclusiveMetricsEval) VisitNotEqual(t iceberg.BoundTerm, lit iceberg.Literal) bool {
+	if value := m.findUniqueValue(t); value != nil && getCmpLiteral(value)(value, lit) == 0 {
+		return rowsCannotMatch
+	}
+
 	return rowsMightMatch
 }
 
@@ -1384,11 +1492,61 @@ func (m *inclusiveMetricsEval) visitIn(
 	return rowsMightMatch
 }
 
-func (m *inclusiveMetricsEval) VisitNotIn(iceberg.BoundTerm, iceberg.Set[iceberg.Literal]) bool {
+func (m *inclusiveMetricsEval) VisitNotIn(t iceberg.BoundTerm, s iceberg.Set[iceberg.Literal]) bool {
 	// because the bounds are not necessarily a min or max value, this cannot be
 	// answered using them. notIn(col, {X, ...}) with (XX, Y) doesn't guarantee that
-	// X is a value in col
+	// X is a value in col, unless every row holds the same value.
+	if value := m.findUniqueValue(t); value != nil && s.Contains(value) {
+		return rowsCannotMatch
+	}
+
 	return rowsMightMatch
+}
+
+// findUniqueValue returns the value every row of the file holds for t, or nil if
+// the stats don't prove that the column has a single value.
+func (m *inclusiveMetricsEval) findUniqueValue(t iceberg.BoundTerm) iceberg.Literal {
+	if _, ok := t.(iceberg.BoundExtract); ok {
+		return nil
+	}
+
+	field := t.Ref().Field()
+	if m.mayContainNull(field.ID) {
+		return nil
+	}
+
+	lowerBound, upperBound := m.lowerBounds[field.ID], m.upperBounds[field.ID]
+	if lowerBound == nil || upperBound == nil || !slices.Equal(lowerBound, upperBound) {
+		return nil
+	}
+
+	switch field.Type.(type) {
+	case iceberg.GeometryType, iceberg.GeographyType:
+		return nil
+	case iceberg.Float32Type, iceberg.Float64Type:
+		if count, ok := m.nanCounts[field.ID]; !ok || count != 0 {
+			return nil
+		}
+	}
+
+	value, err := iceberg.LiteralFromBytes(field.Type, lowerBound)
+	if err != nil {
+		return nil
+	}
+
+	// Keep zero floats for the row filter, which can tell -0 from +0.
+	switch v := value.(type) {
+	case iceberg.Float32Literal:
+		if v == 0 || m.isNan(v) {
+			return nil
+		}
+	case iceberg.Float64Literal:
+		if v == 0 || m.isNan(v) {
+			return nil
+		}
+	}
+
+	return value
 }
 
 func (m *inclusiveMetricsEval) VisitStartsWith(t iceberg.BoundTerm, lit iceberg.Literal) bool {
@@ -1420,7 +1578,7 @@ func (m *inclusiveMetricsEval) VisitStartsWith(t iceberg.BoundTerm, lit iceberg.
 			v = v[:lenPrefix]
 		}
 
-		if len(v) > 0 && v > prefix {
+		if v > prefix {
 			return rowsCannotMatch
 		}
 	}
@@ -1438,7 +1596,7 @@ func (m *inclusiveMetricsEval) VisitStartsWith(t iceberg.BoundTerm, lit iceberg.
 			v = v[:lenPrefix]
 		}
 
-		if len(v) > 0 && v < prefix {
+		if v < prefix {
 			return rowsCannotMatch
 		}
 	}
@@ -1518,6 +1676,8 @@ func (m *inclusiveMetricsEval) VisitBBoxIntersects(t iceberg.BoundTerm, bbox ice
 	// upper_x; spec Appendix D), which scalar XY intersection would mis-handle
 	// and wrongly prune. iceberg-go emits no geography bounds, but files written
 	// by other engines can, so guard on the column type rather than on presence.
+	// Row-group pruning reaches here too, with bounds taken from Parquet
+	// GeospatialStatistics (see TestRowGroup), which exist for geometry only currently.
 	if _, isGeography := t.Ref().Field().Type.(iceberg.GeographyType); isGeography {
 		return rowsMightMatch
 	}
@@ -1605,8 +1765,11 @@ func (m *strictMetricsEval) VisitBound(pred iceberg.BoundPredicate) bool {
 		return rowsMightNotMatch
 	}
 
-	return iceberg.VisitBoundPredicateRef(pred, m, iceberginternal.BoundPredicateRef{})
+	return iceberg.VisitBoundPredicate(pred, m)
 }
+
+// BorrowBoundSets lets VisitBoundPredicate pass the predicate's own sets.
+func (*strictMetricsEval) BorrowBoundSets(iceberginternal.BoundPredicateRef) {}
 
 func (m *strictMetricsEval) VisitIsNull(t iceberg.BoundTerm) bool {
 	fieldID := t.Ref().Field().ID
@@ -1919,12 +2082,62 @@ func (m *strictMetricsEval) VisitNotIn(t iceberg.BoundTerm, s iceberg.Set[iceber
 	return rowsMightNotMatch
 }
 
-func (m *strictMetricsEval) VisitStartsWith(iceberg.BoundTerm, iceberg.Literal) bool {
+func (m *strictMetricsEval) VisitStartsWith(t iceberg.BoundTerm, lit iceberg.Literal) bool {
+	field := t.Ref().Field()
+	if m.mayContainNulls(field) {
+		return rowsMightNotMatch
+	}
+
+	lowerBound, upperBound := m.lowerBounds[field.ID], m.upperBounds[field.ID]
+	if lowerBound == nil || upperBound == nil {
+		return rowsMightNotMatch
+	}
+
+	// Strings that start with the prefix sort next to each other. Every value
+	// lies between the bounds, so when both bounds start with the prefix,
+	// every value does too.
+	prefix := prefixOf(lit)
+	if strings.HasPrefix(string(lowerBound), prefix) && strings.HasPrefix(string(upperBound), prefix) {
+		return rowsMustMatch
+	}
+
 	return rowsMightNotMatch
 }
 
-func (m *strictMetricsEval) VisitNotStartsWith(iceberg.BoundTerm, iceberg.Literal) bool {
+func (m *strictMetricsEval) VisitNotStartsWith(t iceberg.BoundTerm, lit iceberg.Literal) bool {
+	fieldID := t.Ref().Field().ID
+	if m.containsNullsOnly(fieldID) {
+		return rowsMustMatch
+	}
+
+	prefix := prefixOf(lit)
+
+	// Compare each bound with only its first len(prefix) bytes. If even the
+	// lower bound sorts after the prefix, or even the upper bound sorts before
+	// it, no value in the file can start with the prefix.
+	if lowerBound := m.lowerBounds[fieldID]; lowerBound != nil {
+		if string(lowerBound[:min(len(lowerBound), len(prefix))]) > prefix {
+			return rowsMustMatch
+		}
+	}
+
+	if upperBound := m.upperBounds[fieldID]; upperBound != nil {
+		if string(upperBound[:min(len(upperBound), len(prefix))]) < prefix {
+			return rowsMustMatch
+		}
+	}
+
 	return rowsMightNotMatch
+}
+
+// prefixOf returns the prefix of a startsWith or notStartsWith literal, which
+// is a string or binary literal.
+func prefixOf(lit iceberg.Literal) string {
+	if val, ok := lit.(iceberg.TypedLiteral[string]); ok {
+		return val.Value()
+	}
+
+	return string(lit.(iceberg.TypedLiteral[[]byte]).Value())
 }
 
 // Strict evaluation asks whether every row must match. Bounds can prove a bbox
@@ -2089,8 +2302,11 @@ func (c *bloomPredicateCollector) VisitBound(pred iceberg.BoundPredicate) []inte
 		return nil
 	}
 
-	return iceberg.VisitBoundPredicateRef(pred, c, iceberginternal.BoundPredicateRef{})
+	return iceberg.VisitBoundPredicate(pred, c)
 }
+
+// BorrowBoundSets lets VisitBoundPredicate pass the predicate's own sets.
+func (*bloomPredicateCollector) BorrowBoundSets(iceberginternal.BoundPredicateRef) {}
 
 func (c *bloomPredicateCollector) VisitEqual(t iceberg.BoundTerm, lit iceberg.Literal) []internal.RowGroupBloomPred {
 	field := t.Ref().Field()
@@ -2103,7 +2319,7 @@ func (c *bloomPredicateCollector) VisitEqual(t iceberg.BoundTerm, lit iceberg.Li
 		return nil
 	}
 
-	return []internal.RowGroupBloomPred{{FieldID: field.ID, PhysBytes: physBytes}}
+	return []internal.RowGroupBloomPred{{FieldID: field.ID, FieldType: field.Type, PhysBytes: physBytes}}
 }
 
 func (c *bloomPredicateCollector) VisitIn(t iceberg.BoundTerm, s iceberg.Set[iceberg.Literal]) []internal.RowGroupBloomPred {
@@ -2126,7 +2342,7 @@ func (c *bloomPredicateCollector) VisitIn(t iceberg.BoundTerm, s iceberg.Set[ice
 		physBytes = append(physBytes, candidates...)
 	}
 
-	return []internal.RowGroupBloomPred{{FieldID: field.ID, PhysBytes: physBytes}}
+	return []internal.RowGroupBloomPred{{FieldID: field.ID, FieldType: field.Type, PhysBytes: physBytes}}
 }
 
 func (c *bloomPredicateCollector) VisitNotIn(_ iceberg.BoundTerm, _ iceberg.Set[iceberg.Literal]) []internal.RowGroupBloomPred {

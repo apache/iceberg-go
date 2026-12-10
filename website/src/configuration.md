@@ -69,19 +69,38 @@ Each catalog package exposes its own functional `Option` set. The lists below re
 The most option-rich surface. Source: [`catalog/rest/options.go`](https://github.com/apache/iceberg-go/blob/main/catalog/rest/options.go).
 
 When `GET /v1/config` returns a non-null `idempotency-key-lifetime`, the client
-sends fresh UUIDv7 `Idempotency-Key` headers on namespace, table, view and
-transaction mutations, including create view, and on scan cancellation. After
-negotiation, a configured default `Idempotency-Key` is dropped from all requests
-when the server advertises a lifetime; the initial `GET /v1/config` may still
-carry it because advertisement is not yet known. Scan plan and task requests
-send keys independently of this advertisement and have a separate retry policy.
-Go's standard HTTP transport may replay certain failed requests on reused
-connections with the same key. The advertised lifetime is not currently enforced,
-including zero or malformed values.
+sends a fresh UUIDv7 `Idempotency-Key` header on namespace, table, view and
+transaction mutations, including create view, and on scan cancellation, plus on
+scan plan and task requests. After negotiation, a configured default
+`Idempotency-Key` is dropped from all requests when the server advertises a
+lifetime; the initial `GET /v1/config` may still carry it because advertisement
+is not yet known.
+
+A keyed request is resent with the same key and body only after a 500, 502, 503
+or 504 response, a timeout or a connection error, never after a 4xx (including
+408 and 429). A transaction refreshed after a 409 is a new request with a new
+key. Resends use jittered backoff, honor `Retry-After` and the request context,
+and stop after three resends or when the next delay would reach the lifetime,
+counted from the first attempt. A commit that cannot be resent after an ambiguous
+failure returns `ErrCommitStateUnknown`; other calls return the last error.
+
+Resends are allowed only when the lifetime parses (ISO-8601, `PnDTnHnMnS`) and is
+positive. This is stricter than Java, which stops bounding resends when the
+lifetime is malformed. The key is still sent whenever the lifetime is present.
+Go's standard HTTP transport can also replay a keyed request on a reused
+connection that fails before any response, and follow 307/308 redirects. Those
+replays of requests with a body are held to the same window. A keyed `DELETE` has
+no body, so its transport replay cannot be bounded this way and may happen
+outside the lifetime.
+
+Scan plan and task requests send a generated key only when a lifetime is
+advertised. A caller-supplied `IdempotencyKey` is always sent; when a lifetime is
+advertised, its age (read from the UUIDv7 timestamp) counts against the window,
+and without one it is sent once and never resent.
 
 | Group | Options |
 |---|---|
-| Authentication | `WithCredential`, `WithOAuthToken`, `WithAuthManager`, `NewOauth2AuthManager`, `WithAuthURI`, `WithScope`, `WithAudience`, `WithResource` |
+| Authentication | `WithCredential`, `WithOAuthToken`, `WithAuthManager`, `NewOAuth2AuthManager`, `WithAuthURI`, `WithScope`, `WithAudience`, `WithResource` |
 | AWS SigV4 | `WithSigV4`, `WithSigV4RegionSvc`, `WithSigner` |
 | HTTP | `WithHeaders`, `WithTLSConfig`, `WithOAuthTLSConfig`, `WithCustomTransport` |
 | Catalog routing | `WithPrefix`, `WithWarehouseLocation`, `WithMetadataLocation` |
@@ -109,6 +128,21 @@ including zero or malformed values.
 > that loads a REST catalog with `rest.sigv4-enabled=true` now fails at startup
 > until the `catalog/rest/sigv4` backend is blank-imported; the error names the
 > import to add.
+
+#### Conditional table loads
+
+When a load returns an `ETag`, the REST catalog caches the response and sends
+`If-None-Match` on subsequent loads of the same table in the same snapshot
+loading mode. On a 304 response, it builds the table from the cached response.
+The expiry interval starts when the response is cached.
+
+| Property | Default | Meaning |
+| --- | --- | --- |
+| `rest-table-cache.max-entries` | 100 | Maximum cached table responses. Use 0 to disable the cache. |
+| `rest-table-cache.expire-after-write-ms` | 300000 | Time a cached response can be reused, in milliseconds. |
+
+The default `User-Agent` has the form `iceberg-go/<version> (go <version>)`.
+Set `User-Agent` with `WithHeaders` to override it.
 
 #### Authentication type
 
@@ -155,7 +189,7 @@ config or proxy set with `WithCustomTransport`, `WithTLSConfig` or
 the default transport and a 60-second timeout. To use a specific client, put it
 in the context's `oauth2.HTTPClient` value when loading the catalog, or build
 the token source yourself (for example with `googleauth.TokenSource`) and pass
-`NewOauth2AuthManager(ts)` to `WithAuthManager`. One exception: on Google Cloud
+`NewOAuth2AuthManager(ts)` to `WithAuthManager`. One exception: on Google Cloud
 compute, Application Default Credentials come from the metadata server, which
 the Google library always reaches through its own client.
 
@@ -179,7 +213,7 @@ cat, err := catalog.Load(ctx, "biglake", iceberg.Properties{
 
 `WithCredential` uses the OAuth2 client-credentials flow against the catalog's
 token endpoint. For other identity providers, wrap any `oauth2.TokenSource` with
-`NewOauth2AuthManager` and pass it to `WithAuthManager`. The Google setup above
+`NewOAuth2AuthManager` and pass it to `WithAuthManager`. The Google setup above
 can also be written this way:
 
 ```go
@@ -188,7 +222,7 @@ if err != nil {
 	return err
 }
 cat, err := rest.NewCatalog(ctx, "biglake", "https://biglake.googleapis.com/iceberg/v1/restcatalog",
-	rest.WithAuthManager(rest.NewOauth2AuthManager(ts)),
+	rest.WithAuthManager(rest.NewOAuth2AuthManager(ts)),
 	rest.WithWarehouseLocation("gs://lakehouse-public-data"),
 	rest.WithHeaders(map[string]string{"x-goog-user-project": "my-project"}))
 ```
@@ -231,6 +265,7 @@ Source: [`catalog/hive/options.go`](https://github.com/apache/iceberg-go/blob/ma
 - `WithURI(uri string)` - Thrift URI for the Hive Metastore (e.g. `thrift://127.0.0.1:9083`).
 - `WithWarehouse(warehouse string)`
 - `WithProperties(props iceberg.Properties)`
+- `WithIORegistry(registry *io.Registry)` - use a catalog-scoped FileIO registry.
 
 Lock-check catalog properties (passed via `WithProperties` / `catalog.Load` props):
 
@@ -238,6 +273,7 @@ Lock-check catalog properties (passed via `WithProperties` / `catalog.Load` prop
 |---|---|---|
 | `iceberg.hive.lock-check-min-wait-ms` | `50` | Minimum wait between lock-status checks, in milliseconds. Matches the Java Hive catalog key. |
 | `iceberg.hive.lock-check-max-wait-ms` | `5000` | Maximum wait between lock-status checks, in milliseconds. Matches the Java Hive catalog key. |
+| `iceberg.hive.lock-heartbeat-interval-ms` | `240000` | Interval between view lock renewals, in milliseconds. Set it below the metastore lock timeout. |
 | `lock-check-min-wait-time` / `lock-check-max-wait-time` | same defaults | Legacy Go aliases that accept Go duration strings (e.g. `100ms`, `5s`). Ignored when the corresponding Java key is set. |
 | `lock-check-retries` | `4` | Go-specific upper bound on check attempts. Java instead uses `iceberg.hive.lock-timeout-ms` (not wired in Go yet). |
 
@@ -249,19 +285,51 @@ Source: [`catalog/glue/options.go`](https://github.com/apache/iceberg-go/blob/ma
 
 - `WithAWSConfig(cfg aws.Config)` - AWS SDK v2 config; respects the AWS default credential chain.
 - `WithAWSProperties(props AWSProperties)` - catalog properties, such as `glue.id` and the `s3.*` FileIO keys. `NewCatalog` ignores the `glue.region`, endpoint, credential, and retry keys; only `catalog.Load` reads them.
+- `WithIORegistry(registry *io.Registry)` - use a catalog-scoped FileIO registry.
+
+For AWS Glue databases federated to Amazon S3 Tables, the service assigns the
+table location at creation. Omit the explicit location when creating these
+tables. The Glue catalog rejects rename requests for S3 Tables-managed tables.
 
 ### SQL (`catalog/sql`)
 
-The SQL catalog has no functional-option surface. Construct it with `NewCatalog`:
+Pass `sqlcat.WithIORegistry(registry)` to `NewCatalog` to select isolated FileIO:
 
 ```go
 db, _ := sql.Open(sqliteshim.ShimName, "file:catalog.db")
-cat, err := sqlcat.NewCatalog("default", db, sqlcat.SQLite, iceberg.Properties{
+registry := io.NewRegistry() // copy currently registered global schemes
+cat, err := sqlcat.NewCatalog(ctx, "default", db, sqlcat.SQLite, iceberg.Properties{
     "warehouse": "file:///tmp/warehouse",
-})
+}, sqlcat.WithIORegistry(registry)) // omit option for global FileIO
 ```
 
 Supported dialects: `sqlcat.Postgres`, `sqlcat.MySQL`, `sqlcat.SQLite`, `sqlcat.MSSQL`, `sqlcat.Oracle` (`catalog/sql/sql.go:50`).
+
+SQL view operations require the V1 JDBC catalog schema. To migrate a legacy V0
+catalog, set `jdbc.schema-version=V1`. This one-way migration adds the
+`iceberg_type` column to the shared catalog table. Setting the property back
+to V0 does not reverse the migration.
+
+### DynamoDB (`catalog/dynamodb`)
+
+Blank-import `github.com/apache/iceberg-go/catalog/dynamodb` to register the
+backend, then use `type=dynamodb` with `catalog.Load`. The loader uses the AWS
+SDK default credential chain.
+
+| Property | Meaning |
+| --- | --- |
+| `warehouse` | Required default table storage location. |
+| `dynamodb.table-name` | Backing DynamoDB table, default `iceberg`. |
+| `dynamodb.endpoint` | Optional endpoint, including DynamoDB Local. |
+| `client.region` | AWS region override. |
+
+`NewCatalog` accepts `WithClientOptions` to configure the AWS SDK DynamoDB
+client and `WithIORegistry(registry *io.Registry)` to use a catalog-scoped
+FileIO registry.
+
+Use separate backing tables for separate logical catalogs. See the
+[DynamoDB catalog guide](https://github.com/apache/iceberg-go/blob/main/catalog/dynamodb/README.md)
+for namespace rules and coordination with other Iceberg clients.
 
 ### Shared options on the base `catalog` package
 
@@ -388,13 +456,26 @@ Tuning properties:
 |---|---|
 | `adls.auth.shared-key.account.name` (`io.ADLSSharedKeyAccountName`) | Account name. |
 | `adls.auth.shared-key.account.key` (`io.ADLSSharedKeyAccountKey`) | Account key. |
-| `adls.sas-token.<host>` (prefix `io.ADLSSasTokenPrefix`) | Per-host SAS token. |
+| `adls.sas-token.<host>` (prefix `io.ADLSSASTokenPrefix`) | Per-host SAS token. |
 | `adls.connection-string.<account-name>` (prefix `io.ADLSConnectionStringPrefix`) | Per-account connection string. |
 | `adls.token` (`io.ADLSToken`) | Static Azure Storage access token, without the `Bearer ` prefix. Subject to the precedence above; not refreshed. |
 | `adls.client-id` (`io.ADLSClientID`) | Client ID of a user-assigned managed identity. Used only when the explicit managed-identity authentication path is selected. |
-| `adls.endpoint` (`io.ADLSEndpoint`) | Storage domain (e.g. `blob.core.windows.net`). |
+| `adls.endpoint` (`io.ADLSEndpoint`) | Storage domain (e.g. `blob.core.windows.net`). When unset, the domain comes from the location if it's a known Azure storage domain (including OneLake), otherwise `blob.core.windows.net`. |
 | `adls.protocol` (`io.ADLSProtocol`) | `http` or `https`. |
 | `adls.auth.managed-identity.enabled` (`io.ADLSManagedIdentityEnabled`) | Set to exactly `"true"` to use `ManagedIdentityCredential` directly, subject to the precedence above. |
+
+## File encryption and key management
+
+`encryption.StandardEncryptionManager` exposes an explicit API for
+Iceberg-compatible AES-GCM file encryption. Callers handle encryption and
+decryption separately from table scans and writes. The key metadata returned
+by the manager contains the raw data key. Persist it only in a protected
+location, such as encrypted parent metadata.
+
+To use AWS KMS for key wrapping, blank-import
+`github.com/apache/iceberg-go/encryption/awskms` and pass `kms-type=aws` to
+`encryption.LoadKeyManagementClient(ctx, props)`. The provider uses the AWS
+SDK credential chain and accepts `client.region` and `kms.endpoint`.
 
 ## Environment variables
 
@@ -445,7 +526,7 @@ Cloud schemes (`s3`, `gs`, `abfs`, etc.) are registered only when the matching b
 
 `io.GetRegisteredSchemes()` returns the current scheme list; `io.Unregister(scheme)` removes one.
 
-To register schemes at runtime without changing other users of the same process, create an independent registry (catalogs and `view.CreateView` still resolve through the default registry):
+To register schemes at runtime without changing other users of the same process, create an independent registry:
 
 ```go
 registry := io.NewRegistry()
@@ -456,6 +537,30 @@ fs, err := registry.LoadFS(ctx, props, "myfs://bucket/key")
 ```
 
 `io.NewRegistry()` copies schemes already registered globally (including blank-imported cloud backends) but keeps later registrations independent. `registry.Clone()` makes an isolated copy of another registry. `registry.Names()` lists the schemes registered in that instance. `registry.LoadFSFunc()` is the lazy factory equivalent. Global `io.LoadFS()` and `io.LoadFSFunc()` continue using the default registry.
+
+Pass `catalog.WithIORegistry(registry)` to `catalog.Load` or
+`(*catalog.Registry).Load` for any built-in catalog, or pass each catalog's
+`WithIORegistry(registry)` option directly to `NewCatalog` in DynamoDB, Glue,
+Hadoop, Hive, REST, or SQL. View metadata helpers accept
+`view.WithIORegistry(registry)`.
+
+Omitting the option or passing nil uses the global registry. An empty
+non-nil registry has no registered schemes. A custom factory must implement
+`catalog.IORegistryRegistrar` to receive a non-nil scoped registry. Otherwise the
+loader returns an error wrapping `iceberg.ErrNotImplemented`.
+
+The catalog holds the supplied registry, so registering or unregistering a
+scheme affects future FileIO resolutions. Hadoop opens its warehouse
+filesystem during construction and reuses it for warehouse operations.
+Use `registry.Clone()` to give another catalog its own set of schemes.
+
+View metadata creation accepts the same scoped registry option, but reading
+view metadata via `view.NewFromLocation` uses the filesystem factory explicitly
+passed by the caller. A catalog's own load and update methods supply their
+scoped factory. Passing credentials in `ioProps` configures the filesystem;
+only `metadataProps` are persisted in the view metadata.
+
+These FileIO options do not select a KMS implementation. `encryption.KMSRegistry` is separate; no catalog encryption path currently loads a KMS client.
 
 ### Catalog type registry
 
@@ -478,7 +583,11 @@ func init() {
 }
 ```
 
-After registration, `catalog.Load(ctx, "default", iceberg.Properties{"type": "mycatalog", ...})` will route to the factory. Custom catalogs must implement `Close() error` to satisfy `catalog.Catalog`, and callers must close them when finished. Built-in types: `rest`, `hive`, `glue`, `sql`, `hadoop`.
+After registration, `catalog.Load(ctx, "default", iceberg.Properties{"type": "mycatalog", ...})` will route to the factory. Custom catalogs must implement `Close() error` to satisfy `catalog.Catalog`, and callers must close them when finished. Built-in types: `rest`, `hive`, `glue`, `sql`, `hadoop`, `dynamodb`.
+
+To opt in to `catalog.WithIORegistry`, implement `catalog.IORegistryRegistrar` or
+register a `catalog.IORegistryRegistrarFunc`. Other factories return an error
+wrapping `iceberg.ErrNotImplemented` when called with a non-nil FileIO registry.
 
 `catalog.GetRegisteredCatalogs()` returns the current list; `catalog.Unregister(catalogType)` removes one.
 
@@ -620,7 +729,7 @@ the writer hang.
 
 Statistics settings apply to data files and use Iceberg field names, including nested paths such as
 `items.element`. Disabling statistics can reduce pruning and omit some Iceberg file metrics; other
-metadata may still be recorded.
+metadata may still be recorded. Floating-point Iceberg file metrics can also include NaN value counts.
 
 Column compression keys use case-sensitive Iceberg leaf paths, such as
 `items.element` or `attributes.value.name`. They apply to data files and use

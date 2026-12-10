@@ -236,11 +236,12 @@ func (t *typeIFace) UnmarshalJSON(b []byte) error {
 				}
 
 				if matches[1] != "" {
-					geom, err := GeometryTypeOf(strings.TrimSpace(matches[1]))
-					if err != nil {
+					crs := strings.TrimSpace(matches[1])
+					if _, err := GeometryTypeOf(crs); err != nil {
 						return err
 					}
-					t.Type = geom
+					// keep an explicit default CRS so it is written back as read
+					t.Type = GeometryType{crs: crs}
 				} else {
 					t.Type = GeometryType{}
 				}
@@ -260,9 +261,17 @@ func (t *typeIFace) UnmarshalJSON(b []byte) error {
 					algorithm = strings.TrimSpace(matches[2])
 				}
 
-				geog, err := GeographyTypeOf(crs, algorithm)
-				if err != nil {
+				if _, err := GeographyTypeOf(crs, algorithm); err != nil {
 					return err
+				}
+
+				// keep an explicit default CRS or algorithm so it is written back as read
+				var geog GeographyType
+				if matches[1] != "" {
+					geog.crs = crs
+				}
+				if matches[2] != "" {
+					geog.algorithm = strings.ToLower(algorithm)
 				}
 				t.Type = geog
 			default:
@@ -336,11 +345,17 @@ func (n *NestedField) Equals(other NestedField) bool {
 func (n NestedField) MarshalJSON() ([]byte, error) {
 	var initialDefault, writeDefault *any
 	if n.InitialDefault != nil {
-		value := defaultValueToJSON(n.Type, n.InitialDefault)
+		value, err := defaultValueToJSON(n.Type, n.InitialDefault)
+		if err != nil {
+			return nil, fmt.Errorf("initial-default for field %q: %w", n.Name, err)
+		}
 		initialDefault = &value
 	}
 	if n.WriteDefault != nil {
-		value := defaultValueToJSON(n.Type, n.WriteDefault)
+		value, err := defaultValueToJSON(n.Type, n.WriteDefault)
+		if err != nil {
+			return nil, fmt.Errorf("write-default for field %q: %w", n.Name, err)
+		}
 		writeDefault = &value
 	}
 
@@ -359,12 +374,136 @@ func (n NestedField) MarshalJSON() ([]byte, error) {
 	})
 }
 
-func defaultValueToJSON(typ Type, value any) any {
+func defaultValueToJSON(typ Type, value any) (any, error) {
 	if encoded, ok := hexDefault(typ, value); ok {
-		return encoded
+		return encoded, nil
+	}
+	// Decimal has no JSON encoding of its own, and its decimal128 value has no
+	// exported fields, so it would be written as {"Val":{},"Scale":2} and lose
+	// the value. Write the spec's single-value form, a string such as "14.20".
+	if d, ok := value.(Decimal); ok {
+		return d.String(), nil
+	}
+	if s, ok, err := temporalDefaultString(typ, value); ok {
+		return s, err
+	}
+	// Write float and double defaults with a fraction, as Float64Literal does.
+	// Gate on the type: an int default also decodes to float64.
+	switch typ.(type) {
+	case Float32Type, Float64Type:
+		switch v := value.(type) {
+		case float32:
+			return Float32Literal(v), nil
+		case float64:
+			return Float64Literal(v), nil
+		}
 	}
 
-	return value
+	return value, nil
+}
+
+// temporalDefaultString returns the spec's JSON single-value form of a date,
+// time or timestamp default: an ISO-8601 string such as "2017-11-16" or
+// "2017-11-16T22:31:08.123456+00:00", which Java's SingleValueParser requires.
+// It accepts the typed value that AddColumn stores, the int64 that a numeric
+// default written by older iceberg-go versions decodes to, and an ISO-8601
+// string (parsed with [StringLiteral.To] and formatted in UTC with a "+00:00"
+// offset for timestamptz/timestamptz_ns and the type's precision), and reports
+// false for any other value.
+//
+// String defaults follow [StringLiteral.To]: timestamp strings with more
+// fractional digits than the type holds are truncated to the type's precision
+// (microseconds for timestamp/timestamptz, nanoseconds for
+// timestamp_ns/timestamptz_ns), whereas time strings with more than 6
+// fractional digits fail to parse. For any string that [StringLiteral.To]
+// cannot parse (such as those over-precision times or Java's "+10000-01-01"
+// for years after 9999) or whose UTC value falls outside the years 0000 to
+// 9999, it reports false with a nil error so callers keep the string as
+// written. It returns an error for a typed or legacy numeric value that has
+// no string form that reads back: a date or timestamp outside the years 0000
+// to 9999, which Go formats without the sign Java writes (such as
+// "+10183-09-21") and [StringLiteral.To] cannot parse, or a time outside a
+// single day.
+func temporalDefaultString(typ Type, value any) (string, bool, error) {
+	raw := value
+	s, isStr := value.(string)
+	if isStr && isTemporalType(typ) {
+		lit, err := StringLiteral(s).To(typ)
+		if err != nil {
+			return "", false, nil
+		}
+		raw = lit.Any()
+	}
+
+	var (
+		tm     time.Time
+		layout string
+		ok     bool
+	)
+	switch typ.(type) {
+	case DateType:
+		var v Date
+		v, ok = temporalDefaultValue[Date](raw)
+		tm, layout = v.ToTime(), "2006-01-02"
+	case TimeType:
+		var v Time
+		v, ok = temporalDefaultValue[Time](raw)
+		if ok && (v < 0 || int64(v) >= (24*time.Hour).Microseconds()) {
+			return "", true, fmt.Errorf("%w: time default %d is not a time of day", ErrInvalidArgument, v)
+		}
+		tm, layout = v.ToTime(), "15:04:05.000000"
+	case TimestampType:
+		var v Timestamp
+		v, ok = temporalDefaultValue[Timestamp](raw)
+		tm, layout = v.ToTime(), "2006-01-02T15:04:05.000000"
+	case TimestampTzType:
+		var v Timestamp
+		v, ok = temporalDefaultValue[Timestamp](raw)
+		tm, layout = v.ToTime(), "2006-01-02T15:04:05.000000+00:00"
+	case TimestampNsType:
+		var v TimestampNano
+		v, ok = temporalDefaultValue[TimestampNano](raw)
+		tm, layout = v.ToTime(), "2006-01-02T15:04:05.000000000"
+	case TimestampTzNsType:
+		var v TimestampNano
+		v, ok = temporalDefaultValue[TimestampNano](raw)
+		tm, layout = v.ToTime(), "2006-01-02T15:04:05.000000000+00:00"
+	}
+	if !ok {
+		return "", false, nil
+	}
+	if year := tm.Year(); year < 0 || year > 9999 {
+		if isStr {
+			return "", false, nil
+		}
+
+		return "", true, fmt.Errorf("%w: %s default %v is in year %d, outside the supported years 0000 to 9999",
+			ErrInvalidArgument, typ, value, year)
+	}
+
+	return tm.Format(layout), true, nil
+}
+
+func temporalDefaultValue[T Date | Time | Timestamp | TimestampNano](value any) (T, bool) {
+	switch v := value.(type) {
+	case T:
+		return v, true
+	case int64:
+		return T(v), true
+	}
+
+	return 0, false
+}
+
+// isTemporalType reports whether typ is a date, time or timestamp type, whose
+// defaults metadata JSON holds as ISO-8601 strings.
+func isTemporalType(typ Type) bool {
+	switch typ.(type) {
+	case DateType, TimeType, TimestampType, TimestampTzType, TimestampNsType, TimestampTzNsType:
+		return true
+	}
+
+	return false
 }
 
 // decodeNestedFieldDefault preserves long values without converting them to float64.
@@ -387,6 +526,24 @@ func decodeNestedFieldDefault(raw json.RawMessage, typ Type, allowExpression boo
 		return *value, nil
 	}
 
+	// Older iceberg-go versions wrote date, time and timestamp defaults as a
+	// number of days, microseconds or nanoseconds. Decode it as an int64, since
+	// a float64 cannot hold every nanosecond timestamp, and keep the string
+	// form that the spec defines and NewSchema stores, so a reloaded schema
+	// equals the one it was written from. A value with no string form stays
+	// an int64; writing it fails.
+	if isTemporalType(typ) && len(trimmed) > 0 && (trimmed[0] == '-' || (trimmed[0] >= '0' && trimmed[0] <= '9')) {
+		var value int64
+		if err := json.Unmarshal(trimmed, &value); err != nil {
+			return nil, fmt.Errorf("%w: invalid %s default: %w", ErrInvalidSchema, typ, err)
+		}
+		if s, ok, err := temporalDefaultString(typ, value); ok && err == nil {
+			return s, nil
+		}
+
+		return value, nil
+	}
+
 	// Preserve numbers in object and list defaults, including v4 expressions.
 	// Other scalar defaults retain their existing Go representations.
 	if len(trimmed) > 0 && (trimmed[0] == '{' || trimmed[0] == '[') {
@@ -404,6 +561,13 @@ func decodeNestedFieldDefault(raw json.RawMessage, typ Type, allowExpression boo
 	var value any
 	if err := json.Unmarshal(raw, &value); err != nil {
 		return nil, err
+	}
+	// Normalize string temporal defaults to the canonical ISO-8601 form that
+	// NewSchema stores, so equivalent offsets or fractional digits compare
+	// equal. An unparseable or out-of-range string (such as Java's "+10000-01-01")
+	// stays as written across decode and marshal.
+	if s, ok, err := temporalDefaultString(typ, value); ok && err == nil {
+		return s, nil
 	}
 
 	return value, nil
@@ -458,15 +622,17 @@ func (n *NestedField) UnmarshalJSON(b []byte) error {
 	return nil
 }
 
+// StructType is a struct type. Build one with NewStructType and read its
+// fields with NumFields, Field or Fields.
 type StructType struct {
-	FieldList []NestedField `json:"fields"`
+	fields []NestedField
 }
 
 // NewStructType returns a struct type with the given fields. The fields are
 // copied, so later changes to a slice passed with fields... do not affect the
 // returned type.
 func NewStructType(fields ...NestedField) *StructType {
-	return &StructType{FieldList: slices.Clone(fields)}
+	return &StructType{fields: slices.Clone(fields)}
 }
 
 func (s *StructType) Equals(other Type) bool {
@@ -475,28 +641,31 @@ func (s *StructType) Equals(other Type) bool {
 		return false
 	}
 
-	return slices.EqualFunc(s.FieldList, st.FieldList, func(a, b NestedField) bool {
+	return slices.EqualFunc(s.fields, st.fields, func(a, b NestedField) bool {
 		return a.Equals(b)
 	})
 }
 
 // NumFields returns the number of fields in the struct.
-func (s *StructType) NumFields() int { return len(s.FieldList) }
+func (s *StructType) NumFields() int { return len(s.fields) }
 
 // Field returns the i-th field of the struct. It panics if i is out of range.
-func (s *StructType) Field(i int) NestedField { return s.FieldList[i] }
+func (s *StructType) Field(i int) NestedField { return s.fields[i] }
 
 // Fields returns a copy of the struct's fields. Changing the returned slice
 // does not change the struct. Use NumFields and Field to read the fields
 // without copying them.
-func (s *StructType) Fields() []NestedField { return slices.Clone(s.FieldList) }
+func (s *StructType) Fields() []NestedField { return slices.Clone(s.fields) }
 
 // The JSON methods of the nested types name every serialized field instead of
 // encoding through an alias of the type, so the wire format does not depend on
 // which Go fields are exported.
 
-func (s *StructType) MarshalJSON() ([]byte, error) {
-	fields := s.FieldList
+// MarshalJSON has a value receiver on purpose: [Schema.AsStruct] returns a
+// StructType value, which must not encode as {}. The other methods keep
+// pointer receivers, so only *StructType implements Type.
+func (s StructType) MarshalJSON() ([]byte, error) {
+	fields := s.fields
 	if fields == nil {
 		fields = []NestedField{}
 	}
@@ -518,7 +687,7 @@ func (s *StructType) UnmarshalJSON(b []byte) error {
 		return fmt.Errorf("%w: struct is missing required 'fields' array in JSON", ErrInvalidSchema)
 	}
 
-	s.FieldList = *aux.Fields
+	s.fields = *aux.Fields
 
 	return nil
 }
@@ -527,7 +696,7 @@ func (*StructType) Type() string { return "struct" }
 func (s *StructType) String() string {
 	var b strings.Builder
 	b.WriteString("struct<")
-	for i, f := range s.FieldList {
+	for i, f := range s.fields {
 		if i != 0 {
 			b.WriteString(", ")
 		}
@@ -550,27 +719,40 @@ func (s *StructType) String() string {
 	return b.String()
 }
 
+// ListType is a list type. Build one with NewListType.
 type ListType struct {
-	ElementID       int  `json:"element-id"`
-	Element         Type `json:"-"`
-	ElementRequired bool `json:"element-required"`
+	elementID       int
+	element         Type
+	elementRequired bool
 }
 
 // NewListType returns a list type whose element field has the given ID, type
 // and required flag.
 func NewListType(elementID int, element Type, required bool) *ListType {
-	return &ListType{ElementID: elementID, Element: element, ElementRequired: required}
+	return &ListType{elementID: elementID, element: element, elementRequired: required}
 }
 
-func (l *ListType) MarshalJSON() ([]byte, error) {
+// ElementID returns the field ID of the list's element.
+func (l *ListType) ElementID() int { return l.elementID }
+
+// Element returns the type of the list's element.
+func (l *ListType) Element() Type { return l.element }
+
+// ElementRequired reports whether the list's elements are required.
+func (l *ListType) ElementRequired() bool { return l.elementRequired }
+
+// MarshalJSON has a value receiver on purpose: a ListType value, such as one
+// held in a map, must not encode as {}. The other methods keep pointer
+// receivers, so only *ListType implements Type.
+func (l ListType) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Type            string     `json:"type"`
 		ElementID       int        `json:"element-id"`
 		ElementRequired bool       `json:"element-required"`
 		Element         *typeIFace `json:"element"`
 	}{
-		Type: l.Type(), ElementID: l.ElementID, ElementRequired: l.ElementRequired,
-		Element: &typeIFace{l.Element},
+		Type: l.Type(), ElementID: l.elementID, ElementRequired: l.elementRequired,
+		Element: &typeIFace{l.element},
 	})
 }
 
@@ -580,9 +762,9 @@ func (l *ListType) Equals(other Type) bool {
 		return false
 	}
 
-	return l.ElementID == rhs.ElementID &&
-		l.Element.Equals(rhs.Element) &&
-		l.ElementRequired == rhs.ElementRequired
+	return l.elementID == rhs.elementID &&
+		l.element.Equals(rhs.element) &&
+		l.elementRequired == rhs.elementRequired
 }
 
 func (l *ListType) Fields() []NestedField {
@@ -591,15 +773,15 @@ func (l *ListType) Fields() []NestedField {
 
 func (l *ListType) ElementField() NestedField {
 	return NestedField{
-		ID:       l.ElementID,
+		ID:       l.elementID,
 		Name:     "element",
-		Type:     l.Element,
-		Required: l.ElementRequired,
+		Type:     l.element,
+		Required: l.elementRequired,
 	}
 }
 
 func (*ListType) Type() string     { return "list" }
-func (l *ListType) String() string { return fmt.Sprintf("list<%s>", l.Element) }
+func (l *ListType) String() string { return fmt.Sprintf("list<%s>", l.element) }
 
 func (l *ListType) UnmarshalJSON(b []byte) error {
 	aux := struct {
@@ -621,31 +803,50 @@ func (l *ListType) UnmarshalJSON(b []byte) error {
 		return fmt.Errorf("%w: field is missing required 'element-required' key in JSON", ErrInvalidSchema)
 	}
 
-	l.ElementID = *aux.ID
-	l.Element = aux.Elem.Type
-	l.ElementRequired = *aux.Req
+	l.elementID = *aux.ID
+	l.element = aux.Elem.Type
+	l.elementRequired = *aux.Req
 
 	return nil
 }
 
+// MapType is a map type. Build one with NewMapType.
 type MapType struct {
-	KeyID         int  `json:"key-id"`
-	KeyType       Type `json:"-"`
-	ValueID       int  `json:"value-id"`
-	ValueType     Type `json:"-"`
-	ValueRequired bool `json:"value-required"`
+	keyID         int
+	keyType       Type
+	valueID       int
+	valueType     Type
+	valueRequired bool
 }
 
 // NewMapType returns a map type with the given key and value fields. Map keys
 // are always required.
 func NewMapType(keyID int, key Type, valueID int, value Type, valueRequired bool) *MapType {
 	return &MapType{
-		KeyID: keyID, KeyType: key,
-		ValueID: valueID, ValueType: value, ValueRequired: valueRequired,
+		keyID: keyID, keyType: key,
+		valueID: valueID, valueType: value, valueRequired: valueRequired,
 	}
 }
 
-func (m *MapType) MarshalJSON() ([]byte, error) {
+// KeyID returns the field ID of the map's key.
+func (m *MapType) KeyID() int { return m.keyID }
+
+// KeyType returns the type of the map's key.
+func (m *MapType) KeyType() Type { return m.keyType }
+
+// ValueID returns the field ID of the map's value.
+func (m *MapType) ValueID() int { return m.valueID }
+
+// ValueType returns the type of the map's value.
+func (m *MapType) ValueType() Type { return m.valueType }
+
+// ValueRequired reports whether the map's values are required.
+func (m *MapType) ValueRequired() bool { return m.valueRequired }
+
+// MarshalJSON has a value receiver on purpose: a MapType value, such as one
+// held in a map, must not encode as {}. The other methods keep pointer
+// receivers, so only *MapType implements Type.
+func (m MapType) MarshalJSON() ([]byte, error) {
 	return json.Marshal(struct {
 		Type          string     `json:"type"`
 		KeyID         int        `json:"key-id"`
@@ -654,9 +855,9 @@ func (m *MapType) MarshalJSON() ([]byte, error) {
 		KeyType       *typeIFace `json:"key"`
 		ValueType     *typeIFace `json:"value"`
 	}{
-		Type: m.Type(), KeyID: m.KeyID, ValueID: m.ValueID, ValueRequired: m.ValueRequired,
-		KeyType:   &typeIFace{m.KeyType},
-		ValueType: &typeIFace{m.ValueType},
+		Type: m.Type(), KeyID: m.keyID, ValueID: m.valueID, ValueRequired: m.valueRequired,
+		KeyType:   &typeIFace{m.keyType},
+		ValueType: &typeIFace{m.valueType},
 	})
 }
 
@@ -666,11 +867,11 @@ func (m *MapType) Equals(other Type) bool {
 		return false
 	}
 
-	return m.KeyID == rhs.KeyID &&
-		m.KeyType.Equals(rhs.KeyType) &&
-		m.ValueID == rhs.ValueID &&
-		m.ValueType.Equals(rhs.ValueType) &&
-		m.ValueRequired == rhs.ValueRequired
+	return m.keyID == rhs.keyID &&
+		m.keyType.Equals(rhs.keyType) &&
+		m.valueID == rhs.valueID &&
+		m.valueType.Equals(rhs.valueType) &&
+		m.valueRequired == rhs.valueRequired
 }
 
 func (m *MapType) Fields() []NestedField {
@@ -680,8 +881,8 @@ func (m *MapType) Fields() []NestedField {
 func (m *MapType) KeyField() NestedField {
 	return NestedField{
 		Name:     "key",
-		ID:       m.KeyID,
-		Type:     m.KeyType,
+		ID:       m.keyID,
+		Type:     m.keyType,
 		Required: true,
 	}
 }
@@ -689,15 +890,15 @@ func (m *MapType) KeyField() NestedField {
 func (m *MapType) ValueField() NestedField {
 	return NestedField{
 		Name:     "value",
-		ID:       m.ValueID,
-		Type:     m.ValueType,
-		Required: m.ValueRequired,
+		ID:       m.valueID,
+		Type:     m.valueType,
+		Required: m.valueRequired,
 	}
 }
 
 func (*MapType) Type() string { return "map" }
 func (m *MapType) String() string {
-	return fmt.Sprintf("map<%s, %s>", m.KeyType, m.ValueType)
+	return fmt.Sprintf("map<%s, %s>", m.keyType, m.valueType)
 }
 
 func (m *MapType) UnmarshalJSON(b []byte) error {
@@ -729,9 +930,9 @@ func (m *MapType) UnmarshalJSON(b []byte) error {
 		return fmt.Errorf("%w: field is missing required 'value-required' key in JSON", ErrInvalidSchema)
 	}
 
-	m.KeyID, m.KeyType = *aux.KeyID, aux.Key.Type
-	m.ValueID, m.ValueType = *aux.ValueID, aux.Value.Type
-	m.ValueRequired = *aux.ValueReq
+	m.keyID, m.keyType = *aux.KeyID, aux.Key.Type
+	m.valueID, m.valueType = *aux.ValueID, aux.Value.Type
+	m.valueRequired = *aux.ValueReq
 
 	return nil
 }
@@ -1116,6 +1317,8 @@ func (VariantType) String() string { return "variant" }
 // same value.
 const DefaultGeoCRS = "OGC:CRS84"
 
+// GeometryType is the geometry type. The CRS may be held explicitly even when
+// it is the default, so compare values through CRS() rather than the field.
 type GeometryType struct {
 	crs string
 }
@@ -1146,7 +1349,7 @@ func (g GeometryType) Equals(other Type) bool {
 		return false
 	}
 
-	return g.crs == rhs.crs
+	return g.CRS() == rhs.CRS()
 }
 
 func (GeometryType) primitive() {}
@@ -1175,6 +1378,9 @@ func toGeoArrowEdgeInterpolation(s string) (geoarrow.EdgeInterpolation, error) {
 	}
 }
 
+// GeographyType is the geography type. The CRS and algorithm may be held
+// explicitly even when they are the defaults, so compare values through CRS()
+// and Algorithm() rather than the fields.
 type GeographyType struct {
 	crs       string
 	algorithm string
@@ -1227,7 +1433,7 @@ func (g GeographyType) Equals(other Type) bool {
 		return false
 	}
 
-	return g.crs == rhs.crs && g.algorithm == rhs.algorithm
+	return g.CRS() == rhs.CRS() && g.Algorithm() == rhs.Algorithm()
 }
 
 func (GeographyType) primitive() {}

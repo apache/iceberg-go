@@ -30,8 +30,8 @@ import (
 	"unsafe"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/davecgh/go-spew/spew"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -2322,10 +2322,10 @@ func TestSetReservedPropertiesFails(t *testing.T) {
 	// Test setting multiple properties where one is reserved
 	err = builder.SetProperties(iceberg.Properties{
 		"custom-property":         "allowed",
-		PropertyCurrentSnapshotId: "12345",
+		PropertyCurrentSnapshotID: "12345",
 		"another-custom-property": "also-allowed",
 	})
-	require.ErrorContains(t, err, "can't set reserved property "+PropertyCurrentSnapshotId)
+	require.ErrorContains(t, err, "can't set reserved property "+PropertyCurrentSnapshotID)
 }
 
 func TestSnapshotTimestampReservedPropertyKey(t *testing.T) {
@@ -2383,10 +2383,10 @@ func TestRemoveReservedPropertiesFails(t *testing.T) {
 	// Test removing multiple properties where one is reserved
 	err := builder.RemoveProperties([]string{
 		"custom-property",
-		PropertyUuid,
+		PropertyUUID,
 		"another-custom-property",
 	})
-	require.ErrorContains(t, err, "can't remove reserved property "+PropertyUuid)
+	require.ErrorContains(t, err, "can't remove reserved property "+PropertyUUID)
 
 	// Add some custom properties first, then test that removing non-reserved properties works
 	require.NoError(t, builder.SetProperties(iceberg.Properties{
@@ -3660,7 +3660,7 @@ func TestComplexTypeDefaultValidation(t *testing.T) {
 		)
 		err := checkSchemaCompatibility(schema, 3)
 		require.Error(t, err)
-		require.ErrorContains(t, err, "struct type field 's' (id: 1) must have null or JSON object initial-default")
+		require.ErrorContains(t, err, "struct type field 's' (id: 1) must have null or empty JSON object initial-default")
 	})
 
 	t.Run("InvalidStructWriteDefault", func(t *testing.T) {
@@ -3671,7 +3671,7 @@ func TestComplexTypeDefaultValidation(t *testing.T) {
 		)
 		err := checkSchemaCompatibility(schema, 3)
 		require.Error(t, err)
-		require.ErrorContains(t, err, "struct type field 's' (id: 1) must have null or JSON object write-default")
+		require.ErrorContains(t, err, "struct type field 's' (id: 1) must have null or empty JSON object write-default")
 	})
 
 	t.Run("ValidStructNullDefault", func(t *testing.T) {
@@ -3684,11 +3684,11 @@ func TestComplexTypeDefaultValidation(t *testing.T) {
 		require.NoError(t, err)
 	})
 
-	t.Run("ValidStructObjectDefault", func(t *testing.T) {
+	t.Run("ValidStructEmptyObjectDefault", func(t *testing.T) {
 		schema := iceberg.NewSchema(1,
 			iceberg.NestedField{ID: 1, Name: "s", Type: iceberg.NewStructType(
 				iceberg.NestedField{ID: 2, Name: "x", Type: iceberg.Int32Type{}, Required: false},
-			), Required: false, InitialDefault: map[string]any{"x": float64(1)}},
+			), Required: false, InitialDefault: map[string]any{}},
 		)
 		err := checkSchemaCompatibility(schema, 3)
 		require.NoError(t, err)
@@ -3837,7 +3837,7 @@ func TestSetUUIDRejectsNil(t *testing.T) {
 	builder := builderWithoutChanges(2)
 	originalUUID := builder.uuid
 
-	err := builder.SetUUID(uuid.Nil)
+	err := builder.SetUUID(uuid.UUID{})
 	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
 	require.False(t, builder.HasChanges())
 	require.Equal(t, originalUUID, builder.uuid)
@@ -3852,9 +3852,9 @@ func TestNewMetadataWithUUIDGeneratesUUIDForNil(t *testing.T) {
 	partSpec := partitionSpec()
 	order := sortOrder()
 
-	meta, err := NewMetadataWithUUID(&tableSchema, &partSpec, order, "s3://bucket/test/location", nil, uuid.Nil)
+	meta, err := NewMetadataWithUUID(&tableSchema, &partSpec, order, "s3://bucket/test/location", nil, uuid.UUID{})
 	require.NoError(t, err)
-	require.NotEqual(t, uuid.Nil, meta.TableUUID())
+	require.NotEqual(t, uuid.UUID{}, meta.TableUUID())
 }
 
 func TestSetFormatVersionDowngradeNotAllowed(t *testing.T) {
@@ -3904,6 +3904,42 @@ func TestSetFormatVersionValidatesLastColumnID(t *testing.T) {
 
 	// Builder format version must remain unchanged after validation failure
 	require.Equal(t, 1, builder.formatVersion)
+}
+
+func TestMetadataBuilderFromBaseRaisesStaleLastColumnID(t *testing.T) {
+	// Field "z" has ID 3, but the stale counter says 2. The upgrade
+	// must succeed and raise the counter to 3.
+	data := strings.Replace(ExampleTableMetadataV2,
+		`"last-column-id": 3`, `"last-column-id": 2`, 1)
+	meta, err := ParseMetadataString(data)
+	require.NoError(t, err)
+	require.Equal(t, 2, meta.LastColumnID())
+
+	tbl := New([]string{"id"}, meta, "", nil, nil)
+	txn := tbl.NewTransaction()
+	require.NoError(t, txn.UpgradeFormatVersion(3))
+
+	b, err := txn.txnMeta()
+	require.NoError(t, err)
+	require.Equal(t, 3, b.LastColumnID())
+}
+
+func TestMetadataBuilderFromBaseRaisesStaleLastColumnIDWithoutSchemaChange(t *testing.T) {
+	// A commit that doesn't touch the schema should also raise the stale
+	// counter, not just a format upgrade.
+	data := strings.Replace(ExampleTableMetadataV2,
+		`"last-column-id": 3`, `"last-column-id": 2`, 1)
+	meta, err := ParseMetadataString(data)
+	require.NoError(t, err)
+	require.Equal(t, 2, meta.LastColumnID())
+
+	tbl := New([]string{"id"}, meta, "", nil, nil)
+	txn := tbl.NewTransaction()
+	require.NoError(t, txn.SetProperties(map[string]string{"k": "v"}))
+
+	b, err := txn.txnMeta()
+	require.NoError(t, err)
+	require.Equal(t, 3, b.LastColumnID())
 }
 
 func TestSetFormatVersionV2ToV3PreservesSequenceNumber(t *testing.T) {
@@ -4111,4 +4147,21 @@ func fillNonZero(v reflect.Value, seen map[reflect.Type]bool) bool {
 // reflect.ValueOf(ptr).Elem()); UnsafeAddr panics otherwise.
 func fieldValue(f reflect.Value) reflect.Value {
 	return reflect.NewAt(f.Type(), unsafe.Pointer(f.UnsafeAddr())).Elem()
+}
+
+func TestAddSchemaRejectsDuplicateFieldIDs(t *testing.T) {
+	// Reading metadata rejects a schema with duplicate IDs, so the builder
+	// must not write one.
+	meta, err := ParseMetadataString(ExampleTableMetadataV2)
+	require.NoError(t, err)
+	b, err := MetadataBuilderFromBase(meta, "")
+	require.NoError(t, err)
+
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 0, Name: "a", Type: iceberg.PrimitiveTypes.Int32},
+		iceberg.NestedField{ID: 0, Name: "b", Type: iceberg.PrimitiveTypes.String})
+
+	err = b.AddSchema(sc)
+	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+	assert.ErrorContains(t, err, "multiple fields for id 0: a and b")
 }

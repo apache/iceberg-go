@@ -39,10 +39,10 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/internal"
+	"github.com/apache/iceberg-go/internal/uuid"
 	icebergio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/metrics"
 	tblutils "github.com/apache/iceberg-go/table/internal"
-	"github.com/google/uuid"
 	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/errgroup"
 )
@@ -98,7 +98,9 @@ var ErrCommitRejected = errors.New("commit rejected")
 // commit branch's head assertion is rebased. A staged update that cannot
 // apply keeps the builder's error as its cause. Transaction.Commit also
 // returns it, on any attempt, when a delete references data files that are
-// missing (ErrDataFilesMissing).
+// missing (ErrDataFilesMissing), or when a RowDelta, AddDataFiles or
+// AddDataFilesByPath retry detects a duplicate live data file path
+// (ErrDuplicateDataFiles).
 var ErrTransactionUnusable = errors.New("transaction cannot be committed again")
 
 // ErrWriteIORequired is returned by write paths when the table's file system
@@ -141,6 +143,12 @@ type CatalogIO interface {
 	CommitTable(context.Context, Identifier, []Requirement, []Update) (Metadata, string, error)
 }
 
+// FullSnapshotHistoryLoader is an optional catalog capability for operations
+// that need the complete snapshot history of a table.
+type FullSnapshotHistoryLoader interface {
+	LoadTableWithFullSnapshotHistory(context.Context, Identifier) (*Table, error)
+}
+
 type Table struct {
 	identifier           Identifier
 	metadata             Metadata
@@ -171,6 +179,9 @@ type Table struct {
 	// labels is transient catalog enrichment from the load response; nil when
 	// the catalog returned none. It is excluded from Equals.
 	labels *iceberg.Labels
+	// snapshotHistoryFull records a load known to include every snapshot, so
+	// Refresh keeps it complete. Both history flags are false when unknown.
+	snapshotHistoryFull bool
 }
 
 func (t Table) Equals(other Table) bool {
@@ -208,6 +219,12 @@ func (t Table) Location() string                     { return t.metadata.Locatio
 func (t Table) CurrentSnapshot() *Snapshot           { return t.metadata.CurrentSnapshot() }
 func (t Table) SnapshotByID(id int64) *Snapshot      { return t.metadata.SnapshotByID(id) }
 func (t Table) SnapshotByName(name string) *Snapshot { return t.metadata.SnapshotByName(name) }
+
+// SnapshotHistoryLimitedToRefs reports whether this table was loaded with only
+// snapshots directly referenced by branches and tags, so older snapshots may be
+// missing from its metadata.
+func (t Table) SnapshotHistoryLimitedToRefs() bool { return t.snapshotHistoryRefsOnly }
+
 func (t Table) Schemas() map[int]*iceberg.Schema {
 	m := make(map[int]*iceberg.Schema)
 	for _, s := range t.metadata.Schemas() {
@@ -242,7 +259,10 @@ func (t Table) newBrokenTransaction(branch string, err error) *Transaction {
 // NewTransactionOnBranch creates a transaction that commits to the named
 // branch. Initialization failures and attempts to target a tag are returned
 // immediately instead of being stored in a broken transaction.
-// A missing branch is allowed; its absence is checked at commit time.
+// A missing branch is allowed; its absence is checked at commit time. Unless
+// the transaction first sets it, for example with ReplaceBranchFromRef, the
+// first write starts it from main's head and is checked against concurrent
+// main commits, as on main.
 // Use [NewTransaction] to target the default "main" branch.
 func (t Table) NewTransactionOnBranch(branch string) (*Transaction, error) {
 	for name, ref := range t.metadata.Refs() {
@@ -272,7 +292,17 @@ func (t Table) NewTransactionOnBranch(branch string) (*Transaction, error) {
 }
 
 func (t *Table) Refresh(ctx context.Context) error {
-	fresh, err := t.cat.LoadTable(ctx, slices.Clone(t.identifier))
+	if t.cat == nil {
+		return fmt.Errorf("%w: table is not associated with a catalog", ErrInvalidOperation)
+	}
+
+	// Keep a full snapshot history load full; a refs-only reload could omit
+	// snapshots that callers such as orphan cleanup rely on.
+	load := t.cat.LoadTable
+	if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok && t.snapshotHistoryFull {
+		load = loader.LoadTableWithFullSnapshotHistory
+	}
+	fresh, err := load(ctx, slices.Clone(t.identifier))
 	if err != nil {
 		return err
 	}
@@ -294,6 +324,7 @@ func (t *Table) Refresh(ctx context.Context) error {
 	t.labels = fresh.labels
 	t.savedConfig = maps.Clone(fresh.savedConfig)
 	t.snapshotHistoryRefsOnly = fresh.snapshotHistoryRefsOnly
+	t.snapshotHistoryFull = fresh.snapshotHistoryFull
 	// Only inherit the catalog-derived reporter when the caller hasn't set one
 	// of their own. Refresh runs inside commit retry loops, so unconditionally
 	// copying fresh.reporter would silently revert a WithMetricsReporter-injected
@@ -308,7 +339,7 @@ func (t *Table) Refresh(ctx context.Context) error {
 }
 
 func validateTableUUID(identifier Identifier, expected, actual uuid.UUID) error {
-	if expected == uuid.Nil || actual == uuid.Nil || expected == actual {
+	if expected == (uuid.UUID{}) || actual == (uuid.UUID{}) || expected == actual {
 		return nil
 	}
 
@@ -348,7 +379,7 @@ func (t Table) Append(ctx context.Context, rdr array.RecordReader, snapshotProps
 // The filter uses both inclusive and strict metrics evaluators on file statistics to classify files:
 //   - Inclusive evaluator identifies candidate files that may contain matching rows
 //   - Strict evaluator determines if all rows in a file must match the filter
-//   - Files that pass inclusive but not strict evaluation are rewritten with filtered data
+//   - Files that pass inclusive but not strict evaluation are rewritten with filtered data if any of their rows match the filter
 //
 // New data from the provided table is written to the table regardless of the filter.
 //
@@ -381,7 +412,7 @@ func (t Table) OverwriteTable(ctx context.Context, tbl arrow.Table, batchSize in
 // The filter uses both inclusive and strict metrics evaluators on file statistics to classify files:
 //   - Inclusive evaluator identifies candidate files that may contain matching rows
 //   - Strict evaluator determines if all rows in a file must match the filter
-//   - Files that pass inclusive but not strict evaluation are rewritten with filtered data
+//   - Files that pass inclusive but not strict evaluation are rewritten with filtered data if any of their rows match the filter
 //
 // New data from the provided RecordReader is written to the table regardless of the filter.
 //
@@ -414,13 +445,15 @@ func (t Table) Overwrite(ctx context.Context, rdr array.RecordReader, snapshotPr
 // The filter uses both inclusive and strict metrics evaluators on file statistics to classify files:
 //   - Inclusive evaluator identifies candidate files that may contain matching rows
 //   - Strict evaluator determines if all rows in a file must match the filter
-//   - Files that pass inclusive but not strict evaluation are rewritten with filtered data
+//   - Files that pass inclusive but not strict evaluation are rewritten with filtered data if any of their rows match the filter
 //
 // On a v3 table, every data file the delete removes or rewrites takes its deletion vector with it.
 // A merge-on-read delete replaces the existing deletion vector of a file it deletes rows from.
 //
-// A commit that removes a deletion vector is not replayed: if another writer commits first,
-// it fails with ErrCommitFailed instead of refreshing and retrying, so reload the table and run the delete again.
+// A commit that removes a deletion vector, or that drops v2 position delete files because the first deletion
+// vector of a file replaces them, is not replayed: if another writer commits first, it fails with ErrCommitFailed
+// instead of refreshing and retrying. On a table upgraded from v2 the first delete after the upgrade can hit
+// this, so reload the table and run the delete again.
 //
 // The concurrency parameter controls the level of parallelism for manifest processing and file rewriting and
 // can be overridden using the WithOverwriteConcurrency option. Defaults to runtime.GOMAXPROCS(0).
@@ -431,10 +464,6 @@ func (t Table) Delete(ctx context.Context, filter iceberg.BooleanExpression, sna
 	}
 
 	return txn.Commit(ctx)
-}
-
-func (t Table) manifestSet(ctx context.Context, snapshot Snapshot) (snapshotManifestSet, error) {
-	return t.manifestSetWithFSF(ctx, snapshot, t.fsF)
 }
 
 func (t Table) manifestSetWithFSF(
@@ -815,7 +844,11 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 			// the new branch head so re-submission is not rejected
 			// just because a peer advanced the head with a
 			// non-conflicting commit.
-			fresh, refreshErr := t.cat.LoadTable(retryCtx, slices.Clone(t.identifier))
+			load := t.cat.LoadTable
+			if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok && co.replay.hasExpirationRecords() {
+				load = loader.LoadTableWithFullSnapshotHistory
+			}
+			fresh, refreshErr := load(retryCtx, slices.Clone(t.identifier))
 			if refreshErr != nil {
 				return nil, fmt.Errorf("refresh table for retry: %w", refreshErr)
 			}
@@ -823,6 +856,9 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 				if err := validateTableUUID(t.identifier, t.metadata.TableUUID(), fresh.metadata.TableUUID()); err != nil {
 					return nil, fmt.Errorf("%w: table was replaced: %w", ErrTransactionUnusable, err)
 				}
+			}
+			if fresh.snapshotHistoryRefsOnly && co.replay.hasExpirationRecords() {
+				return nil, fmt.Errorf("%w: %w", ErrTransactionUnusable, errSnapshotHistoryIncompleteForExpiration)
 			}
 			current, currentLoc = fresh.metadata, fresh.metadataLocation
 			reqs = rewriteRefSnapshotRequirements(reqs, co.branch, current, pinned)
@@ -896,17 +932,19 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 		// validateDataFilesExist still reads the branch head. Real
 		// divergence detection fires on attempts > 0 once `current` is the post-conflict state.
 		//
-		// Skipped when the branch does not exist on `current` — that
-		// always means "the committer is creating this branch" (e.g.
-		// first commit on a fresh table). There are no concurrent
-		// snapshots on a branch that does not yet exist, and
-		// newConflictContext would otherwise return ErrCommitDiverged.
-		if co.branch != "" && len(co.validators) > 0 && current.SnapshotByName(co.branch) != nil {
-			// caseSensitive is hardcoded to true here: transaction-
-			// level case-sensitivity is not yet threaded through the
-			// Commit path, and true is the scan default throughout the
-			// codebase.
-			cc, ccErr := newConflictContext(ctx, t.metadata, current, co.branch, fs, true)
+		// A write that creates its branch from main is checked against main,
+		// because replay rebuilds it on main's new head. Otherwise nothing can
+		// conflict on a branch that does not exist yet, and newConflictContext
+		// would return ErrCommitDiverged.
+		validated := co.branch
+		if createsBranchFromMain(current, co.branch, updates) {
+			validated = MainBranch
+		}
+		if co.branch != "" && len(co.validators) > 0 && current.SnapshotByName(validated) != nil {
+			// Most validators use case-sensitive name binding. Filtered
+			// overwrite producers retain their own setting because Delete
+			// and Overwrite allow case-insensitive binding.
+			cc, ccErr := newConflictContext(ctx, t.metadata, current, validated, fs, true)
 			if ccErr != nil {
 				// ErrCommitDiverged — terminal, do not retry. The
 				// sentinel deliberately does not wrap ErrCommitFailed.
@@ -918,14 +956,13 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 			}
 			for _, v := range co.validators {
 				if vErr := v(cc); vErr != nil {
-					// Conflicts with a concurrent commit end the transaction, as
-					// do missing referenced data files, which no retry brings
-					// back. Other validator errors, such as read failures, stay
-					// resumable.
+					// Conflicts and duplicate live paths end the transaction, as
+					// do missing referenced data files. Other validator errors,
+					// such as read failures, stay resumable.
 					if errors.Is(vErr, ErrCommitFailed) {
 						return nil, fmt.Errorf("%w: validation conflict: %w", ErrTransactionUnusable, vErr)
 					}
-					if errors.Is(vErr, ErrDataFilesMissing) {
+					if errors.Is(vErr, ErrDataFilesMissing) || errors.Is(vErr, ErrDuplicateDataFiles) {
 						return nil, fmt.Errorf("%w: validation failed: %w", ErrTransactionUnusable, vErr)
 					}
 
@@ -1021,7 +1058,7 @@ func (t Table) withMetadata(meta Metadata, loc string) *Table {
 		WithScanPlanningDirective(t.scanPlanningDirective, t.hasScanPlanningDirective),
 		WithLabels(t.labels),
 		WithSavedConfig(t.savedConfig),
-		WithSnapshotHistoryLimitedToRefs(t.snapshotHistoryRefsOnly),
+		WithSnapshotHistoryLimitedToRefsFrom(&t),
 	)
 	next.manifestContentCache = reuseManifestContentCache(t.manifestContentCache, next.manifestContentCache)
 
@@ -1164,6 +1201,33 @@ func latestSnapshotForBranch(meta Metadata, branch string) *Snapshot {
 	}
 
 	return meta.CurrentSnapshot()
+}
+
+// createsBranchFromMain reports whether updates, applied to meta, add a
+// snapshot on branch while branch is missing, counting the ref changes staged
+// before it. MetadataBuilder.currentSnapshotForRef then parents that snapshot on main's head.
+func createsBranchFromMain(meta Metadata, branch string, updates []Update) bool {
+	if branch == "" || branch == MainBranch {
+		return false
+	}
+
+	exists := meta.SnapshotByName(branch) != nil
+	for _, u := range updates {
+		switch u := u.(type) {
+		case *addSnapshotUpdate:
+			return !exists
+		case *setSnapshotRefUpdate:
+			if u.RefName == branch {
+				exists = true
+			}
+		case *removeSnapshotRefUpdate:
+			if u.RefName == branch {
+				exists = false
+			}
+		}
+	}
+
+	return false
 }
 
 // stagedSnapshotStillValid reports whether a snapshot built on an earlier
@@ -1511,6 +1575,32 @@ func WithArrowBatchSize(n int) ScanOption {
 	}
 }
 
+// WithDictionaryColumns returns the named string and binary columns as Arrow
+// dictionary arrays. Names may be dotted paths to nested fields. They are
+// resolved when the scan reads, against the schema it reads with, honoring
+// [WithCaseSensitive].
+//
+// Requested columns always have type dictionary<int32, utf8> or
+// dictionary<int32, binary>, in the declared schema and in every batch, even
+// with the arrow.use_large_types option or when a data file stores the column
+// plain, as a large type, or as another dictionary type. Columns that are not
+// requested keep their usual types.
+//
+// The dictionary can differ from one batch to the next, including within a
+// file, so callers must not rely on dictionary identity across batches.
+//
+// Filtering on a requested column decodes the dictionary for each batch to
+// evaluate the predicate, so a filtered scan may not be faster.
+//
+// Reading fails if a name does not exist or names a column of another type. A
+// valid name that the scan does not project is ignored. Repeated calls replace
+// the earlier list.
+func WithDictionaryColumns(names ...string) ScanOption {
+	return func(scan *Scan) {
+		scan.dictionaryColumns = slices.Clone(names)
+	}
+}
+
 func (t Table) Scan(opts ...ScanOption) *Scan {
 	directive, directiveErr := t.ScanPlanningDirective()
 	s := &Scan{
@@ -1590,10 +1680,13 @@ func WithLabels(l *iceberg.Labels) Option {
 
 // WithSnapshotHistoryLimitedToRefs records a partial REST snapshot load.
 // When true, an incomplete ancestry walk cannot prove that an older snapshot
-// or WAP ID was never published. This is load state, not a table property.
+// or WAP ID was never published. When false, the load included all snapshots
+// and Refresh keeps it that way through [FullSnapshotHistoryLoader] when the
+// catalog supports it. This is load state, not a table property.
 func WithSnapshotHistoryLimitedToRefs(refsOnly bool) Option {
 	return func(t *Table) {
 		t.snapshotHistoryRefsOnly = refsOnly
+		t.snapshotHistoryFull = !refsOnly
 	}
 }
 
@@ -1605,7 +1698,10 @@ func WithSnapshotHistoryLimitedToRefsFrom(src *Table) Option {
 		return noopTableOption
 	}
 
-	return WithSnapshotHistoryLimitedToRefs(src.snapshotHistoryRefsOnly)
+	return func(t *Table) {
+		t.snapshotHistoryRefsOnly = src.snapshotHistoryRefsOnly
+		t.snapshotHistoryFull = src.snapshotHistoryFull
+	}
 }
 
 // WithSavedConfig supplies a set of properties used to create a *Table

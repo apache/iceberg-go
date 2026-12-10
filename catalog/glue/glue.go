@@ -29,6 +29,7 @@ import (
 	"time"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/awsconfig"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/catalog/internal"
 	internalaws "github.com/apache/iceberg-go/internal/awsconfig"
@@ -36,7 +37,6 @@ import (
 	"github.com/apache/iceberg-go/metrics"
 	"github.com/apache/iceberg-go/table"
 	"github.com/apache/iceberg-go/table/maintenance"
-	"github.com/apache/iceberg-go/utils"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/credentials"
@@ -71,7 +71,7 @@ const (
 	// The ID of the Glue Data Catalog where the tables reside. If none is provided, Glue
 	// automatically uses the caller's AWS account ID by default.
 	// See: https://docs.aws.amazon.com/glue/latest/dg/aws-glue-api-catalog-databases.html
-	CatalogIdKey = "glue.id"
+	CatalogIDKey = "glue.id"
 
 	// Skip archiving old table versions on commits. Recommended for high-frequency
 	// streaming workloads to avoid hitting Glue's archive limits.
@@ -98,13 +98,13 @@ var (
 )
 
 func init() {
-	catalog.MustRegister("glue", catalog.RegistrarFunc(func(ctx context.Context, name string, props iceberg.Properties) (catalog.Catalog, error) {
+	catalog.MustRegister("glue", catalog.IORegistryRegistrarFunc(func(ctx context.Context, name string, props iceberg.Properties, registry *io.Registry) (catalog.Catalog, error) {
 		awsConfig, err := toAwsConfig(ctx, props)
 		if err != nil {
 			return nil, err
 		}
 
-		return NewCatalog(WithName(name), WithAWSConfig(awsConfig), WithAWSProperties(AWSProperties(props)))
+		return NewCatalog(WithName(name), WithAWSConfig(awsConfig), WithAWSProperties(AWSProperties(props)), WithIORegistry(registry))
 	}))
 }
 
@@ -168,6 +168,8 @@ type Catalog struct {
 	// reporter builds and caches the catalog's metrics reporter once, so it is
 	// constructed per-catalog rather than per table load. Released by Close.
 	reporter metrics.CachedReporter
+
+	ioRegistry *io.Registry
 }
 
 // NewCatalog creates a new instance of glue.Catalog with the given options.
@@ -194,18 +196,19 @@ func NewCatalog(opts ...Option) (*Catalog, error) {
 	}
 
 	var catalogId *string
-	if val, ok := glueOps.awsProperties[CatalogIdKey]; ok {
+	if val, ok := glueOps.awsProperties[CatalogIDKey]; ok {
 		catalogId = &val
 	} else {
 		catalogId = nil
 	}
 
 	cat := &Catalog{
-		name:      glueOps.name,
-		glueSvc:   glue.NewFromConfig(glueOps.awsConfig),
-		catalogId: catalogId,
-		awsCfg:    &glueOps.awsConfig,
-		props:     iceberg.Properties(glueOps.awsProperties),
+		name:       glueOps.name,
+		glueSvc:    glue.NewFromConfig(glueOps.awsConfig),
+		catalogId:  catalogId,
+		awsCfg:     &glueOps.awsConfig,
+		props:      iceberg.Properties(glueOps.awsProperties),
+		ioRegistry: glueOps.ioRegistry,
 	}
 
 	// Resolve the metrics reporter once, up front. CachedReporter caches the
@@ -323,13 +326,13 @@ func (c *Catalog) CreateTable(ctx context.Context, identifier table.Identifier, 
 	// metrics-reporter-impl already failed there — no per-op guard is needed
 	// before mutating the catalog, and the trailing LoadTable reuses the cached
 	// reporter.
-	staged, err := internal.CreateStagedTable(ctx, c.props, c.namespacePropsFn(db), identifier, schema, opts...)
+	staged, err := internal.CreateStagedTable(ctx, c.props, c.namespacePropsFn(db), identifier, schema, c.ioRegistry, opts...)
 	if err != nil {
 		return nil, err
 	}
 
 	// Use the catalog's AWS config, not the ambient chain, for the metadata write.
-	ctx = utils.WithAWSConfig(ctx, c.awsCfg)
+	ctx = awsconfig.NewContext(ctx, c.awsCfg)
 	if err := internal.WriteMetadata(ctx, staged.Table); err != nil {
 		return nil, err
 	}
@@ -446,7 +449,7 @@ func (c *Catalog) createS3TablesTable(ctx context.Context, database, tableName s
 // the Glue entry; the caller reloads, so a read failure never triggers rollback.
 func (c *Catalog) commitS3TablesTable(ctx context.Context, database, tableName string, identifier table.Identifier, schema *iceberg.Schema, opts ...catalog.CreateTableOpt) error {
 	// Use the catalog's AWS config for WriteMetadata and the staged.FS cleanup below.
-	ctx = utils.WithAWSConfig(ctx, c.awsCfg)
+	ctx = awsconfig.NewContext(ctx, c.awsCfg)
 
 	allocated, err := c.glueSvc.GetTable(ctx, &glue.GetTableInput{
 		CatalogId:    c.catalogId,
@@ -473,7 +476,7 @@ func (c *Catalog) commitS3TablesTable(ctx context.Context, database, tableName s
 	copy(stagedOpts, opts)
 	stagedOpts = append(stagedOpts, catalog.WithLocation(managedLocation))
 
-	staged, err := internal.CreateStagedTable(ctx, c.props, c.LoadNamespaceProperties, identifier, schema, stagedOpts...)
+	staged, err := internal.CreateStagedTable(ctx, c.props, c.LoadNamespaceProperties, identifier, schema, c.ioRegistry, stagedOpts...)
 	if err != nil {
 		return err
 	}
@@ -514,7 +517,7 @@ func (c *Catalog) RegisterTable(ctx context.Context, identifier table.Identifier
 	}
 
 	// Load the metadata file to get table properties
-	ctx = utils.WithAWSConfig(ctx, c.awsCfg)
+	ctx = awsconfig.NewContext(ctx, c.awsCfg)
 	// Read the metadata file. The reporter is intentionally not wired here: the
 	// tail c.LoadTable(...) re-resolves it through convertGlueToIceberg, and the
 	// table built below is discarded after constructTableInput.
@@ -522,7 +525,7 @@ func (c *Catalog) RegisterTable(ctx context.Context, identifier table.Identifier
 		ctx,
 		[]string{tableName},
 		metadataLocation,
-		io.LoadFSFunc(c.props, metadataLocation),
+		internal.LoadFSFuncWithRegistry(c.ioRegistry, c.props, metadataLocation),
 		c,
 		table.WithScanPlanningIOProperties(c.props),
 	)
@@ -567,7 +570,7 @@ func (c *Catalog) CommitTable(ctx context.Context, identifier table.Identifier, 
 	}
 
 	// Create a staging table with the updates applied
-	staged, err := internal.UpdateAndStageTable(ctx, c.props, current, identifier, requirements, updates, c)
+	staged, err := internal.UpdateAndStageTable(ctx, c.props, current, identifier, requirements, updates, c, c.ioRegistry)
 	if err != nil {
 		return nil, "", err
 	}
@@ -575,7 +578,7 @@ func (c *Catalog) CommitTable(ctx context.Context, identifier table.Identifier, 
 		return current.Metadata(), current.MetadataLocation(), nil
 	}
 	// Use the catalog's AWS config, not the ambient chain, for the metadata write.
-	ctx = utils.WithAWSConfig(ctx, c.awsCfg)
+	ctx = awsconfig.NewContext(ctx, c.awsCfg)
 	if err := internal.WriteMetadata(ctx, staged.Table); err != nil {
 		return nil, "", err
 	}
@@ -1121,10 +1124,10 @@ func (c *Catalog) convertGlueToIceberg(ctx context.Context, glueTable *types.Tab
 	}
 
 	icebergTable, err := table.NewFromLocation(
-		utils.WithAWSConfig(ctx, c.awsCfg),
+		awsconfig.NewContext(ctx, c.awsCfg),
 		TableIdentifier(database, tableName),
 		metadataLocation,
-		io.LoadFSFunc(c.props, metadataLocation),
+		internal.LoadFSFuncWithRegistry(c.ioRegistry, c.props, metadataLocation),
 		c,
 		table.WithMetricsReporter(reporter),
 		table.WithScanPlanningIOProperties(c.props),

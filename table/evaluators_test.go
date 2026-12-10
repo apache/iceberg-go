@@ -19,6 +19,7 @@ package table
 
 import (
 	"encoding/binary"
+	"encoding/json"
 	"math"
 	"testing"
 
@@ -1311,6 +1312,66 @@ func (p *ProjectionTestSuite) TestMixedSpecUnknownTransformProjection() {
 	p.True(expr.Equals(iceberg.EqualTo(iceberg.Reference("id_bucket"), int32(3))))
 }
 
+func (p *ProjectionTestSuite) TestInvalidBuiltInMultiSourceFieldDoesNotPrune() {
+	schema := p.schema()
+	filter := iceberg.EqualTo(iceberg.Reference("data"), "val")
+	singleSourceSpec := iceberg.NewPartitionSpecID(1, iceberg.PartitionField{
+		SourceIDs: []int{2}, FieldID: 1000, Name: "data_bucket",
+		Transform: iceberg.BucketTransform{NumBuckets: 16},
+	})
+	singleProjection, err := newInclusiveProjection(schema, singleSourceSpec, true)(filter)
+	p.Require().NoError(err)
+	singleEvaluator, err := newManifestEvaluator(singleSourceSpec, schema, singleProjection, true)
+	p.Require().NoError(err)
+
+	// Find a bucket summary that the ordinary one-source projection excludes.
+	// Reusing that summary with the malformed historical spec proves that the
+	// malformed field no longer produces the unsafe unary projection.
+	var excludedManifest iceberg.ManifestFile
+	for bucket := range int32(16) {
+		bound, err := iceberg.Int32Literal(bucket).MarshalBinary()
+		p.Require().NoError(err)
+		manifest := iceberg.NewManifestBuilder(2, "manifest.avro", 0, 1, 1).
+			Partitions([]iceberg.FieldSummary{{
+				ContainsNull: false,
+				LowerBound:   &bound,
+				UpperBound:   &bound,
+			}}).Build()
+		matches, err := singleEvaluator(manifest)
+		p.Require().NoError(err)
+		if !matches {
+			excludedManifest = manifest
+
+			break
+		}
+	}
+	p.Require().NotNil(excludedManifest, "a non-matching bucket should be excluded by the valid spec")
+
+	var malformedSpec iceberg.PartitionSpec
+	p.Require().NoError(json.Unmarshal([]byte(`{"spec-id":1,"fields":[{"source-ids":[2,1],"field-id":1000,"name":"data_bucket","transform":"bucket[16]"}]}`), &malformedSpec))
+	projected, err := newInclusiveProjection(schema, malformedSpec, true)(filter)
+	p.Require().NoError(err)
+	p.Equal(iceberg.AlwaysTrue{}, projected)
+
+	malformedEvaluator, err := newManifestEvaluator(malformedSpec, schema, projected, true)
+	p.Require().NoError(err)
+	matches, err := malformedEvaluator(excludedManifest)
+	p.Require().NoError(err)
+	p.True(matches, "a malformed historical transform must not prune a manifest")
+
+	mixedSpec := iceberg.NewPartitionSpecID(1,
+		malformedSpec.Field(0),
+		iceberg.PartitionField{
+			SourceIDs: []int{2}, FieldID: 1001, Name: "safe_bucket",
+			Transform: iceberg.BucketTransform{NumBuckets: 16},
+		},
+	)
+	mixedProjection, err := newInclusiveProjection(schema, mixedSpec, true)(filter)
+	p.Require().NoError(err)
+	p.True(iceberg.EqualTo(iceberg.Reference("safe_bucket"), int32(14)).Equals(mixedProjection),
+		"valid fields should remain available for pruning")
+}
+
 func (p *ProjectionTestSuite) TestProjectEmptySpec() {
 	project := newInclusiveProjection(p.schema(), p.emptySpec(), true)
 	expr, err := project(iceberg.NewAnd(iceberg.LessThan(iceberg.Reference("id"), int32(5)),
@@ -2110,6 +2171,73 @@ func (suite *InclusiveMetricsTestSuite) TestNotInMetrics() {
 			eval, err := newInclusiveMetricsEvaluator(suite.schemaDataFile, tt.expr, true, true)
 			suite.Require().NoError(err)
 			shouldRead, err := eval(suite.dataFiles[0])
+			suite.Require().NoError(err)
+			suite.Equal(tt.expected, shouldRead, tt.msg)
+		})
+	}
+}
+
+func (suite *InclusiveMetricsTestSuite) TestNotEqualAndNotInSingleValue() {
+	bound := func(lit iceberg.Literal) []byte {
+		b, err := lit.MarshalBinary()
+		suite.Require().NoError(err)
+
+		return b
+	}
+	singleValue := func(id int, value []byte, nulls int64, nans map[int]int64) iceberg.DataFile {
+		return &mockDataFile{
+			path:        "single_value.parquet",
+			format:      iceberg.ParquetFile,
+			count:       10,
+			valueCounts: map[int]int64{id: 10},
+			nullCounts:  map[int]int64{id: nulls},
+			nanCounts:   nans,
+			lowerBounds: map[int][]byte{id: value},
+			upperBounds: map[int][]byte{id: value},
+		}
+	}
+
+	abc := bound(iceberg.StringLiteral("abc"))
+	rangeOfValues := &mockDataFile{
+		path:        "range_of_values.parquet",
+		format:      iceberg.ParquetFile,
+		count:       10,
+		valueCounts: map[int]int64{3: 10},
+		nullCounts:  map[int]int64{3: 0},
+		lowerBounds: map[int][]byte{3: bound(iceberg.StringLiteral("aaa"))},
+		upperBounds: map[int][]byte{3: abc},
+	}
+	one := bound(iceberg.Float32Literal(1))
+	zero := bound(iceberg.Float32Literal(0))
+	nan := bound(iceberg.Float32Literal(float32(math.NaN())))
+
+	tests := []struct {
+		expr     iceberg.BooleanExpression
+		file     iceberg.DataFile
+		expected bool
+		msg      string
+	}{
+		{iceberg.NotEqualTo(iceberg.Reference("required"), "aaa"), rangeOfValues, true, "should read: range of values"},
+		{iceberg.NotEqualTo(iceberg.Reference("required"), "abc"), singleValue(3, abc, 0, nil), false, "should skip: single value equals literal"},
+		{iceberg.NotEqualTo(iceberg.Reference("required"), "def"), singleValue(3, abc, 0, nil), true, "should read: single value differs from literal"},
+		{iceberg.NotEqualTo(iceberg.Reference("some_empty"), "abc"), singleValue(14, abc, 2, nil), true, "should read: nulls match !="},
+		{iceberg.NotEqualTo(iceberg.Reference("no_nans"), float32(1)), singleValue(9, one, 0, map[int]int64{9: 0}), false, "should skip: single float equals literal"},
+		{iceberg.NotEqualTo(iceberg.Reference("no_nans"), float32(1)), singleValue(9, one, 0, map[int]int64{9: 3}), true, "should read: NaNs match !="},
+		{iceberg.NotEqualTo(iceberg.Reference("no_nans"), float32(1)), singleValue(9, one, 0, nil), true, "should read: unknown NaN count"},
+		{iceberg.NotEqualTo(iceberg.Reference("no_nans"), float32(0)), singleValue(9, zero, 0, map[int]int64{9: 0}), true, "should read: zero may be signed"},
+		{iceberg.NotEqualTo(iceberg.Reference("no_nans"), float32(1)), singleValue(9, nan, 0, map[int]int64{9: 0}), true, "should read: NaN bounds"},
+		{iceberg.NotIn(iceberg.Reference("required"), "aaa", "abc"), rangeOfValues, true, "should read: range of values"},
+		{iceberg.NotIn(iceberg.Reference("required"), "abc", "def"), singleValue(3, abc, 0, nil), false, "should skip: single value in exclusion list"},
+		{iceberg.NotIn(iceberg.Reference("required"), "def", "ghi"), singleValue(3, abc, 0, nil), true, "should read: single value not in exclusion list"},
+		{iceberg.NotIn(iceberg.Reference("some_empty"), "abc", "def"), singleValue(14, abc, 2, nil), true, "should read: nulls match NOT IN"},
+		{iceberg.NotIn(iceberg.Reference("no_nans"), float32(1), float32(5)), singleValue(9, one, 0, map[int]int64{9: 3}), true, "should read: NaNs match NOT IN"},
+	}
+
+	for _, tt := range tests {
+		suite.Run(tt.msg, func() {
+			eval, err := newInclusiveMetricsEvaluator(suite.schemaDataFile, tt.expr, true, true)
+			suite.Require().NoError(err)
+			shouldRead, err := eval(tt.file)
 			suite.Require().NoError(err)
 			suite.Equal(tt.expected, shouldRead, tt.msg)
 		})
@@ -3177,6 +3305,84 @@ func (suite *StrictMetricsTestSuite) TestNotInMetrics() {
 	}
 }
 
+func (suite *StrictMetricsTestSuite) TestStartsWithAndNotStartsWith() {
+	stringFile := func(lower, upper string) iceberg.DataFile {
+		return &mockDataFile{
+			path:        "string_file.parquet",
+			format:      iceberg.ParquetFile,
+			count:       50,
+			filesize:    3,
+			valueCounts: map[int]int64{3: 50},
+			nullCounts:  map[int]int64{3: 0},
+			lowerBounds: map[int][]byte{3: []byte(lower)},
+			upperBounds: map[int][]byte{3: []byte(upper)},
+		}
+	}
+	abcToAbd, aaToDC, aaToAb := stringFile("abc", "abd"), stringFile("aa", "dC"), stringFile("aa", "ab")
+	bbbOnly := &mockDataFile{
+		path:        "bbb_file.parquet",
+		format:      iceberg.ParquetFile,
+		count:       50,
+		filesize:    3,
+		valueCounts: map[int]int64{5: 50},
+		nullCounts:  map[int]int64{5: 10},
+		lowerBounds: map[int][]byte{5: []byte("bbb")},
+		upperBounds: map[int][]byte{5: []byte("bbb")},
+	}
+
+	required, allNulls, someNulls := iceberg.Reference("required"), iceberg.Reference("all_nulls"), iceberg.Reference("some_nulls")
+
+	tests := []struct {
+		expr     iceberg.BooleanExpression
+		file     iceberg.DataFile
+		expected bool
+		msg      string
+	}{
+		{iceberg.StartsWith(required, "ab"), abcToAbd, true, "should match: both bounds start with the prefix"},
+		{iceberg.StartsWith(required, "a"), abcToAbd, true, "should match: both bounds start with the single char prefix"},
+		{iceberg.StartsWith(required, ""), abcToAbd, true, "should match: all strings start with empty prefix"},
+		{iceberg.StartsWith(required, "abc"), abcToAbd, false, "should not match: upper bound does not start with the prefix"},
+		{iceberg.StartsWith(required, "zzz"), abcToAbd, false, "should not match: no bounds start with the prefix"},
+		{iceberg.StartsWith(required, "abcdef"), abcToAbd, false, "should not match: prefix is longer than the bounds"},
+		{iceberg.StartsWith(required, "a"), aaToDC, false, "should not match: upper bound does not start with the prefix"},
+		{iceberg.StartsWith(required, "e"), aaToDC, false, "should not match: no bounds start with the prefix"},
+		{iceberg.StartsWith(required, "a"), suite.dataFiles[0], false, "should not match: no bounds available for column"},
+		{iceberg.StartsWith(allNulls, "a"), suite.dataFiles[0], false, "should not match: all null values do not satisfy startsWith"},
+		{iceberg.StartsWith(someNulls, "b"), suite.dataFiles[1], false, "should not match: some nulls means not all rows can satisfy startsWith"},
+		{iceberg.StartsWith(someNulls, "b"), bbbOnly, false, "should not match: both bounds start with the prefix, but the column has nulls"},
+		{iceberg.StartsWith(required, "ab"), aaToAb, false, "should not match: lower bound does not start with the prefix"},
+
+		{iceberg.NotStartsWith(allNulls, "a"), suite.dataFiles[0], true, "should match: all null values satisfy notStartsWith"},
+		{iceberg.NotStartsWith(required, "aaa"), abcToAbd, true, "should match: all values are above the prefix range"},
+		{iceberg.NotStartsWith(required, "zzz"), abcToAbd, true, "should match: all values are below the prefix range"},
+		{iceberg.NotStartsWith(required, "aaaaaaa"), abcToAbd, true, "should match: all values are above the long prefix"},
+		{iceberg.NotStartsWith(required, "zzzzzzz"), abcToAbd, true, "should match: all values are below the long prefix"},
+		{iceberg.NotStartsWith(required, "ab"), abcToAbd, false, "should not match: bounds overlap the prefix range"},
+		{iceberg.NotStartsWith(required, "abc"), abcToAbd, false, "should not match: lower bound starts with the prefix"},
+		{iceberg.NotStartsWith(required, "abcdef"), abcToAbd, false, "should not match: prefix overlaps with bound range"},
+		{iceberg.NotStartsWith(required, ""), abcToAbd, false, "should not match: all strings start with empty prefix"},
+		{iceberg.NotStartsWith(required, "e"), aaToDC, true, "should match: all values are below the prefix"},
+		{iceberg.NotStartsWith(required, "a"), aaToDC, false, "should not match: lower bound starts with the prefix"},
+		{iceberg.NotStartsWith(required, "c"), aaToDC, false, "should not match: prefix is within the bounds range"},
+		{iceberg.NotStartsWith(required, "a"), suite.dataFiles[0], false, "should not match: no bounds available for column"},
+		{iceberg.NotStartsWith(someNulls, "zzz"), suite.dataFiles[1], true, "should match: all values are below the prefix"},
+		{iceberg.NotStartsWith(someNulls, "aaa"), suite.dataFiles[1], true, "should match: all values are above the prefix"},
+		{iceberg.NotStartsWith(someNulls, "bbb"), bbbOnly, false, "should not match: bounds exactly equal the prefix"},
+		{iceberg.NotStartsWith(someNulls, "zzz"), bbbOnly, true, "should match: all values are below the prefix"},
+		{iceberg.NotStartsWith(someNulls, "aaa"), bbbOnly, true, "should match: all values are above the prefix"},
+	}
+
+	for _, tt := range tests {
+		suite.Run(tt.expr.String()+"/"+tt.file.FilePath(), func() {
+			eval, err := newStrictMetricsEvaluator(suite.schemaDataFile, tt.expr, true, true)
+			suite.Require().NoError(err)
+			shouldRead, err := eval(tt.file)
+			suite.Require().NoError(err)
+			suite.Equal(tt.expected, shouldRead, tt.msg)
+		})
+	}
+}
+
 func TestEvaluators(t *testing.T) {
 	suite.Run(t, &ProjectionTestSuite{})
 	suite.Run(t, &InclusiveMetricsTestSuite{})
@@ -3299,6 +3505,10 @@ func TestBloomPredicateCollector(t *testing.T) {
 	sc := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
 		iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String, Required: false},
+		iceberg.NestedField{ID: 3, Name: "ts", Type: iceberg.PrimitiveTypes.Timestamp, Required: false},
+		iceberg.NestedField{ID: 4, Name: "tstz", Type: iceberg.PrimitiveTypes.TimestampTz, Required: false},
+		iceberg.NestedField{ID: 5, Name: "ts_ns", Type: iceberg.PrimitiveTypes.TimestampNs, Required: false},
+		iceberg.NestedField{ID: 6, Name: "tstz_ns", Type: iceberg.PrimitiveTypes.TimestampTzNs, Required: false},
 	)
 
 	bind := func(expr iceberg.BooleanExpression) iceberg.BooleanExpression {
@@ -3314,6 +3524,7 @@ func TestBloomPredicateCollector(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, preds, 1)
 		assert.Equal(t, 1, preds[0].FieldID)
+		assert.Equal(t, iceberg.PrimitiveTypes.Int64, preds[0].FieldType)
 		assert.Len(t, preds[0].PhysBytes, 1)
 	})
 
@@ -3323,7 +3534,64 @@ func TestBloomPredicateCollector(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, preds, 1)
 		assert.Equal(t, 1, preds[0].FieldID)
+		assert.Equal(t, iceberg.PrimitiveTypes.Int64, preds[0].FieldType)
 		assert.Len(t, preds[0].PhysBytes, 3)
+	})
+
+	t.Run("populates FieldType for timestamp bloom and dictionary predicates", func(t *testing.T) {
+		for _, tt := range []struct {
+			name     string
+			expr     iceberg.BooleanExpression
+			fieldID  int
+			wantType iceberg.Type
+			wantLen  int
+		}{
+			{
+				name:     "EqualTo timestamp",
+				expr:     iceberg.EqualTo(iceberg.Reference("ts"), iceberg.Timestamp(1_500_000)),
+				fieldID:  3,
+				wantType: iceberg.PrimitiveTypes.Timestamp,
+				wantLen:  1,
+			},
+			{
+				name:     "In timestamptz",
+				expr:     iceberg.IsIn(iceberg.Reference("tstz"), iceberg.Timestamp(1_500_000), iceberg.Timestamp(2_500_000)),
+				fieldID:  4,
+				wantType: iceberg.PrimitiveTypes.TimestampTz,
+				wantLen:  2,
+			},
+		} {
+			t.Run(tt.name, func(t *testing.T) {
+				bound := bind(tt.expr)
+
+				bloomPreds, err := newBloomFilterPredicates(bound)
+				require.NoError(t, err)
+				require.Len(t, bloomPreds, 1)
+				assert.Equal(t, tt.fieldID, bloomPreds[0].FieldID)
+				assert.Equal(t, tt.wantType, bloomPreds[0].FieldType)
+				assert.Len(t, bloomPreds[0].PhysBytes, tt.wantLen)
+
+				dictPreds, err := newDictionaryPredicates(bound)
+				require.NoError(t, err)
+				require.Len(t, dictPreds, 1)
+				assert.Equal(t, tt.fieldID, dictPreds[0].FieldID)
+				assert.Equal(t, tt.wantType, dictPreds[0].FieldType)
+				assert.Len(t, dictPreds[0].PhysBytes, tt.wantLen)
+			})
+		}
+	})
+
+	t.Run("nanosecond timestamps are not collected", func(t *testing.T) {
+		for _, col := range []string{"ts_ns", "tstz_ns"} {
+			expr := bind(iceberg.EqualTo(iceberg.Reference(col), int64(1_500_000_000)))
+			bloomPreds, err := newBloomFilterPredicates(expr)
+			require.NoError(t, err)
+			assert.Empty(t, bloomPreds)
+
+			dictPreds, err := newDictionaryPredicates(expr)
+			require.NoError(t, err)
+			assert.Empty(t, dictPreds)
+		}
 	})
 
 	t.Run("And merges predicates from both sides", func(t *testing.T) {

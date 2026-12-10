@@ -34,8 +34,8 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/config"
 	"github.com/apache/iceberg-go/internal"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
-	"github.com/google/uuid"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -172,7 +172,10 @@ func (fa *fastAppendFiles) parentDependentManifests(ctx context.Context, parent 
 // resulting manifest list. Two concurrent fast-appends adding the
 // same file path is a writer-side error (paths are expected to be
 // unique, normally via UUID-stamped filenames); detecting it here
-// is out of Java parity scope.
+// is out of Java parity scope. As an iceberg-go-only addition,
+// AddDataFiles and AddDataFilesByPath, which take caller-supplied
+// paths, recheck them against the fresh parent when a commit retry
+// rebuilds the snapshot; Java's FastAppend and MergeAppend do not.
 func (fa *fastAppendFiles) validate(_ *conflictContext) error {
 	return nil
 }
@@ -192,6 +195,8 @@ type overwriteFiles struct {
 	// conflict under serializable isolation. validate() reads this to
 	// decide whether to run filter-bounded or full-table checks.
 	filter iceberg.BooleanExpression
+	// caseSensitive is the setting used to bind the filter for this operation.
+	caseSensitive bool
 
 	// skipDefaultValidator disables the overwrite's pre-commit
 	// conflict check when the producer is driven by a higher-level
@@ -215,7 +220,7 @@ type overwriteParentManifests struct {
 
 func newOverwriteFilesProducer(op Operation, txn *Transaction, fs iceio.WriteFileIO, commitUUID *uuid.UUID, snapshotProps iceberg.Properties) *snapshotProducer {
 	prod := createSnapshotProducer(op, txn, fs, commitUUID, snapshotProps)
-	prod.producerImpl = &overwriteFiles{base: prod}
+	prod.producerImpl = &overwriteFiles{base: prod, caseSensitive: true}
 
 	return prod
 }
@@ -230,6 +235,12 @@ func (sp *snapshotProducer) setOverwriteFilter(filter iceberg.BooleanExpression)
 
 	if of, ok := sp.producerImpl.(*overwriteFiles); ok {
 		of.filter = filter
+	}
+}
+
+func (sp *snapshotProducer) setOverwriteCaseSensitive(caseSensitive bool) {
+	if of, ok := sp.producerImpl.(*overwriteFiles); ok {
+		of.caseSensitive = caseSensitive
 	}
 }
 
@@ -519,7 +530,7 @@ func (of *overwriteFiles) validate(cc *conflictContext) error {
 		filter = iceberg.AlwaysTrue{}
 	}
 
-	return validateAddedDataFilesMatchingFilter(cc, filter)
+	return validateAddedDataFilesMatchingFilter(cc, filter, of.caseSensitive)
 }
 
 func (of *overwriteFiles) needsValidation() bool { return true }
@@ -810,6 +821,8 @@ type snapshotProducer struct {
 	deletedFiles            map[string]iceberg.DataFile
 	deletedDeleteFiles      map[string]iceberg.DataFile
 	deletedDVsByRef         map[string]iceberg.DataFile
+	duplicateCheckPaths     map[string]struct{}
+	checkedManifests        map[string]struct{}
 	snapshotProps           iceberg.Properties
 	written                 writtenManifests
 }
@@ -1480,6 +1493,65 @@ func (p *removedFilePresence) counts(df iceberg.DataFile) bool {
 	return ok
 }
 
+// manifestPaths returns the paths of the manifests in snapshot s.
+func manifestPaths(ctx context.Context, fio iceio.IO, s *Snapshot) (map[string]struct{}, error) {
+	manifests, err := s.Manifests(ctx, fio)
+	if err != nil {
+		return nil, err
+	}
+	paths := make(map[string]struct{}, len(manifests))
+	for _, m := range manifests {
+		paths[m.FilePath()] = struct{}{}
+	}
+
+	return paths, nil
+}
+
+// trackReplacementPaths records the manifest paths already checked
+// while staging a replacement so a replay only scans new data manifests.
+func (sp *snapshotProducer) trackReplacementPaths(paths, checkedManifests map[string]struct{}) {
+	if len(paths) == 0 {
+		return
+	}
+	sp.duplicateCheckPaths = maps.Clone(paths)
+	sp.checkedManifests = checkedManifests
+}
+
+// checkDuplicatePaths fails if a data file live on parent has a path in
+// duplicateCheckPaths. The retry rebuild calls it so that a path another writer
+// committed after this producer planned is not added a second time. Manifests
+// in checkedManifests were read by the staging-time check, and manifest files
+// never change, so only manifests that concurrent commits added are read.
+func (sp *snapshotProducer) checkDuplicatePaths(ctx context.Context, parent *Snapshot) error {
+	if len(sp.duplicateCheckPaths) == 0 || parent == nil {
+		return nil
+	}
+
+	manifests, err := parent.Manifests(ctx, sp.io)
+	if err != nil {
+		return err
+	}
+	for _, m := range manifests {
+		if m.ManifestContent() != iceberg.ManifestContentData {
+			continue
+		}
+		if _, ok := sp.checkedManifests[m.FilePath()]; ok {
+			continue
+		}
+		for entry, err := range sp.iterManifestEntries(ctx, m, true) {
+			if err != nil {
+				return err
+			}
+			if _, ok := sp.duplicateCheckPaths[entry.DataFile().FilePath()]; ok {
+				return fmt.Errorf("%w: %w: data file %s is already present in snapshot %d",
+					ErrTransactionUnusable, ErrDuplicateDataFiles, entry.DataFile().FilePath(), parent.SnapshotID)
+			}
+		}
+	}
+
+	return nil
+}
+
 // checkRemovedFiles scans parent once and (1) fails terminally if any data file
 // this producer intends to rewrite is no longer live — a concurrent writer
 // already removed it, so proceeding would leave our replacement beside the
@@ -1494,9 +1566,11 @@ func (sp *snapshotProducer) checkRemovedFiles(ctx context.Context, parent *Snaps
 		dvRefs:      map[string]struct{}{},
 	}
 
-	// Producers that remove nothing (fast/merge append) skip the parent scan
+	// Producers that remove nothing (fast/merge append) skip this scan
 	// entirely — otherwise every retry re-reads the full manifest list only to
-	// find there is nothing to check.
+	// find there is nothing to check. AddDataFiles and AddDataFilesByPath
+	// still read the manifests concurrent commits added; see
+	// checkDuplicatePaths.
 	if len(sp.deletedFiles) == 0 && len(sp.deletedDeleteFiles) == 0 && len(sp.deletedDVsByRef) == 0 {
 		return present, nil
 	}
@@ -1748,6 +1822,9 @@ func (sp *snapshotProducer) commitManifests(ctx context.Context, newManifests, a
 		// so the summary below does not double-subtract a peer's prior removal.
 		present, err := sp.checkRemovedFiles(rebuildCtx, freshParent)
 		if err != nil {
+			return nil, err
+		}
+		if err := sp.checkDuplicatePaths(rebuildCtx, freshParent); err != nil {
 			return nil, err
 		}
 

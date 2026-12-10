@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"maps"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -31,12 +32,12 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	cataloginternal "github.com/apache/iceberg-go/catalog/internal"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/metrics"
 	"github.com/apache/iceberg-go/table"
 	"github.com/apache/iceberg-go/view"
 	"github.com/beltran/gohive/hive_metastore"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 )
@@ -129,6 +130,12 @@ func (m *mockHiveClient) CheckLock(ctx context.Context, lockId int64) (*hive_met
 	}
 
 	return args.Get(0).(*hive_metastore.LockResponse), args.Error(1)
+}
+
+func (m *mockHiveClient) Heartbeat(ctx context.Context, lockId int64) error {
+	args := m.Called(ctx, lockId)
+
+	return args.Error(0)
 }
 
 func (m *mockHiveClient) Unlock(ctx context.Context, lockId int64) error {
@@ -2210,4 +2217,22 @@ func TestTableOperationsRejectEmptyIdentifiers(t *testing.T) {
 		_, err = cat.CheckTableExists(ctx, ident)
 		require.ErrorIs(t, err, catalog.ErrNoSuchTable)
 	}
+}
+
+func TestNewCatalogCancelledContext(t *testing.T) {
+	// A reachable listener, so construction that ignores ctx succeeds.
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	uri := "thrift://" + ln.Addr().String()
+
+	_, err = NewCatalog(ctx, iceberg.Properties{URI: uri})
+	require.ErrorIs(t, err, context.Canceled)
+
+	_, err = catalog.Load(ctx, "hive", iceberg.Properties{"type": "hive", URI: uri})
+	require.ErrorIs(t, err, context.Canceled)
 }

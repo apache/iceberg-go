@@ -223,7 +223,11 @@ type RenameNoReplaceIO interface {
 type RemoveAllIO interface {
 	IO
 
-	RemoveAll(name string) error
+	// RemoveAll removes the named path and any children recursively. The context
+	// controls the operation where the implementation supports cancellation. A
+	// canceled operation may leave the tree partially removed. The returned error
+	// may wrap ctx.Err(), so use errors.Is to check for cancellation.
+	RemoveAll(ctx context.Context, name string) error
 }
 
 // MkdirAllIO is an extension of IO interface that includes the MkdirAll
@@ -233,8 +237,9 @@ type MkdirAllIO interface {
 
 	// MkdirAll should not raise an error if the directory already exists,
 	// and should create any parent directories in the path if they
-	// do not already exist.
-	MkdirAll(path string) error
+	// do not already exist. The context controls the operation where the
+	// implementation supports cancellation.
+	MkdirAll(ctx context.Context, path string) error
 }
 
 // FS wraps an io/fs.FS as an IO interface. It implements ReadFileIO if the
@@ -382,30 +387,26 @@ func (f ioFile) ReadDir(count int) ([]fs.DirEntry, error) {
 	return d.ReadDir(count)
 }
 
-// LoadFS takes properties and a URI location and resolves a FileIO using
-// the global scheme registry. When location is empty, the warehouse property
-// is used. Import the desired io/gocloud backends for their scheme factories.
+// LoadFS takes properties and a location and resolves a FileIO using the
+// global scheme registry. The location may be a URI or a native filesystem
+// path. When location is empty, the warehouse property is used. Prefix a
+// relative path such as `partition:2026/x` with `./` to select the local
+// filesystem. Import the desired io/gocloud backends for their scheme
+// factories.
 func LoadFS(ctx context.Context, props map[string]string, location string) (IO, error) {
 	return defaultRegistry.LoadFS(ctx, props, location)
 }
 
 // LoadFS loads a FileIO using only this registry's scheme factories.
-// If location is empty, the warehouse property is used instead.
+// If location is empty, the warehouse property is used instead. Prefix a
+// relative path such as `partition:2026/x` with `./` to select the local
+// filesystem.
 func (r *Registry) LoadFS(ctx context.Context, props map[string]string, location string) (IO, error) {
 	if location == "" {
 		location = props["warehouse"]
 	}
 
-	iofs, err := r.inferFileIOFromScheme(ctx, location, props)
-	if err != nil {
-		return nil, err
-	}
-
-	if iofs == nil {
-		iofs = LocalFS{}
-	}
-
-	return iofs, nil
+	return r.inferFileIOFromScheme(ctx, location, props)
 }
 
 // LoadFSFunc constructs a lazy factory backed by the global scheme registry.

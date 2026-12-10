@@ -22,6 +22,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"iter"
+	"maps"
+	"math"
 	"runtime"
 	"slices"
 	"strings"
@@ -32,15 +34,55 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/compute/exprs"
 	"github.com/apache/iceberg-go"
 	iceberginternal "github.com/apache/iceberg-go/internal"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table/dv"
 	tblutils "github.com/apache/iceberg-go/table/internal"
-	"github.com/apache/iceberg-go/table/substrait"
-	"github.com/google/uuid"
+	"github.com/apache/iceberg-go/table/internal/substrait"
 	"golang.org/x/sync/errgroup"
 )
 
+// bboxMutationFilterVisitor finds spatial predicates that are safe for file
+// pruning but have no exact row-level evaluator in iceberg-go.
+type bboxMutationFilterVisitor struct{}
+
+func (bboxMutationFilterVisitor) VisitTrue() bool                { return false }
+func (bboxMutationFilterVisitor) VisitFalse() bool               { return false }
+func (bboxMutationFilterVisitor) VisitNot(child bool) bool       { return child }
+func (bboxMutationFilterVisitor) VisitAnd(left, right bool) bool { return left || right }
+func (bboxMutationFilterVisitor) VisitOr(left, right bool) bool  { return left || right }
+func (bboxMutationFilterVisitor) VisitUnbound(pred iceberg.UnboundPredicate) bool {
+	return isBBoxMutationPredicate(pred.Op())
+}
+
+func (bboxMutationFilterVisitor) VisitBound(pred iceberg.BoundPredicate) bool {
+	return isBBoxMutationPredicate(pred.Op())
+}
+
+func isBBoxMutationPredicate(op iceberg.Operation) bool {
+	return op == iceberg.OpBBoxIntersects || op == iceberg.OpBBoxNotIntersects
+}
+
+func rejectBBoxMutationFilter(filter iceberg.BooleanExpression) error {
+	if filter == nil {
+		return nil
+	}
+	hasBBox, err := iceberg.VisitExpr(filter, bboxMutationFilterVisitor{})
+	if err != nil {
+		return fmt.Errorf("check row mutation filter: %w", err)
+	}
+	if hasBBox {
+		return fmt.Errorf("%w: bbox predicates are only supported for file pruning, not row-level deletes or overwrites", iceberg.ErrNotImplemented)
+	}
+
+	return nil
+}
+
 func (t *Transaction) performCopyOnWriteDeletion(ctx context.Context, operation Operation, snapshotProps iceberg.Properties, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int) (*snapshotProducer, io.WriteFileIO, error) {
+	if err := rejectBBoxMutationFilter(filter); err != nil {
+		return nil, nil, err
+	}
+
 	meta, err := t.txnMeta()
 	if err != nil {
 		return nil, nil, err
@@ -68,6 +110,7 @@ func (t *Transaction) performCopyOnWriteDeletion(ctx context.Context, operation 
 
 	commitUUID := uuid.New()
 	updater := t.updateSnapshot(wfs, snapshotProps, operation).mergeOverwrite(&commitUUID, filter)
+	updater.setOverwriteCaseSensitive(caseSensitive)
 	updater.setManifestConcurrency(concurrency)
 
 	filesToDelete, entriesToRewrite, err := t.classifyFilesForDeletions(ctx, fs, filter, caseSensitive, concurrency)
@@ -92,7 +135,7 @@ func (t *Transaction) performCopyOnWriteDeletion(ctx context.Context, operation 
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to build metadata: %w", err)
 		}
-		deletes, err = t.readPlanningDeletes(ctx, fs, builtMeta)
+		deletes, err = t.readPlanningDeletes(ctx, fs, builtMeta, filesToDelete, entriesToRewrite)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -102,8 +145,10 @@ func (t *Transaction) performCopyOnWriteDeletion(ctx context.Context, operation 
 		deletes.dvs.removeDataFile(updater, df)
 	}
 
+	var rewritten []iceberg.DataFile
 	if len(entriesToRewrite) > 0 {
-		if err := t.rewriteFilesWithFilter(ctx, fs, updater, builtMeta, deletes, entriesToRewrite, filter, caseSensitive, concurrency); err != nil {
+		rewritten, err = t.rewriteFilesWithFilter(ctx, fs, updater, builtMeta, deletes, entriesToRewrite, filter, caseSensitive, concurrency)
+		if err != nil {
 			return nil, nil, err
 		}
 	}
@@ -118,10 +163,7 @@ func (t *Transaction) performCopyOnWriteDeletion(ctx context.Context, operation 
 	// shared with RewriteDataFiles via rewriteValidator, so changes there
 	// apply here too. A concurrent removal of one of these files is caught
 	// earlier, by the retry rebuild's checkRemovedFiles (ErrCommitDiverged).
-	removed := slices.Clip(filesToDelete)
-	for _, entry := range entriesToRewrite {
-		removed = append(removed, entry.DataFile())
-	}
+	removed := append(slices.Clip(filesToDelete), rewritten...)
 	if len(removed) > 0 {
 		t.addValidator(rewriteValidator(removed))
 	}
@@ -130,6 +172,10 @@ func (t *Transaction) performCopyOnWriteDeletion(ctx context.Context, operation 
 }
 
 func (t *Transaction) performMergeOnReadDeletion(ctx context.Context, snapshotProps iceberg.Properties, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int) (*snapshotProducer, error) {
+	if err := rejectBBoxMutationFilter(filter); err != nil {
+		return nil, err
+	}
+
 	meta, err := t.txnMeta()
 	if err != nil {
 		return nil, err
@@ -157,6 +203,7 @@ func (t *Transaction) performMergeOnReadDeletion(ctx context.Context, snapshotPr
 
 	commitUUID := uuid.New()
 	updater := t.updateSnapshot(wfs, snapshotProps, OpDelete).mergeOverwrite(&commitUUID, filter)
+	updater.setOverwriteCaseSensitive(caseSensitive)
 	updater.setManifestConcurrency(concurrency)
 
 	filesToDelete, withPartialDeletions, err := t.classifyFilesForDeletions(ctx, fs, filter, caseSensitive, concurrency)
@@ -165,11 +212,21 @@ func (t *Transaction) performMergeOnReadDeletion(ctx context.Context, snapshotPr
 	}
 
 	// On v3 every removed file takes its deletion vector with it, and a partially deleted file's vector is
-	// merged into its replacement. Both need only the deletion vectors, read once.
-	// DVs only exist from v3, so v2 skips the read.
-	var dvs liveDeletionVectors
+	// merged into its replacement. A file's first vector also absorbs its v2 position deletes, which readers
+	// stop applying once the file has a vector. DVs only exist from v3, so v2 skips the read.
+	var (
+		dvs    liveDeletionVectors
+		folded foldedPositionDeletes
+	)
 	if meta.formatVersion >= 3 && (len(filesToDelete) > 0 || len(withPartialDeletions) > 0) {
-		dvs, err = t.readLiveDeletionVectors(ctx, fs)
+		classified, err := t.classifyLiveDeletes(ctx, fs)
+		if err != nil {
+			return nil, err
+		}
+		if dvs, err = buildDVIndex(classified.dvEntries); err != nil {
+			return nil, err
+		}
+		folded, err = foldPositionDeletes(ctx, fs, withPartialDeletions, classified.positionalDeleteEntries, dvs)
 		if err != nil {
 			return nil, err
 		}
@@ -184,7 +241,7 @@ func (t *Transaction) performMergeOnReadDeletion(ctx context.Context, snapshotPr
 		for _, entry := range withPartialDeletions {
 			partialFiles = append(partialFiles, entry.DataFile())
 		}
-		referenced, err := t.writePositionDeletesForFiles(ctx, fs, updater, dvs, partialFiles, filter, caseSensitive, concurrency, commitUUID)
+		referenced, err := t.writePositionDeletesForFiles(ctx, fs, updater, dvs, folded, partialFiles, filter, caseSensitive, concurrency, commitUUID)
 		if err != nil {
 			return nil, err
 		}
@@ -215,23 +272,8 @@ func (t *Transaction) performMergeOnReadDeletion(ctx context.Context, snapshotPr
 				if err := validateDataFilesExist(cc, referenced); err != nil {
 					return err
 				}
-				if len(dvTargets) == 0 {
-					return nil
-				}
 
-				return cc.forEachAddedEntry(iceberg.ManifestContentDeletes, func(snap Snapshot, entry iceberg.ManifestEntry) error {
-					file := entry.DataFile()
-					ref := explicitReferencedDataFile(file)
-					if !IsDeletionVector(file) || ref == "" {
-						return nil
-					}
-					if _, ok := dvTargets[ref]; ok {
-						return fmt.Errorf("%w: cannot add a deletion vector for data file %s: concurrent snapshot %d committed a live deletion vector %s for it; reload the table and retry the delete",
-							ErrConflictingDeleteFiles, ref, snap.SnapshotID, file.FilePath())
-					}
-
-					return nil
-				})
+				return validateNoConcurrentDVs(cc, dvTargets, "reload the table and retry the delete")
 			})
 		}
 	}
@@ -281,13 +323,15 @@ func WithDeleteCaseInsensitive() DeleteOption {
 // The filter uses both inclusive and strict metrics evaluators on file statistics to classify files:
 //   - Inclusive evaluator identifies candidate files that may contain matching rows
 //   - Strict evaluator determines if all rows in a file must match the filter
-//   - Files that pass inclusive but not strict evaluation are rewritten with filtered data
+//   - Files that pass inclusive but not strict evaluation are rewritten with filtered data if any of their rows match the filter
 //
 // On a v3 table, every data file the delete removes or rewrites takes its deletion vector with it.
 // A merge-on-read delete replaces the existing deletion vector of a file it deletes rows from.
 //
-// A commit that removes a deletion vector is not replayed: if another writer commits first,
-// it fails with ErrCommitFailed instead of refreshing and retrying, so reload the table and run the delete again.
+// A commit that removes a deletion vector, or that drops v2 position delete files because the first deletion
+// vector of a file replaces them, is not replayed: if another writer commits first, it fails with ErrCommitFailed
+// instead of refreshing and retrying. On a table upgraded from v2 the first delete after the upgrade can hit
+// this, so reload the table and run the delete again.
 //
 // The concurrency parameter controls the level of parallelism for manifest processing and file rewriting and
 // can be overridden using the WithOverwriteConcurrency option. Defaults to runtime.GOMAXPROCS(0).
@@ -532,8 +576,9 @@ type planningDeletes struct {
 
 // classifyLiveDeletes reads every live delete file of the planning snapshot and sorts it by kind.
 //
-// Known limitation (#2160): every live delete manifest of the snapshot is read on each call,
-// with no partition pruning, so a narrow delete or rewrite on a delete-heavy table pays for all of them.
+// Known limitation (#2160): every live delete manifest of the snapshot is read on each call, with
+// no partition pruning, so a narrow merge-on-read delete on a delete-heavy table pays for all of
+// them. Copy-on-write prunes them instead; see readPlanningDeletes.
 func (t *Transaction) classifyLiveDeletes(ctx context.Context, fs io.IO) (classifiedManifestEntries, error) {
 	meta, err := t.txnMeta()
 	if err != nil {
@@ -555,18 +600,36 @@ func (t *Transaction) classifyLiveDeletes(ctx context.Context, fs io.IO) (classi
 	return classifyManifestEntries(liveDeletes)
 }
 
-// readPlanningDeletes reads and indexes every live delete file of the planning snapshot. Copy-on-write
-// uses it because a rewrite must apply every kind of delete to the rows it keeps.
+// readPlanningDeletes reads and indexes the live delete files of the planning snapshot that can apply to the
+// files a copy-on-write removes or rewrites. Copy-on-write uses it because a rewrite must apply every kind of
+// delete to the rows it keeps, and a removed file must take its deletion vector with it.
 //
 // Delete manifests are not pruned by the row filter: with filter id=2 the rewrite keeps id=1,
-// so a delete on id=1 must still be applied.
-func (t *Transaction) readPlanningDeletes(ctx context.Context, fs io.IO, builtMeta Metadata) (planningDeletes, error) {
+// so a delete on id=1 must still be applied. They are pruned by the affected files instead; see liveDeletesForFiles.
+func (t *Transaction) readPlanningDeletes(ctx context.Context, fs io.IO, builtMeta Metadata, removed []iceberg.DataFile, rewritten []iceberg.ManifestEntry) (planningDeletes, error) {
 	meta, err := t.txnMeta()
 	if err != nil {
 		return planningDeletes{}, err
 	}
 
-	classified, err := t.classifyLiveDeletes(ctx, fs)
+	var liveDeletes []iceberg.ManifestEntry
+	if s := t.planningSnapshot(meta); s != nil {
+		files := slices.Clip(removed)
+		// A removed file's sequence number is not known here, so only prune by sequence number when every file is rewritten.
+		var minSeq int64
+		if len(removed) == 0 && len(rewritten) > 0 {
+			minSeq = math.MaxInt64
+		}
+		for _, entry := range rewritten {
+			files = append(files, entry.DataFile())
+			minSeq = min(minSeq, entry.DataSequenceNumber())
+		}
+		if liveDeletes, err = liveDeletesForFiles(ctx, fs, s, builtMeta, files, minSeq); err != nil {
+			return planningDeletes{}, err
+		}
+	}
+
+	classified, err := classifyManifestEntries(liveDeletes)
 	if err != nil {
 		return planningDeletes{}, err
 	}
@@ -586,9 +649,144 @@ func (t *Transaction) readPlanningDeletes(ctx context.Context, fs io.IO, builtMe
 	return planningDeletes{positional: positional, dvs: dvs, equality: equality}, nil
 }
 
-// readLiveDeletionVectors returns the live deletion vectors of the planning snapshot. Merge-on-read uses it
-// because it only drops or merges deletion vectors, so it skips building the position and equality delete
-// indexes and neither pays for them nor fails on them.
+// liveDeletesForFiles returns the live entries of the delete manifests of snap that can hold a delete for one
+// of files. A delete file applies to a data file only when both have the same spec and partition, or the delete
+// file's spec is unpartitioned (spec "Scan Planning"), so a manifest is skipped when its spec is partitioned and
+// its partition summaries rule out every affected partition of that spec. Every entry of a manifest has a
+// sequence number at most the manifest's, and no delete applies to a data file with a higher sequence number,
+// so a manifest older than minSeq is skipped too. Entries are not filtered: the delete indexes match them to
+// data files.
+func liveDeletesForFiles(ctx context.Context, fs io.IO, snap *Snapshot, meta Metadata, files []iceberg.DataFile, minSeq int64) ([]iceberg.ManifestEntry, error) {
+	partitionsBySpec := make(map[int][]map[int]any)
+	for _, f := range files {
+		specID := int(f.SpecID())
+		partitionsBySpec[specID] = append(partitionsBySpec[specID], f.Partition())
+	}
+
+	manifests, err := snap.Manifests(ctx, fs)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read delete manifests: %w", err)
+	}
+
+	evaluators := make(map[int]func(iceberg.ManifestFile) (bool, error))
+	var liveDeletes []iceberg.ManifestEntry
+	for _, m := range manifests {
+		// A manifest with neither added nor existing files holds only DELETED entries, which are skipped below.
+		if m.ManifestContent() != iceberg.ManifestContentDeletes || m.SequenceNumber() < minSeq ||
+			(!m.HasAddedFiles() && !m.HasExistingFiles()) {
+			continue
+		}
+
+		specID := int(m.PartitionSpecID())
+		spec := meta.PartitionSpecByID(specID)
+		if spec != nil && !spec.IsUnpartitioned() {
+			partitions, ok := partitionsBySpec[specID]
+			if !ok {
+				continue
+			}
+			eval, ok := evaluators[specID]
+			if !ok {
+				eval = deleteManifestEvaluator(*spec, meta.CurrentSchema(), partitions)
+				evaluators[specID] = eval
+			}
+			if mightMatch, err := eval(m); err == nil && !mightMatch {
+				continue
+			}
+		}
+
+		// Skip DELETED entries: a replaced DV stays behind as one, and merging it
+		// into a new DV would bring back deleted rows. See #1372.
+		for entry, err := range m.Entries(ctx, fs, true) {
+			if err != nil {
+				return nil, fmt.Errorf("failed to read delete manifests: %w", err)
+			}
+			liveDeletes = append(liveDeletes, entry)
+		}
+	}
+
+	return liveDeletes, nil
+}
+
+// deleteManifestEvaluator returns a manifest evaluator over the partition summaries of spec that matches the given
+// partition tuples. It keeps every manifest when the tuples can't be turned into a filter, or when there are more
+// than inPredicateLimit distinct tuples, since a manifest's summaries rarely rule out that many partitions.
+func deleteManifestEvaluator(spec iceberg.PartitionSpec, schema *iceberg.Schema, partitions []map[int]any) func(iceberg.ManifestFile) (bool, error) {
+	keepAll := func(iceberg.ManifestFile) (bool, error) { return rowsMightMatch, nil }
+
+	filter, err := partitionTuplesFilter(spec, partitions)
+	if err != nil {
+		return keepAll
+	}
+	eval, err := newManifestEvaluator(spec, schema, filter, true)
+	if err != nil {
+		return keepAll
+	}
+
+	return eval
+}
+
+// partitionTuplesFilter returns a filter on the partition fields of spec that matches exactly the given
+// partition tuples, or AlwaysTrue when there are more than inPredicateLimit distinct tuples.
+func partitionTuplesFilter(spec iceberg.PartitionSpec, partitions []map[int]any) (iceberg.BooleanExpression, error) {
+	var filter iceberg.BooleanExpression = iceberg.AlwaysFalse{}
+	seen := make(map[string]struct{}, len(partitions))
+	for _, partition := range partitions {
+		tuple, err := tblutils.AppendPartitionTuple(nil, partition)
+		if err != nil {
+			return nil, err
+		}
+		key := string(tuple)
+		if _, dup := seen[key]; dup {
+			continue
+		}
+		if len(seen) == inPredicateLimit {
+			return iceberg.AlwaysTrue{}, nil
+		}
+		seen[key] = struct{}{}
+
+		var clause iceberg.BooleanExpression = iceberg.AlwaysTrue{}
+		for _, field := range spec.Fields() {
+			value, ok := partition[field.FieldID]
+			if !ok {
+				return nil, fmt.Errorf("%w: partition field %q (field id %d) is missing from partition tuple",
+					iceberg.ErrInvalidArgument, field.Name, field.FieldID)
+			}
+			ref := iceberg.Reference(field.Name)
+			if value == nil {
+				clause = iceberg.NewAnd(clause, iceberg.IsNull(ref))
+
+				continue
+			}
+			lit, err := tblutils.LiteralForPartitionValue(value)
+			if err != nil {
+				return nil, err
+			}
+			switch v := lit.Any().(type) {
+			case float32:
+				if math.IsNaN(float64(v)) {
+					clause = iceberg.NewAnd(clause, iceberg.IsNaN(ref))
+
+					continue
+				}
+			case float64:
+				if math.IsNaN(v) {
+					clause = iceberg.NewAnd(clause, iceberg.IsNaN(ref))
+
+					continue
+				}
+			}
+			clause = iceberg.NewAnd(clause, iceberg.LiteralPredicate(iceberg.OpEQ, ref, lit))
+		}
+		filter = iceberg.NewOr(filter, clause)
+	}
+
+	return filter, nil
+}
+
+// readLiveDeletionVectors returns the live deletion vectors of the planning snapshot. ReplaceDataFiles,
+// ReplaceDataFilesByPath and dynamic partition overwrite use it because they only remove deletion vectors
+// together with their data files, so it skips building the position and equality delete indexes and neither
+// pays for them nor fails on them.
 func (t *Transaction) readLiveDeletionVectors(ctx context.Context, fs io.IO) (liveDeletionVectors, error) {
 	classified, err := t.classifyLiveDeletes(ctx, fs)
 	if err != nil {
@@ -598,33 +796,131 @@ func (t *Transaction) readLiveDeletionVectors(ctx context.Context, fs io.IO) (li
 	return buildDVIndex(classified.dvEntries)
 }
 
-// rewriteFilesWithFilter rewrites data files by preserving only rows that do NOT match the filter.
-// Rows already removed by a delete are dropped too, since those deletes stop applying once the file is replaced.
-// The filter binding and substrait conversion are computed once here and reused across every file.
-func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, updater *snapshotProducer, builtMeta Metadata, deletes planningDeletes, entries []iceberg.ManifestEntry, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int) error {
+// PreviousDeletesLoader returns a loader for dv.NewDVWriterWithPreviousDeletes that supplies the deletes
+// each data file already has in this transaction's planning snapshot. Create it on the transaction that
+// commits the RowDelta.
+//
+// A data file with a deletion vector gets that vector, which the new one replaces. A data file without one gets
+// the positions of the v2 position delete files that apply to it, since readers stop applying those once the
+// file has a deletion vector. The position delete files themselves are not returned for removal: RowDelta can
+// only remove deletion vectors, and leaving them is safe because readers ignore them for this file from now on.
+func (t *Transaction) PreviousDeletesLoader(ctx context.Context) (dv.PreviousDeletesLoader, error) {
+	fs, err := t.tbl.fsF(ctx)
+	if err != nil {
+		return nil, err
+	}
+	classified, err := t.classifyLiveDeletes(ctx, fs)
+	if err != nil {
+		return nil, err
+	}
+	dvs, err := buildDVIndex(classified.dvEntries)
+	if err != nil {
+		return nil, err
+	}
+
+	// Position deletes apply by sequence number and partition, so they are matched against the data file's
+	// manifest entry. Tables without position deletes skip reading the data manifests.
+	var (
+		positional  *positionalDeleteIndex
+		dataEntries map[string]iceberg.ManifestEntry
+	)
+	if len(classified.positionalDeleteEntries) > 0 {
+		if positional, err = buildPositionalDeleteIndex(classified.positionalDeleteEntries); err != nil {
+			return nil, err
+		}
+		if dataEntries, err = t.liveDataEntriesByPath(ctx, fs); err != nil {
+			return nil, err
+		}
+	}
+
+	return func(ctx context.Context, path string) (*dv.RoaringPositionBitmap, []iceberg.DataFile, error) {
+		if entry, ok := dvs[path]; ok {
+			bitmap, err := dv.ReadDV(ctx, fs, entry.DataFile())
+			if err != nil {
+				return nil, nil, fmt.Errorf("read deletion vector: %w", err)
+			}
+
+			return bitmap, []iceberg.DataFile{entry.DataFile()}, nil
+		}
+
+		dataEntry, ok := dataEntries[path]
+		if !ok {
+			return nil, nil, nil
+		}
+		folded, err := foldIndexedPositionDeletes(ctx, fs, []iceberg.ManifestEntry{dataEntry}, positional, dvs)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read position deletes: %w", err)
+		}
+
+		return folded.seeds[path], nil, nil
+	}, nil
+}
+
+// liveDataEntriesByPath maps each live data file of the planning snapshot to its manifest entry.
+func (t *Transaction) liveDataEntriesByPath(ctx context.Context, fs io.IO) (map[string]iceberg.ManifestEntry, error) {
 	meta, err := t.txnMeta()
 	if err != nil {
-		return err
+		return nil, err
+	}
+
+	entries := make(map[string]iceberg.ManifestEntry)
+	if s := t.planningSnapshot(meta); s != nil {
+		for entry, err := range s.entries(ctx, fs, iceberg.ManifestContentData, true) {
+			if err != nil {
+				return nil, fmt.Errorf("failed to read data manifests: %w", err)
+			}
+			entries[entry.DataFile().FilePath()] = entry
+		}
+	}
+
+	return entries, nil
+}
+
+// rewriteFilesWithFilter rewrites data files by preserving only rows that do NOT match the filter.
+// Rows already removed by a delete are dropped too, since those deletes stop applying once the file is replaced.
+// A file whose metrics only suggest a match but that holds no live row matching the filter is kept as it is.
+// It returns the data files it replaced.
+// The filter binding and substrait conversion are computed once here and reused across every file.
+func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, updater *snapshotProducer, builtMeta Metadata, deletes planningDeletes, entries []iceberg.ManifestEntry, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int) ([]iceberg.DataFile, error) {
+	meta, err := t.txnMeta()
+	if err != nil {
+		return nil, err
 	}
 
 	complementFilter, err := isNotTrueExpr(filter)
 	if err != nil {
-		return fmt.Errorf("failed to build complement filter: %w", err)
+		return nil, fmt.Errorf("failed to build complement filter: %w", err)
 	}
 
 	// Bind + convert the complement filter once for the whole rewrite. The
 	// per-batch filter function is reused across every record batch from
 	// every file in this rewrite — substrait conversion in particular is
 	// non-trivial so doing it inside the iterator loop wastes work.
-	postFilter, err := prepareBatchFilter(complementFilter, meta.CurrentSchema(), caseSensitive)
+	postFilter, err := prepareProjectedBatchFilter(complementFilter, meta.CurrentSchema(), meta.CurrentSchema(), caseSensitive)
 	if err != nil {
-		return err
+		return nil, err
 	}
 
+	dropCheck, err := newRewriteDropCheck(fs, builtMeta, meta, complementFilter, caseSensitive, concurrency)
+	if err != nil {
+		return nil, err
+	}
+
+	var rewritten []iceberg.DataFile
 	for _, entry := range entries {
 		task, err := fileScanTaskForDataEntry(entry, deletes.positional, deletes.dvs, deletes.equality)
 		if err != nil {
-			return err
+			return nil, err
+		}
+
+		// The classifier only knows the filter might match from the file's metrics.
+		// Rewriting a file that would lose no row would copy it unchanged.
+		drops, err := dropCheck.dropsRows(ctx, task)
+		if err != nil {
+			return nil, fmt.Errorf("failed to check file %s for matching rows: %w", task.File.FilePath(), err)
+		}
+		if !drops {
+			continue
 		}
 
 		// Use a separate UUID for rewrite operations to avoid filename collisions with new data files
@@ -641,16 +937,243 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 		}
 		rewrittenFiles, err := t.rewriteSingleFile(ctx, args)
 		if err != nil {
-			return fmt.Errorf("failed to rewrite file %s: %w", task.File.FilePath(), err)
+			return nil, fmt.Errorf("failed to rewrite file %s: %w", task.File.FilePath(), err)
 		}
 
 		deletes.dvs.removeDataFile(updater, task.File)
+		rewritten = append(rewritten, task.File)
 		for _, rewrittenFile := range rewrittenFiles {
 			updater.appendDataFile(rewrittenFile)
 		}
 	}
 
-	return nil
+	return rewritten, nil
+}
+
+// rewriteDropCheck tells whether rewriting a file would drop any of its rows.
+// It evaluates the filter the way [Transaction.rewriteSingleFile] does for that file, so both agree on the rows that go.
+// To keep the check cheap, it reads only the columns that the filter uses,
+// and it skips every row group whose statistics show that none of its rows would be dropped.
+type rewriteDropCheck struct {
+	fs            io.IO
+	builtMeta     Metadata
+	formatVersion int
+	schema        *iceberg.Schema
+	caseSensitive bool
+	concurrency   int
+	// postFilter takes a batch of rows read from the file and returns only the rows that the rewrite keeps.
+	// The check applies it after the scan, in the same way that a rewrite preserving row lineage filters its rows.
+	postFilter func(context.Context, arrow.RecordBatch) (arrow.RecordBatch, error)
+	// dropFilter matches exactly the rows that the rewrite removes.
+	// It is the opposite of the filter that picks the rows to keep.
+	dropFilter     iceberg.BooleanExpression
+	dropProjection *iceberg.Schema
+}
+
+func newRewriteDropCheck(fs io.IO, builtMeta Metadata, meta *MetadataBuilder, complementFilter iceberg.BooleanExpression, caseSensitive bool, concurrency int) (*rewriteDropCheck, error) {
+	schema := meta.CurrentSchema()
+	// The survivor filter is never NULL for a row, so its negation selects exactly the rows it rejects.
+	dropFilter, err := iceberg.BindExpr(schema, iceberg.NewNot(complementFilter), caseSensitive)
+	if err != nil {
+		return nil, fmt.Errorf("failed to bind drop filter: %w", err)
+	}
+
+	filterIDs, err := iceberg.ExtractFieldIDs(dropFilter)
+	if err != nil {
+		return nil, err
+	}
+	selected := make(map[int]iceberg.Void, len(filterIDs))
+	for _, id := range filterIDs {
+		selected[id] = iceberg.Void{}
+	}
+	dropProjection, err := iceberg.PruneColumns(schema, selected, false)
+	if err != nil {
+		return nil, err
+	}
+	dropProjection, err = readWholeColumnsForNestedDefaults(schema, dropProjection, filterIDs)
+	if err != nil {
+		return nil, err
+	}
+
+	// A filter that uses no column is always true or always false.
+	// dropsRows answers such a filter without reading the file, so postFilter is not needed.
+	var postFilter func(context.Context, arrow.RecordBatch) (arrow.RecordBatch, error)
+	if len(filterIDs) > 0 {
+		// PruneColumns returns a schema without the indexes that binding needs,
+		// so build a new copy of it before preparing postFilter.
+		dropProjection = iceberg.NewSchemaWithIdentifiers(dropProjection.ID, dropProjection.IdentifierFieldIDs(), dropProjection.Fields()...)
+		postFilter, err = prepareProjectedBatchFilter(complementFilter, schema, dropProjection, caseSensitive)
+		if err != nil {
+			return nil, err
+		}
+	}
+
+	return &rewriteDropCheck{
+		fs:             fs,
+		builtMeta:      builtMeta,
+		formatVersion:  meta.formatVersion,
+		schema:         schema,
+		caseSensitive:  caseSensitive,
+		concurrency:    concurrency,
+		postFilter:     postFilter,
+		dropFilter:     dropFilter,
+		dropProjection: dropProjection,
+	}, nil
+}
+
+// readWholeColumnsForNestedDefaults puts back the whole top-level column for each nested filter field that has an initial default.
+//
+// Such a field may be missing from an old file. Then its value is the default in rows where its parent struct is not null,
+// and null in rows where the parent is null. The reader learns which parents are null only from the struct fields that the file has.
+// If the projection keeps only the missing field, the reader sees no field of the parent and reads every parent as null.
+// Reading the whole top-level column keeps the fields that the file has, so the default is applied to the right rows.
+// Other nested filter fields still read only their own column.
+func readWholeColumnsForNestedDefaults(schema, projection *iceberg.Schema, filterIDs []int) (*iceberg.Schema, error) {
+	var parents map[int]int
+	wholeColumns := make(map[int]iceberg.Void)
+	for _, id := range filterIDs {
+		field, ok := schema.FindFieldByID(id)
+		if !ok || field.InitialDefault == nil {
+			continue
+		}
+		if parents == nil {
+			var err error
+			if parents, err = iceberg.IndexParents(schema); err != nil {
+				return nil, err
+			}
+		}
+		top, nested := id, false
+		for parent, ok := parents[top]; ok; parent, ok = parents[top] {
+			top, nested = parent, true
+		}
+		if nested {
+			wholeColumns[top] = iceberg.Void{}
+		}
+	}
+	if len(wholeColumns) == 0 {
+		return projection, nil
+	}
+
+	fields := slices.Clone(projection.Fields())
+	for i, field := range fields {
+		if _, ok := wholeColumns[field.ID]; ok {
+			fields[i], _ = schema.FindFieldByID(field.ID)
+		}
+	}
+
+	return iceberg.NewSchemaWithIdentifiers(projection.ID, projection.IdentifierFieldIDs(), fields...), nil
+}
+
+// dropsRows reports whether rewriting task's file would drop any row that its deletes leave live.
+func (c *rewriteDropCheck) dropsRows(ctx context.Context, task FileScanTask) (bool, error) {
+	switch {
+	case c.dropFilter.Equals(iceberg.AlwaysFalse{}):
+		return false, nil
+	case c.dropFilter.Equals(iceberg.AlwaysTrue{}):
+		// The filter references no column, so there is nothing to read; rewrite as before.
+		return true, nil
+	}
+
+	if preservesRowLineage(c.formatVersion, task.File) {
+		return c.postFilterDropsRows(ctx, task)
+	}
+
+	scanner := &arrowScan{
+		metadata:        c.builtMeta,
+		fs:              c.fs,
+		scanSchema:      c.schema,
+		projectedSchema: c.dropProjection,
+		boundRowFilter:  c.dropFilter,
+		caseSensitive:   c.caseSensitive,
+		rowLimit:        1,
+		concurrency:     c.concurrency,
+	}
+
+	_, records, err := scanner.GetRecords(ctx, []FileScanTask{task})
+	if err != nil {
+		return false, err
+	}
+	for rec, err := range records {
+		if err != nil {
+			return false, err
+		}
+		found := rec.NumRows() > 0
+		rec.Release()
+		if found {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// postFilterDropsRows reads the filter columns projected to the table schema, as a rewrite that preserves row lineage does,
+// so type promotion and initial defaults apply before the survivor filter.
+// It skips every row group whose statistics show that none of its rows would be dropped,
+// because such a row group cannot change the answer.
+func (c *rewriteDropCheck) postFilterDropsRows(ctx context.Context, task FileScanTask) (bool, error) {
+	scanner := &arrowScan{
+		metadata:        c.builtMeta,
+		fs:              c.fs,
+		scanSchema:      c.schema,
+		projectedSchema: c.dropProjection,
+		boundRowFilter:  iceberg.AlwaysTrue{},
+		rowGroupFilter:  c.dropFilter,
+		caseSensitive:   c.caseSensitive,
+		rowLimit:        -1,
+		concurrency:     c.concurrency,
+	}
+
+	_, records, err := scanner.GetRecords(ctx, []FileScanTask{task})
+	if err != nil {
+		return false, err
+	}
+	for rec, err := range records {
+		if err != nil {
+			return false, err
+		}
+		read := rec.NumRows()
+		// postFilter releases rec.
+		kept, err := c.postFilter(ctx, rec)
+		if err != nil {
+			return false, err
+		}
+		dropped := kept.NumRows() < read
+		kept.Release()
+		if dropped {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// prepareProjectedBatchFilter prepares filter to run on record batches that hold only the columns in projection.
+//
+// It binds filter to the full table schema first, and only then points the filter at the columns in projection.
+// Binding straight to projection can fail. For example, if id is a required column, "id IS NULL" turns into
+// false during binding, so id is not in projection, but the original filter still mentions id.
+//
+// The rewrite and the check for rows to drop both call this function, so they keep and drop the same rows.
+func prepareProjectedBatchFilter(filter iceberg.BooleanExpression, schema, projection *iceberg.Schema, caseSensitive bool) (func(context.Context, arrow.RecordBatch) (arrow.RecordBatch, error), error) {
+	bound, err := iceberg.BindExpr(schema, filter, caseSensitive)
+	if err != nil {
+		return nil, fmt.Errorf("failed to bind filter: %w", err)
+	}
+	projected, err := iceberg.TranslateColumnNames(bound, projection)
+	if err != nil {
+		return nil, err
+	}
+
+	return prepareBatchFilter(projected, projection, caseSensitive)
+}
+
+// preservesRowLineage reports whether a rewrite of df keeps the row lineage of its rows.
+// Such a rewrite evaluates the filter after the scan, since _row_id synthesis depends on each row's original position.
+func preservesRowLineage(formatVersion int, df iceberg.DataFile) bool {
+	_, firstRowID, _, _, _ := iceberginternal.BorrowedDataFilePointers(df)
+
+	return formatVersion >= 3 && firstRowID != nil
 }
 
 // isNotTrueExpr returns an expression that holds exactly for the rows where
@@ -783,8 +1306,7 @@ func (t *Transaction) rewriteSingleFile(ctx context.Context, args rewriteSingleF
 	// scanner's row filter stays AlwaysTrue. Pruning happens before rows are
 	// materialized, so _row_id synthesis still sees the original positions of
 	// every surviving row group and the post-synthesis filter remains correct.
-	_, originalFirstRowID, _, _, _ := iceberginternal.BorrowedDataFilePointers(args.task.File)
-	preserveRowLineage := meta.formatVersion >= 3 && originalFirstRowID != nil
+	preserveRowLineage := preservesRowLineage(meta.formatVersion, args.task.File)
 	projectedSchema := meta.CurrentSchema()
 	var factoryOpts []writerFactoryOption
 	var rowGroupFilter iceberg.BooleanExpression
@@ -913,7 +1435,7 @@ func isNullPositionDeletePath(values arrow.TypedArray[string], column arrow.Arra
 // files that match filter, appends them to updater, and returns the distinct
 // data-file paths those deletes reference, including paths in v2 delete files
 // that cover more than one data file.
-func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO, updater *snapshotProducer, dvs liveDeletionVectors, files []iceberg.DataFile, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int, commitUUID uuid.UUID) ([]string, error) {
+func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO, updater *snapshotProducer, dvs liveDeletionVectors, folded foldedPositionDeletes, files []iceberg.DataFile, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int, commitUUID uuid.UUID) ([]string, error) {
 	meta, err := t.txnMeta()
 	if err != nil {
 		return nil, err
@@ -950,7 +1472,7 @@ func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO
 				return
 			}
 			column := record.Column(0)
-			values, err := filePathValues(column)
+			values, err := tblutils.FilePathValues(column)
 			if err != nil {
 				record.Release()
 				yield(nil, err)
@@ -1008,6 +1530,10 @@ func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO
 		existingDVs[df.FilePath()] = entry.DataFile()
 		existingDVBitmaps[df.FilePath()] = bitmap
 	}
+	// A file without a DV starts from the positions its v2 position deletes removed. maps.Copy overwrites,
+	// so this relies on foldPositionDeletes skipping files that already have a DV: their bitmap above is the
+	// live one, and a seed from a shared v2 delete file would bring back rows that DV deleted.
+	maps.Copy(existingDVBitmaps, folded.seeds)
 
 	posDeleteFiles := positionDeleteRecordsToDataFiles(ctx, meta.loc, meta, partitionContextByFilePath, recordWritingArgs{
 		sc:          PositionalDeleteArrowSchema,
@@ -1043,8 +1569,92 @@ func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO
 	for _, dvFile := range existingDVs {
 		updater.removeDeletionVector(dvFile)
 	}
+	for _, f := range folded.drop {
+		updater.removeDeleteFile(f)
+	}
 
 	return referenced, nil
+}
+
+// foldedPositionDeletes is what a v3 delete takes over from v2 position delete files.
+type foldedPositionDeletes struct {
+	// seeds maps a data file without a deletion vector to the positions its position delete files removed.
+	seeds map[string]*dv.RoaringPositionBitmap
+	// drop lists the file-scoped position delete files whose positions moved into a seed.
+	drop []iceberg.DataFile
+}
+
+// foldPositionDeletes collects the v2 position deletes of every file in partial that has no deletion vector yet.
+//
+// Like Java's BaseDVFileWriter, only file-scoped delete files (one target data file) are dropped. A
+// partition-scoped file can cover other data files, so it stays: readers ignore it for files with a vector
+// and still apply it to the rest. Dropping is safe because every seeded file gets a vector written.
+func foldPositionDeletes(ctx context.Context, fs io.IO, partial []iceberg.ManifestEntry, positional []iceberg.ManifestEntry, dvs liveDeletionVectors) (foldedPositionDeletes, error) {
+	var folded foldedPositionDeletes
+	if len(partial) == 0 || len(positional) == 0 {
+		return folded, nil
+	}
+	idx, err := buildPositionalDeleteIndex(positional)
+	if err != nil {
+		return folded, err
+	}
+
+	return foldIndexedPositionDeletes(ctx, fs, partial, idx, dvs)
+}
+
+// foldIndexedPositionDeletes is foldPositionDeletes for an already built position delete index.
+func foldIndexedPositionDeletes(ctx context.Context, fs io.IO, partial []iceberg.ManifestEntry, idx *positionalDeleteIndex, dvs liveDeletionVectors) (foldedPositionDeletes, error) {
+	var folded foldedPositionDeletes
+
+	// Gather each delete file's targets first, so a large partition-scoped file loads only the folded positions.
+	folded.seeds = make(map[string]*dv.RoaringPositionBitmap)
+	targets := make(map[string]map[string]struct{}) // delete file path -> target paths
+	matches := make(map[string][]iceberg.DataFile)  // target path -> its delete files
+	for _, entry := range partial {
+		path := entry.DataFile().FilePath()
+		if _, ok := dvs[path]; ok {
+			continue
+		}
+		matched, err := idx.forDataFile(entry)
+		if err != nil {
+			return folded, err
+		}
+		matches[path] = matched
+		for _, del := range matched {
+			if targets[del.FilePath()] == nil {
+				targets[del.FilePath()] = make(map[string]struct{})
+			}
+			targets[del.FilePath()][path] = struct{}{}
+		}
+	}
+
+	read := make(map[string]map[string]*dv.RoaringPositionBitmap) // delete file path -> target path -> positions
+	for _, entry := range partial {
+		path := entry.DataFile().FilePath()
+		for _, del := range matches[path] {
+			bitmaps, ok := read[del.FilePath()]
+			if !ok {
+				var err error
+				if bitmaps, err = readPositionDeleteBitmapsForPaths(ctx, fs, del, targets[del.FilePath()]); err != nil {
+					return folded, fmt.Errorf("failed to read position deletes from %s: %w", del.FilePath(), err)
+				}
+				read[del.FilePath()] = bitmaps
+			}
+			bitmap, ok := bitmaps[path]
+			if !ok {
+				continue
+			}
+			if folded.seeds[path] == nil {
+				folded.seeds[path] = dv.NewRoaringPositionBitmap()
+			}
+			folded.seeds[path].Or(bitmap)
+			if referencedDataFilePath(del) == path {
+				folded.drop = append(folded.drop, del)
+			}
+		}
+	}
+
+	return folded, nil
 }
 
 func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs io.IO, files []iceberg.DataFile, filter iceberg.BooleanExpression, caseSensitive bool, concurrency int) (seq2 iter.Seq2[arrow.RecordBatch, error], err error) {
@@ -1071,6 +1681,9 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 	if err != nil {
 		return nil, err
 	}
+	// The snapshot selects files on the target branch. The mutation predicate
+	// uses the current schema, which can have columns newer than that snapshot.
+	scan.useSnapshotSchema = new(false)
 	planned, err := scan.PlanFiles(ctx)
 	if err != nil {
 		return nil, err
@@ -1134,62 +1747,65 @@ func (t *Transaction) makePositionDeleteRecordsForFilter(ctx context.Context, fs
 		return nil, err
 	}
 
-	deletesPerFile, err := readAllDeleteFiles(ctx, fs, tasks, concurrency)
-	if err != nil {
-		// readAllDeleteFiles can return a partially-populated map alongside
-		// the error if some goroutines completed before the failure.
-		releasePerFilePosDeletes(deletesPerFile)
+	return func(yield func(arrow.RecordBatch, error) bool) {
+		deletesPerFile, err := readAllDeleteFiles(ctx, fs, tasks, concurrency)
+		if err != nil {
+			// readAllDeleteFiles can return a partially-populated map alongside
+			// the error if some goroutines completed before the failure.
+			releasePerFilePosDeletes(deletesPerFile)
+			yield(nil, err)
 
-		return nil, err
-	}
-
-	extSet := substrait.NewExtensionSet()
-
-	ctx, cancel := context.WithCancelCause(exprs.WithExtensionIDSet(ctx, extSet))
-	taskChan := make(chan tblutils.Enumerated[FileScanTask], len(tasks))
-
-	numWorkers := min(concurrency, len(tasks))
-	records := make(chan enumeratedRecord, numWorkers)
-
-	var wg sync.WaitGroup
-	wg.Add(numWorkers)
-	for range numWorkers {
-		go func() {
-			defer wg.Done()
-			sink := newRecordSink(records)
-			for {
-				if err := sink.reserve(ctx); err != nil {
-					return
-				}
-				select {
-				case <-ctx.Done():
-					return
-				case task, ok := <-taskChan:
-					if !ok {
-						return
-					}
-
-					if err := scanner.producePosDeletesFromTask(ctx, task, deletesPerFile[task.Value.File.FilePath()], sink, invariants); err != nil {
-						cancel(err)
-
-						return
-					}
-				}
-			}
-		}()
-	}
-
-	go func() {
-		for i, t := range tasks {
-			taskChan <- tblutils.Enumerated[FileScanTask]{
-				Value: t, Index: i, Last: i == len(tasks)-1,
-			}
+			return
 		}
-		close(taskChan)
 
-		wg.Wait()
-		close(records)
-	}()
+		extSet := substrait.NewExtensionSet()
 
-	return createIterator(ctx, uint(numWorkers), records, deletesPerFile, cancel, scanner.rowLimit), nil
+		scanCtx, cancel := context.WithCancelCause(exprs.WithExtensionIDSet(ctx, extSet))
+		taskChan := make(chan tblutils.Enumerated[FileScanTask], len(tasks))
+
+		numWorkers := min(concurrency, len(tasks))
+		records := make(chan enumeratedRecord, numWorkers)
+
+		var wg sync.WaitGroup
+		wg.Add(numWorkers)
+		for range numWorkers {
+			go func() {
+				defer wg.Done()
+				sink := newRecordSink(records)
+				for {
+					if err := sink.reserve(scanCtx); err != nil {
+						return
+					}
+					select {
+					case <-scanCtx.Done():
+						return
+					case task, ok := <-taskChan:
+						if !ok {
+							return
+						}
+
+						if err := scanner.producePosDeletesFromTask(scanCtx, task, deletesPerFile[task.Value.File.FilePath()], sink, invariants); err != nil {
+							cancel(err)
+
+							return
+						}
+					}
+				}
+			}()
+		}
+
+		go func() {
+			for i, t := range tasks {
+				taskChan <- tblutils.Enumerated[FileScanTask]{
+					Value: t, Index: i, Last: i == len(tasks)-1,
+				}
+			}
+			close(taskChan)
+
+			wg.Wait()
+			close(records)
+		}()
+
+		createIterator(scanCtx, uint(numWorkers), records, deletesPerFile, cancel, scanner.rowLimit)(yield)
+	}, nil
 }

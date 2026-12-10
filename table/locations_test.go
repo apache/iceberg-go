@@ -25,9 +25,9 @@ import (
 	"testing"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -156,29 +156,32 @@ func TestLocationProviderMetadataLocationTrailingSlash(t *testing.T) {
 	assert.Equal(t, "s3://table-location/custom/path/metadata.json", provider.NewMetadataLocation("metadata.json"))
 }
 
-func TestLocationProviderMetadataFileLocation(t *testing.T) {
-	uuid.SetRand(strings.NewReader("0123456789abcdefghijkl"))
-	defer uuid.SetRand(nil)
+func assertMetadataFileLocation(t *testing.T, prefix, loc string) {
+	t.Helper()
 
+	require.True(t, strings.HasPrefix(loc, prefix), "location %q must start with %q", loc, prefix)
+	require.True(t, strings.HasSuffix(loc, ".metadata.json"), "location %q must end with .metadata.json", loc)
+	_, err := uuid.Parse(strings.TrimSuffix(strings.TrimPrefix(loc, prefix), ".metadata.json"))
+	assert.NoError(t, err)
+}
+
+func TestLocationProviderMetadataFileLocation(t *testing.T) {
 	provider, err := table.LoadLocationProvider("table_location", nil)
 	require.NoError(t, err)
 
 	loc, err := provider.NewTableMetadataFileLocation(1)
 	require.NoError(t, err)
-	assert.Equal(t, "table_location/metadata/00001-30313233-3435-4637-b839-616263646566.metadata.json", loc)
+	assertMetadataFileLocation(t, "table_location/metadata/00001-", loc)
 }
 
 func TestLocationProviderMetadataFileLocationCustomPath(t *testing.T) {
-	uuid.SetRand(strings.NewReader("0123456789abcdefghijkl"))
-	defer uuid.SetRand(nil)
-
 	provider, err := table.LoadLocationProvider("table_location",
 		iceberg.Properties{table.WriteMetadataPathKey: "s3://table-location/custom/path/"})
 	require.NoError(t, err)
 
 	loc, err := provider.NewTableMetadataFileLocation(1)
 	require.NoError(t, err)
-	assert.Equal(t, "s3://table-location/custom/path/00001-30313233-3435-4637-b839-616263646566.metadata.json", loc)
+	assertMetadataFileLocation(t, "s3://table-location/custom/path/00001-", loc)
 }
 
 func TestObjectStoreLocationProvider(t *testing.T) {

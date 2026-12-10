@@ -60,7 +60,7 @@ func TestPositionDeleteColumnIndices(t *testing.T) {
 
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			filePathIndex, posIndex, err := positionDeleteColumnIndices(arrow.NewSchema(test.fields, nil))
+			filePathIndex, posIndex, err := internal.PositionDeleteColumnIndices(arrow.NewSchema(test.fields, nil))
 			if test.wantErr != "" {
 				require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
 				require.ErrorContains(t, err, test.wantErr)
@@ -459,11 +459,11 @@ func TestPositionDeleteRowGroupTesterUsesFilePathStats(t *testing.T) {
 	require.NoError(t, err)
 	require.NotNil(t, tester)
 
-	use, err := tester.StatsFn(reader.MetaData().RowGroup(0), []int{0, 1})
+	use, err := tester.StatsFn(reader.MetaData(), 0, []int{0, 1})
 	require.NoError(t, err)
 	assert.False(t, use)
 
-	use, err = tester.StatsFn(reader.MetaData().RowGroup(1), []int{0, 1})
+	use, err = tester.StatsFn(reader.MetaData(), 1, []int{0, 1})
 	require.NoError(t, err)
 	assert.True(t, use)
 }
@@ -647,7 +647,7 @@ func TestPositionDeleteRowGroupTesterUsesFilePathBloomFilters(t *testing.T) {
 				tester.BloomPreds = nil
 			}
 			for i := range fileMetadata.RowGroups {
-				use, err := tester.StatsFn(fileMetadata.RowGroup(i), []int{0, 1})
+				use, err := tester.StatsFn(fileMetadata, i, []int{0, 1})
 				require.NoError(t, err)
 				require.True(t, use, "statistics must not prune either row group")
 			}

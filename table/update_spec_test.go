@@ -20,6 +20,8 @@ package table_test
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
+	"strconv"
 	"testing"
 
 	"github.com/apache/iceberg-go"
@@ -242,6 +244,82 @@ func TestUpdateSpecReplacesTimeTransformOverV1VoidTombstone(t *testing.T) {
 	assert.Equal(t, "ts_month", newSpec.Field(1).Name)
 	assert.Equal(t, iceberg.MonthTransform{}, newSpec.Field(1).Transform)
 	assert.Equal(t, 3, newSpec.Field(1).FirstSourceID())
+}
+
+// Mirrors Java's TestUpdatePartitionSpec.testRemoveAndUpdateWithDifferentTransformation.
+func TestUpdateSpecRemoveAndAddWithSameName(t *testing.T) {
+	for _, formatVersion := range []int{1, 2} {
+		t.Run(fmt.Sprintf("v%d", formatVersion), func(t *testing.T) {
+			baseSpec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+				SourceIDs: []int{3},
+				FieldID:   iceberg.PartitionDataIDStart,
+				Name:      "ts_transformed",
+				Transform: iceberg.MonthTransform{},
+			})
+			meta, err := table.NewMetadata(testSchema, &baseSpec, table.UnsortedSortOrder, "",
+				iceberg.Properties{"format-version": strconv.Itoa(formatVersion)})
+			require.NoError(t, err)
+			require.Equal(t, formatVersion, meta.FormatVersion())
+			tbl := table.New([]string{"month_partitioned"}, meta, "", nil, nil)
+
+			specUpdate := table.NewUpdateSpec(tbl.NewTransaction(), false).
+				RemoveField("ts_transformed").
+				AddField("ts", iceberg.DayTransform{}, "ts_transformed")
+			_, _, err = specUpdate.BuildUpdates()
+			require.NoError(t, err)
+
+			newSpec, err := specUpdate.Apply()
+			require.NoError(t, err)
+
+			if formatVersion == 1 {
+				require.Equal(t, 2, newSpec.NumFields())
+				assert.Equal(t, "ts_transformed_1000", newSpec.Field(0).Name)
+				assert.Equal(t, iceberg.PartitionDataIDStart, newSpec.Field(0).FieldID)
+				assert.Equal(t, iceberg.VoidTransform{}, newSpec.Field(0).Transform)
+				assert.Equal(t, "ts_transformed", newSpec.Field(1).Name)
+				assert.Equal(t, iceberg.PartitionDataIDStart+1, newSpec.Field(1).FieldID)
+				assert.Equal(t, iceberg.DayTransform{}, newSpec.Field(1).Transform)
+			} else {
+				require.Equal(t, 1, newSpec.NumFields())
+				assert.Equal(t, "ts_transformed", newSpec.Field(0).Name)
+				assert.Equal(t, iceberg.DayTransform{}, newSpec.Field(0).Transform)
+				assert.Equal(t, iceberg.PartitionDataIDStart+1, newSpec.Field(0).FieldID)
+			}
+		})
+	}
+}
+
+// Java's addField does not guard the rename target either: if <name>_<field-id> is
+// already taken, the v1 update fails on the duplicate name.
+func TestUpdateSpecRemoveAndAddWithSameNameRenameTargetTaken(t *testing.T) {
+	baseSpec := iceberg.NewPartitionSpec(
+		iceberg.PartitionField{
+			SourceIDs: []int{3},
+			FieldID:   iceberg.PartitionDataIDStart,
+			Name:      "ts_transformed",
+			Transform: iceberg.MonthTransform{},
+		},
+		iceberg.PartitionField{
+			SourceIDs: []int{1},
+			FieldID:   iceberg.PartitionDataIDStart + 1,
+			Name:      "ts_transformed_1000",
+			Transform: iceberg.IdentityTransform{},
+		},
+	)
+	meta, err := table.NewMetadata(testSchema, &baseSpec, table.UnsortedSortOrder, "",
+		iceberg.Properties{"format-version": "1"})
+	require.NoError(t, err)
+	tbl := table.New([]string{"month_partitioned"}, meta, "", nil, nil)
+
+	specUpdate := table.NewUpdateSpec(tbl.NewTransaction(), false).
+		RemoveField("ts_transformed").
+		AddField("ts", iceberg.DayTransform{}, "ts_transformed")
+
+	_, _, err = specUpdate.BuildUpdates()
+	require.ErrorContains(t, err, "partition name has to be unique: ts_transformed_1000")
+
+	_, err = specUpdate.Apply()
+	require.ErrorContains(t, err, "partition name has to be unique: ts_transformed_1000")
 }
 
 // Iceberg-Java writes this metadata today, so loading it has to keep working: the

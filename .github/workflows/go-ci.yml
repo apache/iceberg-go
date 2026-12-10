@@ -22,6 +22,7 @@ on:
     branches:
       - 'main'
   pull_request:
+  merge_group:
 
 concurrency:
   group: ${{ github.repository }}-${{ github.head_ref || github.sha }}-${{ github.workflow }}
@@ -46,7 +47,7 @@ jobs:
       max-parallel: 15
       fail-fast: false
       matrix:
-        go: [ '1.26.8', '1.27.1' ]
+        go: [ '1.26.12', '1.27.5' ]
         os:
           - 'ubuntu-latest'
           - 'macos-latest'
@@ -57,7 +58,7 @@ jobs:
       with:
         persist-credentials: false
     - name: Install Go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
         go-version: ${{ matrix.go }}
         # Caching is managed explicitly below so saves can be gated to main and
@@ -91,11 +92,33 @@ jobs:
     - name: Run tests with race detector 
       run: make test-race
     - name: Run Arrow ownership assertions
-      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.1'
+      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.5'
       run: make test-assert
     - name: Vet (including integration-tagged files)
-      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.1'
+      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.5'
       run: make vet
+    # Bump the ref to adopt new iceberg-verification fixtures.
+    - name: Check out iceberg-verification
+      id: verification-checkout
+      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.5'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: apache/iceberg-verification
+        ref: fb0be4d6cb2af5529a176b976b4a775dc87b778f
+        path: .iceberg-verification
+        persist-credentials: false
+    - name: Read iceberg-verification reference tables
+      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.5'
+      env:
+        ICEBERG_VERIFICATION_DIR: ${{ github.workspace }}/.iceberg-verification
+      run: |
+        ln -s "$ICEBERG_VERIFICATION_DIR" /tmp/iceberg-verification
+        go test -v -run '^TestReferenceTables$' ./table
+    - name: Run iceberg-verification fixtures
+      if: ${{ !cancelled() && steps.verification-checkout.outcome == 'success' }}
+      env:
+        ICEBERG_VERIFICATION_DIR: ${{ github.workspace }}/.iceberg-verification
+      run: go test -v -run '^TestVerification(Types|Schema)$' .
     - name: Save Go module and build cache
       if: github.ref == 'refs/heads/main'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -127,9 +150,9 @@ jobs:
       with:
         persist-credentials: false
     - name: Install Go
-      uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: '1.27.1'
+        go-version: '1.27.5'
         cache: false
     - name: Restore Go module and build cache
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -154,3 +177,17 @@ jobs:
           ${{ github.workspace }}/.gocache/mod
           ${{ github.workspace }}/.gocache/build
         key: go-cross-s390x-${{ hashFiles('go.sum') }}
+
+  go-ci-required:
+    if: ${{ always() }}
+    needs: [lint-and-test, cross-compile]
+    runs-on: ubuntu-slim
+    steps:
+    - name: Verify Go CI jobs succeeded
+      env:
+        RESULTS: ${{ join(needs.*.result, ' ') }}
+      run: |
+        read -ra results <<< "$RESULTS"
+        for result in "${results[@]}"; do
+          test "$result" = "success"
+        done

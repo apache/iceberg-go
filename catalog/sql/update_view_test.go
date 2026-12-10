@@ -22,14 +22,15 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table"
 	"github.com/apache/iceberg-go/view"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/uptrace/bun"
 )
@@ -86,6 +87,24 @@ func TestUpdateViewVersionsAndRollback(t *testing.T) {
 	require.EqualValues(t, 1, rolledBack.CurrentVersion().VersionID)
 	require.Len(t, rolledBack.Metadata().VersionLog(), 3)
 	require.Len(t, rolledBack.Versions(), 2)
+}
+
+func TestUpdateViewRejectsDuplicateFieldIDs(t *testing.T) {
+	// A view schema with two fields at ID 0 would be written and then fail to
+	// load, so UpdateView must fail and leave the view unchanged.
+	cat := newNamespaceRaceCatalog(t)
+	created := createUpdateTestView(t, cat)
+
+	dup := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 0, Name: "a", Type: iceberg.PrimitiveTypes.Int32},
+		iceberg.NestedField{ID: 0, Name: "b", Type: iceberg.PrimitiveTypes.String})
+	_, err := cat.UpdateView(t.Context(), created.Identifier(), nil, []view.Update{view.NewAddSchemaUpdate(dup)})
+	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+	require.ErrorContains(t, err, "multiple fields for id 0: a and b")
+
+	loaded, err := cat.LoadView(t.Context(), created.Identifier())
+	require.NoError(t, err)
+	require.Equal(t, created.MetadataLocation(), loaded.MetadataLocation())
 }
 
 func TestUpdateViewRequirementsAndNoop(t *testing.T) {
@@ -162,15 +181,21 @@ func TestUpdateViewRetentionAndMetadataLocation(t *testing.T) {
 
 type viewUpdateContextKey struct{}
 
+// viewUpdateHook pauses the loser at its first iceberg_tables UPDATE, which on SQLite
+// is the write-lock statement, so the winner commits before the loser takes the lock
+// and the loser's compare-and-swap then finds the metadata location moved.
 type viewUpdateHook struct {
 	staged  chan struct{}
 	release chan struct{}
+	once    sync.Once
 }
 
 func (h *viewUpdateHook) BeforeQuery(ctx context.Context, event *bun.QueryEvent) context.Context {
 	if ctx.Value(viewUpdateContextKey{}) == true && event.Operation() == "UPDATE" && strings.Contains(event.Query, "iceberg_tables") {
-		close(h.staged)
-		<-h.release
+		h.once.Do(func() {
+			close(h.staged)
+			<-h.release
+		})
 	}
 
 	return ctx

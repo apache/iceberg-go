@@ -42,8 +42,8 @@ import (
 	pqschema "github.com/apache/arrow-go/v18/parquet/schema"
 	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1735,7 +1735,7 @@ func TestShreddedVariantWriteScalarBounds(t *testing.T) {
 		{"timestamp-ntz", func(b *variant.Builder) error {
 			return b.AppendTimestamp(arrow.Timestamp(1700000000000000), true, false)
 		}},
-		{"uuid", func(b *variant.Builder) error { return b.AppendUUID(uid) }},
+		{"uuid", func(b *variant.Builder) error { return uuid.PassTo(b.AppendUUID, uid) }},
 		{"decimal4", func(b *variant.Builder) error { return b.AppendDecimal4(2, decimal.Decimal32(12345)) }},
 		{"decimal8", func(b *variant.Builder) error { return b.AppendDecimal8(0, decimal.Decimal64(123456789012)) }},
 	}

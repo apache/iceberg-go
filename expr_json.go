@@ -28,8 +28,6 @@ import (
 	"sort"
 	"strings"
 	"time"
-
-	"github.com/google/uuid"
 )
 
 // JSON for boolean expressions, used as the "filter" of a REST scan-planning
@@ -284,17 +282,19 @@ func (r Reference) MarshalJSON() ([]byte, error) { return json.Marshal(string(r)
 
 func (b *boundRef[T]) MarshalJSON() ([]byte, error) { return json.Marshal(b.fullName) }
 
-func (b *BoundTransform) MarshalJSON() ([]byte, error) {
-	ref := b.term.Ref()
-	name := ref.Field().Name
+func boundRefName(ref BoundReference) string {
 	if named, ok := ref.(interface{ referenceName() string }); ok {
-		name = named.referenceName()
+		return named.referenceName()
 	}
 
+	return ref.Field().Name
+}
+
+func (b *BoundTransform) MarshalJSON() ([]byte, error) {
 	return json.Marshal(transformNode{
 		Type:      exprKeyTransform,
 		Transform: b.transform.String(),
-		Term:      name,
+		Term:      boundRefName(b.term.Ref()),
 	})
 }
 
@@ -329,7 +329,7 @@ func (l Float32Literal) MarshalJSON() ([]byte, error) {
 		return nil, fmt.Errorf("%w: cannot serialize non-finite float %v", ErrInvalidArgument, f)
 	}
 
-	return json.Marshal(float32(l))
+	return marshalJSONFloat(float32(l))
 }
 
 func (l Float64Literal) MarshalJSON() ([]byte, error) {
@@ -337,7 +337,22 @@ func (l Float64Literal) MarshalJSON() ([]byte, error) {
 		return nil, fmt.Errorf("%w: cannot serialize non-finite float %v", ErrInvalidArgument, f)
 	}
 
-	return json.Marshal(float64(l))
+	return marshalJSONFloat(float64(l))
+}
+
+// marshalJSONFloat writes a float or double so it always has a fraction or an
+// exponent: 1.0 is written as 1.0, not 1. The spec allows any JSON number,
+// but Java's SingleValueParser rejects 1 for a float or double.
+func marshalJSONFloat[T float32 | float64](f T) ([]byte, error) {
+	b, err := json.Marshal(f)
+	if err != nil {
+		return nil, err
+	}
+	if !bytes.ContainsAny(b, ".eE") {
+		b = append(b, ".0"...)
+	}
+
+	return b, nil
 }
 
 func (l DateLiteral) MarshalJSON() ([]byte, error) {
@@ -360,7 +375,7 @@ func (TimestampNsLiteral) MarshalJSON() ([]byte, error) {
 }
 
 func (l UUIDLiteral) MarshalJSON() ([]byte, error) {
-	return json.Marshal(uuid.UUID(l).String())
+	return json.Marshal(UUID(l).String())
 }
 
 func (l FixedLiteral) MarshalJSON() ([]byte, error) {

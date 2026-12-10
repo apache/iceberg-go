@@ -26,9 +26,9 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	tblutils "github.com/apache/iceberg-go/table/internal"
-	"github.com/google/uuid"
 )
 
 type benchmarkNoopDataFileFormat struct {
@@ -82,7 +82,7 @@ func BenchmarkDefaultDataFileWriter(b *testing.B) {
 	for i := 0; b.Loop(); i++ {
 		record.Retain()
 		_, err := writer.writeFile(b.Context(), nil, WriteTask{
-			Uuid: writeUUID, ID: i, FileCount: 1, Schema: schema,
+			UUID: writeUUID, ID: i, FileCount: 1, Schema: schema,
 			Batches: []arrow.RecordBatch{record},
 		})
 		if err != nil {
