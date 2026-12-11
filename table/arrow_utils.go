@@ -1569,11 +1569,12 @@ func toRequestedSchema(ctx context.Context, requested, fileSchema *iceberg.Schem
 // converted to requested by convertPartitionConstants. A requested field the
 // file does not store takes its partition value before any default.
 func projectToRequestedSchema(ctx context.Context, requested, fileSchema *iceberg.Schema, batch arrow.RecordBatch, opts SchemaOptions, targetArrowSchema *arrow.Schema, partitionConstants map[int]any) (arrow.RecordBatch, error) {
-	if targetArrowSchema != nil && arrowSchemaEqual(batch.Schema(), targetArrowSchema) &&
-		columnsMatchSchema(batch, targetArrowSchema) && !hasOversizedColumn(batch) {
-		batch.Retain()
+	if targetArrowSchema != nil && arrowSchemaEqual(batch.Schema(), targetArrowSchema) {
+		if schemaMatches, oversized := inspectBatchColumns(batch, targetArrowSchema); schemaMatches && !oversized {
+			batch.Retain()
 
-		return batch, nil
+			return batch, nil
+		}
 	}
 
 	st := array.RecordToStructArray(batch)
@@ -1671,18 +1672,20 @@ type relabelNode struct {
 // recordProjector caches schema classification for repeated projection of record
 // batches against a fixed requested/file schema pair on a single goroutine.
 type recordProjector struct {
-	requested         *iceberg.Schema
-	fileSchema        *iceberg.Schema
-	opts              SchemaOptions
-	targetArrowSchema *arrow.Schema
+	requested          *iceberg.Schema
+	fileSchema         *iceberg.Schema
+	opts               SchemaOptions
+	targetArrowSchema  *arrow.Schema
+	partitionConstants map[int]any
 
-	targetChecked   bool
-	targetValid     bool
 	lastInputSchema *arrow.Schema
 	tier            projectionTier
 	relabelNodes    []*relabelNode
 }
 
+// newRecordProjector constructs a projector for batches targeting requested.
+// When non-nil, targetArrowSchema must have been derived from requested via
+// SchemaToArrowSchemaWithOptions with options matching opts.
 func newRecordProjector(requested, fileSchema *iceberg.Schema, opts SchemaOptions, targetArrowSchema *arrow.Schema) *recordProjector {
 	return &recordProjector{
 		requested:         requested,
@@ -1690,29 +1693,6 @@ func newRecordProjector(requested, fileSchema *iceberg.Schema, opts SchemaOption
 		opts:              opts,
 		targetArrowSchema: targetArrowSchema,
 	}
-}
-
-func (p *recordProjector) hasValidTargetSchema() bool {
-	if p.targetChecked {
-		return p.targetValid
-	}
-	p.targetChecked = true
-	// Full projection strips top-level metadata via RecordFromStructArray(..., nil).
-	if p.targetArrowSchema == nil || p.requested == nil || p.targetArrowSchema.HasMetadata() {
-		return false
-	}
-	expected, err := SchemaToArrowSchemaWithOptions(p.requested, ArrowSchemaOptions{
-		IncludeFieldIDs:    p.opts.IncludeFieldIDs,
-		UseLargeTypes:      p.opts.UseLargeTypes,
-		TableProperties:    p.opts.TableProperties,
-		dictionaryFieldIDs: p.opts.dictionaryFieldIDs,
-	})
-	if err != nil {
-		return false
-	}
-	p.targetValid = arrowSchemaEqual(p.targetArrowSchema, expected)
-
-	return p.targetValid
 }
 
 func (p *recordProjector) project(ctx context.Context, batch arrow.RecordBatch) (arrow.RecordBatch, error) {
@@ -1725,23 +1705,25 @@ func (p *recordProjector) project(ctx context.Context, batch arrow.RecordBatch) 
 		}
 	}
 
-	if p.tier != projectionFull && !columnsMatchSchema(batch, inSchema) {
-		return projectToRequestedSchema(ctx, p.requested, p.fileSchema, batch, p.opts, nil, nil)
+	if p.tier == projectionFull {
+		return projectToRequestedSchema(ctx, p.requested, p.fileSchema, batch, p.opts, nil, p.partitionConstants)
 	}
 
-	switch p.tier {
-	case projectionIdentity:
-		if hasOversizedColumn(batch) {
+	schemaMatches, oversized := inspectBatchColumns(batch, inSchema)
+	if !schemaMatches {
+		return projectToRequestedSchema(ctx, p.requested, p.fileSchema, batch, p.opts, nil, p.partitionConstants)
+	}
+
+	if p.tier == projectionIdentity {
+		if oversized {
 			return batch.NewSlice(0, batch.NumRows()), nil
 		}
 		batch.Retain()
 
 		return batch, nil
-	case projectionRelabel:
-		return p.relabel(batch), nil
-	default:
-		return projectToRequestedSchema(ctx, p.requested, p.fileSchema, batch, p.opts, nil, nil)
 	}
+
+	return p.relabel(batch, oversized), nil
 }
 
 func (p *recordProjector) classify(inSchema *arrow.Schema) {
@@ -1766,32 +1748,47 @@ func (p *recordProjector) classify(inSchema *arrow.Schema) {
 }
 
 func (p *recordProjector) buildRelabelPlan(inSchema *arrow.Schema) ([]*relabelNode, bool) {
-	if !p.hasValidTargetSchema() || p.fileSchema == nil || inSchema == nil {
+	// Full projection strips top-level metadata via RecordFromStructArray(..., nil).
+	if p.targetArrowSchema == nil || p.requested == nil || p.targetArrowSchema.HasMetadata() ||
+		p.fileSchema == nil || inSchema == nil {
 		return nil, false
 	}
 
-	inFields := inSchema.Fields()
-	tgtFields := p.targetArrowSchema.Fields()
-	reqFields := p.requested.Fields()
-	fileFields := p.fileSchema.Fields()
-	if len(inFields) != len(tgtFields) || len(inFields) != len(reqFields) || len(inFields) != len(fileFields) {
+	reqFields := p.requested.FieldsRef(internal.SchemaRef{})
+	fileFields := p.fileSchema.FieldsRef(internal.SchemaRef{})
+	numFields := inSchema.NumFields()
+	if numFields != p.targetArrowSchema.NumFields() || numFields != len(reqFields) || numFields != len(fileFields) {
 		return nil, false
 	}
 
-	nodes := make([]*relabelNode, len(inFields))
-	for i := range inFields {
-		node, ok := buildFieldRelabelNode(inFields[i], tgtFields[i], reqFields[i], fileFields[i])
+	var nodes []*relabelNode
+	for i := range numFields {
+		node, ok := buildFieldRelabelNode(inSchema.Field(i), p.targetArrowSchema.Field(i), reqFields[i], fileFields[i])
 		if !ok {
 			return nil, false
 		}
-		nodes[i] = node
+		if node != nil {
+			if nodes == nil {
+				nodes = make([]*relabelNode, numFields)
+			}
+			nodes[i] = node
+		}
 	}
 
 	return nodes, true
 }
 
-func (p *recordProjector) relabel(batch arrow.RecordBatch) arrow.RecordBatch {
+func (p *recordProjector) relabel(batch arrow.RecordBatch, oversized bool) arrow.RecordBatch {
 	numRows := batch.NumRows()
+	if len(p.relabelNodes) == 0 {
+		if oversized {
+			batch = batch.NewSlice(0, numRows)
+			defer batch.Release()
+		}
+
+		return array.NewRecordBatch(p.targetArrowSchema, batch.Columns(), numRows)
+	}
+
 	cols := make([]arrow.Array, len(p.relabelNodes))
 	defer func() {
 		for _, col := range cols {
@@ -1804,7 +1801,7 @@ func (p *recordProjector) relabel(batch arrow.RecordBatch) arrow.RecordBatch {
 	for i, node := range p.relabelNodes {
 		col := batch.Column(i)
 		trimmed := false
-		if int64(col.Len()) > numRows {
+		if oversized && int64(col.Len()) > numRows {
 			col = array.NewSlice(col, 0, numRows)
 			trimmed = true
 		}
@@ -1827,30 +1824,24 @@ func (p *recordProjector) relabel(batch arrow.RecordBatch) arrow.RecordBatch {
 	return array.NewRecordBatch(p.targetArrowSchema, cols, numRows)
 }
 
-func hasOversizedColumn(batch arrow.RecordBatch) bool {
+func inspectBatchColumns(batch arrow.RecordBatch, sc *arrow.Schema) (schemaMatches, oversized bool) {
+	cols := batch.Columns()
+	if len(cols) != sc.NumFields() {
+		return false, false
+	}
 	numRows := batch.NumRows()
-	for i := range int(batch.NumCols()) {
-		if int64(batch.Column(i).Len()) > numRows {
-			return true
-		}
-	}
-
-	return false
-}
-
-func columnsMatchSchema(batch arrow.RecordBatch, sc *arrow.Schema) bool {
-	if int(batch.NumCols()) != sc.NumFields() {
-		return false
-	}
-	for i := range int(batch.NumCols()) {
-		colType := batch.Column(i).DataType()
+	for i, col := range cols {
+		colType := col.DataType()
 		fieldType := sc.Field(i).Type
 		if colType != fieldType && !arrowTypeExactEqual(colType, fieldType) {
-			return false
+			return false, false
+		}
+		if int64(col.Len()) > numRows {
+			oversized = true
 		}
 	}
 
-	return true
+	return true, oversized
 }
 
 func relabelArrayData(data arrow.ArrayData, node *relabelNode) arrow.ArrayData {
