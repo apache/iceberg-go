@@ -131,10 +131,11 @@ func (t *Transaction) RewritePositionDeleteFiles(
 	if meta.formatVersion != 2 {
 		return nil, fmt.Errorf("%w: position delete rewrites require v2 table format", iceberg.ErrNotImplemented)
 	}
-	if err := tblutils.ValidateParquetReadProperties(meta.props); err != nil {
+	parquetCfg, err := tblutils.ParseParquetReadConfig(meta.props)
+	if err != nil {
 		return nil, err
 	}
-	ctx = tblutils.WithTableProperties(ctx, meta.props)
+	ctx = tblutils.WithParquetReadConfig(ctx, parquetCfg)
 
 	if opts.MinInputFiles <= 0 {
 		opts.MinInputFiles = 2

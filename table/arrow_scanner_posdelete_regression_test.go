@@ -170,10 +170,9 @@ func TestReadDeletesForPathsMatchesFilePathsExactly(t *testing.T) {
 
 func TestReadDeletesForPathsHandlesDictionaryFilePath(t *testing.T) {
 	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
-	ctx := internal.WithTableProperties(
-		compute.WithAllocator(t.Context(), mem),
-		iceberg.Properties{internal.ParquetBatchSizeKey: "2"},
-	)
+	cfg, err := internal.ParseParquetReadConfig(iceberg.Properties{internal.ParquetBatchSizeKey: "2"})
+	require.NoError(t, err)
+	ctx := internal.WithParquetReadConfig(compute.WithAllocator(t.Context(), mem), cfg)
 	defer mem.AssertSize(t, 0)
 
 	deletePath := "mem://bucket/deletes/dictionary-filtered.parquet"
@@ -471,7 +470,9 @@ func TestPositionDeleteRowGroupTesterUsesFilePathStats(t *testing.T) {
 func TestReadDeletesProjectsColumnsAndAccumulatesBatches(t *testing.T) {
 	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 	ctx := compute.WithAllocator(t.Context(), mem)
-	ctx = internal.WithTableProperties(ctx, iceberg.Properties{ParquetBatchSizeKey: "2"})
+	cfg, err := internal.ParseParquetReadConfig(iceberg.Properties{ParquetBatchSizeKey: "2"})
+	require.NoError(t, err)
+	ctx = internal.WithParquetReadConfig(ctx, cfg)
 	defer mem.AssertSize(t, 0)
 
 	deleteSchema := arrow.NewSchema([]arrow.Field{
@@ -533,7 +534,9 @@ func TestReadDeletesProjectsColumnsAndAccumulatesBatches(t *testing.T) {
 func TestReadDeletesHandlesDictionaryEncodedFilePath(t *testing.T) {
 	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 	ctx := compute.WithAllocator(t.Context(), mem)
-	ctx = internal.WithTableProperties(ctx, iceberg.Properties{ParquetBatchSizeKey: "2"})
+	cfg, err := internal.ParseParquetReadConfig(iceberg.Properties{ParquetBatchSizeKey: "2"})
+	require.NoError(t, err)
+	ctx = internal.WithParquetReadConfig(ctx, cfg)
 	defer mem.AssertSize(t, 0)
 
 	deleteSchema := arrow.NewSchema([]arrow.Field{
@@ -580,7 +583,9 @@ func TestReadDeletesHandlesDictionaryEncodedFilePath(t *testing.T) {
 func TestReadDeletesHandlesReversedPhysicalSchema(t *testing.T) {
 	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
 	ctx := compute.WithAllocator(t.Context(), mem)
-	ctx = internal.WithTableProperties(ctx, iceberg.Properties{ParquetBatchSizeKey: "2"})
+	cfg, err := internal.ParseParquetReadConfig(iceberg.Properties{ParquetBatchSizeKey: "2"})
+	require.NoError(t, err)
+	ctx = internal.WithParquetReadConfig(ctx, cfg)
 	defer mem.AssertSize(t, 0)
 
 	deleteSchema := arrow.NewSchema([]arrow.Field{
