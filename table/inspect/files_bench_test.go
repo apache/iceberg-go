@@ -18,12 +18,14 @@
 package inspect
 
 import (
+	"context"
 	"fmt"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
+	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 )
 
@@ -146,6 +148,51 @@ func BenchmarkInspectContentFileAppenderMixedPartitions(b *testing.B) {
 					b.Fatalf("got %d rows, want %d", record.NumRows(), len(files))
 				}
 				record.Release()
+			}
+		})
+	}
+}
+
+// BenchmarkInspectFilesManifestEntries measures manifest decoding and Arrow
+// batch construction with and without simulated remote open latency.
+func BenchmarkInspectFilesManifestEntries(b *testing.B) {
+	const manifestCount = 32
+	delayed := benchmarkInspectPartitionTable(b, manifestCount)
+	fs, err := delayed.FS(b.Context())
+	if err != nil {
+		b.Fatal(err)
+	}
+	tracked := fs.(*inspectPartitionManifestTrackingIO)
+	noDelay := withFS(delayed, func(context.Context) (iceio.IO, error) { return tracked.IO, nil })
+
+	for _, tc := range []struct {
+		name string
+		tbl  *table.Table
+	}{
+		{name: "manifests=32/open-delay=0ms", tbl: noDelay},
+		{name: "manifests=32/open-delay=10ms", tbl: delayed},
+	} {
+		b.Run(tc.name, func(b *testing.B) {
+			ctx := b.Context()
+			b.ReportAllocs()
+			for b.Loop() {
+				reader, err := Files(ctx, tc.tbl)
+				if err != nil {
+					b.Fatal(err)
+				}
+
+				var rows int64
+				for reader.Next() {
+					rows += reader.RecordBatch().NumRows()
+				}
+				err = reader.Err()
+				reader.Release()
+				if err != nil {
+					b.Fatal(err)
+				}
+				if rows != manifestCount {
+					b.Fatalf("got %d rows, want %d", rows, manifestCount)
+				}
 			}
 		})
 	}
