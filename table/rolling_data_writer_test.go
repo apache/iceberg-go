@@ -275,6 +275,31 @@ func (s *RollingDataWriterTestSuite) TestNewWriterFactoryReturnsErrorForInvalidF
 	s.ErrorContains(err, "withFactoryFileSchema")
 }
 
+func (s *RollingDataWriterTestSuite) TestNewWriterFactoryRejectsUnsupportedFormat() {
+	loc := filepath.ToSlash(s.T().TempDir())
+	spec := iceberg.NewPartitionSpec()
+	schema := iceberg.NewSchema(0, iceberg.NestedField{
+		ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true,
+	})
+	args := recordWritingArgs{
+		fs:      iceio.LocalFS{},
+		counter: internal.Counter(0),
+	}
+
+	for _, format := range []string{"avro", "orc"} {
+		meta, err := NewMetadata(schema, &spec, UnsortedSortOrder, loc,
+			iceberg.Properties{WriteFormatDefaultKey: format})
+		s.Require().NoError(err)
+		metaBuilder, err := MetadataBuilderFromBase(meta, "")
+		s.Require().NoError(err)
+
+		factory, err := newWriterFactory(loc, args, metaBuilder, schema, 1024*1024)
+		s.Require().ErrorIs(err, iceberg.ErrNotImplemented)
+		s.ErrorContains(err, WriteFormatDefaultKey+"="+format)
+		s.Nil(factory)
+	}
+}
+
 func (s *RollingDataWriterTestSuite) TestCloseAllFinishesQueuedRecordsWithoutCancellingContext() {
 	arrSchema := arrow.NewSchema([]arrow.Field{
 		{Name: "id", Type: arrow.PrimitiveTypes.Int32, Nullable: true},

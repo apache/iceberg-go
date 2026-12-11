@@ -112,14 +112,31 @@ func withEqualityFieldIDs(ids []int) dataFileWriterOption {
 	}
 }
 
+// writeFileFormat returns the file format that write.format.default selects.
+// Only Parquet files can be written.
+func writeFileFormat(props iceberg.Properties) (iceberg.FileFormat, tblutils.FileFormat, error) {
+	value := props.Get(WriteFormatDefaultKey, WriteFormatDefaultDefault)
+	fileFormat, err := iceberg.FileFormatFromString(value)
+	if err != nil {
+		return "", nil, err
+	}
+
+	format := tblutils.GetFileFormat(fileFormat)
+	if format == nil {
+		return "", nil, fmt.Errorf("%w: %s=%s, only Parquet files can be written",
+			iceberg.ErrNotImplemented, WriteFormatDefaultKey, value)
+	}
+
+	return fileFormat, format, nil
+}
+
 func newDataFileWriter(rootLocation string, fs io.WriteFileIO, meta *MetadataBuilder, props iceberg.Properties, opts ...dataFileWriterOption) (*defaultDataFileWriter, error) {
 	locProvider, err := LoadLocationProvider(rootLocation, props)
 	if err != nil {
 		return nil, err
 	}
 
-	fileFormat, err := iceberg.FileFormatFromString(
-		props.Get(WriteFormatDefaultKey, WriteFormatDefaultDefault))
+	fileFormat, format, err := writeFileFormat(props)
 	if err != nil {
 		return nil, err
 	}
@@ -129,7 +146,7 @@ func newDataFileWriter(rootLocation string, fs io.WriteFileIO, meta *MetadataBui
 		fileSchema:     meta.CurrentSchema(),
 		propertySchema: meta.CurrentSchema(),
 		fileFormat:     fileFormat,
-		format:         tblutils.GetFileFormat(fileFormat),
+		format:         format,
 		content:        iceberg.EntryContentData,
 		props:          props,
 	}

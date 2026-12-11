@@ -3027,7 +3027,9 @@ func recordsToDataFiles(ctx context.Context, rootLocation string, meta *Metadata
 
 	factory, err := newWriterFactory(rootLocation, args, meta, taskSchema, targetFileSize, args.factoryOpts...)
 	if err != nil {
-		panic(err)
+		return func(yield func(iceberg.DataFile, error) bool) {
+			yield(nil, err)
+		}
 	}
 
 	if factory.currentSpec.IsUnpartitioned() {
@@ -3177,7 +3179,9 @@ func positionDeleteRecordsToDataFiles(ctx context.Context, rootLocation string, 
 		withContentType(iceberg.EntryContentPosDeletes),
 		withFactoryFileSchema(iceberg.PositionalDeleteSchema))
 	if err != nil {
-		panic(err)
+		return func(yield func(iceberg.DataFile, error) bool) {
+			yield(nil, err)
+		}
 	}
 
 	partitionWriter := newPositionDeletePartitionedFanoutWriter(latestMetadata, partitionContextByFilePath, args.itr, factory)

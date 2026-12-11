@@ -177,14 +177,12 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		fileSchema = sanitized
 	}
 
-	fileFormat, err := iceberg.FileFormatFromString(
-		iceberg.Properties(meta.props).Get(WriteFormatDefaultKey, WriteFormatDefaultDefault))
+	fileFormat, format, err := writeFileFormat(meta.props)
 	if err != nil {
 		stopCount()
 
 		return nil, err
 	}
-	format := tblutils.GetFileFormat(fileFormat)
 
 	arrowSchema, err := SchemaToArrowSchemaWithOptions(fileSchema, ArrowSchemaOptions{
 		IncludeFieldIDs: true,
