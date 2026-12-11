@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -1978,6 +1979,87 @@ func TestSetIdentifierField(t *testing.T) {
 			Apply()
 		require.Error(t, err)
 		require.ErrorContains(t, err, "cannot delete identifier field name")
+	})
+}
+
+func TestDeleteDefaultPartitionSourceColumn(t *testing.T) {
+	ageSpec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{3}, FieldID: 1000, Name: "age", Transform: iceberg.IdentityTransform{},
+	})
+	newTxn := func(t *testing.T, formatVersion string) *Transaction {
+		meta, err := NewMetadata(originalSchema, &ageSpec, UnsortedSortOrder, "",
+			iceberg.Properties{PropertyFormatVersion: formatVersion})
+		require.NoError(t, err)
+
+		return New([]string{"id"}, meta, "", nil, nil).NewTransaction()
+	}
+
+	t.Run("source of default spec", func(t *testing.T) {
+		txn := newTxn(t, "2")
+		require.NoError(t, txn.UpdateSchema(true, false).DeleteColumn([]string{"age"}).Commit())
+
+		_, err := txn.StagedTable()
+		require.ErrorIs(t, err, ErrInvalidMetadata)
+		assert.ErrorContains(t, err, "cannot find source column for partition field: 1000: age: identity(3)")
+	})
+
+	t.Run("source of historical spec only", func(t *testing.T) {
+		txn := newTxn(t, "2")
+		require.NoError(t, txn.UpdateSpec(true).RemoveField("age").Commit())
+		require.NoError(t, txn.UpdateSchema(true, false).DeleteColumn([]string{"age"}).Commit())
+
+		staged, err := txn.StagedTable()
+		require.NoError(t, err)
+		_, ok := staged.Schema().FindFieldByName("age")
+		assert.False(t, ok)
+	})
+
+	t.Run("source of v1 void field", func(t *testing.T) {
+		txn := newTxn(t, "1")
+		require.NoError(t, txn.UpdateSpec(true).RemoveField("age").Commit())
+		require.NoError(t, txn.UpdateSchema(true, false).DeleteColumn([]string{"age"}).Commit())
+
+		staged, err := txn.StagedTable()
+		require.NoError(t, err)
+		spec := staged.Spec()
+		field := spec.Field(0)
+		assert.Equal(t, iceberg.VoidTransform{}, field.Transform)
+		assert.Equal(t, 3, field.FirstSourceID())
+	})
+
+	t.Run("table written before the check", func(t *testing.T) {
+		meta, err := NewMetadata(originalSchema, &ageSpec, UnsortedSortOrder, "mem://default/table",
+			iceberg.Properties{PropertyFormatVersion: "2"})
+		require.NoError(t, err)
+
+		// Older versions accepted the drop and wrote a current schema without
+		// age, while the default spec still used it.
+		fields := slices.DeleteFunc(originalSchema.Fields(), func(f iceberg.NestedField) bool { return f.ID == 3 })
+		data, err := json.Marshal(meta)
+		require.NoError(t, err)
+		var raw map[string]any
+		require.NoError(t, json.Unmarshal(data, &raw))
+		raw["schemas"] = append(raw["schemas"].([]any), iceberg.NewSchema(2, fields...))
+		raw["current-schema-id"] = 2
+		data, err = json.Marshal(raw)
+		require.NoError(t, err)
+		meta, err = ParseMetadataBytes(data)
+		require.NoError(t, err)
+		tbl := New([]string{"id"}, meta, "", nil, nil)
+
+		_, err = tbl.NewTransaction().Scan()
+		require.NoError(t, err)
+
+		txn := tbl.NewTransaction()
+		require.NoError(t, txn.SetProperties(iceberg.Properties{"key": "value"}))
+		_, err = txn.StagedTable()
+		require.NoError(t, err)
+
+		txn = tbl.NewTransaction()
+		require.NoError(t, txn.UpdateSpec(true).RemoveField("age").Commit())
+		staged, err := txn.StagedTable()
+		require.NoError(t, err)
+		assert.True(t, staged.Spec().IsUnpartitioned())
 	})
 }
 

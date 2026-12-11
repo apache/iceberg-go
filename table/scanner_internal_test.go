@@ -1735,6 +1735,10 @@ func newSchemaEvolutionScanWithSnapshot(t *testing.T, spec *iceberg.PartitionSpe
 	require.NoError(t, err)
 	require.NoError(t, builder.AddSchema(currentSchema))
 	require.NoError(t, builder.SetCurrentSchemaID(currentSchema.ID))
+	// The current schema drops the source of spec's fields, so spec can only
+	// remain as an older spec.
+	require.NoError(t, builder.AddPartitionSpec(iceberg.UnpartitionedSpec, false))
+	require.NoError(t, builder.SetDefaultSpecID(-1))
 
 	snapshotID := int64(7)
 	oldSchemaID := oldSchema.ID
