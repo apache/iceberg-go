@@ -5036,6 +5036,56 @@ func (r *RestCatalogSuite) TestCommitTransactionNotFound() {
 	r.ErrorIs(err, catalog.ErrNoSuchTable)
 }
 
+func (r *RestCatalogSuite) TestCommitTransactionRejectedStatuses() {
+	var statusCode int
+	var errType string
+
+	r.mux.HandleFunc("/v1/oauth/tokens", func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"access_token": TestToken, "token_type": "Bearer", "expires_in": 3600,
+		})
+	})
+
+	r.mux.HandleFunc("/v1/transactions/commit", func(w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(statusCode)
+		json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]any{
+				"message": http.StatusText(statusCode),
+				"type":    errType,
+				"code":    statusCode,
+			},
+		})
+	})
+
+	cat, err := rest.NewCatalog(context.Background(), "rest", r.srv.URL,
+		rest.WithCredential(TestCreds))
+	r.Require().NoError(err)
+
+	for _, tc := range []struct {
+		status  int
+		errType string
+		want    error
+	}{
+		{http.StatusBadRequest, "BadRequestException", rest.ErrBadRequest},
+		{http.StatusUnauthorized, "NotAuthorizedException", rest.ErrUnauthorized},
+		{http.StatusForbidden, "ForbiddenException", rest.ErrForbidden},
+		{http.StatusNotFound, "NoSuchTableException", catalog.ErrNoSuchTable},
+	} {
+		statusCode, errType = tc.status, tc.errType
+		r.Run(strconv.Itoa(tc.status), func() {
+			err := cat.CommitTransaction(context.Background(), []table.TableCommit{
+				{Identifier: table.Identifier{"db", "t1"}, Requirements: []table.Requirement{}, Updates: []table.Update{}},
+			})
+			r.Require().Error(err)
+			r.ErrorIs(err, tc.want)
+			r.ErrorIs(err, table.ErrCommitRejected,
+				"%d should map to ErrCommitRejected, got: %v", tc.status, err)
+			r.NotErrorIs(err, rest.ErrCommitStateUnknown)
+		})
+	}
+}
+
 func (r *RestCatalogSuite) TestCommitTransactionErrCommitStateUnknown() {
 	var statusCode int
 
