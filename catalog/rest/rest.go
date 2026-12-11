@@ -1310,10 +1310,11 @@ func (r *Catalog) fetchConfig(ctx context.Context, opts *options) (*options, err
 	maps.Copy(cfg, rsp.Overrides)
 
 	r.namespaceSeparator = cfg.Get(keyNamespaceSeparator, defaultNamespaceSeparator)
-	r.snapshotMode = SnapshotMode(cfg.Get(keySnapshotLoadingMode, ""))
+	mode := cfg.Get(keySnapshotLoadingMode, "")
+	r.snapshotMode = SnapshotMode(strings.ToLower(mode))
 	if r.snapshotMode != "" && r.snapshotMode != SnapshotModeAll && r.snapshotMode != SnapshotModeRefs {
 		return nil, fmt.Errorf("%w: invalid %s %q (want %q or %q)",
-			ErrRESTError, keySnapshotLoadingMode, r.snapshotMode, SnapshotModeAll, SnapshotModeRefs)
+			ErrRESTError, keySnapshotLoadingMode, mode, SnapshotModeAll, SnapshotModeRefs)
 	}
 	if r.tables, err = newTableCache(cfg); err != nil {
 		return nil, err
