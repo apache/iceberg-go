@@ -25,6 +25,7 @@ Apache Iceberg Go follows the standard Apache release process. Releases are cut 
 
 - [Latest release on GitHub](https://github.com/apache/iceberg-go/releases/latest)
 - All releases: [github.com/apache/iceberg-go/releases](https://github.com/apache/iceberg-go/releases)
+- Source tarballs with signatures and checksums: [Download](./download.md)
 
 ## Using a release
 
