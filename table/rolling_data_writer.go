@@ -24,7 +24,6 @@ import (
 	"iter"
 	"log/slog"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -63,14 +62,6 @@ type writerFactory struct {
 	tableProps       iceberg.Properties
 	fileSchema       *iceberg.Schema
 	propertySchema   *iceberg.Schema
-	arrowSchema      *arrow.Schema
-	writeProps       any
-	rowGroupBytes    int64
-	statsCols        map[int]tblutils.StatisticsCollector
-	colMapping       map[string]int
-	variantFieldIDs  map[int]struct{}
-	currentSpec      iceberg.PartitionSpec
-	fileFormat       iceberg.FileFormat
 	format           tblutils.FileFormat
 	content          iceberg.ManifestEntryContent
 	equalityFieldIDs []int
@@ -79,6 +70,7 @@ type writerFactory struct {
 	// nested in a struct, which Arrow's sort kernel cannot order by
 	// directly. At most one of the two is set.
 	nestedSortKeys nestedSortKeys
+	dataWriterInvariants
 
 	// presorted marks the input as already globally sorted, so batches are
 	// not re-sorted and every file records sortOrderID.
@@ -158,19 +150,21 @@ func withFactoryFileSchema(schema *iceberg.Schema) writerFactoryOption {
 // configuration derived from the table metadata.
 func newWriterFactory(rootLocation string, args recordWritingArgs, meta *MetadataBuilder, taskSchema *iceberg.Schema, targetFileSize int64, opts ...writerFactoryOption) (*writerFactory, error) {
 	nextCount, stopCount := iter.Pull(args.counter)
+	ok := false
+	defer func() {
+		if !ok {
+			stopCount()
+		}
+	}()
 
 	locProvider, err := LoadLocationProvider(rootLocation, meta.props)
 	if err != nil {
-		stopCount()
-
 		return nil, err
 	}
 
 	fileSchema := meta.CurrentSchema()
 	sanitized, err := iceberg.SanitizeColumnNames(fileSchema)
 	if err != nil {
-		stopCount()
-
 		return nil, err
 	}
 	if !sanitized.Equals(fileSchema) {
@@ -180,27 +174,7 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 	fileFormat, err := iceberg.FileFormatFromString(
 		iceberg.Properties(meta.props).Get(WriteFormatDefaultKey, WriteFormatDefaultDefault))
 	if err != nil {
-		stopCount()
-
 		return nil, err
-	}
-	format := tblutils.GetFileFormat(fileFormat)
-
-	arrowSchema, err := SchemaToArrowSchemaWithOptions(fileSchema, ArrowSchemaOptions{
-		IncludeFieldIDs: true,
-		TableProperties: meta.props,
-	})
-	if err != nil {
-		stopCount()
-
-		return nil, err
-	}
-
-	currentSpec, err := meta.CurrentSpec()
-	if err != nil || currentSpec == nil {
-		stopCount()
-
-		return nil, fmt.Errorf("%w: cannot write files without a current spec", err)
 	}
 
 	f := &writerFactory{
@@ -212,64 +186,34 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		tableProps:       meta.props,
 		fileSchema:       fileSchema,
 		propertySchema:   meta.CurrentSchema(),
-		arrowSchema:      arrowSchema,
-		currentSpec:      *currentSpec,
-		fileFormat:       fileFormat,
-		format:           format,
+		format:           tblutils.GetFileFormat(fileFormat),
 		nextCount:        nextCount,
 		stopCount:        stopCount,
 		recordBufferSize: args.recordBatchBufferSize,
 	}
 	for _, apply := range opts {
 		if err := apply(f); err != nil {
-			stopCount()
-
 			return nil, err
 		}
 	}
-	writeProps := meta.props
-	if f.fileFormat == iceberg.ParquetFile {
-		writeProps, err = parquetPropsFor(f.content, meta.props)
-		if err != nil {
-			stopCount()
 
-			return nil, err
-		}
-		f.rowGroupBytes, err = tblutils.ParquetRowGroupTargetSizeBytes(writeProps)
-		if err != nil {
-			stopCount()
-
-			return nil, err
-		}
-		f.colMapping, err = f.format.PathToIDMapping(f.fileSchema)
-		if err != nil {
-			stopCount()
-
-			return nil, err
-		}
-		f.variantFieldIDs = tblutils.VariantFieldIDsFromSchema(f.fileSchema)
-		writeProps = tblutils.ResolveParquetBloomColumnPaths(writeProps, meta.CurrentSchema(), f.fileSchema, f.colMapping, f.content)
-		writeProps = tblutils.ResolveParquetStatsColumnPaths(writeProps, meta.CurrentSchema(), f.fileSchema, f.colMapping, f.content)
-		if err := tblutils.ValidateParquetWriteProperties(writeProps); err != nil {
-			stopCount()
-
-			return nil, err
-		}
-	}
-	f.writeProps = f.format.GetWriteProperties(writeProps)
-
-	f.statsCols, err = computeStatsPlan(f.fileSchema, metricsPropsFor(f.content, meta.props))
+	invariants, err := buildDataWriterInvariants(dataWriterInvariantParams{
+		meta:        meta,
+		fileSchema:  f.fileSchema,
+		fileFormat:  fileFormat,
+		format:      f.format,
+		content:     f.content,
+		props:       meta.props,
+		arrowSchema: f.arrowSchema,
+	})
 	if err != nil {
-		stopCount()
-
 		return nil, err
 	}
+	f.dataWriterInvariants = invariants
 
 	if f.content == iceberg.EntryContentData && !f.presorted && meta.defaultSortOrderID != UnsortedSortOrderID {
 		sortOrder, err := meta.GetSortOrderByID(meta.defaultSortOrderID)
 		if err != nil {
-			stopCount()
-
 			return nil, err
 		}
 		if allTopLevelSortSources(*sortOrder, f.fileSchema.FieldsRef(iceberginternal.SchemaRef{})) {
@@ -278,8 +222,6 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 			f.nestedSortKeys, err = newNestedSortKeys(*sortOrder, f.fileSchema, f.arrowSchema)
 		}
 		if err != nil {
-			stopCount()
-
 			return nil, err
 		}
 	}
@@ -297,6 +239,8 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		}
 	}
 
+	ok = true
+
 	return f, nil
 }
 
@@ -311,8 +255,7 @@ func (w *writerFactory) openFileWriter(ctx context.Context, partitionPath string
 	w.countMu.Unlock()
 
 	// Names files directly, not via WriteTask: it has no per-task sort claim.
-	fileName := dataFileName(*w.writeUUID, cnt, partitionID, fileCount,
-		strings.ToLower(string(w.fileFormat)))
+	fileName := dataFileName(*w.writeUUID, cnt, partitionID, fileCount, w.extension)
 
 	filePath := w.locProvider.NewDataLocation(fileName, partitionPath)
 
@@ -663,12 +606,7 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		return nil
 	}
 
-	projector := newRecordProjector(r.factory.fileSchema, r.factory.taskSchema, SchemaOptions{
-		DowncastTimestamp: true,
-		IncludeFieldIDs:   true,
-		UseWriteDefault:   true,
-		TableProperties:   r.factory.tableProps,
-	}, r.factory.arrowSchema)
+	projector := newRecordProjector(r.factory.fileSchema, r.factory.taskSchema, r.factory.schemaOpts, r.factory.arrowSchema)
 
 	for record := range r.recordCh {
 		converted, err := projector.project(r.ctx, record)
