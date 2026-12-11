@@ -18,6 +18,7 @@
 package main
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +28,7 @@ import (
 	"testing"
 
 	"github.com/alexflint/go-arg"
+	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -697,4 +699,53 @@ func TestMergeConfAWSProfile(t *testing.T) {
 		mergeConf(fileCfg, &a, map[string]bool{"aws-profile": true})
 		assert.Equal(t, "cli-profile", a.AWSProfile)
 	})
+}
+
+func TestMergeConfCatalogProperties(t *testing.T) {
+	fileCfg := &config.CatalogConfig{
+		Properties: map[string]string{
+			"rest.auth.type":             "google",
+			"header.x-goog-user-project": "file-project",
+		},
+	}
+
+	var a Args
+	mergeConf(fileCfg, &a, map[string]bool{})
+	assert.Equal(t, map[string]string{
+		"rest.auth.type":             "google",
+		"header.x-goog-user-project": "file-project",
+	}, a.CatalogProps)
+}
+
+func TestCatalogProperties(t *testing.T) {
+	props := catalogProperties(Args{
+		CatalogProps:    map[string]string{"rest.auth.type": "basic", "header.x-goog-user-project": "file-project"},
+		CatalogProperty: "rest.auth.type=google,header.x-extra=value",
+	})
+
+	assert.Equal(t, iceberg.Properties{
+		"rest.auth.type":             "google",
+		"header.x-goog-user-project": "file-project",
+		"header.x-extra":             "value",
+	}, props)
+}
+
+func TestInitCatalogRESTCatalogProperties(t *testing.T) {
+	var header string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		header = r.Header.Get("X-Goog-User-Project")
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"defaults":{},"overrides":{}}`))
+	}))
+	defer srv.Close()
+
+	cat := initCatalog(context.Background(), Args{
+		Catalog:      "rest",
+		URI:          srv.URL,
+		CatalogProps: map[string]string{"header.x-goog-user-project": "my-project"},
+	})
+	defer cat.Close()
+
+	assert.Equal(t, "my-project", header)
 }
