@@ -1080,8 +1080,8 @@ func buildDVIndex(dvEntries []iceberg.ManifestEntry) (map[string]iceberg.Manifes
 }
 
 // matchDVToData returns the deletion vector that applies to the given data
-// entry, if any. A DV applies when the data file's sequence number is less
-// than or equal to the DV's sequence number.
+// entry. A DV applies when the data file's sequence number is less than or
+// equal to the DV's sequence number.
 //
 // SequenceNum reports the -1 sentinel when an entry's sequence number is
 // unset (see manifest.go). Entries arrive here already inherited, so a
@@ -1093,16 +1093,41 @@ func buildDVIndex(dvEntries []iceberg.ManifestEntry) (map[string]iceberg.Manifes
 // would never satisfy dataSeq <= -1 and would silently drop the DV,
 // resurfacing deleted rows; an unset data sequence likewise satisfies
 // -1 <= dvSeq for any known DV sequence.
-func matchDVToData(dataEntry iceberg.ManifestEntry, dvIndex map[string]iceberg.ManifestEntry) []iceberg.DataFile {
-	dvEntry, ok := dvIndex[dataEntry.DataFile().FilePath()]
+func matchDVToData(
+	dataEntry iceberg.ManifestEntry,
+	dvIndex map[string]iceberg.ManifestEntry,
+) ([]iceberg.DataFile, error) {
+	dataFile := dataEntry.DataFile()
+	dvEntry, ok := dvIndex[dataFile.FilePath()]
 	if !ok {
-		return nil
+		return nil, nil
 	}
-	if dvSeq := dvEntry.DataSequenceNumber(); dvSeq < 0 || dataEntry.DataSequenceNumber() <= dvSeq {
-		return []iceberg.DataFile{dvEntry.DataFile()}
+	if dvSeq := dvEntry.DataSequenceNumber(); dvSeq >= 0 && dataEntry.DataSequenceNumber() > dvSeq {
+		return nil, nil
 	}
 
-	return nil
+	dvFile := dvEntry.DataFile()
+	dvPartition := dataFilePartition(dvFile)
+	dataPartition := dataFilePartition(dataFile)
+	dvPartitionKey, err := canonicalPartitionKey(dvFile.SpecID(), dvPartition)
+	if err != nil {
+		return nil, fmt.Errorf("%w: cannot encode deletion vector %s partition: %v",
+			ErrInvalidMetadata, dvFile.FilePath(), err)
+	}
+	dataPartitionKey, err := canonicalPartitionKey(dataFile.SpecID(), dataPartition)
+	if err != nil {
+		return nil, fmt.Errorf("%w: cannot encode data file %s partition: %v",
+			ErrInvalidMetadata, dataFile.FilePath(), err)
+	}
+	if dvPartitionKey != dataPartitionKey {
+		// This is a deliberate fail-closed choice: ignoring the referenced DV
+		// could expose rows it deleted.
+		return nil, fmt.Errorf("%w: deletion vector %s uses partition spec %d with partition %v, but data file %s uses partition spec %d with partition %v",
+			ErrInvalidMetadata, dvFile.FilePath(), dvFile.SpecID(), dvPartition,
+			dataFile.FilePath(), dataFile.SpecID(), dataPartition)
+	}
+
+	return []iceberg.DataFile{dvFile}, nil
 }
 
 // fetchPartitionSpecFilteredManifests retrieves the table's current snapshot,
@@ -1668,7 +1693,10 @@ func fileScanTaskForDataEntry(
 	// would be wasteful I/O, and on a buggy writer whose DV omits prior
 	// positions, applying both would over-delete. Mirrors Java's
 	// DeleteFileIndex.forDataFile.
-	dvFiles := matchDVToData(entry, dvIndex)
+	dvFiles, err := matchDVToData(entry, dvIndex)
+	if err != nil {
+		return FileScanTask{}, err
+	}
 	var deleteFiles []iceberg.DataFile
 	if len(dvFiles) == 0 {
 		var err error
