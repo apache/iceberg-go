@@ -20,6 +20,7 @@ package table
 import (
 	"context"
 	"encoding/binary"
+	"errors"
 	"iter"
 	"math"
 	"path/filepath"
@@ -1474,18 +1475,18 @@ func TestPartitionExtractionPlanForSchema(t *testing.T) {
 		{Name: "k", Type: arrow.PrimitiveTypes.Int32, Nullable: true},
 	}, nil)
 
-	planA, err := newPartitionExtractionPlan(spec, iceSchema, schemaA)
+	planA, err := partitionPlanForSchema(nil, spec, iceSchema, schemaA)
 	require.NoError(t, err)
 
-	gotSame, err := planA.forSchema(schemaA)
+	gotSame, err := partitionPlanForSchema(planA, spec, iceSchema, schemaA)
 	require.NoError(t, err)
 	require.Same(t, planA, gotSame)
 
-	gotEqual, err := planA.forSchema(schemaAEqual)
+	gotEqual, err := partitionPlanForSchema(planA, spec, iceSchema, schemaAEqual)
 	require.NoError(t, err)
 	require.Same(t, planA, gotEqual)
 
-	planB, err := planA.forSchema(schemaB)
+	planB, err := partitionPlanForSchema(planA, spec, iceSchema, schemaB)
 	require.NoError(t, err)
 	require.NotSame(t, planA, planB)
 	require.Equal(t, schemaB, planB.recordSchema)
@@ -1518,6 +1519,173 @@ func TestPartitionExtractionPlanForSchema(t *testing.T) {
 	require.NotSame(t, ensuredA, ensuredB)
 	require.Equal(t, schemaB, ensuredB.recordSchema)
 	require.Same(t, ensuredA, w.plan)
+}
+
+func TestPartitionExtractionPlanForEachPartition(t *testing.T) {
+	t.Parallel()
+
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+
+	ctx := compute.WithAllocator(context.Background(), mem)
+
+	iceSchema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "k", Type: iceberg.PrimitiveTypes.Int32, Required: true},
+		iceberg.NestedField{ID: 2, Name: "v", Type: iceberg.PrimitiveTypes.Int32, Required: true},
+	)
+	spec := iceberg.NewPartitionSpec(
+		iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "k", Transform: iceberg.IdentityTransform{}},
+	)
+	arrowSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "k", Type: arrow.PrimitiveTypes.Int32, Nullable: false},
+		{Name: "v", Type: arrow.PrimitiveTypes.Int32, Nullable: false},
+	}, nil)
+
+	buildRec := func(keys, vals []int32) arrow.RecordBatch {
+		kb := array.NewInt32Builder(mem)
+		vb := array.NewInt32Builder(mem)
+		kb.AppendValues(keys, nil)
+		vb.AppendValues(vals, nil)
+		ka, va := kb.NewArray(), vb.NewArray()
+		kb.Release()
+		vb.Release()
+		rec := array.NewRecordBatch(arrowSchema, []arrow.Array{ka, va}, int64(len(keys)))
+		ka.Release()
+		va.Release()
+
+		return rec
+	}
+
+	plan, err := newPartitionExtractionPlan(spec, iceSchema, arrowSchema)
+	require.NoError(t, err)
+
+	t.Run("uniform_zero_copy_and_retain", func(t *testing.T) {
+		rec := buildRec([]int32{7, 7, 7}, []int32{1, 2, 3})
+		var retained arrow.RecordBatch
+		err := plan.forEachPartition(ctx, rec, func(batch arrow.RecordBatch, part *partitionInfo) error {
+			require.Same(t, rec, batch)
+			require.Equal(t, partitionRecord{int32(7)}, part.partitionRec)
+			batch.Retain()
+			retained = batch
+
+			return nil
+		})
+		rec.Release()
+		require.NoError(t, err)
+		require.NotNil(t, retained)
+		require.Equal(t, int64(3), retained.NumRows())
+		retained.Release()
+	})
+
+	t.Run("empty_and_single_row_batches", func(t *testing.T) {
+		empty := buildRec(nil, nil)
+		defer empty.Release()
+
+		calls := 0
+		require.NoError(t, plan.forEachPartition(ctx, empty, func(arrow.RecordBatch, *partitionInfo) error {
+			calls++
+
+			return nil
+		}))
+		require.Equal(t, 0, calls)
+
+		single := buildRec([]int32{42}, []int32{9})
+		defer single.Release()
+
+		require.NoError(t, plan.forEachPartition(ctx, single, func(batch arrow.RecordBatch, part *partitionInfo) error {
+			calls++
+			require.Same(t, single, batch)
+			require.Equal(t, partitionRecord{int32(42)}, part.partitionRec)
+
+			return nil
+		}))
+		require.Equal(t, 1, calls)
+	})
+
+	t.Run("multi_partition_ordered", func(t *testing.T) {
+		rec := buildRec([]int32{30, 10, 20, 30, 10}, []int32{1, 2, 3, 4, 5})
+		defer rec.Release()
+
+		var seen []int32
+		var rows []int64
+		err := plan.forEachPartition(ctx, rec, func(batch arrow.RecordBatch, part *partitionInfo) error {
+			seen = append(seen, part.partitionRec[0].(int32))
+			rows = append(rows, batch.NumRows())
+
+			return nil
+		})
+		require.NoError(t, err)
+		require.Equal(t, []int32{30, 10, 20}, seen)
+		require.Equal(t, []int64{2, 2, 1}, rows)
+	})
+
+	t.Run("callback_error_releases_subbatch", func(t *testing.T) {
+		rec := buildRec([]int32{1, 2, 3}, []int32{10, 20, 30})
+		defer rec.Release()
+
+		sentinel := errors.New("stop")
+		calls := 0
+		err := plan.forEachPartition(ctx, rec, func(batch arrow.RecordBatch, part *partitionInfo) error {
+			calls++
+
+			return sentinel
+		})
+		require.ErrorIs(t, err, sentinel)
+		require.Equal(t, 1, calls)
+	})
+
+	t.Run("callback_panic_releases_subbatch", func(t *testing.T) {
+		rec := buildRec([]int32{1, 2, 3}, []int32{10, 20, 30})
+		defer rec.Release()
+
+		var recovered any
+		func() {
+			defer func() {
+				recovered = recover()
+			}()
+			_ = plan.forEachPartition(ctx, rec, func(arrow.RecordBatch, *partitionInfo) error {
+				panic("boom")
+			})
+		}()
+		require.Equal(t, "boom", recovered)
+	})
+
+	t.Run("precancelled_context_uniform_batch", func(t *testing.T) {
+		rec := buildRec([]int32{7, 7, 7}, []int32{1, 2, 3})
+		defer rec.Release()
+
+		cancelCause := errors.New("already canceled")
+		cancelCtx, cancel := context.WithCancelCause(ctx)
+		cancel(cancelCause)
+
+		calls := 0
+		err := plan.forEachPartition(cancelCtx, rec, func(arrow.RecordBatch, *partitionInfo) error {
+			calls++
+
+			return nil
+		})
+		require.ErrorIs(t, err, cancelCause)
+		require.Equal(t, 0, calls)
+	})
+
+	t.Run("cancelled_context_stops_multi_partition", func(t *testing.T) {
+		rec := buildRec([]int32{1, 2, 3}, []int32{10, 20, 30})
+		defer rec.Release()
+
+		cancelCause := errors.New("canceled by caller")
+		cancelCtx, cancel := context.WithCancelCause(ctx)
+		defer cancel(nil)
+
+		calls := 0
+		err := plan.forEachPartition(cancelCtx, rec, func(batch arrow.RecordBatch, part *partitionInfo) error {
+			calls++
+			cancel(cancelCause)
+
+			return nil
+		})
+		require.ErrorIs(t, err, cancelCause)
+		require.Equal(t, 1, calls)
+	})
 }
 
 type fuzzCursor []byte
