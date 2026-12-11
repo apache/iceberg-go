@@ -23,6 +23,7 @@ import (
 	"iter"
 	"maps"
 	"strconv"
+	"sync"
 	"sync/atomic"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -69,10 +70,13 @@ func (s *IncrementalChangelogScan) ToArrowRecords(ctx context.Context) (*arrow.S
 // are read with Scan.ReadTasks, so same-snapshot deletes and deletes that
 // already applied to a removed file are applied before the changelog columns
 // are added. DeletedRowsScanTask emits rows matched by AddedDeletes and skips
-// rows matched by ExistingDeletes. Files are read one at a time, in task
-// order, so the rows stay in that order. WithMaxConcurrency does not read
-// changelog files in parallel. The returned iterator is single-use. The
-// caller releases every batch.
+// rows matched by ExistingDeletes. Files are read in task order, so the rows
+// stay in that order. With [WithMaxConcurrency] above one, up to that many
+// files are read in parallel and each worker holds the decoded batches of at
+// most one task until the iterator has returned it, so an early task that is
+// slow to open or decode can hold at most the worker count times the rows in
+// the largest task. The returned iterator is single-use. The caller releases
+// every batch.
 func (s *IncrementalChangelogScan) Read(ctx context.Context, tasks []ChangelogScanTask) (*arrow.Schema, iter.Seq2[arrow.RecordBatch, error], error) {
 	if s == nil || s.scan == nil {
 		return nil, nil, fmt.Errorf("%w: incremental changelog scan is not initialized", ErrInvalidOperation)
@@ -96,43 +100,74 @@ func (s *IncrementalChangelogScan) Read(ctx context.Context, tasks []ChangelogSc
 
 	readScan := s.scan.clone()
 	limit := s.scan.limit
+	concurrency := min(max(s.scan.concurrency, 1), len(tasks))
 
 	return schema, func(yield func(arrow.RecordBatch, error) bool) {
-		var emitted int64
-		for _, task := range tasks {
-			if err := ctx.Err(); err != nil {
-				yield(nil, err)
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
 
-				return
-			}
-			if limit > 0 {
-				// Safe because tasks are read sequentially on one clone.
-				readScan.limit = limit - emitted
-			}
+		type taskRead struct {
+			batches []arrow.RecordBatch
+			err     error
+		}
 
-			var records iter.Seq2[arrow.RecordBatch, error]
-			var err error
-			if deleted, ok := task.(DeletedRowsScanTask); ok {
-				_, records, err = readScan.readDeletedRows(ctx, deleted)
-			} else {
-				_, records, err = readScan.ReadTasks(ctx, []FileScanTask{task.ScanTask()})
-			}
-			if err != nil {
-				yield(nil, err)
+		slots := make(chan struct{}, concurrency)
+		reads := make([]chan taskRead, len(tasks))
+		for i := range reads {
+			reads[i] = make(chan taskRead, 1)
+		}
 
-				return
-			}
-
-			for rec, err := range records {
-				if err != nil {
-					yield(nil, err)
-
+		var wg sync.WaitGroup
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i, task := range tasks {
+				select {
+				case slots <- struct{}{}:
+				case <-ctx.Done():
 					return
 				}
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					batches, err := readChangelogTask(ctx, readScan, task)
+					reads[i] <- taskRead{batches: batches, err: err}
+				}()
+			}
+		}()
+		defer func() {
+			cancel()
+			wg.Wait()
+			for _, ch := range reads {
+				select {
+				case read := <-ch:
+					releaseChangelogBatches(read.batches)
+				default:
+				}
+			}
+		}()
 
+		var emitted int64
+		for i, task := range tasks {
+			var read taskRead
+			select {
+			case read = <-reads[i]:
+			case <-ctx.Done():
+				yield(nil, ctx.Err())
+
+				return
+			}
+			if read.err != nil {
+				yield(nil, read.err)
+
+				return
+			}
+
+			for j, rec := range read.batches {
 				stamped, rows, err := stampChangelogBatch(ctx, schema, useLargeTypes, rec, task, limit, emitted)
 				rec.Release()
 				if err != nil {
+					releaseChangelogBatches(read.batches[j+1:])
 					yield(nil, err)
 
 					return
@@ -141,15 +176,53 @@ func (s *IncrementalChangelogScan) Read(ctx context.Context, tasks []ChangelogSc
 					continue
 				}
 				if !yield(stamped, nil) {
+					releaseChangelogBatches(read.batches[j+1:])
+
 					return
 				}
 				emitted += rows
 				if limit > 0 && emitted >= limit {
+					releaseChangelogBatches(read.batches[j+1:])
+
 					return
 				}
 			}
+			<-slots
 		}
 	}, nil
+}
+
+func readChangelogTask(ctx context.Context, scan *Scan, task ChangelogScanTask) ([]arrow.RecordBatch, error) {
+	var (
+		records iter.Seq2[arrow.RecordBatch, error]
+		err     error
+	)
+	if deleted, ok := task.(DeletedRowsScanTask); ok {
+		_, records, err = scan.readDeletedRows(ctx, deleted)
+	} else {
+		_, records, err = scan.ReadTasks(ctx, []FileScanTask{task.ScanTask()})
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	var batches []arrow.RecordBatch
+	for rec, err := range records {
+		if err != nil {
+			releaseChangelogBatches(batches)
+
+			return nil, err
+		}
+		batches = append(batches, rec)
+	}
+
+	return batches, nil
+}
+
+func releaseChangelogBatches(batches []arrow.RecordBatch) {
+	for _, rec := range batches {
+		rec.Release()
+	}
 }
 
 func readableChangelogTask(task ChangelogScanTask) error {

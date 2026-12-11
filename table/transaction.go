@@ -167,6 +167,22 @@ func (t *Transaction) checkNotNil() error {
 	return nil
 }
 
+// baseTable returns the base table read under t.mx, because ExpireSnapshots
+// replaces t.tbl concurrently.
+func (t *Transaction) baseTable() *Table {
+	t.mx.Lock()
+	tbl := t.tbl
+	t.mx.Unlock()
+
+	return tbl
+}
+
+// fs returns the base table's FileIO, reading the table under t.mx so a
+// concurrent ExpireSnapshots cannot replace it mid-read.
+func (t *Transaction) fs(ctx context.Context) (io.IO, error) {
+	return t.baseTable().fsF(ctx)
+}
+
 func (t *Transaction) apply(updates []Update, reqs []Requirement) error {
 	if err := t.checkNotNil(); err != nil {
 		return err
@@ -597,7 +613,7 @@ func (t *Transaction) AssertDefaultShape() error {
 	if _, err := t.txnMeta(); err != nil {
 		return err
 	}
-	meta := t.tbl.Metadata()
+	meta := t.baseTable().Metadata()
 
 	return t.apply(nil, []Requirement{
 		AssertDefaultSpecID(meta.DefaultPartitionSpec()),
@@ -712,7 +728,7 @@ func (t *Transaction) ReplaceSortOrder(order SortOrder) error {
 		return nil
 	}
 
-	reqs := []Requirement{AssertDefaultSortOrderID(t.tbl.Metadata().DefaultSortOrder())}
+	reqs := []Requirement{AssertDefaultSortOrderID(t.baseTable().Metadata().DefaultSortOrder())}
 	orderID := meta.reuseOrCreateNewSortOrderID(&order)
 	if previous, err := meta.GetSortOrderByID(orderID); err == nil {
 		if err := order.CheckCompatibility(meta.CurrentSchema()); err != nil {
@@ -1088,7 +1104,7 @@ func (t *Transaction) Append(ctx context.Context, rdr array.RecordReader, snapsh
 	if err != nil {
 		return err
 	}
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := t.fs(ctx)
 	if err != nil {
 		return err
 	}
@@ -1163,7 +1179,7 @@ func (t *Transaction) ReplaceDataFilesByPath(ctx context.Context, filesToDelete,
 		return fmt.Errorf("%w: cannot replace files in a table without an existing snapshot", ErrInvalidOperation)
 	}
 
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := t.fs(ctx)
 	if err != nil {
 		return err
 	}
@@ -1819,7 +1835,7 @@ func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.Data
 		return err
 	}
 
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := t.fs(ctx)
 	if err != nil {
 		return err
 	}
@@ -1950,7 +1966,7 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 		return fmt.Errorf("%w: cannot replace files in a table without an existing snapshot", ErrInvalidOperation)
 	}
 
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := t.fs(ctx)
 	if err != nil {
 		return err
 	}
@@ -2597,7 +2613,7 @@ func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string
 		}
 	}
 
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := t.fs(ctx)
 	if err != nil {
 		return err
 	}

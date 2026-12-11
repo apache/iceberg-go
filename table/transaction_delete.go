@@ -87,7 +87,7 @@ func (t *Transaction) performCopyOnWriteDeletion(ctx context.Context, operation 
 	if err != nil {
 		return nil, nil, err
 	}
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := t.fs(ctx)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -180,7 +180,7 @@ func (t *Transaction) performMergeOnReadDeletion(ctx context.Context, snapshotPr
 	if err != nil {
 		return nil, err
 	}
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := t.fs(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -814,7 +814,7 @@ func (t *Transaction) readLiveDeletionVectors(ctx context.Context, fs io.IO) (li
 // file has a deletion vector. The position delete files themselves are not returned for removal: RowDelta can
 // only remove deletion vectors, and leaving them is safe because readers ignore them for this file from now on.
 func (t *Transaction) PreviousDeletesLoader(ctx context.Context) (dv.PreviousDeletesLoader, error) {
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := t.fs(ctx)
 	if err != nil {
 		return nil, err
 	}

@@ -39,7 +39,7 @@ func (t *Transaction) SetLocation(location string) error {
 		return err
 	}
 
-	current, err := url.Parse(t.tbl.Location())
+	current, err := url.Parse(t.baseTable().Location())
 	if err != nil {
 		return fmt.Errorf("%w: invalid current table location: %v", iceberg.ErrInvalidArgument, err)
 	}

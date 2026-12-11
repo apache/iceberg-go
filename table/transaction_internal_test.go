@@ -2588,6 +2588,37 @@ func TestTransactionScanConcurrentWithExpireSnapshots(t *testing.T) {
 	wg.Wait()
 }
 
+// Why: ExpireSnapshots writes t.tbl under the transaction lock, and the write
+// paths and Location read it without the lock.
+// Condition: the table accessors run concurrently with ExpireSnapshots on one
+// transaction.
+// Assertion: no race is reported.
+func TestTransactionTableAccessorsConcurrentWithExpireSnapshots(t *testing.T) {
+	txn := createTestTransaction(t, iceio.LocalFS{}, *iceberg.UnpartitionedSpec)
+
+	const n = 3000
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		<-start
+		for range n {
+			assert.NoError(t, txn.ExpireSnapshots(t.Context()))
+		}
+	})
+	wg.Go(func() {
+		<-start
+		for range n {
+			fs, err := txn.fs(t.Context())
+			assert.NoError(t, err)
+			assert.NotNil(t, fs)
+			assert.NotNil(t, txn.baseTable().Metadata())
+			assert.NotEmpty(t, txn.baseTable().Location())
+		}
+	})
+	close(start)
+	wg.Wait()
+}
+
 // Why: with refs-only snapshot history, ExpireSnapshots loads full history and
 // replaces t.tbl with a different table, which Scan must not read unlocked.
 // Condition: Scan runs concurrently with the ExpireSnapshots call that swaps
