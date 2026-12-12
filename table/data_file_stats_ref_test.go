@@ -39,9 +39,12 @@ type plainStatsDataFile struct {
 
 type publicPartitionDataFile struct {
 	iceberg.DataFile
+	partitionCalls int
 }
 
 func (f *publicPartitionDataFile) Partition() map[int]any {
+	f.partitionCalls++
+
 	return f.DataFile.Partition()
 }
 
@@ -514,5 +517,165 @@ func BenchmarkGetPartitionRecordDataFilePartition(b *testing.B) {
 				}
 			})
 		})
+	}
+}
+
+func TestMatchEqualityDeletesToDataBorrowedPartition(t *testing.T) {
+	spec := iceberg.NewPartitionSpec(
+		iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "id_part", Transform: iceberg.IdentityTransform{}},
+		iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1001, Name: "bin_part", Transform: iceberg.IdentityTransform{}},
+	)
+	dataBuilder, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentData,
+		"s3://bucket/data.parquet", iceberg.ParquetFile,
+		map[int]any{1000: int64(42), 1001: []byte("alpha")}, nil, nil, 10, 100)
+	require.NoError(t, err)
+	dataFile := dataBuilder.Build()
+
+	matchDelBuilder, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentEqDeletes,
+		"s3://bucket/eq-match.parquet", iceberg.ParquetFile,
+		map[int]any{1000: int64(42), 1001: []byte("alpha")}, nil, nil, 2, 50)
+	require.NoError(t, err)
+	matchDelFile := matchDelBuilder.EqualityFieldIDs([]int{1}).Build()
+
+	otherDelBuilder, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentEqDeletes,
+		"s3://bucket/eq-other.parquet", iceberg.ParquetFile,
+		map[int]any{1000: int64(99), 1001: []byte("beta")}, nil, nil, 2, 50)
+	require.NoError(t, err)
+	otherDelFile := otherDelBuilder.EqualityFieldIDs([]int{1}).Build()
+
+	seq1, seq2 := int64(1), int64(2)
+	snapID := int64(10)
+
+	builtInDataEntry := iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, &seq1, nil, dataFile)
+	builtInDeletes := []iceberg.ManifestEntry{
+		iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, &seq2, nil, matchDelFile),
+		iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, &seq2, nil, otherDelFile),
+	}
+
+	gotBuiltIn := matchEqualityDeletesToData(builtInDataEntry, builtInDeletes)
+	require.Len(t, gotBuiltIn, 1)
+	assert.Equal(t, matchDelFile.FilePath(), gotBuiltIn[0].FilePath())
+
+	// Cached partition bytes on built-in dataFile must remain unmutated.
+	assert.Equal(t, []byte("alpha"), dataFile.Partition()[1001])
+	assert.Equal(t, []byte("alpha"), matchDelFile.Partition()[1001])
+
+	// Custom iceberg.DataFile implementation must produce identical results.
+	customDataFile := &publicPartitionDataFile{DataFile: dataFile}
+	customMatchDel := &publicPartitionDataFile{DataFile: matchDelFile}
+	customOtherDel := &publicPartitionDataFile{DataFile: otherDelFile}
+	customDataEntry := iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, &seq1, nil, customDataFile)
+	customDeletes := []iceberg.ManifestEntry{
+		iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, &seq2, nil, customMatchDel),
+		iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, &seq2, nil, customOtherDel),
+	}
+
+	gotCustom := matchEqualityDeletesToData(customDataEntry, customDeletes)
+	require.Len(t, gotCustom, 1)
+	assert.Equal(t, matchDelFile.FilePath(), gotCustom[0].FilePath())
+	assert.Greater(t, customDataFile.partitionCalls, 0)
+	assert.Greater(t, customMatchDel.partitionCalls, 0)
+}
+
+func TestIdentityPartitionConstantsBorrowedPartition(t *testing.T) {
+	schema := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 2, Name: "payload", Type: iceberg.PrimitiveTypes.Binary},
+	)
+	spec := iceberg.NewPartitionSpec(
+		iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "id_part", Transform: iceberg.IdentityTransform{}},
+		iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1001, Name: "payload_part", Transform: iceberg.IdentityTransform{}},
+	)
+	meta, err := NewMetadata(schema, &spec, UnsortedSortOrder, "s3://bucket/table", nil)
+	require.NoError(t, err)
+
+	builder, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentData,
+		"s3://bucket/data.parquet", iceberg.ParquetFile,
+		map[int]any{1000: int64(7), 1001: []byte("secret")}, nil, nil, 10, 100)
+	require.NoError(t, err)
+	file := builder.Build()
+
+	gotBuiltIn := identityPartitionConstants(meta, file)
+	assert.Equal(t, map[int]any{1: int64(7), 2: []byte("secret")}, gotBuiltIn)
+	assert.Equal(t, []byte("secret"), file.Partition()[1001])
+
+	custom := &publicPartitionDataFile{DataFile: file}
+	gotCustom := identityPartitionConstants(meta, custom)
+	assert.Equal(t, gotBuiltIn, gotCustom)
+	assert.Equal(t, 1, custom.partitionCalls)
+
+	// Non-identity spec should not fetch the partition map at all.
+	bucketSpec := iceberg.NewPartitionSpec(
+		iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "id_bucket", Transform: iceberg.BucketTransform{NumBuckets: 8}},
+	)
+	bucketMeta, err := NewMetadata(schema, &bucketSpec, UnsortedSortOrder, "s3://bucket/table-bucket", nil)
+	require.NoError(t, err)
+	bucketBuilder, err := iceberg.NewDataFileBuilder(bucketSpec, iceberg.EntryContentData,
+		"s3://bucket/bucket.parquet", iceberg.ParquetFile,
+		map[int]any{1000: int32(3)}, nil, nil, 10, 100)
+	require.NoError(t, err)
+	customBucket := &publicPartitionDataFile{DataFile: bucketBuilder.Build()}
+	assert.Nil(t, identityPartitionConstants(bucketMeta, customBucket))
+	assert.Equal(t, 0, customBucket.partitionCalls)
+}
+
+func BenchmarkMatchEqualityDeletesToData(b *testing.B) {
+	spec := iceberg.NewPartitionSpec(
+		iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "id_part", Transform: iceberg.IdentityTransform{}},
+		iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1001, Name: "name_part", Transform: iceberg.IdentityTransform{}},
+		iceberg.PartitionField{SourceIDs: []int{3}, FieldID: 1002, Name: "kind_part", Transform: iceberg.IdentityTransform{}},
+	)
+	dataBuilder, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentData,
+		"s3://bucket/data.parquet", iceberg.ParquetFile,
+		map[int]any{1000: int64(1), 1001: "name", 1002: "kind"}, nil, nil, 10, 100)
+	require.NoError(b, err)
+	dataFile := dataBuilder.Build()
+
+	seq1, seq2 := int64(1), int64(2)
+	snapID := int64(10)
+	dataEntry := iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapID, &seq1, nil, dataFile)
+
+	eqDeletes := make([]iceberg.ManifestEntry, 0, 16)
+	for i := range 16 {
+		delBuilder, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentEqDeletes,
+			fmt.Sprintf("s3://bucket/eq-%d.parquet", i), iceberg.ParquetFile,
+			map[int]any{1000: int64(i % 4), 1001: "name", 1002: "kind"}, nil, nil, 2, 50)
+		require.NoError(b, err)
+		eqDeletes = append(eqDeletes, iceberg.NewManifestEntry(
+			iceberg.EntryStatusADDED, &snapID, &seq2, nil, delBuilder.EqualityFieldIDs([]int{1}).Build(),
+		))
+	}
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_ = matchEqualityDeletesToData(dataEntry, eqDeletes)
+	}
+}
+
+func BenchmarkIdentityPartitionConstants(b *testing.B) {
+	schema := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String},
+		iceberg.NestedField{ID: 3, Name: "kind", Type: iceberg.PrimitiveTypes.String},
+	)
+	spec := iceberg.NewPartitionSpec(
+		iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "id_part", Transform: iceberg.IdentityTransform{}},
+		iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1001, Name: "name_part", Transform: iceberg.IdentityTransform{}},
+		iceberg.PartitionField{SourceIDs: []int{3}, FieldID: 1002, Name: "kind_part", Transform: iceberg.IdentityTransform{}},
+	)
+	meta, err := NewMetadata(schema, &spec, UnsortedSortOrder, "s3://bucket/table", nil)
+	require.NoError(b, err)
+
+	builder, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentData,
+		"s3://bucket/data.parquet", iceberg.ParquetFile,
+		map[int]any{1000: int64(1), 1001: "name", 1002: "kind"}, nil, nil, 10, 100)
+	require.NoError(b, err)
+	file := builder.Build()
+
+	b.ReportAllocs()
+	b.ResetTimer()
+	for range b.N {
+		_ = identityPartitionConstants(meta, file)
 	}
 }

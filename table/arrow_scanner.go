@@ -2839,7 +2839,7 @@ func identityPartitionConstants(meta Metadata, file iceberg.DataFile) map[int]an
 	if spec == nil {
 		return nil
 	}
-	partition := file.Partition()
+	var partition map[int]any
 	var constants map[int]any
 	for _, field := range spec.FieldsRef(iceinternal.PartitionSpecRef{}) {
 		switch field.Transform.(type) {
@@ -2849,6 +2849,12 @@ func identityPartitionConstants(meta Metadata, file iceberg.DataFile) map[int]an
 		}
 		if len(field.SourceIDs) != 1 {
 			continue
+		}
+		if partition == nil {
+			partition = dataFilePartition(file)
+			if len(partition) == 0 {
+				return nil
+			}
 		}
 		value, ok := partition[field.FieldID]
 		if !ok {

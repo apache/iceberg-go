@@ -1622,12 +1622,12 @@ func validateAddedDeletionVectorTargets(
 		}
 		dataFile := dataState.file
 
-		partitionKey, err := canonicalPartitionKey(dataFile.SpecID(), dataFile.Partition())
+		partitionKey, err := canonicalPartitionKey(dataFile.SpecID(), dataFilePartition(dataFile))
 		if err != nil {
 			return fmt.Errorf("building partition key for deletion vector target %s (spec %d): %w",
 				ref, dataFile.SpecID(), err)
 		}
-		dvPartitionKey, err := canonicalPartitionKey(addition.file.SpecID(), addition.file.Partition())
+		dvPartitionKey, err := canonicalPartitionKey(addition.file.SpecID(), dataFilePartition(addition.file))
 		if err != nil {
 			return fmt.Errorf("building partition key for deletion vector %s (spec %d): %w",
 				addition.file.FilePath(), addition.file.SpecID(), err)
@@ -1664,7 +1664,7 @@ func validateAddedDeletionVectorTargets(
 				continue
 			}
 
-			deletePartitionKey, err := canonicalPartitionKey(deleteFile.SpecID(), deleteFile.Partition())
+			deletePartitionKey, err := canonicalPartitionKey(deleteFile.SpecID(), dataFilePartition(deleteFile))
 			if err != nil {
 				return fmt.Errorf("building partition key for surviving position-delete file %s (spec %d): %w",
 					deleteFile.FilePath(), deleteFile.SpecID(), err)

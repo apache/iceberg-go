@@ -1010,7 +1010,7 @@ func minSequenceNum(manifests []iceberg.ManifestFile) int64 {
 // atomically adds new rows alongside deletes for old rows.
 func matchEqualityDeletesToData(dataEntry iceberg.ManifestEntry, eqDeleteEntries []iceberg.ManifestEntry) []iceberg.DataFile {
 	dataSeqNum := dataEntry.DataSequenceNumber()
-	dataPartition := dataEntry.DataFile().Partition()
+	dataPartition := dataFilePartition(dataEntry.DataFile())
 
 	out := make([]iceberg.DataFile, 0)
 	for _, del := range eqDeleteEntries {
@@ -1023,9 +1023,9 @@ func matchEqualityDeletesToData(dataEntry iceberg.ManifestEntry, eqDeleteEntries
 		// For partitioned tables, equality deletes must share the same
 		// partition as the data file. Unpartitioned deletes (nil/empty
 		// partition) apply globally.
-		delPartition := del.DataFile().Partition()
-		if len(delPartition) > 0 && len(dataPartition) > 0 {
-			if !partitionsMatch(dataPartition, delPartition) {
+		if len(dataPartition) > 0 {
+			delPartition := dataFilePartition(del.DataFile())
+			if len(delPartition) > 0 && !partitionsMatch(dataPartition, delPartition) {
 				continue
 			}
 		}
