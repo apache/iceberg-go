@@ -426,6 +426,14 @@ func (r Reference) Bind(s *Schema, caseSensitive bool) (BoundTerm, error) {
 		return nil, ErrInvalidSchema
 	}
 
+	// A vector supports only equality, and there is no vector literal yet, so
+	// no predicate can be bound to one. Refuse here rather than reach the
+	// panic in createBoundRef.
+	if _, isVector := field.Type.(VectorType); isVector {
+		return nil, fmt.Errorf("%w: cannot bind a reference to vector column '%s': vector expressions are not supported",
+			ErrNotImplemented, string(r))
+	}
+
 	return createBoundRef(field, acc, name), nil
 }
 
