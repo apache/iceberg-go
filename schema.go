@@ -144,6 +144,8 @@ func (s *Schema) ValidateIdentifierFields() error {
 		switch field.Type.(type) {
 		case Float32Type, Float64Type, *Float32Type, *Float64Type:
 			return fmt.Errorf("%w: identifier field %q cannot be float or double", ErrInvalidSchema, field.Name)
+		case VectorType, *VectorType:
+			return fmt.Errorf("%w: identifier field %q cannot be a vector", ErrInvalidSchema, field.Name)
 		}
 
 		for parentID, exists := parents[id]; exists; parentID, exists = parents[parentID] {
