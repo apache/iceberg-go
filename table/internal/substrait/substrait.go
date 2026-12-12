@@ -135,7 +135,14 @@ func (c convertToSubstrait) Map(m iceberg.MapType, keyResult, valResult types.Ty
 	}
 }
 
-func (convertToSubstrait) Primitive(iceberg.PrimitiveType) types.Type { panic("should not be called") }
+func (convertToSubstrait) Primitive(p iceberg.PrimitiveType) types.Type {
+	if v, ok := p.(iceberg.VectorType); ok {
+		// Panic to thread the error through iceberg.Visit's recover.
+		panic(fmt.Errorf("%w: converting %s to a Substrait type", iceberg.ErrNotImplemented, v))
+	}
+
+	panic("should not be called")
+}
 
 func (convertToSubstrait) Variant(iceberg.VariantType) types.Type { panic("should not be called") }
 

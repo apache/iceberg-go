@@ -241,6 +241,8 @@ func minFormatVersionForType(t iceberg.Type) int {
 	switch t.(type) {
 	case iceberg.TimestampNsType, iceberg.TimestampTzNsType, iceberg.UnknownType, iceberg.VariantType, iceberg.GeometryType, iceberg.GeographyType:
 		return 3
+	case iceberg.VectorType:
+		return 4
 	default:
 		// All other types supported in v1+
 		return 1
@@ -275,7 +277,7 @@ func (v *unknownTypeValidator) Struct(_ iceberg.StructType, fieldResults []error
 
 func typeRequiresNullDefaults(t iceberg.Type) bool {
 	switch t.(type) {
-	case iceberg.UnknownType, iceberg.VariantType:
+	case iceberg.UnknownType, iceberg.VariantType, iceberg.VectorType:
 		return true
 	default:
 		return false
@@ -290,8 +292,8 @@ func isRequiredUnknownField(field iceberg.NestedField) bool {
 	return isUnknown && field.Required
 }
 
-// validateUnknownFieldDefaults keeps the null-default rule for unknown and
-// variant types in one place for all schema container types.
+// validateUnknownFieldDefaults keeps the null-default rule for unknown,
+// variant and vector types in one place for all schema container types.
 func validateUnknownFieldDefaults(field iceberg.NestedField) error {
 	if !typeRequiresNullDefaults(field.Type) {
 		return nil
