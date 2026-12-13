@@ -398,6 +398,35 @@ func TestKeyedSeparateCallsUseNewKeys(t *testing.T) {
 	require.NotEqual(t, got[0].key, got[1].key)
 }
 
+func TestCommitTransportReplayConflict(t *testing.T) {
+	var applied atomic.Int32
+	c, attempts := newKeyedTestCatalog(t, lifetimeConfig("PT30M"), func(n int, w http.ResponseWriter, _ *http.Request) {
+		if n == 1 {
+			applied.Add(1)
+			dropConnection(w)
+
+			return
+		}
+		w.WriteHeader(http.StatusConflict)
+		_, _ = io.WriteString(w, `{"error":{"message":"requirement failed","type":"CommitFailedException","code":409}}`)
+	})
+	// Leave an idle connection for net/http to reuse on the commit.
+	warm, err := c.cl.Get(c.baseURI.JoinPath("config").String())
+	require.NoError(t, err)
+	_, err = io.Copy(io.Discard, warm.Body)
+	require.NoError(t, err)
+	require.NoError(t, warm.Body.Close())
+
+	_, _, err = c.CommitTable(t.Context(), table.Identifier{"ns", "name"}, nil, nil)
+	got := attempts()
+	require.Len(t, got, 2)
+	require.EqualValues(t, 1, applied.Load())
+	require.NotEmpty(t, got[0].key)
+	require.Equal(t, got[0], got[1])
+	require.ErrorIs(t, err, ErrCommitStateUnknown)
+	require.NotErrorIs(t, err, table.ErrCommitFailed)
+}
+
 func TestCommitResendConflictAfterExpiry(t *testing.T) {
 	for _, tc := range []struct {
 		status int

@@ -43,9 +43,9 @@ const (
 	keyedMaxDelay   = 5 * time.Second
 )
 
-// errReplayWindowClosed is returned by a keyed request's GetBody once the key
-// lifetime no longer allows a resend, which stops net/http from replaying it.
-var errReplayWindowClosed = errors.New("rest: idempotency-key-lifetime does not allow a resend")
+// errReplayWindowClosed stops net/http from replaying a commit or a request
+// whose key lifetime no longer allows a resend.
+var errReplayWindowClosed = errors.New("rest: transport replay not allowed")
 
 // idempotencyPolicy marks a request as keyed: it carries an Idempotency-Key and
 // may be resent within the server's advertised key lifetime.
@@ -146,7 +146,7 @@ func (kc *keyedCall) prepare(req *http.Request) {
 		*req = *req.WithContext(context.WithValue(req.Context(), redirectResponseKey{}, redirect))
 		req.Body = observedBody{ReadCloser: req.Body, sent: sent}
 		req.GetBody = func() (io.ReadCloser, error) {
-			if sent.Load() && !redirect.Load() && !kc.open() {
+			if sent.Load() && !redirect.Load() && (kc.commit || !kc.open()) {
 				return nil, errReplayWindowClosed
 			}
 
