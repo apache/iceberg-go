@@ -254,7 +254,7 @@ catalog:
 		&CatalogConfig{
 			CatalogType: "rest",
 			URI:         "http://localhost:8181/",
-			Properties: map[string]string{
+			Properties: &CatalogProperties{
 				"rest.auth.type":             "google",
 				"header.x-goog-user-project": "my-project",
 			},

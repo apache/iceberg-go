@@ -992,11 +992,11 @@ func mergeConf(fileConf *config.CatalogConfig, args *Args, explicitFlags map[str
 		args.SQLDialect = fileConf.SQLDialect
 	}
 
-	if len(fileConf.Properties) > 0 {
+	if fileConf.Properties != nil && len(*fileConf.Properties) > 0 {
 		if args.CatalogProps == nil {
-			args.CatalogProps = make(map[string]string, len(fileConf.Properties))
+			args.CatalogProps = make(map[string]string, len(*fileConf.Properties))
 		}
-		maps.Copy(args.CatalogProps, fileConf.Properties)
+		maps.Copy(args.CatalogProps, *fileConf.Properties)
 	}
 
 	if fileConf.RestOptions != nil {

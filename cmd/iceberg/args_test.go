@@ -703,7 +703,7 @@ func TestMergeConfAWSProfile(t *testing.T) {
 
 func TestMergeConfCatalogProperties(t *testing.T) {
 	fileCfg := &config.CatalogConfig{
-		Properties: map[string]string{
+		Properties: &config.CatalogProperties{
 			"rest.auth.type":             "google",
 			"header.x-goog-user-project": "file-project",
 		},
