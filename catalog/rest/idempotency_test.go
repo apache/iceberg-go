@@ -266,7 +266,7 @@ type keyedAttempt struct {
 // newKeyedTestCatalog serves /v1/config with every endpoint plus config (a JSON
 // object fragment such as `"idempotency-key-lifetime":"PT30M"`) and sends all
 // other requests to h with their 1-based count.
-func newKeyedTestCatalog(t *testing.T, config string, h func(n int, w http.ResponseWriter, r *http.Request)) (*Catalog, func() []keyedAttempt) {
+func newKeyedTestCatalog(t *testing.T, config string, h func(n int, w http.ResponseWriter, r *http.Request), opts ...Option) (*Catalog, func() []keyedAttempt) {
 	t.Helper()
 	var endpoints []string
 	for _, ep := range allEndpoints {
@@ -293,7 +293,7 @@ func newKeyedTestCatalog(t *testing.T, config string, h func(n int, w http.Respo
 		h(n, w, r)
 	}))
 	t.Cleanup(server.Close)
-	c, err := newCatalogFromProps(t.Context(), "test", server.URL, nil)
+	c, err := newCatalogFromProps(t.Context(), "test", server.URL, nil, opts...)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = c.Close() })
 
@@ -425,6 +425,36 @@ func TestCommitTransportReplayConflict(t *testing.T) {
 	require.Equal(t, got[0], got[1])
 	require.ErrorIs(t, err, ErrCommitStateUnknown)
 	require.NotErrorIs(t, err, table.ErrCommitFailed)
+}
+
+func TestKeyedCommitSignerRewindsBody(t *testing.T) {
+	var signedBody []byte
+	signer := signerFunc(func(r *http.Request) error {
+		if r.GetBody == nil {
+			return nil
+		}
+		body, err := io.ReadAll(r.Body)
+		if err != nil {
+			return err
+		}
+		if err := r.Body.Close(); err != nil {
+			return err
+		}
+		signedBody = body
+		r.Body, err = r.GetBody()
+
+		return err
+	})
+	c, attempts := newKeyedTestCatalog(t, lifetimeConfig("PT30M"), func(_ int, w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+	}, WithSigner(signer))
+	_, _, err := c.CommitTable(t.Context(), table.Identifier{"ns", "name"}, nil, nil)
+	require.ErrorIs(t, err, table.ErrCommitFailed)
+	got := attempts()
+	require.Len(t, got, 1)
+	require.NotEmpty(t, got[0].key)
+	require.NotEmpty(t, signedBody)
+	require.Equal(t, string(signedBody), got[0].body)
 }
 
 func TestCommitResendConflictAfterExpiry(t *testing.T) {

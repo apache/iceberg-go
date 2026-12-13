@@ -114,7 +114,7 @@ func newKeyedCall(cfg *reqConfig) (*keyedCall, error) {
 
 func (kc *keyedCall) open() bool { return kc.now().Sub(kc.start) < kc.lifetime }
 
-// observedBody distinguishes a signer's body read from a transport replay.
+// observedBody records body use for the replay window on non-commit requests.
 type observedBody struct {
 	io.ReadCloser
 	sent *atomic.Bool
@@ -132,21 +132,28 @@ func (b observedBody) Close() error {
 	return b.ReadCloser.Close()
 }
 
-// redirectResponseKey carries per-request redirect state through the session transport.
-type redirectResponseKey struct{}
+// replayStateKey carries per-request replay state through the session transport.
+type replayStateKey struct{}
+
+type replayState struct {
+	dispatched atomic.Bool
+	redirect   atomic.Bool
+}
 
 // prepare adds the key and bounds transport replays with bodies.
 // Bodyless requests (keyed DELETE) never call GetBody and cannot be bounded here.
 func (kc *keyedCall) prepare(req *http.Request) {
 	req.Header.Set(headerIdempotencyKey, kc.key)
 	if body := req.GetBody; body != nil {
-		sent := &atomic.Bool{}
-		redirect := &atomic.Bool{}
+		var sent atomic.Bool
+		state := &replayState{}
 		// Replacing *req with a shallow copy is safe only because prepare runs before cl.Do sends it.
-		*req = *req.WithContext(context.WithValue(req.Context(), redirectResponseKey{}, redirect))
-		req.Body = observedBody{ReadCloser: req.Body, sent: sent}
+		*req = *req.WithContext(context.WithValue(req.Context(), replayStateKey{}, state))
+		if !kc.commit {
+			req.Body = observedBody{ReadCloser: req.Body, sent: &sent}
+		}
 		req.GetBody = func() (io.ReadCloser, error) {
-			if sent.Load() && !redirect.Load() && (kc.commit || !kc.open()) {
+			if !state.redirect.Load() && (kc.commit && state.dispatched.Load() || sent.Load() && !kc.open()) {
 				return nil, errReplayWindowClosed
 			}
 
