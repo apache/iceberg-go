@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1111,6 +1112,91 @@ func TestIncrementalChangelogScanSkipsDataManifestsOutsideAddedDeletes(t *testin
 	}
 }
 
+// TestIncrementalChangelogScanReadsSkippedManifestForNamedFile covers a
+// position delete and a deletion vector written before #2521 with another
+// partition than the data file they name. That file is in a manifest the
+// partition pruning skips, so planning must read it and agree with a normal
+// scan of the same snapshot: either the delete applies to the named file or
+// planning fails with ErrInvalidMetadata. The DELETE row must not disappear.
+func TestIncrementalChangelogScanReadsSkippedManifestForNamedFile(t *testing.T) {
+	spec := partitionedSpec()
+	partOne := newTestDataFile(t, spec, "mem://default/changelog-named-file/data-1.parquet", map[int]any{1000: int32(1)})
+	partTwo := newTestDataFile(t, spec, "mem://default/changelog-named-file/data-2.parquet", map[int]any{1000: int32(2)})
+
+	cases := []struct {
+		name   string
+		delete iceberg.DataFile
+	}{
+		{
+			name: "position",
+			delete: newTestPosDeleteFileForSpec(t, spec,
+				"mem://default/changelog-named-file/pos.parquet", map[int]any{1000: int32(2)}, partOne.FilePath()),
+		},
+		{
+			name: "deletion vector",
+			delete: newChangelogPartitionDeletionVector(t, spec,
+				"mem://default/changelog-named-file/dv.puffin", partOne.FilePath(), map[int]any{1000: int32(2)}),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			version := 2
+			if tc.delete.FileFormat() == iceberg.PuffinFile {
+				version = 3
+			}
+			location := "changelog-named-file-" + strings.ReplaceAll(tc.name, " ", "-")
+			tbl := writeChangelogScanTable(t, location, []changelogScanStep{
+				{
+					operation: OpAppend,
+					data:      []iceberg.ManifestEntry{changelogManifestEntry(iceberg.EntryStatusADDED, 1, 1, partOne)},
+				},
+				{
+					operation: OpAppend,
+					data:      []iceberg.ManifestEntry{changelogManifestEntry(iceberg.EntryStatusADDED, 2, 2, partTwo)},
+				},
+				{
+					operation:       OpDelete,
+					manifestVersion: version,
+					deletes:         []iceberg.ManifestEntry{changelogManifestEntry(iceberg.EntryStatusADDED, 3, 3, tc.delete)},
+				},
+			})
+			opened := wrapChangelogOpens(t, tbl)
+
+			tasks, err := tbl.NewIncrementalChangelogScan().
+				FromSnapshotExclusive(2).
+				ToSnapshot(3).
+				PlanFiles(context.Background())
+			paths := opened.opened()
+			scanTasks, scanErr := tbl.Scan().PlanFiles(context.Background())
+
+			if scanErr != nil {
+				require.ErrorIs(t, scanErr, ErrInvalidMetadata)
+				require.ErrorIs(t, err, ErrInvalidMetadata)
+				require.Contains(t, paths, "mem://default/"+location+"/metadata/data-1.avro")
+
+				return
+			}
+			require.NoError(t, err)
+
+			var scanned []string
+			for _, task := range scanTasks {
+				if task.File.FilePath() == partOne.FilePath() {
+					scanned = changelogFilePaths(slices.Concat(task.DeleteFiles, task.DeletionVectorFiles))
+				}
+			}
+			require.Equal(t, []string{tc.delete.FilePath()}, scanned)
+
+			require.Len(t, tasks, 1)
+			rows, ok := tasks[0].(DeletedRowsScanTask)
+			require.True(t, ok)
+			require.Equal(t, partOne.FilePath(), rows.ScanTask().File.FilePath())
+			require.Equal(t, []string{tc.delete.FilePath()}, changelogFilePaths(rows.AddedDeletes()))
+			require.Contains(t, paths, "mem://default/"+location+"/metadata/data-1.avro")
+		})
+	}
+}
+
 func TestIncrementalChangelogScanReadsDataManifestsForGlobalEqualityDelete(t *testing.T) {
 	spec := *iceberg.UnpartitionedSpec
 	first := newTestDataFile(t, spec, "mem://default/changelog-global-eq/data-1.parquet", nil)
@@ -1212,8 +1298,8 @@ func TestDataManifestsForAddedDeletes(t *testing.T) {
 	require.Equal(t, []string{unpartitionedManifest.FilePath()},
 		changelogManifestPaths(dataManifestsForAddedDeletes(manifests, []iceberg.ManifestEntry{unpartitionedPos}, specs, schema)))
 
-	// A deletion vector with no partition values is still applied by path, so
-	// every manifest of its spec is kept.
+	// A deletion vector with no partition values gives no partition filter,
+	// so every manifest of its spec is kept.
 	pathOnly := changelogManifestEntry(iceberg.EntryStatusADDED, 3, 3, newChangelogDeletionVector(t, spec,
 		"mem://default/changelog-manifest-filter/dv.puffin", partOne.FilePath()))
 	require.Equal(t, []string{both.FilePath(), onlyThree.FilePath(), noSummary.FilePath()},
