@@ -118,23 +118,19 @@ func (s *IncrementalChangelogScan) Read(ctx context.Context, tasks []ChangelogSc
 		}
 
 		var wg sync.WaitGroup
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
+		wg.Go(func() {
 			for i, task := range tasks {
 				select {
 				case slots <- struct{}{}:
 				case <-ctx.Done():
 					return
 				}
-				wg.Add(1)
-				go func() {
-					defer wg.Done()
+				wg.Go(func() {
 					batches, err := readChangelogTask(ctx, readScan, task)
 					reads[i] <- taskRead{batches: batches, err: err}
-				}()
+				})
 			}
-		}()
+		})
 		defer func() {
 			cancel()
 			wg.Wait()
