@@ -22,15 +22,19 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"path"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/iomock"
 	iceio "github.com/apache/iceberg-go/io"
+	"github.com/apache/iceberg-go/table"
 	tblutils "github.com/apache/iceberg-go/table/internal"
 	"github.com/stretchr/testify/require"
 )
@@ -84,6 +88,100 @@ func yieldParallelInspectEntries(start, count int, yield func(iceberg.ManifestEn
 		if !yield(entry, nil) {
 			return
 		}
+	}
+}
+
+// Model a single connection acquired by the second manifest before the first.
+// The first Open can only proceed once the second file has been closed.
+type singleConnectionManifestIO struct {
+	iceio.IO
+	secondClosed chan struct{}
+}
+
+func (fs *singleConnectionManifestIO) Open(ctx context.Context, name string) (iceio.File, error) {
+	switch path.Base(name) {
+	case "inspect-0.avro":
+		select {
+		case <-fs.secondClosed:
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	case "inspect-1.avro":
+		f, err := fs.IO.Open(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+
+		return &singleConnectionManifestFile{File: f, closed: fs.secondClosed}, nil
+	}
+
+	return fs.IO.Open(ctx, name)
+}
+
+type singleConnectionManifestFile struct {
+	iceio.File
+	closed chan struct{}
+}
+
+func (f *singleConnectionManifestFile) Close() error {
+	defer close(f.closed)
+
+	return f.File.Close()
+}
+
+func TestInspectManifestEntriesWithSingleConnection(t *testing.T) {
+	// Two full chunks force the second worker to wait for the consumer.
+	const rows = 1 + 2*inspectManifestEntryChunkSize
+	spec := *iceberg.UnpartitionedSpec
+	entries := make([]iceberg.ManifestEntry, rows)
+	for i := range entries {
+		file := newTestDataFile(t, spec, fmt.Sprintf("file-%d.parquet", i), nil)
+		entries[i] = iceberg.NewManifestEntry(iceberg.EntryStatusADDED, new(int64(1)), nil, nil, file)
+	}
+	tbl := inspectFilesTableWithManifests(t, spec,
+		inspectManifestSpec{content: iceberg.ManifestContentData, entries: entries[:1]},
+		inspectManifestSpec{content: iceberg.ManifestContentData, entries: entries[1:]})
+	fs, err := tbl.FS(t.Context())
+	require.NoError(t, err)
+
+	synctest.Test(t, func(t *testing.T) {
+		// The virtual clock advances to the deadline only if the reader stalls.
+		ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+		defer cancel()
+		limited := &singleConnectionManifestIO{IO: fs, secondClosed: make(chan struct{})}
+		reader, err := Files(ctx, withFS(tbl, func(context.Context) (iceio.IO, error) { return limited, nil }))
+		require.NoError(t, err)
+
+		paths, _ := inspectFileRows(t, reader)
+		require.Len(t, paths, rows)
+		for i, entry := range entries {
+			require.Equal(t, entry.DataFile().FilePath(), paths[i])
+		}
+	})
+}
+
+func TestInspectManifestDefersStreamingUntilItsTurn(t *testing.T) {
+	t.Parallel()
+
+	for _, size := range []int64{0, table.ManifestTargetSizeBytesDefault + 1} {
+		t.Run(fmt.Sprintf("length=%d", size), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				turn := make(chan struct{})
+				probe := &iomock.ContextProbe{}
+				manifest := iceberg.NewManifestBuilder(2, "large.avro", size, 0, 1).Build()
+				fs := inspectManifestIO{IO: probe, manifest: manifest, turn: turn}
+				done := make(chan error, 1)
+				go func() {
+					_, err := fs.Open(t.Context(), manifest.FilePath())
+					done <- err
+				}()
+
+				synctest.Wait()
+				require.Nil(t, probe.Ctx, "a streaming read must wait before opening the file")
+				close(turn)
+				require.ErrorIs(t, <-done, iomock.ErrContextProbe)
+			})
+		})
 	}
 }
 

@@ -18,8 +18,12 @@
 package inspect
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"iter"
 	"sync"
 
@@ -281,6 +285,7 @@ const (
 type inspectManifestRead struct {
 	path   string
 	chunks <-chan inspectManifestEntryChunk
+	turn   chan struct{}
 	err    error
 }
 
@@ -291,8 +296,7 @@ type inspectManifestEntryChunk struct {
 
 // prefetchInspectManifestEntries starts reads in source order and yields each
 // stream in that order. A read occupies its slot until its stream is consumed,
-// even if decoding has finished. Each stream buffers at most one ready chunk
-// so a slow consumer cannot cause an entire manifest to accumulate in memory.
+// even if decoding has finished. Each stream queues at most one decoded chunk.
 func prefetchInspectManifestEntries(
 	ctx context.Context,
 	fs iceio.IO,
@@ -333,15 +337,23 @@ func prefetchInspectManifestEntries(
 					return
 				}
 				chunks := make(chan inspectManifestEntryChunk, 1)
+				turn := make(chan struct{})
 				workers.Go(func() {
-					readInspectManifestChunks(readCtx, fs, manifest, discardDeleted, chunks)
+					buffered := inspectManifestIO{IO: fs, manifest: manifest, turn: turn}
+					readInspectManifestChunks(readCtx, buffered, manifest, discardDeleted, chunks)
 				})
 				// A slot reserves space in reads even if the consumer is paused.
-				reads <- inspectManifestRead{path: manifest.FilePath(), chunks: chunks}
+				reads <- inspectManifestRead{path: manifest.FilePath(), chunks: chunks, turn: turn}
 			}
 		})
 
 		for read := range reads {
+			if readCtx.Err() != nil {
+				return
+			}
+			if read.turn != nil {
+				close(read.turn)
+			}
 			if !yield(read) || read.err != nil {
 				return
 			}
@@ -349,6 +361,58 @@ func prefetchInspectManifestEntries(
 		}
 	}
 }
+
+// A worker waiting to deliver a chunk must not hold a connection that an
+// earlier manifest needs. Buffer the encoded bytes and close the file before
+// decoding. Manifests with large or unknown lengths stream only when the
+// consumer reaches them.
+type inspectManifestIO struct {
+	iceio.IO
+	manifest iceberg.ManifestFile
+	turn     <-chan struct{}
+}
+
+func (m inspectManifestIO) Open(ctx context.Context, name string) (iceio.File, error) {
+	const limit = table.ManifestTargetSizeBytesDefault
+	if size := m.manifest.Length(); size > 0 && size <= limit {
+		file, err := m.IO.Open(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		// Use the advertised length as a hint. Bound the actual read as well.
+		var buf bytes.Buffer
+		buf.Grow(int(size) + bytes.MinRead)
+		n, err := buf.ReadFrom(io.LimitReader(file, limit+1))
+		closeErr := file.Close()
+		if err != nil {
+			return nil, err
+		}
+		if n <= limit {
+			return &inspectManifestFile{Reader: bytes.NewReader(buf.Bytes()), closeErr: closeErr}, nil
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+		// The file was larger than advertised. Reopen it in order below.
+	}
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-m.turn:
+		return m.IO.Open(ctx, name)
+	}
+}
+
+type inspectManifestFile struct {
+	*bytes.Reader
+	closeErr error
+}
+
+// Report close errors at the end of iteration, as ManifestFile.Entries does.
+func (f *inspectManifestFile) Close() error { return f.closeErr }
+
+func (*inspectManifestFile) Stat() (fs.FileInfo, error) { return nil, errors.ErrUnsupported }
 
 func readInspectManifestChunks(
 	ctx context.Context,
