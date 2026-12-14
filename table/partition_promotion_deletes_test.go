@@ -173,7 +173,6 @@ func commitPartitionedEqualityDeletes(t *testing.T, tbl *table.Table, recordsJSO
 	return out
 }
 
-
 func TestCopyOnWriteDeleteUsesDeletionVectorAfterFloatPartitionSourcePromotion(t *testing.T) {
 	ctx := t.Context()
 	tbl := newPromotablePartitionTable(t, "3", iceberg.PrimitiveTypes.Float32)
