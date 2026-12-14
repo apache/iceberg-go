@@ -157,7 +157,7 @@ func TestRESTRemoteSigningLifecycle(t *testing.T) {
 
 type rotatingSigningAuth struct{ calls atomic.Int32 }
 
-func (a *rotatingSigningAuth) AuthHeader() (string, string, error) {
+func (a *rotatingSigningAuth) AuthHeader(context.Context) (string, string, error) {
 	return "Authorization", fmt.Sprintf("Bearer token-%d", a.calls.Add(1)), nil
 }
 

@@ -29,8 +29,8 @@ import (
 	icebergcatalog "github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/catalog/rest"
 	"github.com/apache/iceberg-go/catalog/rest/internal/planfake"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -233,7 +233,7 @@ func TestPlanFakeAsynchronousPlanningWaitsThroughRetry(t *testing.T) {
 	t.Parallel()
 
 	srv := planfake.New(t, planfake.Scenario{
-		ConfigResponse: fullPlanningConfigResponse(),
+		ConfigResponse: keyedPlanningConfigResponse(),
 		ExpectedTarget: standardPlanFakeTarget(),
 		PlanResponse:   planFakeJSONResponse(`{"status":"submitted","plan-id":"plan-async"}`),
 		PollResponses: map[string]planfake.ResponseSequence{
@@ -518,7 +518,7 @@ func TestPlanFakeSupportsNestedAndReissuedTaskHandles(t *testing.T) {
 	t.Parallel()
 
 	srv := planfake.New(t, planfake.Scenario{
-		ConfigResponse: fullPlanningConfigResponse(),
+		ConfigResponse: keyedPlanningConfigResponse(),
 		ExpectedTarget: standardPlanFakeTarget(),
 		TaskResponses: map[string]planfake.ResponseSequence{
 			"root-task": {
@@ -722,8 +722,7 @@ func fetchRawPlanTaskFixture(t *testing.T, serverURL, planTask string) rawPlanni
 		serverURL+"/v1/warehouse/namespaces/analytics/tables/events/tasks", bytes.NewReader(body))
 	require.NoError(t, err)
 	request.Header.Set("Content-Type", "application/json")
-	idempotencyKey, err := uuid.NewV7()
-	require.NoError(t, err)
+	idempotencyKey := uuid.NewV7()
 	request.Header.Set("Idempotency-Key", idempotencyKey.String())
 
 	response, err := http.DefaultClient.Do(request)
@@ -760,6 +759,24 @@ func assertEnvelopeLocalFixture(
 	assert.Empty(t, fixture.DeleteFiles[0].Partition)
 }
 
+// keyedPlanningConfigResponse is fullPlanningConfigResponse with the server
+// advertising idempotency-key-lifetime, so plan and task POSTs carry a key.
+func keyedPlanningConfigResponse() planfake.Response {
+	resp := fullPlanningConfigResponse()
+	var config map[string]any
+	if err := json.Unmarshal(resp.Body, &config); err != nil {
+		panic(err)
+	}
+	config["idempotency-key-lifetime"] = "PT30M"
+	body, err := json.Marshal(config)
+	if err != nil {
+		panic(err)
+	}
+	resp.Body = body
+
+	return resp
+}
+
 func fullPlanningConfigResponse() planfake.Response {
 	return planfake.ConfigResponse(
 		planfake.PlanTableScanEndpoint,
@@ -794,7 +811,7 @@ func assertPlanFakeUUIDv7Header(t *testing.T, request planfake.Request) {
 	require.NotEmpty(t, key)
 	parsed, err := uuid.Parse(key)
 	require.NoError(t, err)
-	assert.Equal(t, uuid.Version(7), parsed.Version())
+	assert.Equal(t, byte(7), parsed[6]>>4)
 }
 
 // The scan-task fixtures below are authored as literal REST JSON rather than

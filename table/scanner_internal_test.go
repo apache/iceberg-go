@@ -36,9 +36,9 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table/internal"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -1080,7 +1080,7 @@ func TestAppendMissingLineageFields(t *testing.T) {
 
 	withLineage := appendMissingLineageFields(schema, []iceberg.NestedField{iceberg.RowID()})
 
-	assert.Equal(t, []int{1}, schema.IdentifierFieldIDs)
+	assert.Equal(t, []int{1}, schema.IdentifierFieldIDs())
 	assert.Len(t, schema.Fields(), 1)
 	assert.Len(t, withLineage.Fields(), 2)
 	assert.Equal(t, iceberg.RowIDColumnName, withLineage.Fields()[1].Name)
@@ -1764,6 +1764,9 @@ func newSchemaEvolutionScan(t *testing.T, spec *iceberg.PartitionSpec, fs iceio.
 
 func newSchemaEvolutionScanWithSnapshot(t *testing.T, spec *iceberg.PartitionSpec, fs iceio.IO, manifestList string, snapshotSchemaID *int) (*Scan, *iceberg.Schema, int64) {
 	t.Helper()
+	if manifestList == "" {
+		manifestList = "mem://default/table/metadata/snap-7.avro"
+	}
 
 	oldSchema := iceberg.NewSchema(0, iceberg.NestedField{
 		ID:   1,

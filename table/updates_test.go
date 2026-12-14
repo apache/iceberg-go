@@ -26,8 +26,8 @@ import (
 	"testing"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -668,7 +668,6 @@ func TestUnmarshalUpdates(t *testing.T) {
 						expectedAddSchema := expected.(*addSchemaUpdate)
 						actualAddSchema := actual[idx].(*addSchemaUpdate)
 						assert.True(t, expectedAddSchema.Schema.Equals(actualAddSchema.Schema))
-						assert.Equal(t, expectedAddSchema.initial, actualAddSchema.initial)
 					case UpdateAddSpec:
 						expectedAddPartitionSpec := expected.(*addPartitionSpecUpdate)
 						actualAddPartitionSpec := actual[idx].(*addPartitionSpecUpdate)
@@ -678,7 +677,6 @@ func TestUnmarshalUpdates(t *testing.T) {
 						expectedAddSortOrder := expected.(*addSortOrderUpdate)
 						actualAddSortOrder := actual[idx].(*addSortOrderUpdate)
 						assert.True(t, expectedAddSortOrder.SortOrder.Equals(actualAddSortOrder.SortOrder.SortOrder))
-						assert.Equal(t, expectedAddSortOrder.initial, actualAddSortOrder.initial)
 					default:
 						assert.Equal(t, expected, actual[idx])
 					}
@@ -1063,7 +1061,7 @@ func TestAssignUUIDUpdate_ApplyRejectsNilUUID(t *testing.T) {
 	b := buildFromBase(t)
 	originalUUID := b.uuid
 
-	err := NewAssignUUIDUpdate(uuid.Nil).Apply(b)
+	err := NewAssignUUIDUpdate(uuid.UUID{}).Apply(b)
 	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
 	require.False(t, b.HasChanges())
 

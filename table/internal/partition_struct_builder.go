@@ -24,7 +24,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/scalar"
 	"github.com/apache/iceberg-go"
-	"github.com/google/uuid"
+	"github.com/apache/iceberg-go/internal/uuid"
 )
 
 type PartitionStructBuilder struct {
@@ -166,6 +166,7 @@ func newTypedPartitionAppender[T any](
 }
 
 func PartitionValueScalar(value any, typ iceberg.Type, arrowType arrow.DataType) (scalar.Scalar, error) {
+	value = widenPartitionValue(value, typ)
 	switch typ.(type) {
 	case iceberg.DateType:
 		switch value := value.(type) {

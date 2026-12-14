@@ -29,9 +29,9 @@ import (
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -74,7 +74,7 @@ func newTestMetadata(m testMetadata) table.Metadata {
 	if m.FormatVersion == 0 {
 		m.FormatVersion = 2
 	}
-	if m.UUID == uuid.Nil {
+	if m.UUID == (uuid.UUID{}) {
 		m.UUID = uuid.New()
 	}
 	if m.Loc == "" {

@@ -176,11 +176,10 @@ func TestLimitManifestListByRows(t *testing.T) {
 
 func TestCanLimitLocalPlanning(t *testing.T) {
 	tests := []struct {
-		name             string
-		limit            int64
-		rowFilter        iceberg.BooleanExpression
-		totalDeleteFiles int64
-		want             bool
+		name      string
+		limit     int64
+		rowFilter iceberg.BooleanExpression
+		want      bool
 	}{
 		{name: "positive limit and no filter", limit: 10, rowFilter: iceberg.AlwaysTrue{}, want: true},
 		{name: "nil filter", limit: 10, want: true},
@@ -192,20 +191,12 @@ func TestCanLimitLocalPlanning(t *testing.T) {
 			rowFilter: iceberg.EqualTo(iceberg.Reference("id"), int32(1)),
 			want:      false,
 		},
-		{
-			name:             "delete manifests",
-			limit:            10,
-			rowFilter:        iceberg.AlwaysTrue{},
-			totalDeleteFiles: 1,
-			want:             false,
-		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			scan := &Scan{limit: tt.limit, rowFilter: tt.rowFilter}
-			acc := &scanMetricsAccumulator{totalDeleteManifests: tt.totalDeleteFiles}
-			assert.Equal(t, tt.want, scan.canLimitLocalPlanning(acc))
+			assert.Equal(t, tt.want, scan.canLimitLocalPlanning())
 		})
 	}
 }

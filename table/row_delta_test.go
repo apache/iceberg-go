@@ -22,12 +22,14 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
@@ -1067,6 +1069,125 @@ func TestRowDeltaDVSupersessionSingleSnapshot(t *testing.T) {
 	assert.Equal(t, []uint64{1, 3}, hidden)
 
 	assertRowCount(t, tbl, 3)
+}
+
+// Why: a deletion vector replaces the data file's previous one, so a writer
+// that does not carry the old positions forward resurrects deleted rows.
+// Condition: a data file has a live DV hiding position 0; a second DV hiding
+// position 1 is written with the transaction's previous-deletes loader and
+// committed with the writer's rewritten deletes removed.
+// Assertion: the replacement DV holds positions 0 and 1, and both rows stay
+// hidden.
+func TestRowDeltaDVWriterMergesPreviousDeletionVector(t *testing.T) {
+	tbl, location, dataPath, dv1 := newTableWithLiveDV(t)
+	assertRowCount(t, tbl, 1)
+
+	tx := tbl.NewTransaction()
+	dv2, rewritten := writeDVWithPreviousDeletes(t, tx, location+"/data/dv-002.puffin", dataPath, 1)
+	require.Len(t, rewritten, 1)
+	assert.Equal(t, dv1.FilePath(), rewritten[0].FilePath())
+
+	require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dv2...).RemoveDeletes(rewritten...).Commit(t.Context()))
+	tbl, err := tx.Commit(t.Context())
+	require.NoError(t, err)
+
+	bm, err := dv.ReadDV(t.Context(), iceio.LocalFS{}, dv2[0])
+	require.NoError(t, err)
+	assert.Equal(t, []uint64{0, 1}, slices.Collect(bm.Positions()))
+	assertRowCount(t, tbl, 0)
+}
+
+// writeDVWithPreviousDeletes writes a deletion vector hiding position pos of dataPath through a
+// writer loaded with tx's previous deletes, and returns it with the deletes it replaces.
+func writeDVWithPreviousDeletes(t *testing.T, tx *table.Transaction, location, dataPath string, pos int64) ([]iceberg.DataFile, []iceberg.DataFile) {
+	t.Helper()
+
+	loader, err := tx.PreviousDeletesLoader(t.Context())
+	require.NoError(t, err)
+
+	w := dv.NewDVWriterWithPreviousDeletes(iceio.LocalFS{}, func(int32) *iceberg.PartitionSpec {
+		return iceberg.UnpartitionedSpec
+	}, loader)
+	require.NoError(t, w.AddPosition(dataPath, pos, 0, nil))
+	dvs, err := w.Flush(t.Context(), location)
+	require.NoError(t, err)
+	require.Len(t, dvs, 1)
+
+	return dvs, w.RewrittenDeletes()
+}
+
+// dataFilePathWithCount returns the path of the table's only data file holding count rows.
+func dataFilePathWithCount(t *testing.T, tbl *table.Table, count int64) string {
+	t.Helper()
+
+	tasks, err := tbl.Scan().PlanFiles(t.Context())
+	require.NoError(t, err)
+	var paths []string
+	for _, task := range tasks {
+		if task.File.Count() == count {
+			paths = append(paths, task.File.FilePath())
+		}
+	}
+	require.Len(t, paths, 1)
+
+	return paths[0]
+}
+
+// Why: readers ignore v2 position deletes once a data file has a deletion vector, so on a table
+// upgraded from v2 the file's first DV must carry their positions forward.
+// Condition: a v2 position delete hides id=1 (position 0); after the upgrade a DV hiding id=2
+// (position 1) is written with the transaction's previous-deletes loader.
+// Assertion: the DV holds positions 0 and 1, id=1 stays deleted, and no delete file is returned for
+// removal, since RowDelta only removes deletion vectors.
+func TestRowDeltaDVWriterMergesUpgradedPositionDeletes(t *testing.T) {
+	tbl := appendRows(t, newMergeOnReadTestTableVersion(t, "2"), abcde)
+	tbl = deleteID(t, tbl, 1)
+	tbl = upgradeToV3(t, tbl)
+	dataPath := dataFilePathWithCount(t, tbl, 5)
+
+	tx := tbl.NewTransaction()
+	dvs, rewritten := writeDVWithPreviousDeletes(t, tx, tbl.Location()+"/data/dv-001.puffin", dataPath, 1)
+	assert.Empty(t, rewritten)
+
+	require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dvs...).Commit(t.Context()))
+	tbl, err := tx.Commit(t.Context())
+	require.NoError(t, err)
+
+	bm, err := dv.ReadDV(t.Context(), iceio.LocalFS{}, dvs[0])
+	require.NoError(t, err)
+	assert.Equal(t, []uint64{0, 1}, slices.Collect(bm.Positions()))
+	assert.Equal(t, []int64{3, 4, 5}, idsInTable(t, tbl), "the pre-upgrade delete of id=1 must survive")
+}
+
+// Why: a partition-scoped position delete file can cover several data files, so a DV for one of
+// them must take over its positions for that file only and leave the file live for the others.
+// Condition: one v2 position delete file hides id=1 in the first data file and id=4 in the second;
+// after the upgrade a DV hiding id=2 in the first file is written with the loader.
+// Assertion: the DV holds positions 0 and 1, the shared delete file stays live, and id=4 stays
+// deleted.
+func TestRowDeltaDVWriterKeepsSharedPositionDeleteFile(t *testing.T) {
+	tbl := newMergeOnReadTestTableVersion(t, "2")
+	tbl = appendRows(t, tbl, `[{"id":1,"data":"a"},{"id":2,"data":"b"},{"id":3,"data":"c"}]`)
+	tbl = appendRows(t, tbl, `[{"id":4,"data":"d"},{"id":5,"data":"e"}]`)
+	tbl, err := tbl.Delete(t.Context(), iceberg.IsIn(iceberg.Reference("id"), int64(1), int64(4)), nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, livePositionDeleteFiles(t, tbl), "one delete file must cover both data files")
+	tbl = upgradeToV3(t, tbl)
+	dataPath := dataFilePathWithCount(t, tbl, 3)
+
+	tx := tbl.NewTransaction()
+	dvs, rewritten := writeDVWithPreviousDeletes(t, tx, tbl.Location()+"/data/dv-001.puffin", dataPath, 1)
+	assert.Empty(t, rewritten)
+
+	require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dvs...).Commit(t.Context()))
+	tbl, err = tx.Commit(t.Context())
+	require.NoError(t, err)
+
+	bm, err := dv.ReadDV(t.Context(), iceio.LocalFS{}, dvs[0])
+	require.NoError(t, err)
+	assert.Equal(t, []uint64{0, 1}, slices.Collect(bm.Positions()))
+	assert.Equal(t, 1, livePositionDeleteFiles(t, tbl), "the second data file still needs the shared delete file")
+	assert.Equal(t, []int64{3, 5}, idsInTable(t, tbl))
 }
 
 // Why: removing a DV without publishing a superseding DV for the same
@@ -2438,4 +2559,303 @@ func TestRowDeltaDeleteForDataFileRemovedInSameTransaction(t *testing.T) {
 			})
 		}
 	}
+}
+
+// newPartitionedRowDeltaTable returns a table partitioned by identity(data).
+func newPartitionedRowDeltaTable(t *testing.T, formatVersion int) *table.Table {
+	t.Helper()
+
+	return newRowDeltaTableWithType(t, formatVersion, iceberg.PrimitiveTypes.String)
+}
+
+// newRowDeltaTableWithType returns a table partitioned by identity(data),
+// where data has the given type.
+func newRowDeltaTableWithType(t *testing.T, formatVersion int, dataType iceberg.Type) *table.Table {
+	t.Helper()
+
+	location := filepath.ToSlash(t.TempDir())
+
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "data", Type: dataType, Required: false},
+	)
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{2}, FieldID: 1000, Transform: iceberg.IdentityTransform{}, Name: "data",
+	})
+
+	meta, err := table.NewMetadata(schema, &spec, table.UnsortedSortOrder, location,
+		iceberg.Properties{table.PropertyFormatVersion: formatVersionStr(formatVersion)})
+	require.NoError(t, err)
+
+	return table.New(
+		table.Identifier{"db", "row_delta_partitioned_test"},
+		meta, location+"/metadata/v1.metadata.json",
+		func(ctx context.Context) (iceio.IO, error) {
+			return iceio.LocalFS{}, nil
+		},
+		&rowDeltaCatalog{meta},
+	)
+}
+
+func buildPartitionedDataFile(t *testing.T, spec iceberg.PartitionSpec, path string, partition map[int]any) iceberg.DataFile {
+	t.Helper()
+
+	b, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentData,
+		path, iceberg.ParquetFile, partition, nil, nil, 10, 1024)
+	require.NoError(t, err)
+
+	return b.Build()
+}
+
+func buildPartitionedDV(t *testing.T, spec iceberg.PartitionSpec, path, refDataFile string, partition map[int]any) iceberg.DataFile {
+	t.Helper()
+
+	b, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentPosDeletes,
+		path, iceberg.PuffinFile, partition, nil, nil, 2, 128)
+	require.NoError(t, err)
+
+	return b.ReferencedDataFile(refDataFile).ContentOffset(4).ContentSizeInBytes(64).Build()
+}
+
+// commitPartitionedDataFile commits a data file in partition data=a and
+// returns the updated table and the file's path.
+func commitPartitionedDataFile(t *testing.T, tbl *table.Table) (*table.Table, string) {
+	t.Helper()
+
+	dataPath := tbl.Location() + "/data/data=a/insert.parquet"
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.NewRowDelta(nil).
+		AddRows(buildPartitionedDataFile(t, tbl.Spec(), dataPath, map[int]any{1000: "a"})).
+		Commit(t.Context()))
+	tbl, err := tx.Commit(t.Context())
+	require.NoError(t, err)
+
+	return tbl, dataPath
+}
+
+// commitDeletesErr stages dels in a row delta and commits the transaction,
+// returning the first error. Deletes for data files already on the branch
+// head are checked when the transaction commits.
+func commitDeletesErr(t *testing.T, tbl *table.Table, dels ...iceberg.DataFile) error {
+	t.Helper()
+
+	tx := tbl.NewTransaction()
+	if err := tx.NewRowDelta(nil).AddDeletes(dels...).Commit(t.Context()); err != nil {
+		return err
+	}
+	_, err := tx.Commit(t.Context())
+
+	return err
+}
+
+// Why: the spec requires a delete file to carry the partition of the data
+// file it references, and scans match deletion vectors by path only.
+// Condition: a DV for a committed data file in data=a declares data=b.
+// Assertion: Commit rejects it; the same DV with data=a commits.
+func TestRowDeltaDVPartitionMustMatchDataFile(t *testing.T) {
+	t.Run("mismatched partition", func(t *testing.T) {
+		tbl, dataPath := commitPartitionedDataFile(t, newPartitionedRowDeltaTable(t, 3))
+
+		dv := buildPartitionedDV(t, tbl.Spec(), tbl.Location()+"/data/dv.puffin", dataPath, map[int]any{1000: "b"})
+		err := commitDeletesErr(t, tbl, dv)
+		require.ErrorIs(t, err, table.ErrInvalidOperation)
+		require.ErrorContains(t, err, "partition does not match")
+	})
+
+	t.Run("matching partition", func(t *testing.T) {
+		tbl, dataPath := commitPartitionedDataFile(t, newPartitionedRowDeltaTable(t, 3))
+
+		dv := buildPartitionedDV(t, tbl.Spec(), tbl.Location()+"/data/dv.puffin", dataPath, map[int]any{1000: "a"})
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dv).Commit(t.Context()))
+		_, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+	})
+
+	t.Run("data file added in the same row delta", func(t *testing.T) {
+		tbl := newPartitionedRowDeltaTable(t, 3)
+		dataPath := tbl.Location() + "/data/data=a/insert.parquet"
+
+		err := tbl.NewTransaction().NewRowDelta(nil).
+			AddRows(buildPartitionedDataFile(t, tbl.Spec(), dataPath, map[int]any{1000: "a"})).
+			AddDeletes(buildPartitionedDV(t, tbl.Spec(), tbl.Location()+"/data/dv.puffin", dataPath, map[int]any{1000: "b"})).
+			Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrInvalidOperation)
+		require.ErrorContains(t, err, "partition does not match")
+	})
+}
+
+// Why: after partition evolution a caller can build a DV with the current
+// spec instead of the older spec its data file was written with.
+// Condition: the data file uses spec 0, the DV uses the evolved spec 1.
+// Assertion: Commit rejects the spec mismatch.
+func TestRowDeltaDVSpecMustMatchDataFileAfterEvolution(t *testing.T) {
+	tbl, dataPath := commitPartitionedDataFile(t, newPartitionedRowDeltaTable(t, 3))
+
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.UpdateSpec(false).AddIdentity("id").Commit())
+	tbl, err := tx.Commit(t.Context())
+	require.NoError(t, err)
+	spec := tbl.Spec()
+	require.Equal(t, 1, spec.ID())
+
+	dv := buildPartitionedDV(t, spec, tbl.Location()+"/data/dv.puffin", dataPath,
+		map[int]any{1000: "a", 1001: int64(1)})
+	err = commitDeletesErr(t, tbl, dv)
+	require.ErrorIs(t, err, table.ErrInvalidOperation)
+	require.ErrorContains(t, err, "uses partition spec 1")
+}
+
+// Why: manifests decode decimal partition values as DecimalLiteral while
+// callers and writers build iceberg.Decimal; the commit check must compare
+// them by value.
+// Condition: a decimal(9,2) data file is committed, then a DV for it.
+// Assertion: a DV with the same decimal partition commits; one with a
+// different decimal is rejected.
+func TestRowDeltaDVDecimalPartitionComparedByValue(t *testing.T) {
+	commitDecimalDataFile := func(t *testing.T) (*table.Table, string) {
+		t.Helper()
+
+		tbl := newRowDeltaTableWithType(t, 3, iceberg.MustDecimalTypeOf(9, 2))
+		dataPath := tbl.Location() + "/data/insert.parquet"
+		partition := map[int]any{1000: iceberg.Decimal{Val: decimal128.FromI64(1234), Scale: 2}}
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.NewRowDelta(nil).
+			AddRows(buildPartitionedDataFile(t, tbl.Spec(), dataPath, partition)).
+			Commit(t.Context()))
+		tbl, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+
+		return tbl, dataPath
+	}
+
+	t.Run("same decimal", func(t *testing.T) {
+		tbl, dataPath := commitDecimalDataFile(t)
+
+		dv := buildPartitionedDV(t, tbl.Spec(), tbl.Location()+"/data/dv.puffin", dataPath,
+			map[int]any{1000: iceberg.Decimal{Val: decimal128.FromI64(1234), Scale: 2}})
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dv).Commit(t.Context()))
+		_, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+	})
+
+	t.Run("different decimal", func(t *testing.T) {
+		tbl, dataPath := commitDecimalDataFile(t)
+
+		dv := buildPartitionedDV(t, tbl.Spec(), tbl.Location()+"/data/dv.puffin", dataPath,
+			map[int]any{1000: iceberg.Decimal{Val: decimal128.FromI64(9999), Scale: 2}})
+		err := commitDeletesErr(t, tbl, dv)
+		require.ErrorIs(t, err, table.ErrInvalidOperation)
+		require.ErrorContains(t, err, "partition does not match")
+	})
+}
+
+// Why: v2 position deletes that set referenced_data_file are bound to one
+// data file the same way DVs are, and iceberg-go's scan rejects a mismatch.
+// Condition: a v2 position delete for a data=a file declares data=b.
+// Assertion: Commit rejects it instead of committing an unscannable table.
+func TestRowDeltaV2PosDeletePartitionMustMatchReferencedDataFile(t *testing.T) {
+	tbl, dataPath := commitPartitionedDataFile(t, newPartitionedRowDeltaTable(t, 2))
+
+	b, err := iceberg.NewDataFileBuilder(tbl.Spec(), iceberg.EntryContentPosDeletes,
+		tbl.Location()+"/data/pos-del.parquet", iceberg.ParquetFile, map[int]any{1000: "b"}, nil, nil, 5, 512)
+	require.NoError(t, err)
+
+	err = commitDeletesErr(t, tbl, b.ReferencedDataFile(dataPath).Build())
+	require.ErrorIs(t, err, table.ErrInvalidOperation)
+	require.ErrorContains(t, err, "partition does not match")
+}
+
+// Why: manifests decode date partition values as iceberg.Date, while a
+// writer that applies the transform itself holds the day as an int32.
+// Condition: a v3 DV for a date-partitioned data file carries the same day
+// as an int32.
+// Assertion: Commit accepts it; a different day is still rejected.
+func TestRowDeltaDVDatePartitionComparedByValue(t *testing.T) {
+	commitDateDataFile := func(t *testing.T) (*table.Table, string) {
+		t.Helper()
+
+		tbl := newRowDeltaTableWithType(t, 3, iceberg.PrimitiveTypes.Date)
+		dataPath := tbl.Location() + "/data/insert.parquet"
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.NewRowDelta(nil).
+			AddRows(buildPartitionedDataFile(t, tbl.Spec(), dataPath, map[int]any{1000: iceberg.Date(19000)})).
+			Commit(t.Context()))
+		tbl, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+
+		return tbl, dataPath
+	}
+
+	t.Run("same day", func(t *testing.T) {
+		tbl, dataPath := commitDateDataFile(t)
+
+		dv := buildPartitionedDV(t, tbl.Spec(), tbl.Location()+"/data/dv.puffin", dataPath,
+			map[int]any{1000: int32(19000)})
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dv).Commit(t.Context()))
+		_, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+	})
+
+	t.Run("different day", func(t *testing.T) {
+		tbl, dataPath := commitDateDataFile(t)
+
+		dv := buildPartitionedDV(t, tbl.Spec(), tbl.Location()+"/data/dv.puffin", dataPath,
+			map[int]any{1000: int32(19001)})
+		err := commitDeletesErr(t, tbl, dv)
+		require.ErrorIs(t, err, table.ErrInvalidOperation)
+		require.ErrorContains(t, err, "partition does not match")
+	})
+}
+
+// Why: a v2 position delete whose file_path lower and upper bounds are equal
+// targets one data file even without referenced_data_file, and scans scope
+// it to that file the same way.
+// Condition: such a delete for a data=a file declares data=b.
+// Assertion: Commit rejects it.
+func TestRowDeltaV2PosDeleteScopedByBoundsMustMatchDataFile(t *testing.T) {
+	tbl, dataPath := commitPartitionedDataFile(t, newPartitionedRowDeltaTable(t, 2))
+
+	filePath, ok := iceberg.PositionalDeleteSchema.FindFieldByName("file_path")
+	require.True(t, ok)
+	bound, err := iceberg.StringLiteral(dataPath).MarshalBinary()
+	require.NoError(t, err)
+
+	b, err := iceberg.NewDataFileBuilder(tbl.Spec(), iceberg.EntryContentPosDeletes,
+		tbl.Location()+"/data/pos-del.parquet", iceberg.ParquetFile, map[int]any{1000: "b"}, nil, nil, 5, 512)
+	require.NoError(t, err)
+	del := b.LowerBoundValues(map[int][]byte{filePath.ID: bound}).
+		UpperBoundValues(map[int][]byte{filePath.ID: bound}).
+		Build()
+
+	err = commitDeletesErr(t, tbl, del)
+	require.ErrorIs(t, err, table.ErrInvalidOperation)
+	require.ErrorContains(t, err, "partition does not match")
+}
+
+// Why: a delete scoped to one data file only by equal file_path bounds must
+// go through the same existence check as one that sets referenced_data_file.
+// Condition: such a delete names a data file that is not in the table.
+// Assertion: the transaction commit reports the missing data file.
+func TestRowDeltaV2PosDeleteScopedByBoundsRequiresLiveDataFile(t *testing.T) {
+	tbl, _ := commitPartitionedDataFile(t, newPartitionedRowDeltaTable(t, 2))
+	missing := tbl.Location() + "/data/data=a/missing.parquet"
+
+	filePath, ok := iceberg.PositionalDeleteSchema.FindFieldByName("file_path")
+	require.True(t, ok)
+	bound, err := iceberg.StringLiteral(missing).MarshalBinary()
+	require.NoError(t, err)
+
+	b, err := iceberg.NewDataFileBuilder(tbl.Spec(), iceberg.EntryContentPosDeletes,
+		tbl.Location()+"/data/pos-del.parquet", iceberg.ParquetFile, map[int]any{1000: "a"}, nil, nil, 5, 512)
+	require.NoError(t, err)
+	del := b.LowerBoundValues(map[int][]byte{filePath.ID: bound}).
+		UpperBoundValues(map[int][]byte{filePath.ID: bound}).
+		Build()
+
+	err = commitDeletesErr(t, tbl, del)
+	require.ErrorIs(t, err, table.ErrDataFilesMissing)
+	require.ErrorContains(t, err, missing)
 }

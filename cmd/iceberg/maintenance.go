@@ -67,6 +67,13 @@ type CleanOrphanFilesCmd struct {
 	Location  string `arg:"--location" help:"override location to scan for orphan files"`
 }
 
+type DanglingDeletesCmd struct {
+	TableID string `arg:"positional,required" help:"full path to a table"`
+	Branch  string `arg:"--branch" help:"branch to clean (default main)"`
+	DryRun  bool   `arg:"--dry-run" help:"list dangling delete files without removing them"`
+	Yes     bool   `arg:"--yes" help:"skip confirmation prompt"`
+}
+
 type UpgradeCmd struct {
 	TableID       string `arg:"positional,required" help:"full path to a table"`
 	FormatVersion int    `arg:"positional,required" help:"target format version (e.g. 2, 3)"`
@@ -194,6 +201,20 @@ type OrphanFileEntry struct {
 	SizeBytes int64  `json:"size_bytes"`
 }
 
+type RemoveDanglingDeletesResult struct {
+	DryRun              bool                 `json:"dry_run"`
+	Table               string               `json:"table"`
+	Branch              string               `json:"branch"`
+	DanglingDeleteCount int                  `json:"dangling_delete_count"`
+	DanglingDeleteFiles []DanglingDeleteFile `json:"dangling_delete_files"`
+}
+
+type DanglingDeleteFile struct {
+	Path               string `json:"path"`
+	Content            string `json:"content"`
+	ReferencedDataFile string `json:"referenced_data_file,omitempty"`
+}
+
 type UpgradeResult struct {
 	DryRun          bool   `json:"dry_run"`
 	Table           string `json:"table"`
@@ -303,6 +324,10 @@ func formatDurationMs(ms *int64) string {
 	}
 
 	return d.String()
+}
+
+func formatTimestampMillis(timestampMs int64) string {
+	return time.UnixMilli(timestampMs).UTC().Format("2006-01-02T15:04:05.000Z07:00")
 }
 
 // Ensure unused imports are satisfied for stub files.

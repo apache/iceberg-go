@@ -32,7 +32,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/apache/iceberg-go"
-	"github.com/google/uuid"
+	"github.com/apache/iceberg-go/internal/uuid"
 )
 
 // augmentSchemaWithExtracts returns fileSchema plus one primitive column per variant extract term.
@@ -46,7 +46,7 @@ func augmentSchemaWithExtracts(fileSchema *iceberg.Schema, cols []iceberg.Varian
 		})
 	}
 
-	return iceberg.NewSchemaWithIdentifiers(fileSchema.ID, fileSchema.IdentifierFieldIDs, fields...)
+	return iceberg.NewSchemaWithIdentifiers(fileSchema.ID, fileSchema.IdentifierFieldIDs(), fields...)
 }
 
 // buildExtractColumn materializes one variant extract term into a typed Arrow array over rec,
@@ -458,7 +458,7 @@ func appendExtractLiteral(bldr array.Builder, lit iceberg.Literal) error {
 		if !ok {
 			return wrongType()
 		}
-		b.Append(x)
+		b.AppendBytes(x)
 	case *array.Date32Builder:
 		x, ok := v.(iceberg.Date)
 		if !ok {

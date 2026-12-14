@@ -29,16 +29,17 @@ import (
 	"time"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/awsconfig"
 	"github.com/apache/iceberg-go/catalog"
+	"github.com/apache/iceberg-go/catalog/internal"
+	"github.com/apache/iceberg-go/internal/uuid"
 	icebergio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/metrics"
 	"github.com/apache/iceberg-go/table"
-	"github.com/apache/iceberg-go/utils"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	"github.com/aws/aws-sdk-go-v2/config"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/aws/aws-sdk-go-v2/service/dynamodb/types"
-	"github.com/google/uuid"
 )
 
 const (
@@ -60,12 +61,13 @@ type item = map[string]types.AttributeValue
 // emptiness checks use consistent reads; concurrent namespace deletion is
 // coordinated with Go writers, while Java writers retain Java's weaker behavior.
 type Catalog struct {
-	name      string
-	tableName string
-	props     iceberg.Properties
-	awsConfig aws.Config
-	client    *dynamodb.Client
-	reporter  metrics.CachedReporter
+	name       string
+	tableName  string
+	props      iceberg.Properties
+	ioRegistry *icebergio.Registry
+	awsConfig  aws.Config
+	client     *dynamodb.Client
+	reporter   metrics.CachedReporter
 }
 
 var (
@@ -74,9 +76,9 @@ var (
 )
 
 func init() {
-	catalog.MustRegister("dynamodb", catalog.RegistrarFunc(func(ctx context.Context, name string, props iceberg.Properties) (catalog.Catalog, error) {
+	catalog.MustRegister("dynamodb", catalog.IORegistryRegistrarFunc(func(ctx context.Context, name string, props iceberg.Properties, registry *icebergio.Registry) (catalog.Catalog, error) {
 		var cfg aws.Config
-		if supplied := utils.GetAWSConfig(ctx); supplied != nil {
+		if supplied := awsconfig.FromContext(ctx); supplied != nil {
 			cfg = supplied.Copy()
 		} else {
 			var err error
@@ -89,22 +91,65 @@ func init() {
 			cfg.Region = region
 		}
 
-		return NewCatalog(ctx, name, cfg, props)
+		cat, err := NewCatalog(ctx, name, cfg, props, WithIORegistry(registry))
+		if err != nil {
+			return nil, err
+		}
+
+		return cat, nil
 	}))
+}
+
+type options struct {
+	clientOptions []func(*dynamodb.Options)
+	ioRegistry    *icebergio.Registry
+}
+
+// Option configures a DynamoDB catalog.
+type Option func(*options)
+
+// WithClientOptions passes optFns to the DynamoDB SDK service client, for
+// example to set an endpoint for DynamoDB Local.
+func WithClientOptions(optFns ...func(*dynamodb.Options)) Option {
+	return func(o *options) {
+		o.clientOptions = append(o.clientOptions, optFns...)
+	}
+}
+
+// WithIORegistry selects the FileIO factories used by this DynamoDB catalog.
+// A nil registry uses the global default. The registry is shared, not copied,
+// so subsequent Register and Unregister calls affect this catalog.
+func WithIORegistry(registry *icebergio.Registry) Option {
+	return func(o *options) {
+		o.ioRegistry = registry
+	}
 }
 
 // NewCatalog opens a catalog and creates its backing DynamoDB table if absent.
 // cfg supplies AWS credentials, region, and transport. The warehouse property is
-// required; dynamodb.table-name defaults to "iceberg". Options configure the SDK
-// service client, for example an endpoint for DynamoDB Local.
-func NewCatalog(ctx context.Context, name string, cfg aws.Config, props iceberg.Properties, options ...func(*dynamodb.Options)) (*Catalog, error) {
+// required; dynamodb.table-name defaults to "iceberg". Use WithClientOptions to
+// configure the SDK service client and WithIORegistry to select a catalog-scoped
+// FileIO registry.
+func NewCatalog(ctx context.Context, name string, cfg aws.Config, props iceberg.Properties, opts ...Option) (*Catalog, error) {
 	if strings.TrimSpace(props["warehouse"]) == "" {
 		return nil, errors.New("DynamoDB catalog requires a warehouse")
 	}
-	if endpoint := props[EndpointKey]; endpoint != "" {
-		options = append(append([]func(*dynamodb.Options){}, options...), func(o *dynamodb.Options) { o.BaseEndpoint = aws.String(endpoint) })
+	var o options
+	for _, opt := range opts {
+		opt(&o)
 	}
-	c := &Catalog{name: name, tableName: props.Get(TableNameKey, "iceberg"), props: maps.Clone(props), awsConfig: cfg.Copy(), client: dynamodb.NewFromConfig(cfg, options...)}
+	clientOptions := o.clientOptions
+	if endpoint := props[EndpointKey]; endpoint != "" {
+		clientOptions = append(clientOptions, func(o *dynamodb.Options) { o.BaseEndpoint = aws.String(endpoint) })
+	}
+	c := &Catalog{
+		name:       name,
+		tableName:  props.Get(TableNameKey, "iceberg"),
+		props:      maps.Clone(props),
+		ioRegistry: o.ioRegistry,
+		awsConfig:  cfg.Copy(),
+		client:     dynamodb.NewFromConfig(cfg, clientOptions...),
+	}
 	if _, err := c.reporter.Get(props); err != nil {
 		return nil, err
 	}
@@ -247,7 +292,7 @@ func setEntryMetadata(entry item, fresh bool) {
 		entry["created_at"] = now
 	}
 	entry["updated_at"] = now
-	entry[versionCol] = stringAttr(uuid.NewString())
+	entry[versionCol] = stringAttr(uuid.New().String())
 }
 
 func properties(entry item) iceberg.Properties {
@@ -263,13 +308,13 @@ func properties(entry item) iceberg.Properties {
 
 func (c *Catalog) fileSystem(props iceberg.Properties, location string) table.FSysF {
 	return func(ctx context.Context) (icebergio.IO, error) {
-		return icebergio.LoadFS(utils.WithAWSConfig(ctx, &c.awsConfig), props, location)
+		return internal.LoadFSWithRegistry(awsconfig.NewContext(ctx, &c.awsConfig), c.ioRegistry, props, location)
 	}
 }
 
 func (c *Catalog) transaction(ctx context.Context, writes []types.TransactWriteItem) error {
 	_, err := c.client.TransactWriteItems(ctx, &dynamodb.TransactWriteItemsInput{
-		TransactItems: writes, ClientRequestToken: aws.String(uuid.NewString()),
+		TransactItems: writes, ClientRequestToken: aws.String(uuid.New().String()),
 	})
 
 	return err

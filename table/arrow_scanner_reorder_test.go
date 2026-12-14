@@ -45,6 +45,8 @@ type reorderGateIO struct {
 
 	mu         sync.Mutex
 	headPath   string
+	failPath   string
+	failErr    error
 	gate       chan struct{}
 	createGate chan struct{}
 	closes     chan<- struct{}
@@ -63,13 +65,25 @@ func (g *reorderGateIO) arm(headPath string, closes chan<- struct{}) {
 	g.closed = 0
 }
 
+func (g *reorderGateIO) armFail(path string, err error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+
+	g.failPath = path
+	g.failErr = err
+}
+
 func (g *reorderGateIO) Open(_ context.Context, name string) (iceio.File, error) {
 	g.mu.Lock()
 	headPath, gate := g.headPath, g.gate
+	failPath, failErr := g.failPath, g.failErr
 	g.mu.Unlock()
 
 	if gate != nil && name == headPath {
 		<-gate
+	}
+	if failErr != nil && name == failPath {
+		return nil, failErr
 	}
 
 	f, err := g.LocalFS.Open(context.Background(), name)
@@ -133,7 +147,7 @@ func (g *reorderGateIO) release() {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 
-	if g.released {
+	if g.gate == nil || g.released {
 		return
 	}
 	g.released = true
@@ -357,8 +371,8 @@ func TestRecordSinkHandsOffCreditOnce(t *testing.T) {
 	failed.credits.release()
 	require.NoError(t, sink.reserve(ctx))
 
-	sink.send(enumeratedRecord{Task: task, Record: tblutils.Enumerated[arrow.RecordBatch]{Index: 0}})
-	sink.send(enumeratedRecord{Task: task, Record: tblutils.Enumerated[arrow.RecordBatch]{Index: 1, Last: true}})
+	require.True(t, sink.send(ctx, enumeratedRecord{Task: task, Record: tblutils.Enumerated[arrow.RecordBatch]{Index: 0}}))
+	require.True(t, sink.send(ctx, enumeratedRecord{Task: task, Record: tblutils.Enumerated[arrow.RecordBatch]{Index: 1, Last: true}}))
 	sink.fail(task, errors.New("close failed"))
 	first, last, afterLast := <-out, <-out, <-out
 	require.Nil(t, first.credits)
@@ -367,6 +381,25 @@ func TestRecordSinkHandsOffCreditOnce(t *testing.T) {
 	require.ErrorIs(t, sink.reserve(blocked), context.Canceled)
 	last.credits.release()
 	require.NoError(t, sink.reserve(ctx))
+}
+
+func TestUnorderedRecordSinkPreservesFirstErrorWhenFull(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+
+	out := make(chan enumeratedRecord, 1)
+	out <- enumeratedRecord{Task: tblutils.Enumerated[FileScanTask]{Index: 99}}
+
+	sink := newUnorderedRecordSink(out, cancel)
+	boom := errors.New("boom: first failure")
+
+	sink.fail(tblutils.Enumerated[FileScanTask]{Index: 0}, boom)
+	require.ErrorIs(t, context.Cause(ctx), boom)
+
+	<-out
+	sink.fail(tblutils.Enumerated[FileScanTask]{Index: 1}, context.Canceled)
+	require.Empty(t, out)
+	require.ErrorIs(t, context.Cause(ctx), boom)
 }
 
 func TestExecuteCompactionGroupRecordPipelineBounded(t *testing.T) {
@@ -401,14 +434,17 @@ func TestExecuteCompactionGroupRecordPipelineBounded(t *testing.T) {
 		}()
 
 		synctest.Wait()
-		if got, want := gateIO.gatedCloses(), (numWorkers-1)*maxInFlightTasksPerWorker; got != want {
-			t.Errorf("%d tasks fully read while task 0 was gated in Open, want (workers - 1) x maxInFlightTasksPerWorker = %d", got, want)
+		// With 1 batch per file, unblocked workers fill the records channel
+		// (numWorkers) and the writer pipeline (recordBatchBufferSize + 2),
+		// then block with their next batch in hand before closing those files.
+		if got, want := gateIO.gatedCloses(), numWorkers+recordBatchBufferSize+2; got != want {
+			t.Errorf("%d tasks fully read while task 0 was gated in Open and writer was gated in Create, want workers + recordBatchBufferSize + 2 = %d", got, want)
 		}
 
 		gateIO.release()
 		synctest.Wait()
-		if got, want := gateIO.gatedCloses(), numWorkers*maxInFlightTasksPerWorker+recordBatchBufferSize+2; got != want {
-			t.Errorf("%d tasks fully read while the writer was gated in Create, want workers x maxInFlightTasksPerWorker + recordBatchBufferSize + 2 = %d", got, want)
+		if got, want := gateIO.gatedCloses(), numWorkers+recordBatchBufferSize+2; got != want {
+			t.Errorf("%d tasks fully read while the writer was gated in Create, want workers + recordBatchBufferSize + 2 = %d", got, want)
 		}
 
 		gateIO.releaseCreate()
@@ -420,5 +456,333 @@ func TestExecuteCompactionGroupRecordPipelineBounded(t *testing.T) {
 		}
 		require.Equal(t, int64(files*rowsPerFile), rows)
 		mem.AssertSize(t, 0)
+	})
+}
+
+func TestExecuteCompactionGroupRecordPipelineBoundedMultiBatch(t *testing.T) {
+	const (
+		files                 = 8
+		rowsPerFile           = 256
+		arrowBatchSize        = 16
+		numWorkers            = 4
+		recordBatchBufferSize = 2
+	)
+
+	synctest.Test(t, func(t *testing.T) {
+		dir := filepath.ToSlash(t.TempDir())
+		gateIO := &reorderGateIO{}
+		tbl, tasks := newReorderScanFixture(t, dir, files, rowsPerFile, gateIO)
+		gateIO.arm(tasks[0].File.FilePath(), nil)
+		defer gateIO.release()
+		gateIO.armCreate()
+		defer gateIO.releaseCreate()
+
+		mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
+		ctx := compute.WithAllocator(context.Background(), mem)
+
+		type groupResult struct {
+			result CompactionGroupResult
+			err    error
+		}
+		done := make(chan groupResult, 1)
+		go func() {
+			result, err := ExecuteCompactionGroup(ctx, tbl,
+				CompactionTaskGroup{PartitionKey: "unpartitioned", Tasks: tasks},
+				WithCompactionScanConcurrency(numWorkers),
+				WithCompactionArrowBatchSize(arrowBatchSize),
+				WithCompactionRecordBatchBufferSize(recordBatchBufferSize))
+			done <- groupResult{result: result, err: err}
+		}()
+
+		synctest.Wait()
+		if got := gateIO.gatedCloses(); got != 0 {
+			t.Errorf("%d files fully read while task 0 was gated in Open and writer was gated in Create, want 0", got)
+		}
+		// Each row is ~264 bytes (int64 + 256-byte string). Whole-file buffering
+		// for 3 workers would hold > 3 * 256 * 256 = 196 KiB; batch-level
+		// buffering holds at most (2*workers + recordBatchBufferSize + 2) batches
+		// plus Parquet reader buffers.
+		require.Less(t, mem.CurrentAlloc(), 3*rowsPerFile*256)
+
+		gateIO.release()
+		gateIO.releaseCreate()
+		res := <-done
+		require.NoError(t, res.err)
+		var rows int64
+		for _, df := range res.result.NewDataFiles {
+			rows += df.Count()
+		}
+		require.Equal(t, int64(files*rowsPerFile), rows)
+		mem.AssertSize(t, 0)
+	})
+}
+
+func TestExecuteCompactionGroupNoHeadOfLineBlocking(t *testing.T) {
+	const (
+		files          = 8
+		rowsPerFile    = 256
+		arrowBatchSize = 16
+		numWorkers     = 4
+	)
+
+	synctest.Test(t, func(t *testing.T) {
+		dir := filepath.ToSlash(t.TempDir())
+		gateIO := &reorderGateIO{}
+		tbl, tasks := newReorderScanFixture(t, dir, files, rowsPerFile, gateIO)
+		gateIO.arm(tasks[0].File.FilePath(), nil)
+		defer gateIO.release()
+
+		mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
+		ctx := compute.WithAllocator(context.Background(), mem)
+
+		type groupResult struct {
+			result CompactionGroupResult
+			err    error
+		}
+		done := make(chan groupResult, 1)
+		go func() {
+			result, err := ExecuteCompactionGroup(ctx, tbl,
+				CompactionTaskGroup{PartitionKey: "unpartitioned", Tasks: tasks},
+				WithCompactionScanConcurrency(numWorkers),
+				WithCompactionArrowBatchSize(arrowBatchSize))
+			done <- groupResult{result: result, err: err}
+		}()
+
+		synctest.Wait()
+		require.Equal(t, files-1, gateIO.gatedCloses())
+
+		gateIO.release()
+		res := <-done
+		require.NoError(t, res.err)
+		var rows int64
+		for _, df := range res.result.NewDataFiles {
+			rows += df.Count()
+		}
+		require.Equal(t, int64(files*rowsPerFile), rows)
+		mem.AssertSize(t, 0)
+	})
+}
+
+func TestExecuteCompactionGroupCancelWhileBlockedOnRecords(t *testing.T) {
+	const (
+		files                 = 8
+		rowsPerFile           = 256
+		arrowBatchSize        = 16
+		numWorkers            = 4
+		recordBatchBufferSize = 2
+	)
+
+	synctest.Test(t, func(t *testing.T) {
+		dir := filepath.ToSlash(t.TempDir())
+		gateIO := &reorderGateIO{}
+		tbl, tasks := newReorderScanFixture(t, dir, files, rowsPerFile, gateIO)
+		gateIO.arm(tasks[0].File.FilePath(), nil)
+		defer gateIO.release()
+		gateIO.armCreate()
+		defer gateIO.releaseCreate()
+
+		mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
+		ctx, cancel := context.WithCancel(compute.WithAllocator(context.Background(), mem))
+		defer cancel()
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := ExecuteCompactionGroup(ctx, tbl,
+				CompactionTaskGroup{PartitionKey: "unpartitioned", Tasks: tasks},
+				WithCompactionScanConcurrency(numWorkers),
+				WithCompactionArrowBatchSize(arrowBatchSize),
+				WithCompactionRecordBatchBufferSize(recordBatchBufferSize))
+			done <- err
+		}()
+
+		synctest.Wait()
+		require.Equal(t, 0, gateIO.gatedCloses())
+
+		cancel()
+		gateIO.release()
+		gateIO.releaseCreate()
+		require.ErrorIs(t, <-done, context.Canceled)
+
+		synctest.Wait()
+		mem.AssertSize(t, 0)
+	})
+}
+
+func TestExecuteCompactionGroupMidScanError(t *testing.T) {
+	const (
+		files                 = 8
+		rowsPerFile           = 256
+		arrowBatchSize        = 16
+		numWorkers            = 4
+		recordBatchBufferSize = 2
+	)
+
+	synctest.Test(t, func(t *testing.T) {
+		dir := filepath.ToSlash(t.TempDir())
+		gateIO := &reorderGateIO{}
+		tbl, tasks := newReorderScanFixture(t, dir, files, rowsPerFile, gateIO)
+		boom := errors.New("boom: injected open failure")
+		gateIO.arm(tasks[0].File.FilePath(), nil)
+		defer gateIO.release()
+		gateIO.armFail(tasks[3].File.FilePath(), boom)
+
+		mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
+		ctx := compute.WithAllocator(context.Background(), mem)
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := ExecuteCompactionGroup(ctx, tbl,
+				CompactionTaskGroup{PartitionKey: "unpartitioned", Tasks: tasks},
+				WithCompactionScanConcurrency(numWorkers),
+				WithCompactionArrowBatchSize(arrowBatchSize),
+				WithCompactionRecordBatchBufferSize(recordBatchBufferSize))
+			done <- err
+		}()
+
+		synctest.Wait()
+		gateIO.release()
+		require.ErrorIs(t, <-done, boom)
+
+		synctest.Wait()
+		mem.AssertSize(t, 0)
+	})
+}
+
+func TestExecuteCompactionGroupMidScanErrorWhileRecordsFull(t *testing.T) {
+	const (
+		files                 = 8
+		rowsPerFile           = 256
+		arrowBatchSize        = 16
+		numWorkers            = 4
+		recordBatchBufferSize = 2
+	)
+
+	synctest.Test(t, func(t *testing.T) {
+		dir := filepath.ToSlash(t.TempDir())
+		gateIO := &reorderGateIO{}
+		tbl, tasks := newReorderScanFixture(t, dir, files, rowsPerFile, gateIO)
+		boom := errors.New("boom: injected open failure while records full")
+		gateIO.arm(tasks[0].File.FilePath(), nil)
+		defer gateIO.release()
+		gateIO.armCreate()
+		defer gateIO.releaseCreate()
+		gateIO.armFail(tasks[0].File.FilePath(), boom)
+
+		mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
+		ctx := compute.WithAllocator(context.Background(), mem)
+
+		done := make(chan error, 1)
+		go func() {
+			_, err := ExecuteCompactionGroup(ctx, tbl,
+				CompactionTaskGroup{PartitionKey: "unpartitioned", Tasks: tasks},
+				WithCompactionScanConcurrency(numWorkers),
+				WithCompactionArrowBatchSize(arrowBatchSize),
+				WithCompactionRecordBatchBufferSize(recordBatchBufferSize))
+			done <- err
+		}()
+
+		// Wait until workers 1..3 have filled records and the writer pipeline
+		// and are blocked sending on the full records channel.
+		synctest.Wait()
+		require.Equal(t, 0, gateIO.gatedCloses())
+
+		// Release task 0 so it immediately fails while records is full, then
+		// verify sibling workers cancel and close their files while Create is
+		// still gated.
+		gateIO.release()
+		synctest.Wait()
+		require.Equal(t, numWorkers-1, gateIO.gatedCloses())
+
+		gateIO.releaseCreate()
+		require.ErrorIs(t, <-done, boom)
+
+		synctest.Wait()
+		mem.AssertSize(t, 0)
+	})
+}
+
+func TestReadTasksUnorderedEdgeCases(t *testing.T) {
+	dir := filepath.ToSlash(t.TempDir())
+	tbl, tasks := newReorderScanFixture(t, dir, 4, 64, iceio.LocalFS{})
+
+	t.Run("early yield break", func(t *testing.T) {
+		mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
+		ctx := compute.WithAllocator(context.Background(), mem)
+		_, records, err := tbl.Scan(WithMaxConcurrency(4), WithArrowBatchSize(16)).readTasksUnordered(ctx, tasks)
+		require.NoError(t, err)
+
+		var seen int
+		for rec, err := range records {
+			require.NoError(t, err)
+			rec.Release()
+			seen++
+			if seen == 2 {
+				break
+			}
+		}
+		require.Equal(t, 2, seen)
+		mem.AssertSize(t, 0)
+	})
+
+	t.Run("with row limit", func(t *testing.T) {
+		mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
+		ctx := compute.WithAllocator(context.Background(), mem)
+		const limit = 25
+		_, records, err := tbl.Scan(WithMaxConcurrency(4), WithArrowBatchSize(16), WithLimit(limit)).readTasksUnordered(ctx, tasks)
+		require.NoError(t, err)
+
+		var total int64
+		for rec, err := range records {
+			require.NoError(t, err)
+			total += rec.NumRows()
+			rec.Release()
+		}
+		require.Equal(t, int64(limit), total)
+		mem.AssertSize(t, 0)
+	})
+
+	t.Run("dropFile all rows pruned", func(t *testing.T) {
+		mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
+		ctx := compute.WithAllocator(context.Background(), mem)
+		_, records, err := tbl.Scan(
+			WithMaxConcurrency(4),
+			WithArrowBatchSize(16),
+			WithRowFilter(iceberg.AlwaysFalse{}),
+		).readTasksUnordered(ctx, tasks)
+		require.NoError(t, err)
+
+		var batches int
+		for rec, err := range records {
+			require.NoError(t, err)
+			batches++
+			rec.Release()
+		}
+		require.Equal(t, 0, batches)
+		mem.AssertSize(t, 0)
+	})
+
+	t.Run("empty task slice", func(t *testing.T) {
+		_, records, err := tbl.Scan(WithMaxConcurrency(4)).readTasksUnordered(context.Background(), nil)
+		require.NoError(t, err)
+
+		var batches int
+		for rec, err := range records {
+			require.NoError(t, err)
+			batches++
+			rec.Release()
+		}
+		require.Equal(t, 0, batches)
+	})
+
+	t.Run("added deletes rejected", func(t *testing.T) {
+		as, readTasks, releasePlanIO, err := tbl.Scan().arrowScanForTasks(context.Background(), tasks)
+		require.NoError(t, err)
+		if releasePlanIO != nil {
+			defer releasePlanIO()
+		}
+		as.added = &addedDeleteState{}
+
+		_, _, err = as.GetRecordsUnordered(context.Background(), readTasks)
+		require.ErrorIs(t, err, ErrInvalidOperation)
 	})
 }

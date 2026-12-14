@@ -31,9 +31,9 @@ import (
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	tblutils "github.com/apache/iceberg-go/table/internal"
-	"github.com/google/uuid"
 	"github.com/twmb/avro/ocf"
 )
 
@@ -218,7 +218,7 @@ func (t *Transaction) ComputePartitionStatistics(ctx context.Context) (*Partitio
 	if err != nil {
 		return nil, err
 	}
-	path := locationProvider.NewMetadataLocation(uuid.NewString() + "-partition-stats.parquet")
+	path := locationProvider.NewMetadataLocation(uuid.New().String() + "-partition-stats.parquet")
 	size, err := writePartitionStatisticsParquet(ctx, wfs, path, partitionType, rows, meta.formatVersion)
 	if err != nil {
 		return nil, err
