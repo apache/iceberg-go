@@ -3368,6 +3368,9 @@ make integration-external-rest
 <h3 id="unreleased-compatibility-notes"><a class="header" href="#unreleased-compatibility-notes">Unreleased compatibility notes</a></h3>
 <ul>
 <li>
+<p><strong>Variant extract paths reject raw ASCII controls.</strong> Quoted path members containing unescaped U+0000 through U+001F now fail in <code>Extract(...).Bind</code> with <code>ErrInvalidArgument</code>; previously these paths were accepted. Scans using these expressions also return the binding error. Use JSONPath escapes such as <code>\t</code>, <code>\n</code>, or <code>\u0001</code> instead of raw control characters. In Go interpreted string literals, write <code>\\t</code> to pass a JSONPath <code>\t</code> escape rather than a literal tab.</p>
+</li>
+<li>
 <p><strong>New sort orders reject extra sources for built-in transforms.</strong> <code>NewSortOrder</code>, table creation, sort-order replacement, and add-sort-order updates now return <code>ErrInvalidSortSourceID</code> when a built-in transform such as <code>identity</code> or <code>bucket[16]</code> has multiple source IDs. Existing table metadata containing these legacy definitions can still be loaded, serialized and committed without changing them; replace the malformed order with a valid one when updating the sort configuration.</p>
 </li>
 <li>
