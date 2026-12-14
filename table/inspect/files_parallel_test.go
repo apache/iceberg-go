@@ -21,6 +21,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"iter"
 	"path"
 	"sync/atomic"
@@ -158,6 +159,58 @@ func TestInspectManifestEntriesWithSingleConnection(t *testing.T) {
 			require.Equal(t, entry.DataFile().FilePath(), paths[i])
 		}
 	})
+}
+
+type lateManifestReadErrorIO struct {
+	iceio.IO
+	readErr error
+}
+
+func (fs lateManifestReadErrorIO) Open(ctx context.Context, name string) (iceio.File, error) {
+	f, err := fs.IO.Open(ctx, name)
+	if err != nil || path.Base(name) != "data-manifest.avro" {
+		return f, err
+	}
+
+	return &lateManifestReadErrorFile{File: f, readErr: fs.readErr}, nil
+}
+
+type lateManifestReadErrorFile struct {
+	iceio.File
+	readErr error
+}
+
+func (f *lateManifestReadErrorFile) Read(p []byte) (int, error) {
+	n, err := f.File.Read(p)
+	if err == io.EOF {
+		return n, f.readErr
+	}
+
+	return n, err
+}
+
+func TestInspectManifestEntriesPreserveFullBatchesBeforeReadError(t *testing.T) {
+	// Fail while reading the next Avro block, after a full Arrow batch and one
+	// more row. Only the complete batch should be delivered before the error.
+	spec := *iceberg.UnpartitionedSpec
+	entries := inspectDataFileEntries(t, spec, tblutils.RecordBatchSize+1)
+	tbl := inspectDataFilesTable(t, spec, entries)
+	fs, err := tbl.FS(t.Context())
+	require.NoError(t, err)
+	readErr := errors.New("late manifest read failure")
+	tbl = withFS(tbl, func(context.Context) (iceio.IO, error) {
+		return lateManifestReadErrorIO{IO: fs, readErr: readErr}, nil
+	})
+
+	reader, err := Files(t.Context(), tbl)
+	require.NoError(t, err)
+	defer reader.Release()
+
+	require.True(t, reader.Next())
+	require.EqualValues(t, tblutils.RecordBatchSize, reader.RecordBatch().NumRows())
+	require.False(t, reader.Next())
+	require.ErrorIs(t, reader.Err(), readErr)
+	require.ErrorContains(t, reader.Err(), "data-manifest.avro")
 }
 
 func TestInspectManifestDefersStreamingUntilItsTurn(t *testing.T) {

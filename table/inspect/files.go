@@ -382,13 +382,17 @@ func (m inspectManifestIO) Open(ctx context.Context, name string) (iceio.File, e
 		// Use the advertised length as a hint. Bound the actual read as well.
 		var buf bytes.Buffer
 		buf.Grow(int(size) + bytes.MinRead)
-		n, err := buf.ReadFrom(io.LimitReader(file, limit+1))
+		n, readErr := buf.ReadFrom(io.LimitReader(file, limit+1))
 		closeErr := file.Close()
-		if err != nil {
-			return nil, err
+		if readErr != nil && n == 0 {
+			return nil, readErr
 		}
-		if n <= limit {
-			return &inspectManifestFile{Reader: bytes.NewReader(buf.Bytes()), closeErr: closeErr}, nil
+		if n <= limit || readErr != nil {
+			return &inspectManifestFile{
+				Reader:   bytes.NewReader(buf.Bytes()),
+				readErr:  readErr,
+				closeErr: closeErr,
+			}, nil
 		}
 		if closeErr != nil {
 			return nil, closeErr
@@ -406,7 +410,18 @@ func (m inspectManifestIO) Open(ctx context.Context, name string) (iceio.File, e
 
 type inspectManifestFile struct {
 	*bytes.Reader
+	readErr  error
 	closeErr error
+}
+
+// Replay a failed read at its original offset so the decoder can emit
+// complete Avro blocks preceding the error.
+func (f *inspectManifestFile) Read(p []byte) (int, error) {
+	if f.readErr != nil && f.Len() == 0 {
+		return 0, f.readErr
+	}
+
+	return f.Reader.Read(p)
 }
 
 // Report close errors at the end of iteration, as ManifestFile.Entries does.
