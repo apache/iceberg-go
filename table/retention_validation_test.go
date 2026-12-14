@@ -38,7 +38,7 @@ func TestExpireSnapshotsRejectsInvalidRetentionBeforeMetadataAccess(t *testing.T
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			// A nil metadata builder proves validation happens before any metadata access.
-			err := (&Transaction{}).ExpireSnapshots(tt.opt)
+			err := (&Transaction{}).ExpireSnapshots(t.Context(), tt.opt)
 			require.EqualError(t, err, tt.err)
 		})
 	}

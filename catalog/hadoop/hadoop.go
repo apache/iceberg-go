@@ -40,18 +40,18 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/catalog/internal"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/metrics"
 	"github.com/apache/iceberg-go/table"
-	"github.com/google/uuid"
 )
 
 func init() {
-	catalog.MustRegister(string(catalog.Hadoop), catalog.RegistrarFunc(
-		func(ctx context.Context, name string, props iceberg.Properties) (catalog.Catalog, error) {
+	catalog.MustRegister(string(catalog.Hadoop), catalog.IORegistryRegistrarFunc(
+		func(ctx context.Context, name string, props iceberg.Properties, registry *io.Registry) (catalog.Catalog, error) {
 			warehouse := props.Get("warehouse", "")
 
-			return NewCatalog(ctx, name, warehouse, props)
+			return NewCatalog(ctx, name, warehouse, props, WithIORegistry(registry))
 		},
 	))
 }

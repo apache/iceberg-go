@@ -23,7 +23,6 @@ import (
 	"os"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/apache/iceberg-go/table"
 	"github.com/pterm/pterm"
@@ -62,7 +61,7 @@ func tableIDString(tbl *table.Table) string {
 func buildTableInfo(tbl *table.Table) TableInfo {
 	meta := tbl.Metadata()
 
-	lastUpdated := time.UnixMilli(meta.LastUpdatedMillis()).UTC().Format(time.RFC3339)
+	lastUpdated := formatTimestampMillis(meta.LastUpdatedMillis())
 
 	var currentSnapshotID *int64
 	if snap := meta.CurrentSnapshot(); snap != nil {

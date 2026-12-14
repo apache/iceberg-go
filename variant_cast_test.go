@@ -24,7 +24,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/decimal"
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/parquet/variant"
-	"github.com/google/uuid"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -88,7 +88,7 @@ func TestCastVariantTimestampTZ(t *testing.T) {
 }
 
 func TestCastVariantLiteral(t *testing.T) {
-	testUUID := uuid.UUID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
+	testUUID := UUID{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16}
 
 	for _, tt := range []struct {
 		name  string
@@ -105,7 +105,7 @@ func TestCastVariantLiteral(t *testing.T) {
 		{"binary exact", func(b *variant.Builder) error { return b.AppendBinary([]byte{1, 2, 3}) }, PrimitiveTypes.Binary, []byte{1, 2, 3}},
 		{"date exact", func(b *variant.Builder) error { return b.AppendDate(arrow.Date32(100)) }, PrimitiveTypes.Date, Date(100)},
 		{"timestamp micros exact", func(b *variant.Builder) error { return b.AppendTimestamp(arrow.Timestamp(123), true, false) }, PrimitiveTypes.Timestamp, Timestamp(123)},
-		{"uuid exact", func(b *variant.Builder) error { return b.AppendUUID(testUUID) }, PrimitiveTypes.UUID, testUUID},
+		{"uuid exact", func(b *variant.Builder) error { return uuid.PassTo(b.AppendUUID, testUUID) }, PrimitiveTypes.UUID, testUUID},
 		{"decimal scale match", func(b *variant.Builder) error { return b.AppendDecimal8(2, decimal.Decimal64(1234)) }, MustDecimalTypeOf(10, 2), Decimal{Val: decimal128.FromI64(1234), Scale: 2}},
 		{"decimal32 scale match", func(b *variant.Builder) error { return b.AppendDecimal4(2, decimal.Decimal32(1234)) }, MustDecimalTypeOf(10, 2), Decimal{Val: decimal128.FromI64(1234), Scale: 2}},
 		{"decimal128 scale match", func(b *variant.Builder) error { return b.AppendDecimal16(3, decimal128.FromI64(123456)) }, MustDecimalTypeOf(20, 3), Decimal{Val: decimal128.FromI64(123456), Scale: 3}},

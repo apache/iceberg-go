@@ -18,6 +18,9 @@
 package iceberg
 
 import (
+	"encoding/binary"
+	"encoding/json"
+	"hash/maphash"
 	"slices"
 	"testing"
 
@@ -79,4 +82,87 @@ func TestLiteralSetVariant(t *testing.T) {
 		assert.True(t, set.Contains(VariantLiteral(left)))
 		assert.True(t, set.Contains(VariantLiteral(right)))
 	})
+}
+
+func TestLiteralSetKeepsDifferentByteLiteralTypes(t *testing.T) {
+	value := scalarVariant(t, func(b *variant.Builder) error { return b.Append("variant key") })
+	variantLit := VariantLiteral(value)
+	// Use the variant's hash input as the payload so the kinds share a hash.
+	metadata := value.Metadata().Bytes()
+	payload := binary.AppendUvarint(nil, uint64(len(metadata)))
+	payload = append(payload, metadata...)
+	payload = append(payload, value.Bytes()...)
+	require.Equal(t, variantKey(variantLit), maphash.Bytes(lzseed, payload))
+
+	geometry, err := LiteralFromBytes(GeometryType{}, payload)
+	require.NoError(t, err)
+	geography, err := LiteralFromBytes(GeographyType{}, payload)
+	require.NoError(t, err)
+
+	binaryLit := BinaryLiteral(payload)
+	fixedLit := FixedLiteral(payload)
+	literals := []Literal{binaryLit, fixedLit, geometry, geography, variantLit}
+
+	set := newLiteralSet(literals...)
+	require.Equal(t, len(literals), set.Len())
+	for _, literal := range literals {
+		assert.True(t, set.Contains(literal), "missing %T", literal)
+	}
+	assert.ElementsMatch(t, literals, set.Members())
+
+	var all []Literal
+	assert.True(t, set.All(func(literal Literal) bool {
+		all = append(all, literal)
+
+		return true
+	}))
+	assert.ElementsMatch(t, literals, all)
+	assert.True(t, set.Equals(newLiteralSet(variantLit, geography, geometry, fixedLit, binaryLit)))
+
+	// Appending another type with identical bytes must not overwrite the
+	// binary value or make an existing member disappear.
+	incremental := newLiteralSet(binaryLit)
+	incremental.Add(literals[1:]...)
+	assert.Equal(t, len(literals), incremental.Len())
+	assert.True(t, incremental.Equals(set))
+	assert.False(t, newLiteralSet(binaryLit).Contains(fixedLit))
+	assert.False(t, newLiteralSet(binaryLit).Contains(variantLit))
+	assert.False(t, newLiteralSet(geometry).Contains(geography))
+}
+
+func TestLiteralSetUsesSpatialTypeEquality(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		implicit Type
+		explicit string
+		equal    bool
+	}{
+		{"geometry default CRS", GeometryType{}, "geometry(OGC:CRS84)", true},
+		{"geography defaults", GeographyType{}, "geography(OGC:CRS84, spherical)", true},
+		{"different geometry CRS", GeometryType{}, "geometry(EPSG:3857)", false},
+		{"different geography algorithm", GeographyType{}, "geography(OGC:CRS84, karney)", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var field NestedField
+			require.NoError(t, json.Unmarshal(
+				[]byte(`{"id":1,"name":"location","type":"`+tc.explicit+`","required":false}`), &field))
+			payload := []byte("1234567890abcdef")
+			first, err := LiteralFromBytes(tc.implicit, payload)
+			require.NoError(t, err)
+			second, err := LiteralFromBytes(field.Type, payload)
+			require.NoError(t, err)
+			require.Equal(t, tc.equal, first.Equals(second))
+
+			set := newLiteralSet(first)
+			assert.Equal(t, tc.equal, set.Contains(second))
+			set.Add(second)
+			if tc.equal {
+				assert.Equal(t, 1, set.Len())
+			} else {
+				assert.Equal(t, 2, set.Len())
+			}
+			assert.True(t, set.Contains(first))
+			assert.True(t, set.Contains(second))
+		})
+	}
 }

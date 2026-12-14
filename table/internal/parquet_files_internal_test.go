@@ -18,6 +18,7 @@
 package internal
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"strings"
@@ -28,6 +29,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet"
+	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
@@ -451,4 +453,44 @@ func TestDictCostFallbackWalkRunEndEncoded(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, walk, 1, "rle unwraps to a single encoded leaf")
 	require.True(t, parquet.NewWriterProperties(walk...).DictionaryCostFallbackEnabledFor("r"))
+}
+
+func TestWrapPqArrowReaderGetRowGroupRecordsRestoresParallel(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+
+	sc := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64},
+	}, nil)
+	bldr := array.NewInt64Builder(mem)
+	bldr.AppendValues([]int64{1, 2, 3}, nil)
+	arr := bldr.NewArray()
+	bldr.Release()
+	defer arr.Release()
+
+	rec := array.NewRecordBatch(sc, []arrow.Array{arr}, 3)
+	defer rec.Release()
+	tbl := array.NewTableFromRecords(sc, []arrow.RecordBatch{rec})
+	defer tbl.Release()
+
+	var buf bytes.Buffer
+	require.NoError(t, pqarrow.WriteTable(tbl, &buf, 3, parquet.NewWriterProperties(), pqarrow.DefaultWriterProps()))
+
+	pqRdr, err := file.NewParquetReader(bytes.NewReader(buf.Bytes()))
+	require.NoError(t, err)
+	fr, err := pqarrow.NewFileReader(pqRdr, pqarrow.ArrowReadProperties{Parallel: true}, mem)
+	require.NoError(t, err)
+	w := wrapPqArrowReader{FileReader: fr, mem: mem}
+	defer func() { require.NoError(t, w.Close()) }()
+
+	ctx := context.Background()
+
+	rr, err := w.GetRowGroupRecords(ctx, []int{0}, []int{0}, false)
+	require.NoError(t, err)
+	rr.Release()
+	assert.True(t, w.Props.Parallel, "GetRowGroupRecords(..., false) must restore Props.Parallel on success")
+
+	_, err = w.GetRowGroupRecords(ctx, []int{99}, []int{0}, false)
+	require.Error(t, err)
+	assert.True(t, w.Props.Parallel, "GetRowGroupRecords(..., false) must restore Props.Parallel on error")
 }
