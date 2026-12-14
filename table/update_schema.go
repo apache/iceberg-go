@@ -162,20 +162,23 @@ func NewUpdateSchema(txn *Transaction, caseSensitive bool, allowIncompatibleChan
 
 		return u
 	}
+	txn.mx.Lock()
 	meta, err := txn.txnMeta()
+	if err == nil {
+		// Seed from the larger of metadata's last-column-id and the highest
+		// field id in any schema, including historical ones. Per the Iceberg
+		// spec, last-column-id is a monotonic counter that preserves ids across
+		// schema evolution (including deletions), but it may be stale in
+		// metadata written by other tools. Taking the max ensures newly-allocated
+		// ids never collide with ids in the current or historical schemas.
+		u.lastColumnID = columnIDFloor(meta.LastColumnID(), meta.schemaList)
+	}
+	txn.mx.Unlock()
 	if err != nil {
 		u.err = err
 
 		return u
 	}
-
-	// Seed from the larger of metadata's last-column-id and the highest
-	// field id in any schema, including historical ones. Per the Iceberg
-	// spec, last-column-id is a monotonic counter that preserves ids across
-	// schema evolution (including deletions), but it may be stale in
-	// metadata written by other tools. Taking the max ensures newly-allocated
-	// ids never collide with ids in the current or historical schemas.
-	u.lastColumnID = columnIDFloor(meta.LastColumnID(), meta.schemaList)
 
 	for _, opt := range opts {
 		opt(u)
@@ -188,12 +191,15 @@ func (u *UpdateSchema) init() error {
 	if u.err != nil {
 		return u.err
 	}
+	u.txn.mx.Lock()
 	meta, err := u.txn.txnMeta()
+	if err == nil {
+		u.schema = meta.CurrentSchema()
+	}
+	u.txn.mx.Unlock()
 	if err != nil {
 		return err
 	}
-
-	u.schema = meta.CurrentSchema()
 	if u.schema == nil {
 		return errors.New("current schema is nil")
 	}
@@ -1214,7 +1220,12 @@ func (u *UpdateSchema) BuildUpdates() ([]Update, []Requirement, error) {
 		return nil, nil, err
 	}
 
+	u.txn.mx.Lock()
 	meta, err := u.txn.txnMeta()
+	if err == nil {
+		meta = meta.clone()
+	}
+	u.txn.mx.Unlock()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1238,7 +1249,9 @@ func (u *UpdateSchema) BuildUpdates() ([]Update, []Requirement, error) {
 			// base. Skipped when the stored last-column-id is below the
 			// schema history: the catalog and the transaction then disagree
 			// on the counter and every commit would fail.
+			u.txn.mx.Lock()
 			base := u.txn.tbl.Metadata()
+			u.txn.mx.Unlock()
 			if base.LastColumnID() == columnIDFloor(base.LastColumnID(), base.Schemas()) {
 				requirements = append(requirements, AssertLastAssignedFieldID(base.LastColumnID()))
 			}
@@ -1413,17 +1426,20 @@ func (u *UpdateSchema) Apply() (*iceberg.Schema, error) {
 	// an unsorted slice would make otherwise-identical schemas compare unequal at random.
 	slices.Sort(identifierFieldIDs)
 
+	u.txn.mx.Lock()
 	meta, err := u.txn.txnMeta()
 	if err != nil {
+		u.txn.mx.Unlock()
+
 		return nil, err
 	}
-
 	nextSchemaID := 1
 	if len(meta.schemaList) > 0 {
 		nextSchemaID = 1 + slices.MaxFunc(meta.schemaList, func(a, b *iceberg.Schema) int {
 			return a.ID - b.ID
 		}).ID
 	}
+	u.txn.mx.Unlock()
 
 	return iceberg.NewSchemaWithIdentifiers(nextSchemaID, identifierFieldIDs, st.(*iceberg.StructType).Fields()...), nil
 }
