@@ -3449,6 +3449,9 @@ make integration-external-rest
 <li>
 <p><strong>Scans read nanosecond file timestamps into microsecond columns.</strong> A <code>timestamp</code> or <code>timestamptz</code> column backed by nanosecond values in the file, such as Spark's INT96 timestamps in imported files, is now read on every format version, floored to the microsecond, as Java reads INT96. Before, the scan failed with <code>cannot promote timestamptz_ns to timestamptz</code>. Row filters and deletes compare the floored value, so <code>ts = v</code> matches a row the scan returns as <code>v</code>. Columns declared as <code>timestamp_ns</code> or <code>timestamptz_ns</code> are read unchanged. An INT96 column under a <code>timestamp</code> (without zone) column still fails, because arrow-go reads INT96 as UTC.</p>
 </li>
+<li>
+<p><strong>Row lineage reads null <code>_last_updated_sequence_number</code> before a v3 upgrade.</strong> A scan with <code>WithRowLineage</code> now returns null <code>_last_updated_sequence_number</code> for a data file with a null <code>first_row_id</code>, such as every file of a snapshot written before the table was upgraded to v3, as the spec requires and as Java does. Previously it returned the file's data sequence number while <code>_row_id</code> was null.</p>
+</li>
 </ul>
 <h3 id="v080-compatibility-notes"><a class="header" href="#v080-compatibility-notes">v0.8.0 compatibility notes</a></h3>
 <ul>
