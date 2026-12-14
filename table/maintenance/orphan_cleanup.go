@@ -85,17 +85,18 @@ func (p PrefixMismatchMode) String() string {
 
 // OrphanCleanupConfig holds configuration for orphan file cleanup operations.
 type orphanCleanupConfig struct {
-	location           string
-	olderThan          time.Duration
-	dryRun             bool
-	deleteFunc         func(context.Context, string) error
-	maxConcurrency     int
-	prefixMismatchMode PrefixMismatchMode
-	equalSchemes       map[string]string
-	equalAuthorities   map[string]string
-	executingPlan      bool
-	invalidPlanOption  error
-	validationErr      error
+	location                   string
+	olderThan                  time.Duration
+	dryRun                     bool
+	deleteFunc                 func(context.Context, string) error
+	maxConcurrency             int
+	prefixMismatchMode         PrefixMismatchMode
+	equalSchemes               map[string]string
+	equalAuthorities           map[string]string
+	reconcileConcurrentCommits bool
+	executingPlan              bool
+	invalidPlanOption          error
+	validationErr              error
 }
 
 const defaultPurgeMaxConcurrency = 32
@@ -189,6 +190,20 @@ func WithEqualAuthorities(authorities map[string]string) OrphanCleanupOption {
 	}
 }
 
+// WithReconcileConcurrentCommits enables reconciling an orphan cleanup plan
+// against metadata, statistics, and snapshots committed after planning instead
+// of returning ErrStaleOrphanCleanupPlan. It applies to DeleteOrphanFiles and
+// ExecuteOrphanCleanup and has no effect on PlanOrphanFiles or dry runs. When
+// enabled and the refreshed table's metadata location advances with the same
+// non-zero TableUUID, same table location, gc.enabled=true, and complete
+// snapshot history, cleanup inspects only newly committed metadata, statistics,
+// and snapshots and deletes only the remaining unreferenced orphans.
+func WithReconcileConcurrentCommits() OrphanCleanupOption {
+	return func(cfg *orphanCleanupConfig) {
+		cfg.reconcileConcurrentCommits = true
+	}
+}
+
 // flattenURIEquivalences expands comma-separated URI equivalence groups into
 // direct lookups. This intentionally differs from Java's flattenMap (lines
 // 392-403), which uses input iteration order for conflicts. Go map iteration is
@@ -243,6 +258,29 @@ type OrphanFile struct {
 	SizeBytes int64
 }
 
+type knownSnapshotSource struct {
+	manifestList string
+	manifests    []string
+	hasManifests bool
+}
+
+func snapshotSourceFor(snap table.Snapshot) knownSnapshotSource {
+	if snap.ManifestList != "" {
+		return knownSnapshotSource{manifestList: snap.ManifestList}
+	}
+
+	return knownSnapshotSource{
+		manifests:    slices.Clone(snap.ManifestLocations),
+		hasManifests: snap.ManifestLocations != nil,
+	}
+}
+
+func (s knownSnapshotSource) equal(other knownSnapshotSource) bool {
+	return s.manifestList == other.manifestList &&
+		s.hasManifests == other.hasManifests &&
+		slices.Equal(s.manifests, other.manifests)
+}
+
 // OrphanCleanupPlan contains the exact orphan files identified during one scan.
 // The file list is private so callers can only obtain copies, keeping the plan
 // stable between confirmation and execution.
@@ -254,6 +292,13 @@ type OrphanCleanupPlan struct {
 	tableUUID           uuid.UUID
 	metadataWithoutUUID table.Metadata
 	metadataLocation    string
+	tableLocation       string
+	knownSnapshots      map[int64]knownSnapshotSource
+	knownManifestPaths  map[string]struct{}
+	nonReconcilableRef  string
+	prefixMismatchMode  PrefixMismatchMode
+	equalSchemes        map[string]string
+	equalAuthorities    map[string]string
 }
 
 // ErrStaleOrphanCleanupPlan marks a plan that cannot be safely executed against
@@ -333,9 +378,12 @@ func rejectPlanOption(cfg *orphanCleanupConfig, name string) {
 // fully enumerate candidate files before deciding what is safe to delete.
 // A non-dry run requires a catalog-backed table. It refreshes a copy of tbl
 // before planning and refreshes again to verify that the plan still matches
-// the table before deleting files. Use an age threshold longer than the
-// longest expected write (default 72 hours) to protect writes that commit
-// after the second refresh.
+// the table before deleting files. By default, any metadata change after
+// planning returns ErrStaleOrphanCleanupPlan; pass
+// WithReconcileConcurrentCommits to reconcile against newly committed metadata,
+// statistics, and snapshots and delete only the remaining unreferenced orphans.
+// Use an age threshold longer than the longest expected write (default 72 hours)
+// to protect writes that commit after the second refresh.
 // Dry runs plan from the supplied table metadata.
 // Orphan cleanup, including dry runs, is rejected when garbage collection is disabled via gc.enabled.
 // It also rejects REST refs-only snapshot history, which can omit still-live files.
@@ -388,10 +436,12 @@ func PlanOrphanFiles(ctx context.Context, tbl *table.Table, opts ...OrphanCleanu
 }
 
 // ExecuteOrphanCleanup deletes the files in plan if the table metadata has not
-// changed since planning. Execution requires a catalog-backed table so it can
-// refresh metadata and reject plans that are already stale. This check does
-// not coordinate with commits that happen after the refresh; use an age
-// threshold longer than the longest expected write (the default is 72 hours).
+// changed since planning, or reconciles plan against newly committed metadata,
+// statistics, and snapshots when WithReconcileConcurrentCommits is enabled.
+// Execution requires a catalog-backed table so it can refresh metadata and
+// reject plans that are already stale. This check does not coordinate with
+// commits that happen after the refresh; use an age threshold longer than the
+// longest expected write (the default is 72 hours).
 // If this returns ErrStaleOrphanCleanupPlan, tbl is unchanged; refresh or
 // reload it before planning again.
 // Orphan cleanup is rejected when garbage collection is disabled via gc.enabled.
@@ -426,23 +476,149 @@ func executeOrphanCleanupPlan(ctx context.Context, tbl *table.Table, plan Orphan
 	if plan.metadataLocation == "" {
 		return OrphanCleanupResult{}, fmt.Errorf("%w: plan has no metadata location", ErrStaleOrphanCleanupPlan)
 	}
+	if refreshed.MetadataLocation() == "" {
+		return OrphanCleanupResult{}, fmt.Errorf("%w: refreshed table has no metadata location", ErrStaleOrphanCleanupPlan)
+	}
 	if currentUUID := refreshed.Metadata().TableUUID(); currentUUID != plan.tableUUID {
 		return OrphanCleanupResult{}, fmt.Errorf("%w: table UUID changed from %q to %q",
 			ErrStaleOrphanCleanupPlan, plan.tableUUID, currentUUID)
 	}
-	if refreshed.MetadataLocation() != plan.metadataLocation {
-		return OrphanCleanupResult{}, fmt.Errorf("%w: metadata location changed from %q to %q",
-			ErrStaleOrphanCleanupPlan, plan.metadataLocation, refreshed.MetadataLocation())
-	}
 
-	// Format v1 metadata may have no UUID. The metadata location alone
-	// cannot confirm that a legacy catalog still points to the same state.
-	if plan.tableUUID == (uuid.UUID{}) &&
+	metadataChanged := refreshed.MetadataLocation() != plan.metadataLocation
+	if metadataChanged {
+		if !cfg.reconcileConcurrentCommits {
+			return OrphanCleanupResult{}, fmt.Errorf("%w: metadata location changed from %q to %q",
+				ErrStaleOrphanCleanupPlan, plan.metadataLocation, refreshed.MetadataLocation())
+		}
+		if plan.tableUUID == (uuid.UUID{}) {
+			return OrphanCleanupResult{}, fmt.Errorf("%w: cannot reconcile concurrent commits for table without a UUID", ErrStaleOrphanCleanupPlan)
+		}
+		if refreshed.Metadata().Location() != plan.tableLocation {
+			return OrphanCleanupResult{}, fmt.Errorf("%w: table location changed from %q to %q",
+				ErrStaleOrphanCleanupPlan, plan.tableLocation, refreshed.Metadata().Location())
+		}
+		if plan.nonReconcilableRef != "" {
+			return OrphanCleanupResult{}, fmt.Errorf(
+				"%w: cannot reconcile relative referenced path %q",
+				ErrStaleOrphanCleanupPlan, plan.nonReconcilableRef,
+			)
+		}
+		for _, f := range plan.orphanFiles {
+			if !isReconcilablePath(plan.tableLocation, f.Path) {
+				return OrphanCleanupResult{}, fmt.Errorf(
+					"%w: cannot reconcile candidate path %q against table location %q",
+					ErrStaleOrphanCleanupPlan, f.Path, plan.tableLocation,
+				)
+			}
+		}
+	} else if plan.tableUUID == (uuid.UUID{}) &&
 		(plan.metadataWithoutUUID == nil || !plan.metadataWithoutUUID.Equals(refreshed.Metadata())) {
+		// Format v1 metadata may have no UUID. The metadata location alone
+		// cannot confirm that a legacy catalog still points to the same state.
 		return OrphanCleanupResult{}, fmt.Errorf("%w: table metadata changed without a UUID", ErrStaleOrphanCleanupPlan)
 	}
 
-	return executeOrphanCleanup(ctx, refreshed, plan, cfg)
+	fs, err := refreshed.FS(ctx)
+	if err != nil {
+		return OrphanCleanupResult{}, fmt.Errorf("failed to get filesystem: %w", err)
+	}
+
+	if metadataChanged {
+		plan, err = reconcileOrphanCleanupPlan(ctx, refreshed, fs, plan, cfg)
+		if err != nil {
+			return OrphanCleanupResult{}, err
+		}
+		if len(plan.orphanFileLocations) == 0 {
+			return plan.result(), nil
+		}
+	}
+
+	return executeOrphanCleanup(ctx, fs, plan, cfg)
+}
+
+func isAbsoluteLocalPath(p string) bool {
+	norm := strings.ReplaceAll(p, "\\", "/")
+	if strings.HasPrefix(norm, "/") {
+		return true
+	}
+	vol, _, rooted := splitPortableVolume(norm)
+
+	return vol != "" && rooted
+}
+
+func isAbsoluteOrphanPath(p string) bool {
+	if strings.HasPrefix(strings.ToLower(p), "file:") {
+		fileURI, err := fileuri.Parse(p)
+		if err != nil {
+			return false
+		}
+		if fileURI.Host() != "" && !strings.EqualFold(fileURI.Host(), "localhost") {
+			if fileuri.IsWindowsDriveHost(fileURI.Host()) {
+				return isAbsoluteLocalPath(fileURI.LocalPath(true))
+			}
+
+			return isAbsoluteLocalPath("//" + fileURI.Host() + fileURI.LocalPath(false))
+		}
+
+		return isAbsoluteLocalPath(fileURI.LocalPathForOS())
+	}
+	if _, ok := splitURLPath(p); ok {
+		return true
+	}
+
+	return isAbsoluteLocalPath(p)
+}
+
+func isReconcilablePath(tableLocation, p string) bool {
+	if parts, ok := splitURLPath(tableLocation); ok && !strings.EqualFold(parts.scheme, "file") {
+		_, ok := splitURLPath(p)
+
+		return ok
+	}
+
+	return isAbsoluteOrphanPath(p)
+}
+
+func reconcileOrphanCleanupPlan(
+	ctx context.Context,
+	refreshed *table.Table,
+	fs io.IO,
+	plan OrphanCleanupPlan,
+	cfg *orphanCleanupConfig,
+) (OrphanCleanupPlan, error) {
+	if len(plan.orphanFiles) == 0 {
+		return OrphanCleanupPlan{}, nil
+	}
+
+	collected, err := collectReferencedFiles(
+		ctx, refreshed, fs, cfg.maxConcurrency, true,
+		plan.knownSnapshots, plan.knownManifestPaths, true,
+	)
+	if err != nil {
+		return OrphanCleanupPlan{}, err
+	}
+
+	for refPath := range collected.referenced {
+		if !isReconcilablePath(plan.tableLocation, refPath) {
+			return OrphanCleanupPlan{}, fmt.Errorf(
+				"%w: cannot reconcile relative referenced path %q against table location %q",
+				ErrStaleOrphanCleanupPlan, refPath, plan.tableLocation,
+			)
+		}
+	}
+
+	candidates := make([]scannedFile, len(plan.orphanFiles))
+	for i, f := range plan.orphanFiles {
+		candidates[i] = scannedFile{path: f.Path, size: f.SizeBytes}
+	}
+
+	matchCfg := &orphanCleanupConfig{
+		prefixMismatchMode: plan.prefixMismatchMode,
+		equalSchemes:       plan.equalSchemes,
+		equalAuthorities:   plan.equalAuthorities,
+	}
+
+	return findOrphanFiles(candidates, collected.referenced, matchCfg)
 }
 
 func refreshOrphanCleanupTable(ctx context.Context, tbl *table.Table) (*table.Table, error) {
@@ -493,14 +669,14 @@ func planOrphanFiles(ctx context.Context, tbl *table.Table, cfg *orphanCleanupCo
 
 	// Run the S3 walk and referenced-file collection concurrently.
 	// Each goroutine owns its variable exclusively — no shared writes.
-	var referencedFiles map[string]bool
+	var collected referencedFilesResult
 	var scannedFiles []scannedFile
 	cutoff := time.Now().Add(-cfg.olderThan)
 
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error {
 		var err error
-		referencedFiles, err = getReferencedFiles(gctx, tbl, fs, cfg.maxConcurrency, true)
+		collected, err = collectReferencedFiles(gctx, tbl, fs, cfg.maxConcurrency, true, nil, nil, true)
 
 		return err
 	})
@@ -525,7 +701,7 @@ func planOrphanFiles(ctx context.Context, tbl *table.Table, cfg *orphanCleanupCo
 
 	// Most listed paths already match their metadata references exactly.
 	// Avoid normalizing the entire reference set unless a raw lookup misses.
-	plan, err := findOrphanFiles(scannedFiles, referencedFiles, cfg)
+	plan, err := findOrphanFiles(scannedFiles, collected.referenced, cfg)
 	if err != nil {
 		return OrphanCleanupPlan{}, err
 	}
@@ -535,6 +711,18 @@ func planOrphanFiles(ctx context.Context, tbl *table.Table, cfg *orphanCleanupCo
 		plan.metadataWithoutUUID = tbl.Metadata()
 	}
 	plan.metadataLocation = tbl.MetadataLocation()
+	plan.tableLocation = tbl.Metadata().Location()
+	plan.knownSnapshots = collected.snapshots
+	plan.knownManifestPaths = collected.manifestPaths
+	for refPath := range collected.referenced {
+		if !isReconcilablePath(plan.tableLocation, refPath) &&
+			(plan.nonReconcilableRef == "" || refPath < plan.nonReconcilableRef) {
+			plan.nonReconcilableRef = refPath
+		}
+	}
+	plan.prefixMismatchMode = cfg.prefixMismatchMode
+	plan.equalSchemes = cfg.equalSchemes
+	plan.equalAuthorities = cfg.equalAuthorities
 
 	return plan, nil
 }
@@ -577,11 +765,7 @@ func findOrphanFiles(
 	return plan, nil
 }
 
-func executeOrphanCleanup(ctx context.Context, tbl *table.Table, plan OrphanCleanupPlan, cfg *orphanCleanupConfig) (OrphanCleanupResult, error) {
-	fs, err := tbl.FS(ctx)
-	if err != nil {
-		return OrphanCleanupResult{}, fmt.Errorf("failed to get filesystem: %w", err)
-	}
+func executeOrphanCleanup(ctx context.Context, fs io.IO, plan OrphanCleanupPlan, cfg *orphanCleanupConfig) (OrphanCleanupResult, error) {
 	orphanFiles := plan.Files()
 	deletedFiles, err := deleteFiles(ctx, fs, orphanFiles, cfg)
 	if err != nil {
@@ -593,6 +777,12 @@ func executeOrphanCleanup(ctx context.Context, tbl *table.Table, plan OrphanClea
 		DeletedFiles:   deletedFiles,
 		TotalSizeBytes: plan.totalSizeBytes,
 	}, nil
+}
+
+type referencedFilesResult struct {
+	referenced    map[string]bool
+	snapshots     map[int64]knownSnapshotSource
+	manifestPaths map[string]struct{}
 }
 
 // getReferencedFiles collects all files referenced by table metadata: previous metadata
@@ -611,6 +801,24 @@ func executeOrphanCleanup(ctx context.Context, tbl *table.Table, plan OrphanClea
 // distinguishes data files (true) from metadata files (false), which is used by
 // PurgeFiles to respect gc.enabled.
 func getReferencedFiles(ctx context.Context, tbl *table.Table, fs io.IO, maxConcurrency int, discardDeleted bool) (map[string]bool, error) {
+	res, err := collectReferencedFiles(ctx, tbl, fs, maxConcurrency, discardDeleted, nil, nil, false)
+	if err != nil {
+		return nil, err
+	}
+
+	return res.referenced, nil
+}
+
+func collectReferencedFiles(
+	ctx context.Context,
+	tbl *table.Table,
+	fs io.IO,
+	maxConcurrency int,
+	discardDeleted bool,
+	knownSnapshots map[int64]knownSnapshotSource,
+	knownManifestPaths map[string]struct{},
+	failOnMissingManifestSource bool,
+) (referencedFilesResult, error) {
 	referenced := make(map[string]bool)
 	metadata := tbl.Metadata()
 
@@ -623,7 +831,7 @@ func getReferencedFiles(ctx context.Context, tbl *table.Table, fs io.IO, maxConc
 	// Following Java's ReachableFileUtil.versionHintLocation() logic:
 	versionHintPath, err := versionHintLocation(metadata.Location())
 	if err != nil {
-		return nil, fmt.Errorf("failed to build version hint path: %w", err)
+		return referencedFilesResult{}, fmt.Errorf("failed to build version hint path: %w", err)
 	}
 	referenced[versionHintPath] = false
 
@@ -640,9 +848,34 @@ func getReferencedFiles(ctx context.Context, tbl *table.Table, fs io.IO, maxConc
 		}
 	}
 
-	snapshots := metadata.Snapshots()
-	if len(snapshots) > 0 && fs == nil {
-		return nil, errors.New("fs cannot be nil when table has snapshots")
+	allSnapshots := metadata.Snapshots()
+	seenSnapshots := make(map[int64]knownSnapshotSource, len(allSnapshots))
+	var snapshots []table.Snapshot
+	for _, snap := range allSnapshots {
+		if failOnMissingManifestSource && snap.ManifestList == "" && snap.ManifestLocations == nil {
+			return referencedFilesResult{}, fmt.Errorf(
+				"%w: snapshot %d has neither manifest list nor manifests",
+				table.ErrInvalidOperation, snap.SnapshotID,
+			)
+		}
+		src := snapshotSourceFor(snap)
+		seenSnapshots[snap.SnapshotID] = src
+		if knownSnapshots != nil {
+			if knownSrc, ok := knownSnapshots[snap.SnapshotID]; ok && knownSrc.equal(src) {
+				continue
+			}
+		}
+		snapshots = append(snapshots, snap)
+	}
+	if len(snapshots) == 0 {
+		return referencedFilesResult{
+			referenced:    referenced,
+			snapshots:     seenSnapshots,
+			manifestPaths: make(map[string]struct{}),
+		}, nil
+	}
+	if fs == nil {
+		return referencedFilesResult{}, errors.New("fs cannot be nil when table has snapshots")
 	}
 
 	// Pass 1: Read manifest lists (lightweight) to collect unique manifests.
@@ -657,7 +890,7 @@ func getReferencedFiles(ctx context.Context, tbl *table.Table, fs io.IO, maxConc
 				return err
 			}
 
-			manifestFiles, err := snapshots[i].Manifests(ctx, fs)
+			manifestFiles, err := snapshots[i].Manifests(listCtx, fs)
 			if err != nil {
 				return fmt.Errorf("failed to read manifests for snapshot %d: %w", snapshots[i].SnapshotID, err)
 			}
@@ -671,9 +904,10 @@ func getReferencedFiles(ctx context.Context, tbl *table.Table, fs io.IO, maxConc
 		})
 	}
 	if err := listGroup.Wait(); err != nil {
-		return nil, err
+		return referencedFilesResult{}, err
 	}
 
+	manifestPaths := make(map[string]struct{})
 	uniqueManifests := make(map[string]iceberg.ManifestFile)
 	for i, snapshot := range snapshots {
 		if snapshot.ManifestList != "" {
@@ -682,15 +916,25 @@ func getReferencedFiles(ctx context.Context, tbl *table.Table, fs io.IO, maxConc
 
 		for _, manifest := range manifestLists[i] {
 			path := manifest.FilePath()
+			referenced[path] = false
+			manifestPaths[path] = struct{}{}
+			if knownManifestPaths != nil {
+				if _, known := knownManifestPaths[path]; known {
+					continue
+				}
+			}
 			if _, ok := uniqueManifests[path]; !ok {
 				uniqueManifests[path] = manifest
-				referenced[path] = false
 			}
 		}
 	}
 
 	if len(uniqueManifests) == 0 {
-		return referenced, nil
+		return referencedFilesResult{
+			referenced:    referenced,
+			snapshots:     seenSnapshots,
+			manifestPaths: manifestPaths,
+		}, nil
 	}
 
 	// Pass 2: Read entries from each unique manifest in parallel.
@@ -699,6 +943,10 @@ func getReferencedFiles(ctx context.Context, tbl *table.Table, fs io.IO, maxConc
 	g.SetLimit(max(min(maxConcurrency, len(uniqueManifests)), 1))
 	for _, m := range uniqueManifests {
 		g.Go(func() error {
+			if err := gctx.Err(); err != nil {
+				return err
+			}
+
 			batch := referencePathBatch{referenced: referenced, mu: &mu}
 			// discardDeleted=true: skip DELETED-status entries when
 			// computing the reachable file set. A DELETED entry is
@@ -706,7 +954,7 @@ func getReferencedFiles(ctx context.Context, tbl *table.Table, fs io.IO, maxConc
 			// against orphan cleanup once the snapshot that
 			// originally held it live has been expired.
 			// This matches iceberg-java and pyiceberg behavior.
-			for entry, err := range m.Entries(ctx, fs, discardDeleted) {
+			for entry, err := range m.Entries(gctx, fs, discardDeleted) {
 				if err != nil {
 					return fmt.Errorf("manifest %s: %w", m.FilePath(), err)
 				}
@@ -731,10 +979,14 @@ func getReferencedFiles(ctx context.Context, tbl *table.Table, fs io.IO, maxConc
 	}
 
 	if err := g.Wait(); err != nil {
-		return nil, fmt.Errorf("failed to read manifest entries: %w", err)
+		return referencedFilesResult{}, fmt.Errorf("failed to read manifest entries: %w", err)
 	}
 
-	return referenced, nil
+	return referencedFilesResult{
+		referenced:    referenced,
+		snapshots:     seenSnapshots,
+		manifestPaths: manifestPaths,
+	}, nil
 }
 
 // Bound the temporary path buffer for each concurrently read manifest.
