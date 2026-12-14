@@ -29,6 +29,10 @@ func TestEagerMetadataV2Parity(t *testing.T) {
 	fixture := benchmarkMetadataJSON(1, 1, 64, 16, 0)
 	largeSummary := `"summary":{"operation":"append","note":"first","payload":"` +
 		strings.Repeat("é", 512) + `","note":"last","other":"preserved"}`
+	const metadataLog = `"metadata-log":[{"metadata-file":"s3://bucket/metadata/v1.json","timestamp-ms":0}]`
+	const mixedMetadataLog = `"metadata-log":[{"metadata-file":"s3://bucket/metadata/v1.json","timestamp-ms":0},` +
+		`{"timestamp-ms":1,"metadata-file":"s3://bucket/metadata/v\u0032.json"},` +
+		`{"timestamp-ms":2,"metadata-file":"s3://bucket/metadata/v3.json"}]`
 	for _, test := range []struct {
 		name string
 		old  string
@@ -52,6 +56,14 @@ func TestEagerMetadataV2Parity(t *testing.T) {
 		{name: "root trailing comma", old: `"snapshots":`, new: `"unknown":{"value":1,},"snapshots":`},
 		{name: "summary trailing comma", old: `"summary":{"operation":"append"}`, new: `"summary":{"operation":"append",}`},
 		{name: "control character", old: `"append"`, new: "\"ap\x01pend\""},
+		{name: "escaped metadata log filename", old: `"metadata-file":"s3://bucket/metadata/v1.json"`, new: `"metadata-file":"s3://bucket/metadata/v\u0031.json"`, fast: true},
+		{name: "null metadata log", old: `"metadata-log":[{"metadata-file":"s3://bucket/metadata/v1.json","timestamp-ms":0}]`, new: `"metadata-log":null`, fast: true},
+		{name: "empty metadata log", old: `"metadata-log":[{"metadata-file":"s3://bucket/metadata/v1.json","timestamp-ms":0}]`, new: `"metadata-log":[]`, fast: true},
+		{name: "mixed metadata log entries", old: metadataLog, new: mixedMetadataLog, fast: true},
+		{name: "invalid metadata log literal", old: `"metadata-log":[{"metadata-file":"s3://bucket/metadata/v1.json","timestamp-ms":0}]`, new: `"metadata-log":nullx`},
+		{name: "unknown snapshot log field", old: `"snapshot-log":[{`, new: `"snapshot-log":[{"unknown":"value",`, fast: true},
+		{name: "missing metadata log timestamp", old: `"metadata-log":[{"metadata-file":"s3://bucket/metadata/v1.json","timestamp-ms":0}]`, new: `"metadata-log":[{"metadata-file":"s3://bucket/metadata/v1.json"}]`},
+		{name: "duplicate metadata log", old: `"metadata-log":`, new: `"metadata-log":[],"metadata-log":`},
 		{name: "invalid utf8", old: `"append"`, new: "\"ap\xffpend\""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -213,33 +225,37 @@ func TestEagerMetadataV2LargeDocumentOwnership(t *testing.T) {
 
 func TestEagerMetadataV2HistoryDepth(t *testing.T) {
 	fixture := benchmarkMetadataJSON(1, 1, 64, 16, 0)
-	entryStart := []byte(`"snapshots":[{`)
-	for _, depth := range []int{9997, 9998} {
-		annotated := append(bytes.Clone(entryStart), `"annotation":`...)
-		annotated = append(annotated, bytes.Repeat([]byte{'['}, depth)...)
-		annotated = append(annotated, '0')
-		annotated = append(annotated, bytes.Repeat([]byte{']'}, depth)...)
-		annotated = append(annotated, ',')
-		input := bytes.Replace(fixture, entryStart, annotated, 1)
-		if bytes.Equal(input, fixture) {
-			t.Fatal("missing history entry")
-		}
-		got, err := ParseMetadataBytes(input)
-		if depth == 9998 {
-			if _, ok := errors.AsType[*json.SyntaxError](err); !ok {
-				t.Fatalf("got %v, want a JSON syntax error at excess depth", err)
-			}
+	for _, field := range []string{"snapshots", "snapshot-log", "metadata-log"} {
+		t.Run(field, func(t *testing.T) {
+			entryStart := []byte(`"` + field + `":[{`)
+			for _, depth := range []int{9997, 9998} {
+				annotated := append(bytes.Clone(entryStart), `"annotation":`...)
+				annotated = append(annotated, bytes.Repeat([]byte{'['}, depth)...)
+				annotated = append(annotated, '0')
+				annotated = append(annotated, bytes.Repeat([]byte{']'}, depth)...)
+				annotated = append(annotated, ',')
+				input := bytes.Replace(fixture, entryStart, annotated, 1)
+				if bytes.Equal(input, fixture) {
+					t.Fatal("missing history entry")
+				}
+				got, err := ParseMetadataBytes(input)
+				if depth == 9998 {
+					if _, ok := errors.AsType[*json.SyntaxError](err); !ok {
+						t.Fatalf("got %v, want a JSON syntax error at excess depth", err)
+					}
 
-			continue
-		}
-		if err != nil {
-			t.Fatalf("could not parse metadata at the depth limit: %v", err)
-		}
-		want, err := parseMetadataBytes(input)
-		if err != nil {
-			t.Fatal(err)
-		}
-		checkEagerMetadataEqual(t, got, want)
+					continue
+				}
+				if err != nil {
+					t.Fatalf("could not parse metadata at the depth limit: %v", err)
+				}
+				want, err := parseMetadataBytes(input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkEagerMetadataEqual(t, got, want)
+			}
+		})
 	}
 }
 
