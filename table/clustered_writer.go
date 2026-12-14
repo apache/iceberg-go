@@ -27,6 +27,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/iceberg-go"
+	tblutils "github.com/apache/iceberg-go/table/internal"
 )
 
 // clusteredPartitionedWrite writes records to partitioned data files,
@@ -107,13 +108,7 @@ func clusteredPartitionedWrite(
 
 		takeFn := partitionBatchByKey(ctx)
 
-		processPart := func(rec arrow.RecordBatch, part *partitionInfo) error {
-			subBatch, err := takeFn(rec, part.rows)
-			if err != nil {
-				return err
-			}
-			defer subBatch.Release()
-
+		writePart := func(subBatch arrow.RecordBatch, part *partitionInfo) error {
 			if currentWriter == nil || !partitionRecordsEqual(currentRec, part.partitionRec) {
 				if err := closeCurrentWriter(); err != nil {
 					return err
@@ -126,11 +121,21 @@ func clusteredPartitionedWrite(
 				}
 				partitionPath := extractionPlan.pathPlan.format(part.partitionRec)
 				currentWriter = factory.newRollingDataWriter(
-					ctx, partitionPath, part.partitionValues, outputCh)
+					ctx, partitionPath, part.partitionValues, outputCh, factory.currentSpec)
 				currentRec = part.partitionRec
 			}
 
 			return currentWriter.Add(subBatch)
+		}
+
+		processPart := func(rec arrow.RecordBatch, part *partitionInfo) error {
+			subBatch, err := takeFn(rec, part.rows)
+			if err != nil {
+				return err
+			}
+			defer subBatch.Release()
+
+			return writePart(subBatch, part)
 		}
 
 		for rec, err := range records {
@@ -147,11 +152,27 @@ func clusteredPartitionedWrite(
 
 			if extractionPlan == nil {
 				extractionPlan, err = newPartitionExtractionPlan(spec, schema, rec.Schema())
-				if err != nil {
+			} else {
+				extractionPlan, err = extractionPlan.forSchema(rec.Schema())
+			}
+			if err != nil {
+				fail(err)
+
+				return
+			}
+
+			if uniform, ok, err := extractionPlan.tryUniformPartition(rec); err != nil {
+				fail(err)
+
+				return
+			} else if ok {
+				if err := writePart(rec, uniform); err != nil {
 					fail(err)
 
 					return
 				}
+
+				continue
 			}
 
 			partitions, err := extractionPlan.getRecordPartitions(rec)
@@ -223,7 +244,7 @@ type closedPartitionSet map[any]closedPartitionSet
 func (s closedPartitionSet) add(rec partitionRecord) {
 	node := s
 	for _, part := range rec {
-		key := comparablePartitionKey(part)
+		key := tblutils.ComparablePartitionKey(part)
 		next, ok := node[key]
 		if !ok {
 			next = make(closedPartitionSet)
@@ -236,7 +257,7 @@ func (s closedPartitionSet) add(rec partitionRecord) {
 func (s closedPartitionSet) contains(rec partitionRecord) bool {
 	node := s
 	for _, part := range rec {
-		next, ok := node[comparablePartitionKey(part)]
+		next, ok := node[tblutils.ComparablePartitionKey(part)]
 		if !ok {
 			return false
 		}

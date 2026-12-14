@@ -21,6 +21,7 @@ import (
 	"fmt"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal"
 )
 
 // ChangelogOperation is the kind of change a changelog scan task produces.
@@ -79,7 +80,7 @@ type AddedRowsScanTask struct {
 // NewAddedRowsScanTask constructs an insert task for dataFile. deletes are
 // delete files that apply while reading the added file. Position deletes,
 // equality deletes, and deletion vectors are stored on the matching
-// FileScanTask fields.
+// FileScanTask fields. A nil dataFile returns [ErrInvalidMetadata].
 func NewAddedRowsScanTask(dataFile iceberg.DataFile, deletes []iceberg.DataFile, changeOrdinal int, commitSnapshotID int64) (AddedRowsScanTask, error) {
 	task, err := fileScanTaskWithDeletes(dataFile, deletes)
 	if err != nil {
@@ -116,6 +117,7 @@ type DeletedDataFileScanTask struct {
 }
 
 // NewDeletedDataFileScanTask constructs a delete task for a removed data file.
+// A nil dataFile returns [ErrInvalidMetadata].
 func NewDeletedDataFileScanTask(dataFile iceberg.DataFile, existingDeletes []iceberg.DataFile, changeOrdinal int, commitSnapshotID int64) (DeletedDataFileScanTask, error) {
 	task, err := fileScanTaskWithDeletes(dataFile, existingDeletes)
 	if err != nil {
@@ -154,7 +156,8 @@ type DeletedRowsScanTask struct {
 
 // NewDeletedRowsScanTask constructs a row-level delete task. existingDeletes
 // are stored on the embedded FileScanTask so later readers can reuse the
-// normal scan delete path for the live-row baseline.
+// normal scan delete path for the live-row baseline. A nil dataFile returns
+// [ErrInvalidMetadata].
 func NewDeletedRowsScanTask(dataFile iceberg.DataFile, addedDeletes, existingDeletes []iceberg.DataFile, changeOrdinal int, commitSnapshotID int64) (DeletedRowsScanTask, error) {
 	existing, err := fileScanTaskWithDeletes(dataFile, existingDeletes)
 	if err != nil {
@@ -193,6 +196,10 @@ func (t DeletedRowsScanTask) ExistingDeletes() []iceberg.DataFile {
 }
 
 func fileScanTaskWithDeletes(dataFile iceberg.DataFile, deletes []iceberg.DataFile) (FileScanTask, error) {
+	if internal.IsNil(dataFile) {
+		return FileScanTask{}, fmt.Errorf("%w: changelog task has nil data file", ErrInvalidMetadata)
+	}
+
 	classified, err := classifyDeleteFiles(deletes)
 	if err != nil {
 		return FileScanTask{}, err
@@ -200,6 +207,8 @@ func fileScanTaskWithDeletes(dataFile iceberg.DataFile, deletes []iceberg.DataFi
 
 	return FileScanTask{
 		File:                dataFile,
+		Length:              dataFile.FileSizeBytes(),
+		FirstRowID:          dataFile.FirstRowID(),
 		DeleteFiles:         classified.pos,
 		EqualityDeleteFiles: classified.eq,
 		DeletionVectorFiles: classified.dv,

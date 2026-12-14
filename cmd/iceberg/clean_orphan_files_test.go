@@ -69,16 +69,18 @@ func TestRunCleanOrphanFilesPreviewsPlanBeforeDeletion(t *testing.T) {
 	require.NoError(t, memFS.WriteFile(context.Background(), metadataLocation, nil))
 	require.NoError(t, memFS.WriteFile(context.Background(), orphanPath, []byte("orphan")))
 
+	testCatalog := &cleanOrphanCatalog{}
 	tbl := table.New(
 		table.Identifier{"db", "preview"},
 		meta,
 		metadataLocation,
 		func(context.Context) (icebergio.IO, error) { return memFS, nil },
-		nil,
+		testCatalog,
 	)
+	testCatalog.table = tbl
 	output := &cleanOrphanOutput{}
 
-	runCleanOrphanFiles(ctx, output, cleanOrphanCatalog{table: tbl}, &CleanOrphanFilesCmd{
+	runCleanOrphanFiles(ctx, output, testCatalog, &CleanOrphanFilesCmd{
 		TableID:   "db.preview",
 		OlderThan: "1h",
 		Yes:       true,
@@ -98,6 +100,99 @@ func TestRunCleanOrphanFilesPreviewsPlanBeforeDeletion(t *testing.T) {
 	assert.Equal(t, orphanPath, deleted.OrphanFiles[0].Path)
 	_, err = memFS.Open(context.Background(), orphanPath)
 	assert.ErrorIs(t, err, fs.ErrNotExist)
+}
+
+func TestRunCleanOrphanFilesRejectsRefsOnlyHistory(t *testing.T) {
+	const location = "mem://refs-only/table"
+	for _, dryRun := range []bool{false, true} {
+		name := "delete"
+		if dryRun {
+			name = "dry run"
+		}
+		t.Run(name, func(t *testing.T) {
+			meta, err := table.NewMetadata(iceberg.NewSchema(0), nil, table.UnsortedSortOrder, location, nil)
+			require.NoError(t, err)
+			testCatalog := &cleanOrphanCatalog{}
+			testCatalog.table = table.New(
+				table.Identifier{"db", "refs_only"}, meta, location+"/metadata/v1.metadata.json",
+				func(context.Context) (icebergio.IO, error) {
+					t.Fatal("orphan cleanup must reject refs-only history before opening the filesystem")
+
+					return nil, nil
+				},
+				testCatalog, table.WithSnapshotHistoryLimitedToRefs(true),
+			)
+			output := &cleanOrphanOutput{}
+			exitCode := captureBranchTagExit(func() {
+				runCleanOrphanFiles(t.Context(), output, testCatalog, &CleanOrphanFilesCmd{
+					TableID: "db.refs_only", OlderThan: "1h", Yes: true, DryRun: dryRun,
+				})
+			})
+			require.Equal(t, 1, exitCode)
+			require.Empty(t, output.results)
+			require.Len(t, output.errors, 1)
+			require.ErrorIs(t, output.errors[0], table.ErrInvalidOperation)
+		})
+	}
+}
+
+type fullHistoryCleanOrphanCatalog struct {
+	cleanOrphanCatalog
+	full *table.Table
+}
+
+func (c fullHistoryCleanOrphanCatalog) LoadTableWithFullSnapshotHistory(context.Context, table.Identifier) (*table.Table, error) {
+	return c.full, nil
+}
+
+func TestRunCleanOrphanFilesLoadsFullHistory(t *testing.T) {
+	const location = "mem://full-history/table"
+	const metadataLocation = location + "/metadata/v1.metadata.json"
+	const orphanPath = location + "/data/orphan.parquet"
+	for _, dryRun := range []bool{false, true} {
+		name := "delete"
+		if dryRun {
+			name = "dry run"
+		}
+		t.Run(name, func(t *testing.T) {
+			memFS := icebergio.NewMemFS()
+			require.NoError(t, memFS.WriteFile(t.Context(), orphanPath, []byte("orphan")))
+			meta, err := table.NewMetadata(iceberg.NewSchema(0), nil, table.UnsortedSortOrder, location, nil)
+			require.NoError(t, err)
+			ident := table.Identifier{"db", "full_history"}
+			testCatalog := &fullHistoryCleanOrphanCatalog{}
+			testCatalog.table = table.New(ident, meta, metadataLocation,
+				func(context.Context) (icebergio.IO, error) {
+					t.Fatal("orphan cleanup must not use a refs-only load")
+
+					return nil, nil
+				},
+				testCatalog, table.WithSnapshotHistoryLimitedToRefs(true),
+			)
+			testCatalog.full = table.New(ident, meta, metadataLocation,
+				func(context.Context) (icebergio.IO, error) { return memFS, nil },
+				testCatalog, table.WithSnapshotHistoryLimitedToRefs(false),
+			)
+			output := &cleanOrphanOutput{}
+
+			runCleanOrphanFiles(t.Context(), output, testCatalog, &CleanOrphanFilesCmd{
+				TableID: "db.full_history", OlderThan: "0s", Yes: true, DryRun: dryRun,
+			})
+
+			require.Empty(t, output.errors)
+			require.NotEmpty(t, output.results)
+			result := output.results[len(output.results)-1]
+			assert.Equal(t, dryRun, result.DryRun)
+			require.Len(t, result.OrphanFiles, 1)
+			assert.Equal(t, orphanPath, result.OrphanFiles[0].Path)
+			_, err = memFS.Open(t.Context(), orphanPath)
+			if dryRun {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorIs(t, err, fs.ErrNotExist)
+			}
+		})
+	}
 }
 
 func TestBuildCleanOrphanFilesResultDryRun(t *testing.T) {

@@ -25,9 +25,9 @@ import (
 	"time"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table"
 	"github.com/apache/iceberg-go/view/internal"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -91,7 +91,7 @@ func TestBuild_NullAndMissingFields(t *testing.T) {
 	assert.ErrorContains(t, err, "cannot set current version to unknown version with id 1")
 
 	// Invalid UUID
-	_, err = newTestBuilder().SetUUID(uuid.Nil).Build()
+	_, err = newTestBuilder().SetUUID(uuid.UUID{}).Build()
 	assert.ErrorContains(t, err, "cannot set uuid to null")
 }
 

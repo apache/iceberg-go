@@ -49,14 +49,12 @@ package table
 import (
 	"bytes"
 	"context"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
 	"math"
 	"slices"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -64,7 +62,6 @@ import (
 	iceberginternal "github.com/apache/iceberg-go/internal"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table/internal"
-	"github.com/google/uuid"
 )
 
 // IsolationLevel controls how strictly a commit rejects concurrent
@@ -143,9 +140,15 @@ func readIsolationLevel(props iceberg.Properties, key string, defVal IsolationLe
 var ErrCommitDiverged = errors.New("commit diverged: base snapshot is no longer on the branch")
 
 // ErrConflictingDataFiles is returned when a concurrent commit added data
-// files that satisfy the committer's filter. It wraps ErrCommitFailed: a
-// new transaction built from a reloaded table may succeed.
+// files that satisfy the committer's conflict filter. It wraps ErrCommitFailed:
+// a new transaction built from a reloaded table may succeed.
 var ErrConflictingDataFiles = fmt.Errorf("%w: concurrent data files added", ErrCommitFailed)
+
+// ErrDuplicateDataFiles is returned when a RowDelta adds the same data file
+// path twice or when a retry finds a concurrent addition of that path still
+// live. It does not wrap ErrCommitFailed: refreshing the table alone cannot
+// resolve a collision. The caller must use a different data file path.
+var ErrDuplicateDataFiles = errors.New("duplicate data file path")
 
 // ErrConflictingDeleteFiles is returned when a concurrent commit added
 // delete files that could mask rows the committer is writing or replacing.
@@ -413,9 +416,10 @@ func (c *conflictContext) manifestsFor(snap Snapshot) ([]iceberg.ManifestFile, e
 // branch. It walks the ancestry of the branch's current head back to
 // the writer's base snapshot to enumerate concurrent commits.
 //
-// caseSensitive must match the value the committer used when it bound
-// its filter (typically the scan's case-sensitivity) so
-// partition-spec projection resolves the same column identifiers.
+// caseSensitive is the default used by validators that do not carry an
+// operation-specific setting. Validators for filters with their own binding
+// option must use that option so partition-spec projection resolves the same
+// column identifiers used when the operation was staged.
 //
 // When base and current point at the same snapshot on the branch, the
 // returned context has no concurrent snapshots and validators that
@@ -474,49 +478,68 @@ func newConflictContext(ctx context.Context, base, current Metadata, branch stri
 	}, nil
 }
 
-// forEachAddedEntry visits every ManifestEntry with status ADDED
-// whose snapshot id equals one of the concurrent snapshots. This
-// matches Java's per-entry filter: an ADDED entry is attributed to
-// the snapshot that produced it, independent of which manifest
-// happens to carry it today — a manifest-rewrite (e.g. the merging
-// append producer) can carry ADDED entries from a prior snapshot
-// into a newer manifest whose added-snapshot-id is the committing
-// one, so per-manifest filtering alone would miss or mis-attribute
-// entries. Filtering on entry.SnapshotID() is the only attribution
-// that survives manifest rewrites.
+// forEachEntryInSnapshot visits entries in the selected manifest content
+// whose status matches includeStatus and whose entry snapshot ID matches
+// snap. Entry snapshot IDs provide attribution across manifest rewrites,
+// which may carry entries from an earlier snapshot in a newer manifest.
 //
 // The visitor returns early if the callback returns a non-nil error.
-func (c *conflictContext) forEachAddedEntry(content iceberg.ManifestContent, visit func(Snapshot, iceberg.ManifestEntry) error) error {
-	for _, snap := range c.concurrent {
-		manifests, err := c.manifestsFor(snap)
-		if err != nil {
-			return fmt.Errorf("loading entries for concurrent snapshot %d: %w", snap.SnapshotID, err)
+func (c *conflictContext) forEachEntryInSnapshot(
+	snap Snapshot,
+	content iceberg.ManifestContent,
+	includeStatus func(iceberg.ManifestEntryStatus) bool,
+	visit func(Snapshot, iceberg.ManifestEntry) error,
+) error {
+	manifests, err := c.manifestsFor(snap)
+	if err != nil {
+		return fmt.Errorf("loading entries for concurrent snapshot %d: %w", snap.SnapshotID, err)
+	}
+	for _, mf := range manifests {
+		if content >= 0 && mf.ManifestContent() != content {
+			continue
 		}
-		for _, mf := range manifests {
-			if content >= 0 && mf.ManifestContent() != content {
+
+		for entry, err := range mf.Entries(c.ctx, c.manifestReadIO(), false) {
+			if err != nil {
+				return fmt.Errorf("loading entries for concurrent snapshot %d: %w", snap.SnapshotID, err)
+			}
+			if entry.SnapshotID() != snap.SnapshotID || !includeStatus(entry.Status()) {
 				continue
 			}
-
-			for entry, err := range mf.Entries(c.ctx, c.manifestReadIO(), false) {
-				if err != nil {
-					return fmt.Errorf("loading entries for concurrent snapshot %d: %w", snap.SnapshotID, err)
-				}
-				if entry.Status() != iceberg.EntryStatusADDED {
-					continue
-				}
-				if entry.SnapshotID() != snap.SnapshotID {
-					// Entry was inherited from a prior snapshot and is
-					// not attributable to this concurrent commit.
-					continue
-				}
-				if err := visit(snap, entry); err != nil {
-					return err
-				}
+			if err := visit(snap, entry); err != nil {
+				return err
 			}
 		}
 	}
 
 	return nil
+}
+
+// forEachAddedEntry visits every ADDED entry attributed to a concurrent
+// snapshot. A manifest rewrite may carry an entry from an earlier snapshot,
+// so attribution uses the entry snapshot ID instead of the manifest snapshot ID.
+func (c *conflictContext) forEachAddedEntry(content iceberg.ManifestContent, visit func(Snapshot, iceberg.ManifestEntry) error) error {
+	for _, snap := range c.concurrent {
+		if err := c.forEachEntryInSnapshot(snap, content,
+			func(status iceberg.ManifestEntryStatus) bool { return status == iceberg.EntryStatusADDED }, visit); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// forEachChangedEntryInSnapshot visits ADDED and DELETED entries attributed
+// to snap. Both statuses are needed when resolving whether a path added by a
+// concurrent snapshot remains live.
+func (c *conflictContext) forEachChangedEntryInSnapshot(
+	snap Snapshot,
+	content iceberg.ManifestContent,
+	visit func(Snapshot, iceberg.ManifestEntry) error,
+) error {
+	return c.forEachEntryInSnapshot(snap, content, func(status iceberg.ManifestEntryStatus) bool {
+		return status == iceberg.EntryStatusADDED || status == iceberg.EntryStatusDELETED
+	}, visit)
 }
 
 // validateDataFilesExist verifies that every file path in
@@ -545,6 +568,14 @@ func (c *conflictContext) forEachAddedEntry(content iceberg.ManifestContent, vis
 // len(referencedPaths); callers MUST batch referenced paths into a
 // single call rather than calling once per path.
 func validateDataFilesExist(cc *conflictContext, referencedPaths []string) error {
+	return validateDataFilesExistMatchingDeletes(cc, referencedPaths, nil)
+}
+
+// validateDataFilesExistMatchingDeletes is validateDataFilesExist that also
+// checks each live data file it finds against the added delete files deletes
+// scopes to it (keyed by data file path) with validateDeletesMatchDataFile,
+// so the partition check shares the same manifest walk.
+func validateDataFilesExistMatchingDeletes(cc *conflictContext, referencedPaths []string, deletes map[string][]iceberg.DataFile) error {
 	if len(referencedPaths) == 0 {
 		return nil
 	}
@@ -576,8 +607,11 @@ func validateDataFilesExist(cc *conflictContext, referencedPaths []string) error
 			if entry.Status() == iceberg.EntryStatusDELETED {
 				continue
 			}
-			path := entry.DataFile().FilePath()
-			delete(needed, path)
+			data := entry.DataFile()
+			if err := validateDeletesMatchDataFile(data, deletes[data.FilePath()]); err != nil {
+				return err
+			}
+			delete(needed, data.FilePath())
 		}
 		if len(needed) == 0 {
 			return nil
@@ -594,6 +628,30 @@ func validateDataFilesExist(cc *conflictContext, referencedPaths []string) error
 	}
 
 	return dataFilesMissingError(missing, "missing")
+}
+
+// validateNoConcurrentDVs returns an error wrapping ErrConflictingDeleteFiles
+// if a concurrently committed snapshot added a deletion vector for a data file
+// in targets. hint ends the error message. Errors reading the concurrent
+// snapshots' manifests are returned without ErrConflictingDeleteFiles.
+func validateNoConcurrentDVs(cc *conflictContext, targets map[string]struct{}, hint string) error {
+	if len(targets) == 0 {
+		return nil
+	}
+
+	return cc.forEachAddedEntry(iceberg.ManifestContentDeletes, func(snap Snapshot, entry iceberg.ManifestEntry) error {
+		df := entry.DataFile()
+		ref := explicitReferencedDataFile(df)
+		if !IsDeletionVector(df) || ref == "" {
+			return nil
+		}
+		if _, ok := targets[ref]; ok {
+			return fmt.Errorf("%w: cannot add a deletion vector for data file %s: concurrent snapshot %d committed a live deletion vector %s for it; %s",
+				ErrConflictingDeleteFiles, ref, snap.SnapshotID, df.FilePath(), hint)
+		}
+
+		return nil
+	})
 }
 
 // headDataFiles returns the paths in referenced that a delete staged next must still
@@ -731,7 +789,9 @@ func dataFilesMissingError(missing []string, state string) error {
 //     one actual added file's partition value satisfies the filter.
 //  3. The surviving files are evaluated against their column metrics so
 //     files whose bounds cannot match the filter are ignored.
-func validateAddedDataFilesMatchingFilter(cc *conflictContext, filter iceberg.BooleanExpression) error {
+func validateAddedDataFilesMatchingFilter(
+	cc *conflictContext, filter iceberg.BooleanExpression, caseSensitive bool,
+) error {
 	if len(cc.concurrent) == 0 {
 		return nil
 	}
@@ -747,19 +807,19 @@ func validateAddedDataFilesMatchingFilter(cc *conflictContext, filter iceberg.Bo
 	// buildPartitionEvaluator) so there is one code path that pruning
 	// semantics flow through.
 	partitionFilters := newKeyDefaultMapWrapErr(func(specID int) (iceberg.BooleanExpression, error) {
-		return buildPartitionProjection(specID, cc.current, cc.current.CurrentSchema(), filter, cc.caseSensitive)
+		return buildPartitionProjection(specID, cc.current, cc.current.CurrentSchema(), filter, caseSensitive)
 	})
 	manifestEvals := newKeyDefaultMapWrapErr(func(specID int) (func(iceberg.ManifestFile) (bool, error), error) {
-		return buildManifestEvaluator(specID, cc.current, cc.current.CurrentSchema(), partitionFilters, cc.caseSensitive)
+		return buildManifestEvaluator(specID, cc.current, cc.current.CurrentSchema(), partitionFilters, caseSensitive)
 	})
 	partitionEvals := newKeyDefaultMapWrapErr(func(specID int) (func(iceberg.DataFile) (bool, error), error) {
-		return buildPartitionEvaluator(specID, cc.current, cc.current.CurrentSchema(), partitionFilters, cc.caseSensitive)
+		return buildPartitionEvaluator(specID, cc.current, cc.current.CurrentSchema(), partitionFilters, caseSensitive)
 	})
 	// Eval copies each file's metrics into fresh evaluator state, so this
 	// evaluator can be reused across concurrent manifests.
 	// includeEmptyFiles=false is intentional: an empty file has no rows that
 	// can match the filter and must not create a conflict.
-	metricsEval, err := newInclusiveMetricsEvaluator(cc.current.CurrentSchema(), filter, cc.caseSensitive, false)
+	metricsEval, err := newInclusiveMetricsEvaluator(cc.current.CurrentSchema(), filter, caseSensitive, false)
 	if err != nil {
 		return fmt.Errorf("failed to build metrics evaluator: %w", err)
 	}
@@ -834,7 +894,7 @@ func validateNoConflictingDataFiles(cc *conflictContext, filter iceberg.BooleanE
 		return nil
 	}
 
-	return validateAddedDataFilesMatchingFilter(cc, filter)
+	return validateAddedDataFilesMatchingFilter(cc, filter, cc.caseSensitive)
 }
 
 // validateNoConflictingDataFilesInPartitions is like
@@ -1323,107 +1383,6 @@ func isNaNPartitionLiteral(lit iceberg.Literal, fieldType iceberg.Type) bool {
 	return false
 }
 
-// canonicalPartitionKey returns a deterministic, injective string key for a
-// (specID, partition) tuple. Partition values are compared post-transform
-// (direct equality), matching Java's DeleteFileIndex — no transform-aware
-// logic is needed because both sides store the same post-transform
-// representation.
-//
-// Values are encoded type-normalized across the known Avro-decode and
-// write-side representations (see appendCanonicalPartitionValue):
-// integer-backed types are unified per field, so e.g. an int32 and an
-// iceberg.Date carrying the same day match. An unknown value type fails the
-// key build rather than falling back to lossy formatting that could silently
-// mismatch.
-//
-// Different spec IDs never match, even with identical-looking tuples:
-// Java's DeleteFileIndex keys its PartitionMap by specId, and field IDs
-// are only meaningful within a single spec.
 func canonicalPartitionKey(specID int32, partition map[int]any) (string, error) {
-	var idStorage [8]int
-	ids := idStorage[:0]
-	if len(partition) > len(idStorage) {
-		ids = make([]int, 0, len(partition))
-	}
-	for id := range partition {
-		ids = append(ids, id)
-	}
-	slices.Sort(ids)
-
-	var bufStorage [256]byte
-	buf := strconv.AppendInt(bufStorage[:0], int64(specID), 10)
-	buf = append(buf, '|')
-	for _, id := range ids {
-		buf = strconv.AppendInt(buf, int64(id), 10)
-		buf = append(buf, ':')
-		var err error
-		buf, err = appendCanonicalPartitionValue(buf, partition[id])
-		if err != nil {
-			return "", fmt.Errorf("partition field %d: %w", id, err)
-		}
-		buf = append(buf, ';')
-	}
-
-	return string(buf), nil
-}
-
-// appendCanonicalPartitionValue encodes one partition value into dst by
-// semantic class, so different Go representations of the same logical
-// value produce the same bytes:
-//
-//   - integer-backed types (int/int32/int64, Date, Time, Timestamp,
-//     TimestampNano) collapse into one class — within a single
-//     (specID, fieldID) the logical type is fixed, so this only
-//     tolerates decoder representation drift, never conflates two
-//     logical values of one field;
-//   - uuid.UUID and []byte collapse into raw-bytes hex;
-//   - Decimal and DecimalLiteral collapse into (scale, unscaled).
-//
-// String values are length-prefixed so keys stay injective for inputs
-// containing the field separators. Unknown types return an error.
-func appendCanonicalPartitionValue(dst []byte, v any) ([]byte, error) {
-	switch v := v.(type) {
-	case nil:
-		return append(dst, 'z'), nil
-	case bool:
-		return strconv.AppendBool(append(dst, 'b', ':'), v), nil
-	case int:
-		return strconv.AppendInt(append(dst, 'i', ':'), int64(v), 10), nil
-	case int32:
-		return strconv.AppendInt(append(dst, 'i', ':'), int64(v), 10), nil
-	case int64:
-		return strconv.AppendInt(append(dst, 'i', ':'), v, 10), nil
-	case iceberg.Date:
-		return strconv.AppendInt(append(dst, 'i', ':'), int64(v), 10), nil
-	case iceberg.Time:
-		return strconv.AppendInt(append(dst, 'i', ':'), int64(v), 10), nil
-	case iceberg.Timestamp:
-		return strconv.AppendInt(append(dst, 'i', ':'), int64(v), 10), nil
-	case iceberg.TimestampNano:
-		return strconv.AppendInt(append(dst, 'i', ':'), int64(v), 10), nil
-	case float32:
-		return strconv.AppendFloat(append(dst, 'f', ':'), float64(v), 'x', -1, 64), nil
-	case float64:
-		return strconv.AppendFloat(append(dst, 'f', ':'), v, 'x', -1, 64), nil
-	case string:
-		dst = strconv.AppendInt(append(dst, 's', ':'), int64(len(v)), 10)
-
-		return append(append(dst, ':'), v...), nil
-	case []byte:
-		return hex.AppendEncode(append(dst, 'B', ':'), v), nil
-	case uuid.UUID:
-		return hex.AppendEncode(append(dst, 'B', ':'), v[:]), nil
-	case iceberg.Decimal:
-		return appendCanonicalPartitionDecimal(dst, v), nil
-	case iceberg.DecimalLiteral:
-		return appendCanonicalPartitionDecimal(dst, iceberg.Decimal(v)), nil
-	default:
-		return nil, fmt.Errorf("unsupported partition value type %T in canonical key", v)
-	}
-}
-
-func appendCanonicalPartitionDecimal(dst []byte, v iceberg.Decimal) []byte {
-	dst = strconv.AppendInt(append(dst, 'd', ':'), int64(v.Scale), 10)
-
-	return append(append(dst, ':'), v.Val.BigInt().String()...)
+	return internal.CanonicalPartitionKey(specID, partition)
 }

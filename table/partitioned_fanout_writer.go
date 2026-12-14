@@ -36,7 +36,8 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/internal"
-	"github.com/google/uuid"
+	"github.com/apache/iceberg-go/internal/uuid"
+	tblutils "github.com/apache/iceberg-go/table/internal"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -80,48 +81,11 @@ type partitionExtractionPlan struct {
 	pathPlan     partitionPathPlan
 }
 
-type (
-	binaryPartitionKey  string
-	float32PartitionKey uint32
-	float64PartitionKey uint64
-)
-
-const (
-	// Canonical NaN payloads make all NaNs of the same width compare equal.
-	// The width-specific key types preserve float width, while using raw bits
-	// intentionally keeps -0.0 and +0.0 distinct.
-	canonicalFloat32NaNBits uint32 = 0x7fc00000
-	canonicalFloat64NaNBits uint64 = 0x7ff8000000000000
-)
-
-func comparablePartitionKey(value any) any {
-	switch value := value.(type) {
-	case []byte:
-		return binaryPartitionKey(value)
-	case float32:
-		rawBits := math.Float32bits(value)
-		if math.IsNaN(float64(value)) {
-			rawBits = canonicalFloat32NaNBits
-		}
-
-		return float32PartitionKey(rawBits)
-	case float64:
-		rawBits := math.Float64bits(value)
-		if math.IsNaN(value) {
-			rawBits = canonicalFloat64NaNBits
-		}
-
-		return float64PartitionKey(rawBits)
-	}
-
-	return value
-}
-
 func partitionValuesEqual(left, right any) bool {
-	// Supported partition values are primitive literals; []byte is converted to
-	// a string key and float values are converted to comparable width-aware keys
-	// above. The default branch preserves comparable scalar values.
-	return comparablePartitionKey(left) == comparablePartitionKey(right)
+	// Supported partition values are primitive literals. ComparablePartitionKey
+	// converts []byte to a string key and float values to comparable
+	// width-aware keys, and preserves other comparable scalar values.
+	return tblutils.ComparablePartitionKey(left) == tblutils.ComparablePartitionKey(right)
 }
 
 func partitionRecordsEqual(left, right partitionRecord) bool {
@@ -232,7 +196,18 @@ func (p *partitionedFanoutWriter) fanout(ctx context.Context, writerCtx context.
 func (p *partitionedFanoutWriter) processRecord(ctx context.Context, writerCtx context.Context, record arrow.RecordBatch, dataFilesChannel chan<- iceberg.DataFile) error {
 	defer record.Release()
 
-	partitions, err := p.getPartitions(record)
+	plan, err := p.ensurePlan(record.Schema())
+	if err != nil {
+		return err
+	}
+
+	if uniform, ok, err := plan.tryUniformPartition(record); err != nil {
+		return err
+	} else if ok {
+		return p.writePartitionBatch(ctx, writerCtx, record, uniform, dataFilesChannel)
+	}
+
+	partitions, err := plan.getRecordPartitions(record)
 	if err != nil {
 		return err
 	}
@@ -249,22 +224,36 @@ func (p *partitionedFanoutWriter) processRecord(ctx context.Context, writerCtx c
 			return err
 		}
 
-		partitionPath := p.partitionPath(val.partitionRec)
-		rollingDataWriter, err := p.writerFactory.getOrCreateRollingDataWriter(writerCtx, partitionPath, val.partitionValues, dataFilesChannel)
-		if err != nil {
-			partitionRecord.Release()
-
-			return err
-		}
-
-		addErr := rollingDataWriter.Add(partitionRecord)
+		writeErr := p.writePartitionBatch(ctx, writerCtx, partitionRecord, val, dataFilesChannel)
 		partitionRecord.Release()
-		if addErr != nil {
-			return addErr
+		if writeErr != nil {
+			return writeErr
 		}
 	}
 
 	return nil
+}
+
+func (p *partitionedFanoutWriter) writePartitionBatch(
+	ctx context.Context,
+	writerCtx context.Context,
+	batch arrow.RecordBatch,
+	part *partitionInfo,
+	dataFilesChannel chan<- iceberg.DataFile,
+) error {
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	default:
+	}
+
+	partitionPath := p.partitionPath(part.partitionRec)
+	rollingDataWriter, err := p.writerFactory.getOrCreateRollingDataWriter(writerCtx, partitionPath, part.partitionValues, dataFilesChannel, p.writerFactory.currentSpec)
+	if err != nil {
+		return err
+	}
+
+	return rollingDataWriter.Add(batch)
 }
 
 func (p *partitionedFanoutWriter) yieldDataFiles(fanoutWorkers *errgroup.Group, inputRecordsCh <-chan arrow.RecordBatch, outputDataFilesCh chan iceberg.DataFile, cancel context.CancelFunc) iter.Seq2[iceberg.DataFile, error] {
@@ -335,15 +324,24 @@ func yieldDataFiles(
 	}
 }
 
-func (p *partitionedFanoutWriter) getPartitions(record arrow.RecordBatch) ([]*partitionInfo, error) {
+func (p *partitionedFanoutWriter) ensurePlan(recordSchema *arrow.Schema) (*partitionExtractionPlan, error) {
 	p.planOnce.Do(func() {
-		p.plan, p.planErr = newPartitionExtractionPlan(p.partitionSpec, p.schema, record.Schema())
+		p.plan, p.planErr = newPartitionExtractionPlan(p.partitionSpec, p.schema, recordSchema)
 	})
 	if p.planErr != nil {
 		return nil, p.planErr
 	}
 
-	return p.plan.getRecordPartitions(record)
+	return p.plan.forSchema(recordSchema)
+}
+
+func (p *partitionedFanoutWriter) getPartitions(record arrow.RecordBatch) ([]*partitionInfo, error) {
+	plan, err := p.ensurePlan(record.Schema())
+	if err != nil {
+		return nil, err
+	}
+
+	return plan.getRecordPartitions(record)
 }
 
 func getRecordPartitions(spec iceberg.PartitionSpec, schema *iceberg.Schema, record arrow.RecordBatch) ([]*partitionInfo, error) {
@@ -627,6 +625,14 @@ func (p *partitionExtractionPlan) matchesSchema(recordSchema *arrow.Schema) bool
 	return recordSchema == p.recordSchema || recordSchema.Equal(p.recordSchema)
 }
 
+func (p *partitionExtractionPlan) forSchema(recordSchema *arrow.Schema) (*partitionExtractionPlan, error) {
+	if p.matchesSchema(recordSchema) {
+		return p, nil
+	}
+
+	return newPartitionExtractionPlan(p.spec, p.schema, recordSchema)
+}
+
 func bindPartitionValue(transform iceberg.Transform, sourceType iceberg.Type) func(arrow.Array, int) (any, error) {
 	bound, ok := bindPartitionTransform(transform, sourceType)
 	if !ok {
@@ -762,7 +768,7 @@ func (n *partitionMapNode) child(part any) (any, bool) {
 
 		return child, found
 	default:
-		child, found := n.children[comparablePartitionKey(part)]
+		child, found := n.children[tblutils.ComparablePartitionKey(part)]
 
 		return child, found
 	}
@@ -794,7 +800,7 @@ func (n *partitionMapNode) setChild(part, child any) {
 		if n.children == nil {
 			n.children = make(map[any]any)
 		}
-		n.children[comparablePartitionKey(part)] = child
+		n.children[tblutils.ComparablePartitionKey(part)] = child
 	}
 }
 
@@ -1291,7 +1297,7 @@ func getArrowValueAsIcebergValue(column arrow.Array, row int, sourceType iceberg
 		return dec, nil
 	case *extensions.UUIDArray:
 
-		return arr.Value(row), nil
+		return iceberg.UUID(arr.Value(row)), nil
 
 	case *array.String:
 
@@ -1304,25 +1310,37 @@ func getArrowValueAsIcebergValue(column arrow.Array, row int, sourceType iceberg
 		return arr.Value(row), nil
 	case *array.Int32:
 
-		return arr.Value(row), nil
+		return widenArrowInt(arr.Value(row), sourceType), nil
 	case *array.Int16:
 
-		return int32(arr.Value(row)), nil
+		return widenArrowInt(int32(arr.Value(row)), sourceType), nil
 	case *array.Int8:
 
-		return int32(arr.Value(row)), nil
+		return widenArrowInt(int32(arr.Value(row)), sourceType), nil
 	case *array.Uint64:
+		value := arr.Value(row)
+		if value > math.MaxInt64 {
+			return nil, fmt.Errorf("%w: unsigned value %d exceeds Iceberg long range", iceberg.ErrInvalidArgument, value)
+		}
 
-		return int64(arr.Value(row)), nil
+		return int64(value), nil
 	case *array.Uint32:
+		value := arr.Value(row)
+		if _, ok := sourceType.(iceberg.Int64Type); ok {
+			// A promoted long can represent every uint32 value without truncation.
+			return int64(value), nil
+		}
+		if value > math.MaxInt32 {
+			return nil, fmt.Errorf("%w: unsigned value %d exceeds Iceberg int range", iceberg.ErrInvalidArgument, value)
+		}
 
-		return int32(arr.Value(row)), nil
+		return int32(value), nil
 	case *array.Uint16:
 
-		return int32(arr.Value(row)), nil
+		return widenArrowInt(int32(arr.Value(row)), sourceType), nil
 	case *array.Uint8:
 
-		return int32(arr.Value(row)), nil
+		return widenArrowInt(int32(arr.Value(row)), sourceType), nil
 	case *array.Float32:
 
 		return arr.Value(row), nil
@@ -1357,6 +1375,14 @@ func getArrowValueAsIcebergValue(column arrow.Array, row int, sourceType iceberg
 
 		return nil, fmt.Errorf("unsupported value type: %T", val)
 	}
+}
+
+func widenArrowInt(value int32, sourceType iceberg.Type) any {
+	if _, ok := sourceType.(iceberg.Int64Type); ok {
+		return int64(value)
+	}
+
+	return value
 }
 
 func timestampValueFromArrow(arr *array.Timestamp, row int, sourceType iceberg.Type) (any, error) {

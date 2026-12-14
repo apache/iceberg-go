@@ -37,7 +37,12 @@ func runCleanOrphanFiles(ctx context.Context, output Output, cat catalog.Catalog
 		osExit(1)
 	}
 
-	tbl := loadTable(ctx, output, cat, cmd.TableID)
+	// Snapshots omitted from a refs-only load can still reference live files.
+	load := cat.LoadTable
+	if loader, ok := cat.(table.FullSnapshotHistoryLoader); ok {
+		load = loader.LoadTableWithFullSnapshotHistory
+	}
+	tbl := loadTableUsing(ctx, output, load, cmd.TableID)
 
 	opts := []maintenance.OrphanCleanupOption{
 		maintenance.WithCleanupFilesOlderThan(olderThan),

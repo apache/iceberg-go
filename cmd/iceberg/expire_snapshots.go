@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"time"
 
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/table"
@@ -31,7 +30,13 @@ import (
 )
 
 func runExpireSnapshots(ctx context.Context, output Output, cat catalog.Catalog, cmd *ExpireSnapshotsCmd) {
-	tbl := loadTable(ctx, output, cat, cmd.TableID)
+	// The preview compares the base and staged snapshot lists, so both
+	// must include history that an ordinary refs-only load can omit.
+	load := cat.LoadTable
+	if loader, ok := cat.(table.FullSnapshotHistoryLoader); ok {
+		load = loader.LoadTableWithFullSnapshotHistory
+	}
+	tbl := loadTableUsing(ctx, output, load, cmd.TableID)
 
 	var opts []table.ExpireSnapshotsOpt
 
@@ -52,7 +57,7 @@ func runExpireSnapshots(ctx context.Context, output Output, cat catalog.Catalog,
 	opts = append(opts, table.WithPostCommit(false))
 
 	tx := tbl.NewTransaction()
-	if err := tx.ExpireSnapshots(opts...); err != nil {
+	if err := tx.ExpireSnapshots(ctx, opts...); err != nil {
 		output.Error(fmt.Errorf("expire snapshots failed: %w", err))
 		osExit(1)
 	}
@@ -100,7 +105,7 @@ func runExpireSnapshots(ctx context.Context, output Output, cat catalog.Catalog,
 	}
 
 	realTx := tbl.NewTransaction()
-	if err := realTx.ExpireSnapshots(realOpts...); err != nil {
+	if err := realTx.ExpireSnapshots(ctx, realOpts...); err != nil {
 		output.Error(fmt.Errorf("expire snapshots failed: %w", err))
 		osExit(1)
 	}
@@ -143,7 +148,7 @@ func diffSnapshots(before, after []table.Snapshot) []SnapshotEntry {
 
 		expired = append(expired, SnapshotEntry{
 			SnapshotID:       s.SnapshotID,
-			Timestamp:        time.UnixMilli(s.TimestampMs).UTC().Format(time.RFC3339),
+			Timestamp:        formatTimestampMillis(s.TimestampMs),
 			ParentSnapshotID: s.ParentSnapshotID,
 			Operation:        op,
 			AddedDataFiles:   addedFiles,

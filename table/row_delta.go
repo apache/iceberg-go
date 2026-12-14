@@ -24,7 +24,6 @@ import (
 	"maps"
 
 	"github.com/apache/iceberg-go"
-	iceberginternal "github.com/apache/iceberg-go/internal"
 	iceio "github.com/apache/iceberg-go/io"
 )
 
@@ -48,6 +47,8 @@ import (
 //   - Position deletes: referenced data files must still be reachable
 //     from the current branch head (validateDataFilesExist), unless
 //     this delta or an operation staged before it in the transaction adds them.
+//   - Data additions: on retries, reject paths added by concurrent snapshots
+//     that are still live. A later concurrent deletion resolves the path.
 //   - Equality deletes under write.delete.isolation-level=serializable
 //     (the default): concurrent data files in the same partition(s) as
 //     the equality deletes are rejected. For partitioned tables an
@@ -77,6 +78,7 @@ type RowDelta struct {
 	delFiles    []iceberg.DataFile
 	removedDels []iceberg.DataFile
 	props       iceberg.Properties
+	committed   bool
 }
 
 // NewRowDelta creates a new RowDelta for committing row-level changes
@@ -150,18 +152,35 @@ func (rd *RowDelta) RemoveDeletes(files ...iceberg.DataFile) *RowDelta {
 // commit, if any file has an unexpected content type, if a removed
 // deletion vector lacks a replacement or is not referenced by the
 // current snapshot, if the delta would leave two live deletion vectors
-// on one data file (a replacement added while the superseded live DV
-// is not removed, or two added replacements for one data file), if a
-// position delete references a data file that an operation staged
-// earlier in the transaction removed (ErrDataFilesMissing), or if the
-// table format version does not support delete files.
+// on one data file (a replacement added while the superseded live DV is not
+// removed, or two added replacements for one data file), if an added data
+// file path is repeated in this delta or remains live after a concurrent
+// snapshot adds it during retry (ErrDuplicateDataFiles), if a position delete
+// references a data file that an earlier transaction operation removed
+// (ErrDataFilesMissing), or if the table format version does not support
+// delete files.
 // Deletes require v2 or later, DVs require v3 or later.
+//
+// The spec says writers need not check uniqueness at commit time, but duplicate
+// live entries leave snapshot behavior undefined. Java's BaseRowDelta keeps the
+// first file with the same spec ID and path; this implementation returns an
+// error.
 //
 // With removals present the staged commit is non-replayable: an
 // optimistic-concurrency conflict fails the transaction's Commit with
 // ErrCommitFailed rather than refreshing and retrying (see
 // RemoveDeletes).
+//
+// Commit is single-shot: any second call returns an error wrapping
+// ErrInvalidOperation, whether or not the first call succeeded, and
+// stages nothing. Reusing the builder would otherwise stage every file
+// it holds a second time and register its conflict validator again.
 func (rd *RowDelta) Commit(ctx context.Context) error {
+	if rd.committed {
+		return fmt.Errorf("%w: RowDelta.Commit already called on this builder", ErrInvalidOperation)
+	}
+	rd.committed = true
+
 	meta, err := rd.txn.txnMeta()
 	if err != nil {
 		return err
@@ -187,11 +206,17 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 			meta.formatVersion)
 	}
 
+	seenDataFilePaths := make(map[string]struct{}, len(rd.dataFiles))
 	for _, f := range rd.dataFiles {
 		if f.ContentType() != iceberg.EntryContentData {
 			return fmt.Errorf("expected data file, got content type %s: %s",
 				f.ContentType(), f.FilePath())
 		}
+		path := f.FilePath()
+		if _, exists := seenDataFilePaths[path]; exists {
+			return fmt.Errorf("%w: RowDelta adds %q more than once", ErrDuplicateDataFiles, path)
+		}
+		seenDataFilePaths[path] = struct{}{}
 	}
 
 	schema := meta.CurrentSchema()
@@ -243,6 +268,10 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 
 	wfs, err := requireWriteFileIO(fs)
 	if err != nil {
+		return err
+	}
+
+	if err := rd.validateDeletesMatchAddedDataFiles(); err != nil {
 		return err
 	}
 
@@ -330,18 +359,21 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 	// suppressed above; RowDelta semantics (pos-delete references,
 	// eq-delete predicate) require a dedicated check that
 	// snapshot_producers does not know about.
+	// Capture the staged file lists. Builder methods append to those lists,
+	// and a later call must not change what this validator checks.
+	staged := *rd
 	rd.txn.addValidator(func(cc *conflictContext) error {
-		return rd.validate(cc, referenced)
+		return staged.validate(cc, referenced)
 	})
 
 	return rd.txn.apply(updates, reqs)
 }
 
 // referencedDataFiles returns the distinct data files that this delta's
-// position deletes name in referenced_data_file. A position delete that
-// leaves the field unset, such as a v2 file covering several data files,
-// names its targets only in its file_path column, which is not read here,
-// so those targets go unchecked.
+// position deletes target, named in referenced_data_file or in equal
+// file_path bounds (see referencedDataFilePath). A position delete that
+// covers several data files names its targets only in its file_path
+// column, which is not read here, so those targets go unchecked.
 func (rd *RowDelta) referencedDataFiles() []string {
 	var referenced []string
 	seen := make(map[string]struct{})
@@ -349,13 +381,13 @@ func (rd *RowDelta) referencedDataFiles() []string {
 		if f.ContentType() != iceberg.EntryContentPosDeletes {
 			continue
 		}
-		ref := iceberginternal.BorrowedDataFileReferencedDataFile(f)
-		if ref == nil || *ref == "" {
+		ref := referencedDataFilePath(f)
+		if ref == "" {
 			continue
 		}
-		if _, ok := seen[*ref]; !ok {
-			seen[*ref] = struct{}{}
-			referenced = append(referenced, *ref)
+		if _, ok := seen[ref]; !ok {
+			seen[ref] = struct{}{}
+			referenced = append(referenced, ref)
 		}
 	}
 
@@ -465,6 +497,72 @@ func (rd *RowDelta) validateAddedDeletionVectors() error {
 	return nil
 }
 
+// deletesByDataFile groups this delta's position deletes that target a
+// single data file, a deletion vector or a v2 position delete that names it
+// in referenced_data_file or in equal file_path bounds, by that file's path.
+func (rd *RowDelta) deletesByDataFile() map[string][]iceberg.DataFile {
+	byRef := make(map[string][]iceberg.DataFile)
+	for _, f := range rd.delFiles {
+		if f.ContentType() != iceberg.EntryContentPosDeletes {
+			continue
+		}
+		if ref := referencedDataFilePath(f); ref != "" {
+			byRef[ref] = append(byRef[ref], f)
+		}
+	}
+
+	return byRef
+}
+
+// validateDeletesMatchAddedDataFiles rejects a position delete scoped to a
+// data file added in the same delta when their partition spec or partition
+// differ. Deletes for data files already on the branch head are checked by
+// validateDataFilesExist when the transaction commits.
+func (rd *RowDelta) validateDeletesMatchAddedDataFiles() error {
+	byRef := rd.deletesByDataFile()
+	if len(byRef) == 0 {
+		return nil
+	}
+	for _, df := range rd.dataFiles {
+		if err := validateDeletesMatchDataFile(df, byRef[df.FilePath()]); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// validateDeletesMatchDataFile rejects a delete in dels, each scoped to
+// data, whose partition spec or partition differs from data's. The spec
+// requires them to match. Scans match deletion vectors by path alone, so a
+// mismatched DV would otherwise commit and be applied, and a mismatched v2
+// position delete would commit a table whose scans fail.
+func validateDeletesMatchDataFile(data iceberg.DataFile, dels []iceberg.DataFile) error {
+	if len(dels) == 0 {
+		return nil
+	}
+	dataKey, err := canonicalPartitionKey(data.SpecID(), dataFilePartition(data))
+	if err != nil {
+		return fmt.Errorf("building partition key for data file %s: %w", data.FilePath(), err)
+	}
+	for _, del := range dels {
+		if del.SpecID() != data.SpecID() {
+			return fmt.Errorf("%w: delete file %s uses partition spec %d, but its referenced data file %s uses partition spec %d; write the delete file with the data file's spec",
+				ErrInvalidOperation, del.FilePath(), del.SpecID(), data.FilePath(), data.SpecID())
+		}
+		delKey, err := canonicalPartitionKey(del.SpecID(), dataFilePartition(del))
+		if err != nil {
+			return fmt.Errorf("building partition key for delete file %s: %w", del.FilePath(), err)
+		}
+		if delKey != dataKey {
+			return fmt.Errorf("%w: delete file %s partition does not match its referenced data file %s",
+				ErrInvalidOperation, del.FilePath(), data.FilePath())
+		}
+	}
+
+	return nil
+}
+
 // findReplacedLiveDVs walks the current snapshot's delete manifests and
 // collects all live deletion vectors whose referenced data file this delta
 // adds a replacement for. This is used to enforce the v3 spec invariant
@@ -525,13 +623,15 @@ func (rd *RowDelta) findReplacedLiveDVs(ctx context.Context, fs iceio.IO, meta *
 //
 // A removed file that does not resolve to a live delete entry is an
 // error: the producer would otherwise silently skip the removal and
-// the commit would strand two live DVs on one data file. Two removals
-// resolving to live entries that reference the same data file are also
-// an error — the producer keys DV removals by referenced data file, so
-// letting both through would silently drop one, and two live DVs on
-// one data file is a spec violation to surface, not paper over. For
-// the same reason a removal whose referenced data file matches more
-// than one live entry at the path is rejected: the producer would
+// the commit would strand two live DVs on one data file. When the file
+// is live on the snapshot the transaction started from, the error says
+// an operation staged earlier in the transaction removed it. Two
+// removals resolving to live entries that reference the same data file
+// are also an error — the producer keys DV removals by referenced data
+// file, so letting both through would silently drop one, and two live
+// DVs on one data file is a spec violation to surface, not paper over.
+// For the same reason a removal whose referenced data file matches
+// more than one live entry at the path is rejected: the producer would
 // tombstone every matching entry while the snapshot summary counts
 // only one removal.
 func (rd *RowDelta) resolveRemovedDeletes(ctx context.Context, fs iceio.IO, meta *MetadataBuilder) (resolved []iceberg.DataFile, _ error) {
@@ -565,6 +665,15 @@ func (rd *RowDelta) resolveRemovedDeletes(ctx context.Context, fs iceio.IO, meta
 		var live iceberg.DataFile
 		switch {
 		case len(candidates) == 0:
+			removed, err := rd.removedEarlierInTransaction(ctx, fs, snap, f.FilePath())
+			if err != nil {
+				return nil, err
+			}
+			if removed {
+				return nil, fmt.Errorf("%w: cannot remove delete file %s: an operation staged earlier in this transaction already removed it",
+					ErrInvalidOperation, f.FilePath())
+			}
+
 			return nil, fmt.Errorf("cannot remove delete files that do not belong to the table: %s", f.FilePath())
 		case len(candidates) == 1:
 			live = candidates[0]
@@ -619,11 +728,49 @@ func (rd *RowDelta) resolveRemovedDeletes(ctx context.Context, fs iceio.IO, meta
 	return resolved, nil
 }
 
+// removedEarlierInTransaction reports whether path is a live delete
+// entry on the snapshot the transaction started from.
+// resolveRemovedDeletes calls it only for a removal with no live entry
+// at that path on staged, the snapshot this delta plans against, so
+// true means a change staged earlier in the transaction left the file
+// no longer live. A delete file that was not live on the start
+// snapshot, such as one added and then removed earlier in the same
+// transaction, reports false, and the removal keeps the "do not belong
+// to the table" error. The start snapshot is resolved with
+// planningSnapshot, as staged is, so for a branch that did not exist
+// when the transaction started it is the main branch head. Because it
+// runs only after a removal has failed, a RowDelta.Commit that
+// succeeds never pays for this scan.
+func (rd *RowDelta) removedEarlierInTransaction(ctx context.Context, fs iceio.IO, staged *Snapshot, path string) (bool, error) {
+	startMeta, err := MetadataBuilderFromBase(rd.txn.tbl.metadata, rd.txn.tbl.metadataLocation)
+	if err != nil {
+		return false, err
+	}
+	start := rd.txn.planningSnapshot(startMeta)
+	if start == nil || start.SnapshotID == staged.SnapshotID {
+		return false, nil
+	}
+
+	for entry, err := range start.entries(ctx, fs, iceberg.ManifestContentDeletes, true) {
+		if err != nil {
+			return false, err
+		}
+		if entry.DataFile().FilePath() == path {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
 // validate is the client-side conflict check for a RowDelta commit. It
 // runs on every commit attempt: on attempt 0 cc's base and current
 // state coincide (nothing concurrent to check), and on retries cc
-// reflects the freshly refreshed branch state. Two invariants are
-// enforced:
+// reflects the freshly refreshed branch state. The relevant checks are:
+//
+//   - A data path this RowDelta adds must not have been concurrently added
+//     and remain live. A later concurrent deletion resolves the path without
+//     reporting a conflict.
 //
 //   - Every data file in referenced, the position-delete targets that
 //     Commit did not find among the transaction's staged files
@@ -644,8 +791,8 @@ func (rd *RowDelta) resolveRemovedDeletes(ctx context.Context, fs iceio.IO, meta
 //     type-aware partition evaluation — so only concurrent data files
 //     in the same partitions as the equality deletes are rejected.
 //
-// Fast appends alongside a RowDelta see no validators from RowDelta:
-// data-only commits are as safe as a fastAppend.
+// Data-only RowDelta commits skip the delete-related checks above. The
+// concurrent duplicate-path check still applies on retry.
 func (rd *RowDelta) validate(cc *conflictContext, referenced []string) error {
 	meta, err := rd.txn.txnMeta()
 	if err != nil {
@@ -668,6 +815,9 @@ func (rd *RowDelta) validate(cc *conflictContext, referenced []string) error {
 	if cc == nil {
 		return nil
 	}
+	if err := rd.validateNoConcurrentDuplicateDataPaths(cc); err != nil {
+		return err
+	}
 
 	// Enforce the v3 single-live-DV invariant against concurrently committed
 	// snapshots. findReplacedLiveDVs caught DVs already live in the base at
@@ -679,7 +829,7 @@ func (rd *RowDelta) validate(cc *conflictContext, referenced []string) error {
 	}
 
 	if len(referenced) > 0 {
-		if err := validateDataFilesExist(cc, referenced); err != nil {
+		if err := validateDataFilesExistMatchingDeletes(cc, referenced, rd.deletesByDataFile()); err != nil {
 			return err
 		}
 	}
@@ -711,6 +861,64 @@ func (rd *RowDelta) validate(cc *conflictContext, referenced []string) error {
 	return nil
 }
 
+// validateNoConcurrentDuplicateDataPaths rejects data paths this RowDelta adds
+// when a concurrent snapshot added the same path and it remains live on the
+// refreshed branch head. Snapshots and their changed manifest entries are
+// examined newest first, so a later concurrent deletion resolves the path
+// without reporting a conflict. This avoids scanning data files inherited from
+// the transaction's base snapshot.
+func (rd *RowDelta) validateNoConcurrentDuplicateDataPaths(cc *conflictContext) error {
+	if len(rd.dataFiles) == 0 || len(cc.concurrent) == 0 {
+		return nil
+	}
+
+	unresolved := make(map[string]struct{}, len(rd.dataFiles))
+	for _, f := range rd.dataFiles {
+		unresolved[f.FilePath()] = struct{}{}
+	}
+
+	for _, snap := range cc.concurrent {
+		if len(unresolved) == 0 {
+			break
+		}
+
+		// Resolve each candidate path against the newest snapshot that changed
+		// it. Prefer ADDED if a malformed snapshot contains both statuses for
+		// the same path, failing closed on an ambiguous live-file state.
+		changes := make(map[string]iceberg.ManifestEntryStatus)
+		if err := cc.forEachChangedEntryInSnapshot(snap, iceberg.ManifestContentData,
+			func(_ Snapshot, entry iceberg.ManifestEntry) error {
+				path := entry.DataFile().FilePath()
+				if _, ok := unresolved[path]; !ok {
+					return nil
+				}
+
+				switch entry.Status() {
+				case iceberg.EntryStatusADDED:
+					changes[path] = iceberg.EntryStatusADDED
+				case iceberg.EntryStatusDELETED:
+					if _, added := changes[path]; !added {
+						changes[path] = iceberg.EntryStatusDELETED
+					}
+				}
+
+				return nil
+			}); err != nil {
+			return err
+		}
+
+		for path, status := range changes {
+			delete(unresolved, path)
+			if status == iceberg.EntryStatusADDED {
+				return fmt.Errorf("%w: snapshot %d added data file %q already added by RowDelta",
+					ErrDuplicateDataFiles, snap.SnapshotID, path)
+			}
+		}
+	}
+
+	return nil
+}
+
 // validateNoConcurrentReplacedDVs enforces the v3 single-live-DV invariant on
 // commit retries. findReplacedLiveDVs (run once at Commit time) rejects DVs
 // already live in the base snapshot, but two writers can each add the FIRST DV
@@ -720,6 +928,12 @@ func (rd *RowDelta) validate(cc *conflictContext, referenced []string) error {
 // this delta also adds a DV for would strand two live DVs on one data file —
 // reject. A removal-carrying delta is non-replayable (see RemoveDeletes), so a
 // retry never has removals to reconcile against the concurrent DV here.
+// A conflict is reported as an error wrapping ErrConflictingDeleteFiles, and
+// so ErrCommitFailed, which makes Transaction.Commit fail with
+// ErrTransactionUnusable. To resolve it, build a new row delta from the
+// reloaded table that adds a DV holding both DVs' positions and removes the
+// concurrent DV with RemoveDeletes. Errors reading the concurrent snapshots'
+// manifests do not wrap ErrConflictingDeleteFiles.
 func (rd *RowDelta) validateNoConcurrentReplacedDVs(cc *conflictContext) error {
 	addedRefs := make(map[string]struct{}, len(rd.delFiles))
 	for _, f := range rd.delFiles {
@@ -727,23 +941,9 @@ func (rd *RowDelta) validateNoConcurrentReplacedDVs(cc *conflictContext) error {
 			addedRefs[ref] = struct{}{}
 		}
 	}
-	if len(addedRefs) == 0 {
-		return nil
-	}
 
-	return cc.forEachAddedEntry(iceberg.ManifestContentDeletes, func(snap Snapshot, entry iceberg.ManifestEntry) error {
-		df := entry.DataFile()
-		ref := explicitReferencedDataFile(df)
-		if !IsDeletionVector(df) || ref == "" {
-			return nil
-		}
-		if _, ok := addedRefs[ref]; ok {
-			return fmt.Errorf("cannot add a deletion vector for data file %s: concurrent snapshot %d committed a live deletion vector %s for it; reload the table and rewrite the DV to supersede the concurrent one, removing the superseded DV in the same row delta",
-				ref, snap.SnapshotID, df.FilePath())
-		}
-
-		return nil
-	})
+	return validateNoConcurrentDVs(cc, addedRefs,
+		"reload the table and rewrite the DV to supersede the concurrent one, removing the superseded DV in the same row delta")
 }
 
 // Operation returns the snapshot operation type that will be used when

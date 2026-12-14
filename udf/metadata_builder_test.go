@@ -22,7 +22,7 @@ import (
 	"testing"
 
 	"github.com/apache/iceberg-go"
-	"github.com/google/uuid"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -148,7 +148,7 @@ func TestBuildNewMetadata(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, SupportedUDFFormatVersion, meta.FormatVersion())
-	assert.NotEqual(t, uuid.Nil, meta.FunctionUUID(), "a uuid is generated when none is set")
+	assert.NotEqual(t, uuid.UUID{}, meta.FunctionUUID(), "a uuid is generated when none is set")
 	assert.Equal(t, "s3://bucket/functions/add_one", meta.Location())
 	assert.Equal(t, "Adds one", meta.Doc())
 	assert.True(t, meta.Secure())
@@ -575,7 +575,7 @@ func TestBuilderNoopsAndErrorGuards(t *testing.T) {
 	require.NoError(t, builder.Err())
 	assert.False(t, builder.HasChanges(), "setting current values must be a noop")
 
-	builder = builder.SetUUID(uuid.Nil)
+	builder = builder.SetUUID(uuid.UUID{})
 	require.ErrorContains(t, builder.Err(), "cannot set uuid to null")
 
 	firstErr := builder.Err()

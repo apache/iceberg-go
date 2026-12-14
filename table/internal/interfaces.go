@@ -75,6 +75,31 @@ type FileReader interface {
 	ReadTable(context.Context) (arrow.Table, error)
 }
 
+// DictionaryReader is a FileReader that can return selected string and binary
+// leaf columns as Arrow dictionaries.
+type DictionaryReader interface {
+	// ReadDictionaries requests dictionary reads for the leaves with the given
+	// field IDs. Call it before PrunedSchema or GetRecords. Readers may still
+	// return plain arrays when a file's stored Arrow schema requires them.
+	ReadDictionaries(fieldIDs map[int]struct{}, mapping iceberg.NameMapping) error
+}
+
+// SelectedRowGroup locates a surviving row group within a Parquet file.
+type SelectedRowGroup struct {
+	Index       int
+	FirstRowPos int64
+	NumRows     int64
+}
+
+// RowGroupFileReader is a FileReader that can plan surviving row groups once
+// and open record readers for explicit row-group subsets without re-running
+// row-group pruning.
+type RowGroupFileReader interface {
+	FileReader
+	SelectRowGroups(cols []int, tester *ParquetRowGroupTester) ([]SelectedRowGroup, error)
+	GetRowGroupRecords(ctx context.Context, cols []int, rowGroups []int, parallelColumns bool) (array.RecordReader, error)
+}
+
 // FileWriter is an incremental single-file writer with open/write/close
 // lifecycle. It writes Arrow record batches and tracks bytes written for
 // rolling file decisions.

@@ -31,7 +31,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/apache/iceberg-go"
-	"github.com/google/uuid"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -990,6 +990,11 @@ func TestVariantLiteralConversions(t *testing.T) {
 	ts := arrow.Timestamp(1503066061919234)
 	dec := iceberg.Decimal{Val: decimal128.FromI64(1234), Scale: 2}
 
+	var uuidBuilder variant.Builder
+	require.NoError(t, uuid.PassTo(uuidBuilder.AppendUUID, testUUID))
+	uuidVariant, err := uuidBuilder.Build()
+	require.NoError(t, err)
+
 	tests := []struct {
 		from iceberg.VariantLiteral
 		to   iceberg.Literal
@@ -1007,7 +1012,7 @@ func TestVariantLiteralConversions(t *testing.T) {
 		{variantLiteralOf(t, arrow.Time64(51661919000)), iceberg.NewLiteral(iceberg.Time(51661919000))},
 		{variantLiteralOf(t, ts), iceberg.NewLiteral(iceberg.Timestamp(ts))},
 		{variantLiteralOf(t, ts, variant.OptTimestampNano), iceberg.NewLiteral(iceberg.TimestampNano(ts))},
-		{variantLiteralOf(t, testUUID), iceberg.NewLiteral(testUUID)},
+		{iceberg.VariantLiteral(uuidVariant), iceberg.NewLiteral(testUUID)},
 		{
 			variantLiteralOf(t, variant.DecimalValue[decimal.Decimal32]{Scale: 2, Value: decimal.Decimal32(1234)}),
 			iceberg.NewLiteral(dec),
@@ -1540,7 +1545,7 @@ func TestUnmarshalBinary(t *testing.T) {
 		{
 			iceberg.PrimitiveTypes.UUID,
 			[]byte{0xf7, 0x9c, 0x3e, 0x09, 0x67, 0x7c, 0x4b, 0xbd, 0xa4, 0x79, 0x3f, 0x34, 0x9c, 0xb7, 0x85, 0xe7},
-			iceberg.UUIDLiteral(uuid.UUID{0xf7, 0x9c, 0x3e, 0x09, 0x67, 0x7c, 0x4b, 0xbd, 0xa4, 0x79, 0x3f, 0x34, 0x9c, 0xb7, 0x85, 0xe7}),
+			iceberg.UUIDLiteral(iceberg.UUID{0xf7, 0x9c, 0x3e, 0x09, 0x67, 0x7c, 0x4b, 0xbd, 0xa4, 0x79, 0x3f, 0x34, 0x9c, 0xb7, 0x85, 0xe7}),
 		},
 		{iceberg.MustFixedTypeOf(3), []byte("foo"), iceberg.FixedLiteral([]byte("foo"))},
 		{iceberg.PrimitiveTypes.Binary, []byte("foo"), iceberg.BinaryLiteral([]byte("foo"))},
@@ -1671,7 +1676,7 @@ func TestRoundTripLiteralBinary(t *testing.T) {
 		{
 			iceberg.PrimitiveTypes.UUID,
 			[]byte{0xf7, 0x9c, 0x3e, 0x09, 0x67, 0x7c, 0x4b, 0xbd, 0xa4, 0x79, 0x3f, 0x34, 0x9c, 0xb7, 0x85, 0xe7},
-			iceberg.UUIDLiteral(uuid.UUID{0xf7, 0x9c, 0x3e, 0x09, 0x67, 0x7c, 0x4b, 0xbd, 0xa4, 0x79, 0x3f, 0x34, 0x9c, 0xb7, 0x85, 0xe7}),
+			iceberg.UUIDLiteral(iceberg.UUID{0xf7, 0x9c, 0x3e, 0x09, 0x67, 0x7c, 0x4b, 0xbd, 0xa4, 0x79, 0x3f, 0x34, 0x9c, 0xb7, 0x85, 0xe7}),
 		},
 		{iceberg.MustFixedTypeOf(3), []byte("foo"), iceberg.FixedLiteral([]byte("foo"))},
 		{iceberg.PrimitiveTypes.Binary, []byte("foo"), iceberg.BinaryLiteral([]byte("foo"))},

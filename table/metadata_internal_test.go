@@ -30,10 +30,10 @@ import (
 	"testing"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/puffin"
 	"github.com/davecgh/go-spew/spew"
 	"github.com/google/go-cmp/cmp"
-	"github.com/google/uuid"
 	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -631,7 +631,7 @@ func TestMetadataRequiredFields(t *testing.T) {
 		{name: "empty-location", key: "location", value: "", errorMatch: "location is required"},
 		{name: "missing-table-uuid", key: "table-uuid", remove: true, errorMatch: "table-uuid is required"},
 		{name: "null-table-uuid", key: "table-uuid", value: nil, errorMatch: "table-uuid is required"},
-		{name: "zero-table-uuid", key: "table-uuid", value: uuid.Nil.String(), errorMatch: "table-uuid is required"},
+		{name: "zero-table-uuid", key: "table-uuid", value: uuid.UUID{}.String(), errorMatch: "table-uuid is required"},
 	}
 
 	for _, version := range versions {
@@ -662,7 +662,7 @@ func TestMetadataRequiredFields(t *testing.T) {
 				}
 
 				require.NoError(t, err)
-				assert.Equal(t, uuid.Nil, parsed.TableUUID())
+				assert.Equal(t, uuid.UUID{}, parsed.TableUUID())
 			})
 		}
 	}
@@ -673,7 +673,7 @@ func TestMetadataRequiredFields(t *testing.T) {
 func TestMetadataV3ParsesUnknownTransforms(t *testing.T) {
 	j := strings.NewReplacer(
 		`{"name": "x", "transform": "identity", "source-id": 1, "field-id": 1000}`,
-		`{"name": "x", "transform": "custom_transform[42]", "source-id": 1, "field-id": 1000}`,
+		`{"name": "x", "transform": "custom_transform[42]", "source-ids": [1, 2], "field-id": 1000}`,
 		`{"transform": "bucket[4]", "source-id": 3, "direction": "desc", "null-order": "nulls-last"}`,
 		`{"transform": "custom_sort[7]", "source-id": 3, "direction": "desc", "null-order": "nulls-last"}`,
 	).Replace(ExampleTableMetadataV3)
@@ -686,6 +686,7 @@ func TestMetadataV3ParsesUnknownTransforms(t *testing.T) {
 	_, ok := pf.Transform.(iceberg.UnknownTransform)
 	assert.True(t, ok, "unknown partition transform should load")
 	assert.Equal(t, "custom_transform[42]", pf.Transform.String())
+	assert.Equal(t, []int{1, 2}, pf.SourceIDs)
 
 	sf := meta.SortOrder().Field(1)
 	_, ok = sf.Transform.(iceberg.UnknownTransform)
@@ -697,7 +698,37 @@ func TestMetadataV3ParsesUnknownTransforms(t *testing.T) {
 	out, err := json.Marshal(meta)
 	require.NoError(t, err)
 	assert.Contains(t, string(out), "custom_transform[42]")
+	assert.Contains(t, string(out), `"source-ids":[1,2]`)
 	assert.Contains(t, string(out), "custom_sort[7]")
+
+	reparsed, err := ParseMetadataBytes(out)
+	require.NoError(t, err)
+	reparsedSpec := reparsed.PartitionSpec()
+	assert.Equal(t, []int{1, 2}, reparsedSpec.Field(0).SourceIDs)
+}
+
+func TestMetadataV3RoundTripsMultipleSourcesForBuiltInTransform(t *testing.T) {
+	data := strings.Replace(
+		ExampleTableMetadataV3,
+		`{"name": "x", "transform": "identity", "source-id": 1, "field-id": 1000}`,
+		`{"name": "x", "transform": "bucket[16]", "source-ids": [1, 2], "field-id": 1000}`,
+		1,
+	)
+	require.NotEqual(t, ExampleTableMetadataV3, data)
+
+	meta, err := ParseMetadataBytes([]byte(data))
+	require.NoError(t, err)
+	partitionSpec := meta.PartitionSpec()
+	assert.Equal(t, []int{1, 2}, partitionSpec.Field(0).SourceIDs)
+
+	encoded, err := json.Marshal(meta)
+	require.NoError(t, err)
+	assert.Contains(t, string(encoded), `"source-ids":[1,2]`)
+
+	reparsed, err := ParseMetadataBytes(encoded)
+	require.NoError(t, err)
+	reparsedSpec := reparsed.PartitionSpec()
+	assert.Equal(t, []int{1, 2}, reparsedSpec.Field(0).SourceIDs)
 }
 
 func TestMetadataEqualsIncludesStatistics(t *testing.T) {
@@ -1557,7 +1588,7 @@ func TestV1WriteMetadataToV2(t *testing.T) {
 	require.NoError(t, json.Unmarshal(metaV2Json, &rawData))
 
 	assert.EqualValues(t, 0, rawData["last-sequence-number"])
-	assert.NotEqual(t, uuid.Nil.String(), rawData["table-uuid"])
+	assert.NotEqual(t, uuid.UUID{}.String(), rawData["table-uuid"])
 	assert.EqualValues(t, 0, rawData["current-schema-id"])
 	assert.Equal(t, []any{map[string]any{
 		"fields": []any{
@@ -2687,8 +2718,8 @@ func TestParseSchemaIdentifierFields(t *testing.T) {
 	schemas := meta.Schemas()
 	require.Len(t, schemas, 2)
 
-	require.Empty(t, schemas[0].IdentifierFieldIDs)
-	require.Equal(t, []int{1, 2}, schemas[1].IdentifierFieldIDs)
+	require.Empty(t, schemas[0].IdentifierFieldIDs())
+	require.Equal(t, []int{1, 2}, schemas[1].IdentifierFieldIDs())
 }
 
 func TestInvalidSnapshotLogOrder(t *testing.T) {

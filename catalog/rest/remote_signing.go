@@ -116,13 +116,7 @@ func (s *remoteSigningTransport) RoundTrip(request *http.Request) (*http.Respons
 	if explicitAuth {
 		session.signer = nil
 	} else if s.session.authManager != nil && toCatalog {
-		var key, value string
-		var err error
-		if manager, ok := s.session.authManager.(ContextAuthManager); ok {
-			key, value, err = manager.AuthHeaderWithContext(req.Context())
-		} else {
-			key, value, err = s.session.authManager.AuthHeader()
-		}
+		key, value, err := s.session.authManager.AuthHeader(req.Context())
 		if err != nil {
 			return nil, err
 		}
