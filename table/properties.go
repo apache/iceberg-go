@@ -122,12 +122,20 @@ const (
 	ParquetBloomFilterColumnNDVKeyPrefix     = internal.ParquetBloomFilterColumnNDVKeyPrefix
 	ParquetColumnStatsEnabledKeyPrefix       = internal.ParquetColumnStatsEnabledKeyPrefix
 
-	// Parquet read page limits are Go-specific bounds on page body sizes.
-	// Table properties provide defaults; WithOptions overrides them per scan.
+	// Go-specific Parquet reader properties. Table properties provide defaults;
+	// WithOptions overrides them per scan.
 	ParquetMaxCompressedPageSizeBytesKey       = internal.ParquetMaxCompressedPageSizeBytesKey
 	ParquetMaxCompressedPageSizeBytesDefault   = internal.ParquetMaxCompressedPageSizeBytesDefault
 	ParquetMaxUncompressedPageSizeBytesKey     = internal.ParquetMaxUncompressedPageSizeBytesKey
 	ParquetMaxUncompressedPageSizeBytesDefault = internal.ParquetMaxUncompressedPageSizeBytesDefault
+	ParquetPageStreamingEnabledKey             = internal.ParquetPageStreamingEnabledKey
+	ParquetPageStreamingEnabledDefault         = internal.ParquetPageStreamingEnabledDefault
+	ParquetBufferedStreamEnabledKey            = internal.ParquetBufferedStreamEnabledKey
+	ParquetBufferedStreamEnabledDefault        = internal.ParquetBufferedStreamEnabledDefault
+	ParquetBufferSizeBytesKey                  = internal.ParquetBufferSizeBytesKey
+	ParquetBufferSizeBytesDefault              = internal.ParquetBufferSizeBytesDefault
+	ParquetPreAllocBinaryDataKey               = internal.ParquetPreAllocBinaryDataKey
+	ParquetPreAllocBinaryDataDefault           = internal.ParquetPreAllocBinaryDataDefault
 
 	ParquetBatchSizeKey     = internal.ParquetBatchSizeKey
 	ParquetBatchSizeDefault = internal.ParquetBatchSizeDefault
@@ -246,9 +254,9 @@ func IsGCEnabled(props iceberg.Properties) bool {
 // Reserved properties
 const (
 	PropertyFormatVersion            = "format-version"
-	PropertyUuid                     = "uuid"
+	PropertyUUID                     = "uuid"
 	PropertySnapshotCount            = "snapshot-count"
-	PropertyCurrentSnapshotId        = "current-snapshot-id"
+	PropertyCurrentSnapshotID        = "current-snapshot-id"
 	PropertyCurrentSnapshotSummary   = "current-snapshot-summary"
 	PropertyCurrentSnapshotTimestamp = "current-snapshot-timestamp-ms"
 	PropertyCurrentSchema            = "current-schema"
@@ -258,9 +266,9 @@ const (
 
 var reservedProperties = [...]string{
 	PropertyFormatVersion,
-	PropertyUuid,
+	PropertyUUID,
 	PropertySnapshotCount,
-	PropertyCurrentSnapshotId,
+	PropertyCurrentSnapshotID,
 	PropertyCurrentSnapshotSummary,
 	PropertyCurrentSnapshotTimestamp,
 	PropertyCurrentSchema,

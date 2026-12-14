@@ -24,8 +24,8 @@ import (
 	"io"
 
 	"github.com/apache/iceberg-go/internal"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table"
-	"github.com/google/uuid"
 )
 
 const (

@@ -19,6 +19,7 @@ package compaction_test
 
 import (
 	"fmt"
+	"math"
 	"strconv"
 	"testing"
 
@@ -197,38 +198,52 @@ func TestConfig_Validate(t *testing.T) {
 	}{
 		{
 			name: "zero target",
-			cfg:  compaction.Config{TargetFileSizeBytes: 0, MinFileSizeBytes: 1, MaxFileSizeBytes: 2, MinInputFiles: 1, DeleteFileThreshold: 1},
+			cfg:  compaction.Config{TargetFileSizeBytes: 0, MinFileSizeBytes: 1, MaxFileSizeBytes: 2, MinInputFiles: 1, DeleteFileThreshold: 1, PackingLookback: compaction.DefaultPackingLookback},
 			err:  "target file size must be positive",
 		},
 		{
 			name: "min >= max",
-			cfg:  compaction.Config{TargetFileSizeBytes: 100, MinFileSizeBytes: 200, MaxFileSizeBytes: 100, MinInputFiles: 1, DeleteFileThreshold: 1},
+			cfg:  compaction.Config{TargetFileSizeBytes: 100, MinFileSizeBytes: 200, MaxFileSizeBytes: 100, MinInputFiles: 1, DeleteFileThreshold: 1, PackingLookback: compaction.DefaultPackingLookback},
 			err:  "min file size (200) must be less than max (100)",
 		},
 		{
 			name: "target below min",
-			cfg:  compaction.Config{TargetFileSizeBytes: 5, MinFileSizeBytes: 10, MaxFileSizeBytes: 200, MinInputFiles: 1, DeleteFileThreshold: 1},
+			cfg:  compaction.Config{TargetFileSizeBytes: 5, MinFileSizeBytes: 10, MaxFileSizeBytes: 200, MinInputFiles: 1, DeleteFileThreshold: 1, PackingLookback: compaction.DefaultPackingLookback},
 			err:  "target file size (5) must be between min (10) and max (200)",
 		},
 		{
 			name: "target above max",
-			cfg:  compaction.Config{TargetFileSizeBytes: 500, MinFileSizeBytes: 10, MaxFileSizeBytes: 200, MinInputFiles: 1, DeleteFileThreshold: 1},
+			cfg:  compaction.Config{TargetFileSizeBytes: 500, MinFileSizeBytes: 10, MaxFileSizeBytes: 200, MinInputFiles: 1, DeleteFileThreshold: 1, PackingLookback: compaction.DefaultPackingLookback},
 			err:  "target file size (500) must be between min (10) and max (200)",
 		},
 		{
 			name: "zero delete threshold",
-			cfg:  compaction.Config{TargetFileSizeBytes: 100, MinFileSizeBytes: 10, MaxFileSizeBytes: 200, MinInputFiles: 1, DeleteFileThreshold: 0},
+			cfg:  compaction.Config{TargetFileSizeBytes: 100, MinFileSizeBytes: 10, MaxFileSizeBytes: 200, MinInputFiles: 1, DeleteFileThreshold: 0, PackingLookback: compaction.DefaultPackingLookback},
 			err:  "delete file threshold must be >= 1",
 		},
 		{
 			name: "delete ratio above 1",
-			cfg:  compaction.Config{TargetFileSizeBytes: 100, MinFileSizeBytes: 10, MaxFileSizeBytes: 200, MinInputFiles: 1, DeleteFileThreshold: 1, DeleteRatioThreshold: 1.5},
+			cfg:  compaction.Config{TargetFileSizeBytes: 100, MinFileSizeBytes: 10, MaxFileSizeBytes: 200, MinInputFiles: 1, DeleteFileThreshold: 1, DeleteRatioThreshold: 1.5, PackingLookback: compaction.DefaultPackingLookback},
 			err:  "delete ratio threshold must be in [0,1]",
 		},
 		{
 			name: "negative delete ratio",
-			cfg:  compaction.Config{TargetFileSizeBytes: 100, MinFileSizeBytes: 10, MaxFileSizeBytes: 200, MinInputFiles: 1, DeleteFileThreshold: 1, DeleteRatioThreshold: -0.1},
+			cfg:  compaction.Config{TargetFileSizeBytes: 100, MinFileSizeBytes: 10, MaxFileSizeBytes: 200, MinInputFiles: 1, DeleteFileThreshold: 1, DeleteRatioThreshold: -0.1, PackingLookback: compaction.DefaultPackingLookback},
 			err:  "delete ratio threshold must be in [0,1]",
+		},
+		{
+			name: "zero packing lookback",
+			cfg:  compaction.Config{TargetFileSizeBytes: 100, MinFileSizeBytes: 10, MaxFileSizeBytes: 200, MinInputFiles: 1, DeleteFileThreshold: 1, PackingLookback: 0},
+			err:  "packing lookback must be >= 1, got 0",
+		},
+		{
+			name: "packing lookback exceeds max int",
+			cfg:  compaction.Config{TargetFileSizeBytes: 100, MinFileSizeBytes: 10, MaxFileSizeBytes: 200, MinInputFiles: 1, DeleteFileThreshold: 1, PackingLookback: math.MaxInt + 1},
+			err:  fmt.Sprintf("packing lookback must be <= %d", math.MaxInt),
+		},
+		{
+			name: "minimum packing lookback",
+			cfg:  compaction.Config{TargetFileSizeBytes: 100, MinFileSizeBytes: 10, MaxFileSizeBytes: 200, MinInputFiles: 1, DeleteFileThreshold: 1, PackingLookback: 1},
 		},
 		{
 			name: "valid",
@@ -247,6 +262,44 @@ func TestConfig_Validate(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPlanCompaction_InvalidPackingLookback(t *testing.T) {
+	newCfg := func(lookback uint) compaction.Config {
+		return compaction.Config{
+			TargetFileSizeBytes: 100 * 1024 * 1024,
+			MinFileSizeBytes:    75 * 1024 * 1024,
+			MaxFileSizeBytes:    180 * 1024 * 1024,
+			MinInputFiles:       2,
+			DeleteFileThreshold: 5,
+			PackingLookback:     lookback,
+		}
+	}
+	tasks := make([]table.FileScanTask, 0, 4)
+	for i := range 4 {
+		tasks = append(tasks, makeTask(newDataFile(fmt.Sprintf("file-%d.parquet", i), 40), 0, 0))
+	}
+
+	t.Run("zero lookback", func(t *testing.T) {
+		_, err := newCfg(0).PlanCompaction(tasks)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), "packing lookback must be >= 1")
+	})
+
+	t.Run("lookback above max int", func(t *testing.T) {
+		_, err := newCfg(math.MaxInt + 1).PlanCompaction(tasks)
+		require.Error(t, err)
+		assert.Contains(t, err.Error(), fmt.Sprintf("packing lookback must be <= %d", math.MaxInt))
+	})
+
+	t.Run("minimum lookback packs and evicts bins", func(t *testing.T) {
+		plan, err := newCfg(1).PlanCompaction(tasks)
+		require.NoError(t, err)
+		require.Len(t, plan.Groups, 2)
+		assert.Len(t, plan.Groups[0].Tasks, 2)
+		assert.Len(t, plan.Groups[1].Tasks, 2)
+		assert.Equal(t, 0, plan.SkippedFiles)
+	})
 }
 
 func TestPlanCompaction_EmptyInput(t *testing.T) {
@@ -407,6 +460,98 @@ func TestPlanCompaction_DeleteFilesForcesCompaction(t *testing.T) {
 	}
 	assert.Equal(t, 5, totalInGroups)
 	assert.Equal(t, 25, totalDeletes)
+}
+
+func TestPlanCompaction_DeleteThresholdsOverrideMinInputFiles(t *testing.T) {
+	const mib = 1024 * 1024
+
+	cfg := compaction.DefaultConfig()
+	countTriggered := makeTask(newDataFile("delete-count.parquet", 500), cfg.DeleteFileThreshold, 0)
+	ratioTriggered := makeTaskWithDV(newDataFile("delete-ratio.parquet", 500), 30)
+	ordinary := makeTask(newDataFile("ordinary.parquet", 300), 0, 0)
+
+	for _, tt := range []struct {
+		name            string
+		tasks           []table.FileScanTask
+		wantGroups      int
+		wantPaths       []string
+		wantDeleteCount int
+		wantOutputMiB   int64
+	}{
+		{
+			name:  "ordinary undersized file below minimum input count",
+			tasks: []table.FileScanTask{ordinary},
+		},
+		{
+			name:            "single file meets delete count threshold",
+			tasks:           []table.FileScanTask{countTriggered},
+			wantGroups:      1,
+			wantPaths:       []string{"delete-count.parquet"},
+			wantDeleteCount: cfg.DeleteFileThreshold,
+			wantOutputMiB:   500,
+		},
+		{
+			name:            "single file meets delete ratio threshold",
+			tasks:           []table.FileScanTask{ratioTriggered},
+			wantGroups:      1,
+			wantPaths:       []string{"delete-ratio.parquet"},
+			wantDeleteCount: 1,
+			wantOutputMiB:   500,
+		},
+		{
+			name: "delete-triggered group keeps an ordinary companion",
+			tasks: []table.FileScanTask{
+				makeTask(newDataFile("co-packed-delete-count.parquet", 400), cfg.DeleteFileThreshold, 0),
+				makeTask(newDataFile("co-packed-ordinary.parquet", 100), 0, 0),
+			},
+			wantGroups:      1,
+			wantPaths:       []string{"co-packed-delete-count.parquet", "co-packed-ordinary.parquet"},
+			wantDeleteCount: cfg.DeleteFileThreshold,
+			wantOutputMiB:   500,
+		},
+		{
+			// The partition has five candidates, but none can share a bin.
+			// Only the bins with delete-triggered files should be kept.
+			name: "minimum input count after packing",
+			tasks: []table.FileScanTask{
+				countTriggered, ratioTriggered, ordinary,
+				makeTask(newDataFile("ordinary-2.parquet", 300), 0, 0),
+				makeTask(newDataFile("ordinary-3.parquet", 300), 0, 0),
+			},
+			wantGroups:      2,
+			wantPaths:       []string{"delete-count.parquet", "delete-ratio.parquet"},
+			wantDeleteCount: cfg.DeleteFileThreshold + 1,
+			wantOutputMiB:   1000,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			plan, err := cfg.PlanCompaction(tt.tasks)
+			require.NoError(t, err)
+			require.Len(t, plan.Groups, tt.wantGroups)
+
+			var inputBytes int64
+			for _, task := range tt.tasks {
+				inputBytes += task.File.FileSizeBytes()
+			}
+			assert.Equal(t, len(tt.tasks), plan.TotalInputFiles)
+			assert.Equal(t, inputBytes, plan.TotalInputBytes)
+			assert.Equal(t, len(tt.tasks)-len(tt.wantPaths), plan.SkippedFiles)
+			assert.Equal(t, tt.wantGroups, plan.EstOutputFiles)
+			assert.Equal(t, tt.wantOutputMiB*mib, plan.EstOutputBytes)
+
+			var paths []string
+			var deleteCount int
+			for _, group := range plan.Groups {
+				require.NotEmpty(t, group.Tasks)
+				for _, task := range group.Tasks {
+					paths = append(paths, task.File.FilePath())
+				}
+				deleteCount += group.DeleteFileCount
+			}
+			assert.ElementsMatch(t, tt.wantPaths, paths)
+			assert.Equal(t, tt.wantDeleteCount, deleteCount)
+		})
+	}
 }
 
 // dvRatioConfig sizes files (500 MB) well under target (2600 MB) so candidates

@@ -75,7 +75,9 @@ func hexDefault(typ Type, value any) (string, bool) {
 
 // normalizeDefaults stores binary and fixed defaults in their hex single-value
 // form, the same form metadata JSON decodes to, so the default of a binary or
-// fixed field no longer shares a byte slice with the caller. Byte slices
+// fixed field no longer shares a byte slice with the caller. Date, time and
+// timestamp defaults are likewise stored as their ISO-8601 string, unless
+// they have none; see temporalDefaultString. Byte slices
 // inside other defaults, such as a []byte in a []any or map[string]any
 // default, are left as they are. When something is rewritten it
 // copies the fields and nested types on the path to that default and reports
@@ -101,10 +103,10 @@ func normalizeDefaults(fields []NestedField) ([]NestedField, bool) {
 
 func normalizeFieldDefaults(field NestedField) (NestedField, bool) {
 	changed := false
-	if value, ok := hexDefault(field.Type, field.InitialDefault); ok {
+	if value, ok := normalizedDefault(field.Type, field.InitialDefault); ok {
 		field.InitialDefault, changed = value, true
 	}
-	if value, ok := hexDefault(field.Type, field.WriteDefault); ok {
+	if value, ok := normalizedDefault(field.Type, field.WriteDefault); ok {
 		field.WriteDefault, changed = value, true
 	}
 	if typ, ok := normalizeTypeDefaults(field.Type); ok {
@@ -114,45 +116,65 @@ func normalizeFieldDefaults(field NestedField) (NestedField, bool) {
 	return field, changed
 }
 
+// normalizedDefault returns the form normalizeDefaults stores for a default
+// of type typ, and reports false when the default is kept as it is.
+func normalizedDefault(typ Type, value any) (string, bool) {
+	if encoded, ok := hexDefault(typ, value); ok {
+		return encoded, true
+	}
+	// A typed or numeric value with no string form is kept so writing the
+	// schema reports it; an unparseable or out-of-range string (such as Java's
+	// "+10000-01-01") is kept as written.
+	if s, ok, err := temporalDefaultString(typ, value); ok && err == nil {
+		if existing, isStr := value.(string); isStr && existing == s {
+			return "", false
+		}
+
+		return s, true
+	}
+
+	return "", false
+}
+
 func normalizeTypeDefaults(typ Type) (Type, bool) {
 	switch typ := typ.(type) {
 	case *StructType:
 		if typ == nil {
 			return nil, false
 		}
-		fields, ok := normalizeDefaults(typ.FieldList)
+		fields, ok := normalizeDefaults(typ.fields)
 		if !ok {
 			return nil, false
 		}
 
-		return &StructType{FieldList: fields}, true
+		return &StructType{fields: fields}, true
 	case *ListType:
 		if typ == nil {
 			return nil, false
 		}
-		elem, ok := normalizeTypeDefaults(typ.Element)
+		elem, ok := normalizeTypeDefaults(typ.element)
 		if !ok {
 			return nil, false
 		}
 		cloned := *typ
-		cloned.Element = elem
+		cloned.element = elem
 
 		return &cloned, true
 	case *MapType:
 		if typ == nil {
 			return nil, false
 		}
-		key, keyOK := normalizeTypeDefaults(typ.KeyType)
-		value, valueOK := normalizeTypeDefaults(typ.ValueType)
+		key, keyOK := normalizeTypeDefaults(typ.keyType)
+		value, valueOK := normalizeTypeDefaults(typ.valueType)
 		if !keyOK && !valueOK {
 			return nil, false
 		}
 		cloned := *typ
 		if keyOK {
-			cloned.KeyType = key
+			cloned.keyType = key
 		}
 		if valueOK {
-			cloned.ValueType = value
+			cloned.valueType = value
 		}
 
 		return &cloned, true

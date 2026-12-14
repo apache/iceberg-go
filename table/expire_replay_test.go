@@ -198,7 +198,7 @@ func TestExpireReplayPlansWhereExpiryWasStaged(t *testing.T) {
 		tx := tbl.NewTransaction()
 		stageFiles(t, tx, "a1")
 		a1 := stagedHead(t, tx, MainBranch)
-		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(0), WithRetainLast(3)))
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(3)))
 		stageFiles(t, tx, "a2")
 		a2 := stagedHead(t, tx, MainBranch)
 
@@ -228,7 +228,7 @@ func TestFailedRefsOnlyExpirationLeavesAppendUsable(t *testing.T) {
 	reqsBefore := slices.Clone(tx.reqs)
 	expirationsBefore := len(tx.expirations)
 
-	err := tx.ExpireSnapshots(WithOlderThan(0), WithPostCommit(false))
+	err := tx.ExpireSnapshots(t.Context(), WithOlderThan(0), WithPostCommit(false))
 	require.ErrorIs(t, err, ErrInvalidOperation)
 	require.ErrorIs(t, err, errSnapshotHistoryIncompleteForExpiration)
 	require.Equal(t, updatesBefore, tx.meta.updates, "rejected expiration must not add updates")
@@ -265,8 +265,7 @@ func TestExpireSnapshotsLoadsFullHistoryWithStagedAppend(t *testing.T) {
 		time.Sleep(time.Second)
 
 		opts := []ExpireSnapshotsOpt{WithOlderThan(0), WithRetainLast(2), WithPostCommit(false)}
-		require.NoError(t, tx.ExpireSnapshots(opts...))
-		require.NoError(t, tx.ExpireSnapshotsWithContext(t.Context(), opts...))
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), opts...))
 		staged, err := tx.StagedTable()
 		require.NoError(t, err)
 		require.Equal(t, sortedIDs(head, stagedID), survivors(staged.Metadata()))
@@ -307,7 +306,7 @@ func TestExpireSnapshotsFullHistoryLoadFailurePreservesStagedState(t *testing.T)
 				cat.location = "mem://default/table-location/metadata/replaced.json"
 			}
 
-			err := tx.ExpireSnapshotsWithContext(ctx, WithPostCommit(false))
+			err := tx.ExpireSnapshots(ctx, WithPostCommit(false))
 			require.ErrorIs(t, err, ErrInvalidOperation)
 			if name == "context canceled" {
 				require.ErrorIs(t, err, context.Canceled)
@@ -346,7 +345,7 @@ func TestExpireReplayLoadsFullHistoryForNoOpExpiration(t *testing.T) {
 				}
 				tx := newOCCTable(t, inner.metadata, fs, cat).NewTransaction()
 				time.Sleep(time.Second)
-				require.NoError(t, tx.ExpireSnapshots(WithOlderThan(0), WithRetainLast(2), WithPostCommit(false)))
+				require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(2), WithPostCommit(false)))
 				require.Len(t, tx.expirations, 1)
 				require.Zero(t, tx.expirations[0].count)
 				stageFiles(t, tx, "ours")
@@ -387,7 +386,7 @@ func TestExpireReplayRejectsRefsOnlyHistoryOnRetryOrResume(t *testing.T) {
 
 		cat := &refsOnlyReloadCatalog{reqValidatingCatalog: inner}
 		tx := newOCCTable(t, inner.metadata, fs, cat).NewTransaction()
-		require.NoError(t, tx.ExpireSnapshots(
+		require.NoError(t, tx.ExpireSnapshots(t.Context(),
 			WithOlderThan(0), WithRetainLast(5), WithPostCommit(false),
 		))
 		staged, err := tx.StagedTable()
@@ -450,7 +449,7 @@ func TestExpireReplayRejectsRefsOnlyHistoryWithNoOpExpiration(t *testing.T) {
 
 		cat := &refsOnlyReloadCatalog{reqValidatingCatalog: inner}
 		tx := newOCCTable(t, inner.metadata, fs, cat).NewTransaction()
-		require.NoError(t, tx.ExpireSnapshots(
+		require.NoError(t, tx.ExpireSnapshots(t.Context(),
 			WithOlderThan(0), WithRetainLast(5), WithPostCommit(false),
 		))
 		require.Len(t, tx.expirations, 1, "no-op expiration must still be recorded")
@@ -513,7 +512,7 @@ func TestExpireReplayAfterRollback(t *testing.T) {
 		require.NoError(t, tx.RollbackToSnapshot(base[1]))
 		stageFiles(t, tx, "a")
 		a := stagedHead(t, tx, MainBranch)
-		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(0), WithRetainLast(2)))
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(2)))
 
 		return fs, cat, tx, base, a
 	}
@@ -561,10 +560,10 @@ func TestExpireReplayPlansEachExpiration(t *testing.T) {
 		time.Sleep(time.Millisecond)
 
 		tx := tbl.NewTransaction()
-		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(0), WithRetainLast(3)))
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(3)))
 		stageFiles(t, tx, "a")
 		a := stagedHead(t, tx, MainBranch)
-		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(0), WithRetainLast(2)))
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(2)))
 
 		p := peerAppend(t, fs, cat, MainBranch, "p")
 
@@ -590,7 +589,7 @@ func TestExpireReplayOnNonMainBranch(t *testing.T) {
 		require.NoError(t, err)
 		stageFiles(t, tx, "x")
 		x := stagedHead(t, tx, "dev")
-		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(0), WithRetainLast(1)))
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(1)))
 
 		p := peerAppend(t, fs, cat, "dev", "p")
 		peerUpdate(t, cat, NewSetSnapshotRefUpdate("hold", d1, TagRef, 0, 0, 0))
@@ -621,7 +620,7 @@ func TestExpireReplayKeepsOriginalCutoff(t *testing.T) {
 		tbl, b3 := appendOnBranch(t, tbl, MainBranch, "b3")
 
 		tx := tbl.NewTransaction()
-		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(time.Hour), WithRetainLast(1)))
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(time.Hour), WithRetainLast(1)))
 
 		time.Sleep(2 * time.Hour)
 		p := peerAppend(t, fs, cat, MainBranch, "p")
@@ -646,7 +645,7 @@ func TestExpireReplayFailsWhenCommitBranchRemovalChanges(t *testing.T) {
 
 			tx, err := tbl.NewTransactionOnBranch("dev")
 			require.NoError(t, err)
-			require.NoError(t, tx.ExpireSnapshots())
+			require.NoError(t, tx.ExpireSnapshots(t.Context()))
 
 			p := peerAppend(t, fs, cat, "dev", "p")
 			before := cat.metadata
@@ -671,7 +670,7 @@ func TestExpireReplayFailsWhenCommitBranchRemovalChanges(t *testing.T) {
 
 			tx, err := tbl.NewTransactionOnBranch("dev")
 			require.NoError(t, err)
-			require.NoError(t, tx.ExpireSnapshots())
+			require.NoError(t, tx.ExpireSnapshots(t.Context()))
 			require.NoError(t, tx.SetProperties(iceberg.Properties{"k": "v"}))
 
 			peerUpdate(t, cat, NewSetSnapshotRefUpdate("dev", d1, BranchRef, 0, 0, 0))
@@ -697,7 +696,7 @@ func TestExpireReplayPlansNoOpExpiryAgain(t *testing.T) {
 		time.Sleep(time.Millisecond)
 
 		tx := tbl.NewTransaction()
-		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(0), WithRetainLast(1)))
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(1)))
 		staged, err := tx.StagedTable()
 		require.NoError(t, err)
 		require.Len(t, staged.Metadata().Snapshots(), 2, "keep protects s1, so the expiry stages nothing")
@@ -760,7 +759,7 @@ func TestExpireReplayKeepsExpiryThatReplannedToNothing(t *testing.T) {
 
 		cat := &recordingCatalog{reqValidatingCatalog: inner}
 		tx := newOCCTable(t, tbl.Metadata(), fs, cat).NewTransaction()
-		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(0), WithRetainLast(1)))
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(1)))
 		require.NoError(t, tx.SetProperties(iceberg.Properties{"k": "v"}))
 		inner.failFirst = inner.attempts.Load() + 2
 
@@ -827,7 +826,7 @@ func TestExpireReplayToNothingCompletesWithoutCommit(t *testing.T) {
 		list := tbl.Metadata().SnapshotByID(s1).ManifestList
 
 		tx := tbl.NewTransaction()
-		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(0), WithRetainLast(1)))
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(1)))
 
 		// Inject a catalog conflict because no ref moved.
 		peerUpdate(t, cat, NewRemoveSnapshotsUpdate([]int64{s1}, false))
@@ -861,7 +860,7 @@ func TestExpirationAssertionsCoverPlansWithUpdates(t *testing.T) {
 		time.Sleep(time.Millisecond)
 
 		noOp := New(tbl.Identifier(), base, "", nil, cat).NewTransaction()
-		require.NoError(t, noOp.ExpireSnapshots(WithOlderThan(time.Hour)))
+		require.NoError(t, noOp.ExpireSnapshots(t.Context(), WithOlderThan(time.Hour)))
 		require.NoError(t, noOp.SetProperties(iceberg.Properties{"k": "v"}))
 		commit, err := noOp.TableCommit()
 		require.NoError(t, err)
@@ -871,9 +870,9 @@ func TestExpirationAssertionsCoverPlansWithUpdates(t *testing.T) {
 		}, commit.Requirements)
 
 		tx := New(tbl.Identifier(), base, "", nil, cat).NewTransaction()
-		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(time.Hour)))
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(time.Hour)))
 		require.NoError(t, tx.AssertRefSnapshotID("b"))
-		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(0), WithRetainLast(1)))
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(1)))
 		commit, err = tx.TableCommit()
 		require.NoError(t, err)
 		assert.Equal(t, []Requirement{
@@ -896,7 +895,7 @@ func TestExpirationAssertionsSkipCreatedCommitBranch(t *testing.T) {
 		tx, err := newOCCTable(t, base, fs, cat).NewTransactionOnBranch("audit")
 		require.NoError(t, err)
 		stageFiles(t, tx, "a")
-		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(0), WithRetainLast(1)))
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(1)))
 		require.Contains(t, stagedWalkedRefs(tx.expirations), "audit", "the expiry must stage updates and walk the new branch")
 
 		commit, err := tx.TableCommit()
@@ -921,7 +920,7 @@ func TestExpireReplayAssertsWalkedRefFromAttemptBase(t *testing.T) {
 
 		cat := &recordingCatalog{reqValidatingCatalog: inner}
 		tx := newOCCTable(t, inner.metadata, fs, cat).NewTransaction()
-		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(0), WithRetainLast(1)))
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(1)))
 		staged, err := tx.StagedTable()
 		require.NoError(t, err)
 		require.Equal(t, sortedIDs(s3, s4), survivors(staged.Metadata()))
@@ -954,7 +953,7 @@ func TestExpireReplayKeepsAgedRefAfterPeerAdvancesIt(t *testing.T) {
 		time.Sleep(2 * time.Hour)
 
 		tx := tbl.NewTransaction()
-		require.NoError(t, tx.ExpireSnapshots())
+		require.NoError(t, tx.ExpireSnapshots(t.Context()))
 		staged, err := tx.StagedTable()
 		require.NoError(t, err)
 		require.Nil(t, staged.Metadata().SnapshotByName("dev"), "the staged plan removes the aged ref")
@@ -981,7 +980,7 @@ func TestExpireReplayFailsWhenPeerDisablesGC(t *testing.T) {
 		time.Sleep(time.Millisecond)
 
 		tx := tbl.NewTransaction()
-		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(0), WithRetainLast(1)))
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(1)))
 		// Inject a conflict because no requirement checks this property.
 		peerUpdate(t, cat, NewSetPropertiesUpdate(iceberg.Properties{GCEnabledKey: "false"}))
 		cat.failFirst = cat.attempts.Load() + 1
@@ -1003,7 +1002,7 @@ func TestExpireReplayNoOpExpiryIgnoresDisabledGC(t *testing.T) {
 
 		tx := tbl.NewTransaction()
 		stageFiles(t, tx, "a")
-		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(0), WithRetainLast(10)))
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(10)))
 		a := stagedHead(t, tx, MainBranch)
 
 		peerUpdate(t, cat, NewSetPropertiesUpdate(iceberg.Properties{GCEnabledKey: "false"}))
@@ -1029,7 +1028,7 @@ func TestExpireReplayFailsWhenStagedUpdateDoesNotApply(t *testing.T) {
 		cat := &recordingCatalog{reqValidatingCatalog: inner}
 		tx := newOCCTable(t, tbl.Metadata(), fs, cat).NewTransaction()
 		require.NoError(t, tx.RollbackToSnapshot(s2))
-		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(time.Hour)))
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(time.Hour)))
 
 		// Keep main at s3 so the rollback assertion still holds after refresh.
 		peerUpdate(t, inner, NewRemoveSnapshotsUpdate([]int64{s2}, false))
@@ -1061,7 +1060,7 @@ func TestExpireReplayKeepsExplicitPin(t *testing.T) {
 
 		tx := tbl.NewTransaction()
 		require.NoError(t, tx.AssertRefSnapshotID(MainBranch))
-		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(0), WithRetainLast(1)))
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(1)))
 		peerAppend(t, fs, cat, MainBranch, "p")
 		before := cat.metadata
 
@@ -1090,7 +1089,7 @@ func TestExpireReplayCleansUpReplannedRemoval(t *testing.T) {
 		time.Sleep(time.Millisecond)
 
 		tx := tbl.NewTransaction()
-		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(0), WithRetainLast(2)))
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(2)))
 		p := peerAppend(t, fs, cat, MainBranch, "p")
 
 		committed, err := tx.Commit(t.Context())
@@ -1116,7 +1115,7 @@ func TestExpireReplayKeepsRebuiltSnapshotStagedBeforeIt(t *testing.T) {
 		stageFiles(t, tx, "a2")
 		a2 := stagedHead(t, tx, MainBranch)
 		time.Sleep(time.Millisecond)
-		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(0), WithRetainLast(1)))
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(0), WithRetainLast(1)))
 		staged, err := tx.StagedTable()
 		require.NoError(t, err)
 		require.Nil(t, staged.Metadata().SnapshotByID(a1), "the staged plan expires a1")
@@ -1143,7 +1142,7 @@ func TestExpireReplayRemovesRebuiltListWhenApplyFails(t *testing.T) {
 
 	tx := tbl.NewTransaction()
 	stageFiles(t, tx, "a")
-	require.NoError(t, tx.ExpireSnapshots(WithOlderThan(time.Hour)))
+	require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(time.Hour)))
 
 	peerAppend(t, fs, cat, MainBranch, "p")
 	peerUpdate(t, cat, NewUpgradeFormatVersionUpdate(3))
@@ -1166,7 +1165,7 @@ func TestExpireReplayRenewsStagedSnapshotTimestamp(t *testing.T) {
 		tx := tbl.NewTransaction()
 		stageFiles(t, tx, "a")
 		a := stagedHead(t, tx, MainBranch)
-		require.NoError(t, tx.ExpireSnapshots(WithOlderThan(time.Hour)))
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithOlderThan(time.Hour)))
 
 		time.Sleep(2 * time.Minute)
 		p := peerAppend(t, fs, cat, MainBranch, "p")

@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"time"
 
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/table"
@@ -58,7 +57,7 @@ func runExpireSnapshots(ctx context.Context, output Output, cat catalog.Catalog,
 	opts = append(opts, table.WithPostCommit(false))
 
 	tx := tbl.NewTransaction()
-	if err := tx.ExpireSnapshotsWithContext(ctx, opts...); err != nil {
+	if err := tx.ExpireSnapshots(ctx, opts...); err != nil {
 		output.Error(fmt.Errorf("expire snapshots failed: %w", err))
 		osExit(1)
 	}
@@ -106,7 +105,7 @@ func runExpireSnapshots(ctx context.Context, output Output, cat catalog.Catalog,
 	}
 
 	realTx := tbl.NewTransaction()
-	if err := realTx.ExpireSnapshotsWithContext(ctx, realOpts...); err != nil {
+	if err := realTx.ExpireSnapshots(ctx, realOpts...); err != nil {
 		output.Error(fmt.Errorf("expire snapshots failed: %w", err))
 		osExit(1)
 	}
@@ -149,7 +148,7 @@ func diffSnapshots(before, after []table.Snapshot) []SnapshotEntry {
 
 		expired = append(expired, SnapshotEntry{
 			SnapshotID:       s.SnapshotID,
-			Timestamp:        time.UnixMilli(s.TimestampMs).UTC().Format(time.RFC3339),
+			Timestamp:        formatTimestampMillis(s.TimestampMs),
 			ParentSnapshotID: s.ParentSnapshotID,
 			Operation:        op,
 			AddedDataFiles:   addedFiles,

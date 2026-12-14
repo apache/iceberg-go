@@ -32,9 +32,9 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/metadata"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/internal"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	tblutils "github.com/apache/iceberg-go/table/internal"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -91,7 +91,7 @@ func TestParquetBloomLogicalPathsOnDisk(t *testing.T) {
 				require.NoError(t, err)
 				batch.Retain()
 				df, err = writer.writeFile(t.Context(), nil, WriteTask{
-					Uuid: uuid.New(), Schema: fileSchema, Batches: []arrow.RecordBatch{batch}, FileCount: 1,
+					UUID: uuid.New(), Schema: fileSchema, Batches: []arrow.RecordBatch{batch}, FileCount: 1,
 				})
 				require.NoError(t, err)
 			}

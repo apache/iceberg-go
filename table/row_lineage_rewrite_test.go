@@ -613,9 +613,6 @@ func TestCompactionCanAssignFirstRowIDsOnLegacyBranch(t *testing.T) {
 	for _, task := range tasks {
 		require.Nil(t, task.FirstRowID)
 	}
-	before := readLineageColumnFromScan(t, t.Context(), scan, iceberg.LastUpdatedSequenceNumberColumnName)
-	require.Equal(t, map[int64]int64{1: 1, 2: 1, 3: 2, 4: 2}, before)
-
 	txn, err := tbl.NewTransactionOnBranch(branch)
 	require.NoError(t, err)
 	incomplete := slices.Clone(tasks)
@@ -632,7 +629,9 @@ func TestCompactionCanAssignFirstRowIDsOnLegacyBranch(t *testing.T) {
 	compacted, err := result.Table.Scan(table.WithRowLineage()).UseRef(branch)
 	require.NoError(t, err)
 	defer compacted.Close()
-	assert.Equal(t, before, readLineageColumnFromScan(t, t.Context(), compacted, iceberg.LastUpdatedSequenceNumberColumnName))
+	seq := result.Table.SnapshotByName(branch).SequenceNumber
+	assert.Equal(t, map[int64]int64{1: seq, 2: seq, 3: seq, 4: seq},
+		readLineageColumnFromScan(t, t.Context(), compacted, iceberg.LastUpdatedSequenceNumberColumnName))
 	assert.Len(t, readLineageColumnFromScan(t, t.Context(), compacted, iceberg.RowIDColumnName), 4)
 }
 
@@ -760,8 +759,6 @@ func TestPartialCompactionPreservesFirstRowIDsAssignedByEarlierBatch(t *testing.
 	require.NoError(t, err)
 	require.Len(t, tasks, 2)
 	taskPath := tasks[1].File.FilePath()
-	// The original sequence numbers are still visible on the legacy parent.
-	wantSeqs := readLineageColumnByID(t, t.Context(), tbl, iceberg.LastUpdatedSequenceNumberColumnName)
 
 	groups := []table.CompactionTaskGroup{{Tasks: tasks[:1]}, {Tasks: tasks[1:]}}
 	result, err := tbl.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
@@ -776,6 +773,20 @@ func TestPartialCompactionPreservesFirstRowIDsAssignedByEarlierBatch(t *testing.
 	defer firstBatch.Close()
 	assigned := readLineageColumnFromScan(t, t.Context(), firstBatch, iceberg.RowIDColumnName)
 	require.Len(t, assigned, 4)
+	// The first batch assigns lineage to all remaining legacy rows. Rows
+	// rewritten in that batch inherit its sequence; untouched files retain
+	// their original data sequence numbers. The second batch preserves both.
+	wantSeqs := readLineageColumnFromScan(t, t.Context(), firstBatch, iceberg.LastUpdatedSequenceNumberColumnName)
+	firstBatchSeq := result.Table.SnapshotByID(firstBatchID).SequenceNumber
+	require.NotNil(t, tasks[1].DataSequenceNumber)
+	var rewrittenRows int
+	for _, seq := range wantSeqs {
+		require.Contains(t, []int64{firstBatchSeq, *tasks[1].DataSequenceNumber}, seq)
+		if seq == firstBatchSeq {
+			rewrittenRows++
+		}
+	}
+	require.Equal(t, 2, rewrittenRows)
 	require.Equal(t, assigned, readRowIDsByID(t, t.Context(), result.Table))
 	require.Equal(t, wantSeqs, readLineageColumnByID(t, t.Context(), result.Table, iceberg.LastUpdatedSequenceNumberColumnName))
 	remainingLineage := result.CompletedGroups[1].SourceRowLineage[taskPath]
@@ -937,8 +948,6 @@ func TestCompactionRejectsV2WorkerOutputAfterMetadataUpgrade(t *testing.T) {
 	tbl, err = upgrade.Commit(t.Context())
 	require.NoError(t, err)
 	require.Nil(t, tbl.CurrentSnapshot().FirstRowID)
-	before := readLineageColumnByID(t, t.Context(), tbl, iceberg.LastUpdatedSequenceNumberColumnName)
-	require.Equal(t, map[int64]int64{1: 1, 2: 1, 3: 2, 4: 2}, before)
 
 	tx := tbl.NewTransaction()
 	err = tx.NewRewrite(nil).ApplyResult(oldResult).Commit(t.Context())
@@ -951,5 +960,7 @@ func TestCompactionRejectsV2WorkerOutputAfterMetadataUpgrade(t *testing.T) {
 	require.NoError(t, tx.NewRewrite(nil).ApplyResult(result).Commit(t.Context()))
 	compacted, err := tx.Commit(t.Context())
 	require.NoError(t, err)
-	require.Equal(t, before, readLineageColumnByID(t, t.Context(), compacted, iceberg.LastUpdatedSequenceNumberColumnName))
+	seq := compacted.CurrentSnapshot().SequenceNumber
+	require.Equal(t, map[int64]int64{1: seq, 2: seq, 3: seq, 4: seq},
+		readLineageColumnByID(t, t.Context(), compacted, iceberg.LastUpdatedSequenceNumberColumnName))
 }

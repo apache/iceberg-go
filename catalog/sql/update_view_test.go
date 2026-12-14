@@ -28,9 +28,9 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table"
 	"github.com/apache/iceberg-go/view"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/uptrace/bun"
 )
@@ -87,6 +87,24 @@ func TestUpdateViewVersionsAndRollback(t *testing.T) {
 	require.EqualValues(t, 1, rolledBack.CurrentVersion().VersionID)
 	require.Len(t, rolledBack.Metadata().VersionLog(), 3)
 	require.Len(t, rolledBack.Versions(), 2)
+}
+
+func TestUpdateViewRejectsDuplicateFieldIDs(t *testing.T) {
+	// A view schema with two fields at ID 0 would be written and then fail to
+	// load, so UpdateView must fail and leave the view unchanged.
+	cat := newNamespaceRaceCatalog(t)
+	created := createUpdateTestView(t, cat)
+
+	dup := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 0, Name: "a", Type: iceberg.PrimitiveTypes.Int32},
+		iceberg.NestedField{ID: 0, Name: "b", Type: iceberg.PrimitiveTypes.String})
+	_, err := cat.UpdateView(t.Context(), created.Identifier(), nil, []view.Update{view.NewAddSchemaUpdate(dup)})
+	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+	require.ErrorContains(t, err, "multiple fields for id 0: a and b")
+
+	loaded, err := cat.LoadView(t.Context(), created.Identifier())
+	require.NoError(t, err)
+	require.Equal(t, created.MetadataLocation(), loaded.MetadataLocation())
 }
 
 func TestUpdateViewRequirementsAndNoop(t *testing.T) {

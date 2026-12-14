@@ -23,7 +23,7 @@ import (
 	"testing"
 
 	"github.com/apache/iceberg-go"
-	"github.com/google/uuid"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -75,6 +75,21 @@ func TestMarshalExpressionJSON(t *testing.T) {
 			name: "greater than double",
 			expr: iceberg.GreaterThan(iceberg.Reference("d"), float64(3.5)),
 			want: `{"type":"gt","term":"d","value":3.5}`,
+		},
+		{
+			name: "whole double keeps a fraction",
+			expr: iceberg.EqualTo(iceberg.Reference("d"), float64(1)),
+			want: `{"type":"eq","term":"d","value":1.0}`,
+		},
+		{
+			name: "zero float keeps a fraction",
+			expr: iceberg.EqualTo(iceberg.Reference("f"), float32(0)),
+			want: `{"type":"eq","term":"f","value":0.0}`,
+		},
+		{
+			name: "large double keeps its exponent",
+			expr: iceberg.EqualTo(iceberg.Reference("d"), float64(1e21)),
+			want: `{"type":"eq","term":"d","value":1e+21}`,
 		},
 		{
 			name: "not equal string",

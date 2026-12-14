@@ -25,11 +25,25 @@ import (
 	"fmt"
 	"io"
 	"iter"
+	"reflect"
 	"slices"
 	"sync/atomic"
 
 	"golang.org/x/exp/constraints"
 )
+
+// IsNil reports whether a value is nil, including a typed nil in an interface.
+func IsNil(value any) bool {
+	v := reflect.ValueOf(value)
+	switch v.Kind() {
+	case reflect.Invalid:
+		return true
+	case reflect.Chan, reflect.Func, reflect.Interface, reflect.Map, reflect.Pointer, reflect.Slice, reflect.UnsafePointer:
+		return v.IsNil()
+	default:
+		return false
+	}
+}
 
 // EncodeDefaultBytes returns the Iceberg JSON single-value representation for
 // binary and fixed defaults.

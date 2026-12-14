@@ -572,6 +572,10 @@ type Scan struct {
 	// map cannot silently drop it.
 	arrowBatchSize int
 
+	// dictionaryColumns holds the names given to WithDictionaryColumns,
+	// resolved to field IDs only when the scan reads.
+	dictionaryColumns []string
+
 	// readRecords is a scan-local reader seam; nil uses (*arrowScan).GetRecords.
 	// Tests can wrap it to observe the task slice handed to the Arrow reader.
 	readRecords func(*arrowScan, context.Context, []FileScanTask) (*arrow.Schema, iter.Seq2[arrow.RecordBatch, error], error)
@@ -749,6 +753,46 @@ func (scan *Scan) Projection() (*iceberg.Schema, error) {
 	return schema, nil
 }
 
+func (scan *Scan) dictionaryFieldIDs(projected *iceberg.Schema) (set[int], error) {
+	if len(scan.dictionaryColumns) == 0 {
+		return nil, nil
+	}
+
+	schema, err := scan.effectiveSchema()
+	if err != nil {
+		return nil, err
+	}
+
+	ids := make(set[int], len(scan.dictionaryColumns))
+	for _, name := range scan.dictionaryColumns {
+		var (
+			field iceberg.NestedField
+			ok    bool
+		)
+		if scan.caseSensitive {
+			field, ok = schema.FindFieldByName(name)
+		} else {
+			field, ok = schema.FindFieldByNameCaseInsensitive(name)
+		}
+		if !ok {
+			return nil, fmt.Errorf("%w: could not find dictionary column %s", iceberg.ErrInvalidSchema, name)
+		}
+
+		switch field.Type.(type) {
+		case iceberg.StringType, iceberg.BinaryType:
+		default:
+			return nil, fmt.Errorf("%w: dictionary column %s has type %s, only string and binary columns can be read as dictionaries",
+				iceberg.ErrInvalidArgument, name, field.Type)
+		}
+
+		if _, ok := projected.FindFieldByID(field.ID); ok {
+			ids[field.ID] = struct{}{}
+		}
+	}
+
+	return ids, nil
+}
+
 func (scan *Scan) effectiveSchema() (*iceberg.Schema, error) {
 	if scan.selectorErr != nil {
 		return nil, scan.selectorErr
@@ -870,7 +914,7 @@ func appendMissingLineageFields(s *iceberg.Schema, lineageFields []iceberg.Neste
 		existing[f.ID] = struct{}{}
 	}
 
-	return iceberg.NewSchemaWithIdentifiers(s.ID, s.IdentifierFieldIDs, fields...)
+	return iceberg.NewSchemaWithIdentifiers(s.ID, s.IdentifierFieldIDs(), fields...)
 }
 
 func buildPartitionProjection(specID int, meta Metadata, schema *iceberg.Schema, rowFilter iceberg.BooleanExpression, caseSensitive bool) (iceberg.BooleanExpression, error) {
@@ -1791,10 +1835,14 @@ func (scan *Scan) planFilesLocal(
 	if len(manifestList) == 0 {
 		return nil, scan.validateRowFilter(schema)
 	}
-	if scan.canLimitLocalPlanning(acc) {
+	if scan.canLimitLocalPlanning() {
 		// The manifest counters above describe partition pruning. Keep them
 		// unchanged when a row limit narrows the manifest list afterwards.
-		if limitedManifests, limited := limitManifestListByRows(manifestList, scan.limit); limited {
+		limitManifests := limitManifestListByRows
+		if acc.totalDeleteManifests > 0 {
+			limitManifests = limitDataManifestsAboveDeletes
+		}
+		if limitedManifests, limited := limitManifests(manifestList, scan.limit); limited {
 			manifestList = limitedManifests
 		}
 	}
@@ -1879,14 +1927,13 @@ func dataFilesWithoutColumnStats(
 	return projected
 }
 
-// canLimitLocalPlanning reports whether the manifest-list row counts are
-// sufficient to safely narrow local planning for this scan. A row filter can
-// remove rows from a data file, and delete manifests can remove rows at read
-// time, so both cases keep the existing full planning path.
-func (scan *Scan) canLimitLocalPlanning(acc *scanMetricsAccumulator) bool {
+// canLimitLocalPlanning reports whether a row limit may narrow local planning
+// for this scan. A row filter can remove rows from a data file, so filtered
+// scans keep the existing full planning path. Delete manifests can remove rows
+// at read time; limitDataManifestsAboveDeletes decides whether they can apply.
+func (scan *Scan) canLimitLocalPlanning() bool {
 	return scan.limit > 0 &&
-		(scan.rowFilter == nil || scan.rowFilter.Equals(iceberg.AlwaysTrue{})) &&
-		acc.totalDeleteManifests == 0
+		(scan.rowFilter == nil || scan.rowFilter.Equals(iceberg.AlwaysTrue{}))
 }
 
 // limitManifestListByRows returns the shortest manifest prefix whose live row
@@ -1911,6 +1958,66 @@ func limitManifestListByRows(manifestList []iceberg.ManifestFile, limit int64) (
 			}
 
 			return manifestList[:i+1], true
+		}
+		remaining -= rows
+	}
+
+	return manifestList, false
+}
+
+// limitDataManifestsAboveDeletes returns the shortest prefix of the data
+// manifests whose live row counts reach limit, without any delete manifest,
+// when no delete file in the snapshot can apply to a data file in that prefix.
+//
+// A position delete or deletion vector applies only to data files whose data
+// sequence number is less than or equal to its own, and an equality delete
+// only to data files with a strictly lower one. A delete manifest's sequence
+// number bounds the data sequence numbers of the delete files it tracks, and a
+// data manifest's minimum sequence number bounds those of its live data files.
+// So no delete can apply to a data manifest whose minimum sequence number is
+// strictly greater than every delete manifest's sequence number. Using the
+// minimum keeps rewritten manifests that carry old data files on the full
+// path, and the strict comparison does the same for position deletes
+// committed together with their data files.
+//
+// It falls back to the complete list when a count or sequence number is
+// unknown, when a data manifest in the prefix fails the check, or when the
+// data manifests cannot reach limit.
+func limitDataManifestsAboveDeletes(manifestList []iceberg.ManifestFile, limit int64) ([]iceberg.ManifestFile, bool) {
+	if limit <= 0 {
+		return manifestList, false
+	}
+
+	maxDeleteSeq := int64(-1)
+	for _, manifest := range manifestList {
+		if manifest.ManifestContent() != iceberg.ManifestContentDeletes {
+			continue
+		}
+		seq := manifest.SequenceNumber()
+		if seq < 0 {
+			return manifestList, false
+		}
+		maxDeleteSeq = max(maxDeleteSeq, seq)
+	}
+
+	remaining := limit
+	prefix := make([]iceberg.ManifestFile, 0, len(manifestList))
+	for _, manifest := range manifestList {
+		if manifest.ManifestContent() == iceberg.ManifestContentDeletes {
+			continue
+		}
+		if manifest.MinSequenceNumber() <= maxDeleteSeq {
+			return manifestList, false
+		}
+		addedRows, existingRows := manifest.AddedRows(), manifest.ExistingRows()
+		if addedRows < 0 || existingRows < 0 || existingRows > math.MaxInt64-addedRows {
+			return manifestList, false
+		}
+
+		prefix = append(prefix, manifest)
+		rows := addedRows + existingRows
+		if rows >= remaining {
+			return prefix, true
 		}
 		remaining -= rows
 	}
@@ -2316,6 +2423,31 @@ func (scan *Scan) readFileTasksWithAddedDeletes(
 	return outSchema, records, nil
 }
 
+// readTasksUnordered is [Scan.ReadTasks] without task-order sequencing:
+// batches are yielded in the order workers decode them, so read-side memory
+// stays bounded by worker count and arrow batch size rather than file size.
+func (scan *Scan) readTasksUnordered(ctx context.Context, tasks []FileScanTask) (*arrow.Schema, iter.Seq2[arrow.RecordBatch, error], error) {
+	as, readTasks, releasePlanIO, err := scan.arrowScanForTasks(ctx, tasks)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	outSchema, records, err := as.GetRecordsUnordered(ctx, readTasks)
+	if err != nil {
+		if releasePlanIO != nil {
+			releasePlanIO()
+		}
+
+		return nil, nil, err
+	}
+
+	if releasePlanIO != nil {
+		records = releasePlanIOAfter(records, releasePlanIO)
+	}
+
+	return outSchema, records, nil
+}
+
 // readTasksPerTask is [Scan.ReadTasks] returning one single-use record
 // stream per task, in task order, instead of one stream for all tasks.
 // The streams share the scan's delete files, so each delete file is read
@@ -2379,6 +2511,11 @@ func (scan *Scan) arrowScanForTasks(ctx context.Context, tasks []FileScanTask) (
 		return nil, nil, nil, err
 	}
 
+	dictionaryFieldIDs, err := scan.dictionaryFieldIDs(schema)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
 	// Bind task residuals against the schema selected by this scan, which may
 	// be an older snapshot schema rather than the table's current schema.
 	readTasks, err = bindReadTasksResiduals(effectiveSchema, tasks, scan.caseSensitive)
@@ -2416,6 +2553,7 @@ func (scan *Scan) arrowScanForTasks(ctx context.Context, tasks []FileScanTask) (
 		options:            scan.options,
 		concurrency:        scan.concurrency,
 		arrowBatchSize:     scan.arrowBatchSize,
+		dictionaryFieldIDs: dictionaryFieldIDs,
 	}, readTasks, releasePlanIO, nil
 }
 
