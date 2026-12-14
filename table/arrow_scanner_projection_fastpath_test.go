@@ -20,6 +20,7 @@ package table
 import (
 	"context"
 	"fmt"
+	"path/filepath"
 	"strconv"
 	"testing"
 
@@ -28,6 +29,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
+	iceio "github.com/apache/iceberg-go/io"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -543,6 +545,103 @@ func TestScanRecordProjectorDictionaryColumns(t *testing.T) {
 		require.NoError(t, err)
 		defer expected.Release()
 		assertRecordsIdentical(t, expected, got)
+	})
+}
+
+func TestArrowScanReusesReturnedSchema(t *testing.T) {
+	run := func(t *testing.T, schema *iceberg.Schema, rowsJSON string) {
+		t.Helper()
+		mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
+		defer mem.AssertSize(t, 0)
+		ctx := compute.WithAllocator(t.Context(), mem)
+
+		location := filepath.ToSlash(t.TempDir())
+		meta, err := NewMetadata(schema, iceberg.UnpartitionedSpec, UnsortedSortOrder, location, nil)
+		require.NoError(t, err)
+		cat := &countingCatalog{metadata: meta}
+		tbl := New(Identifier{"db", "zero_copy_scan"}, meta, location+"/metadata/v1.metadata.json",
+			func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, cat)
+
+		inSchema, err := SchemaToArrowSchemaWithOptions(schema, ArrowSchemaOptions{})
+		require.NoError(t, err)
+		data, err := array.TableFromJSON(mem, inSchema, []string{rowsJSON})
+		require.NoError(t, err)
+		defer data.Release()
+
+		rdr := array.NewTableReader(data, -1)
+		defer rdr.Release()
+		tbl, err = tbl.Append(ctx, rdr, nil)
+		require.NoError(t, err)
+
+		gotSchema, records, err := tbl.Scan(WithArrowBatchSize(2)).ToArrowRecords(ctx)
+		require.NoError(t, err)
+
+		var gotBatches []arrow.RecordBatch
+		defer func() {
+			for _, rec := range gotBatches {
+				rec.Release()
+			}
+		}()
+		for rec, err := range records {
+			require.NoError(t, err)
+			gotBatches = append(gotBatches, rec)
+			require.Same(t, gotSchema, rec.Schema(), "batch %d must reuse the returned schema", len(gotBatches)-1)
+		}
+		require.Greater(t, len(gotBatches), 1)
+
+		gotTable := array.NewTableFromRecords(gotSchema, gotBatches)
+		defer gotTable.Release()
+		assert.True(t, array.TableEqual(data, gotTable))
+	}
+
+	t.Run("flat", func(t *testing.T) {
+		schema := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+			iceberg.NestedField{ID: 2, Name: "city", Type: iceberg.PrimitiveTypes.String},
+		)
+		run(t, schema, `[
+			{"id": 1, "city": "Berlin"},
+			{"id": 2, "city": null},
+			{"id": 3, "city": "Vienna"},
+			{"id": 4, "city": "Oslo"},
+			{"id": 5, "city": "Rome"}
+		]`)
+	})
+
+	t.Run("nested", func(t *testing.T) {
+		schema := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+			iceberg.NestedField{
+				ID: 2, Name: "actor", Required: false,
+				Type: iceberg.NewStructType(
+					iceberg.NestedField{ID: 3, Name: "name", Type: iceberg.PrimitiveTypes.String},
+					iceberg.NestedField{
+						ID: 4, Name: "user", Required: false,
+						Type: iceberg.NewStructType(
+							iceberg.NestedField{ID: 5, Name: "uid", Type: iceberg.PrimitiveTypes.String, Required: true},
+							iceberg.NestedField{ID: 6, Name: "score", Type: iceberg.PrimitiveTypes.Int32},
+						),
+					},
+				),
+			},
+			iceberg.NestedField{
+				ID: 7, Name: "tags", Required: false,
+				Type: iceberg.NewListType(8, iceberg.NewStructType(
+					iceberg.NestedField{ID: 9, Name: "key", Type: iceberg.PrimitiveTypes.String, Required: true},
+					iceberg.NestedField{ID: 10, Name: "val", Type: iceberg.PrimitiveTypes.String},
+				), false),
+			},
+			iceberg.NestedField{
+				ID: 11, Name: "labels", Required: false,
+				Type: iceberg.NewMapType(12, iceberg.PrimitiveTypes.String, 13, iceberg.PrimitiveTypes.String, false),
+			},
+		)
+		run(t, schema, `[
+			{"id": 1, "actor": {"name": "alice", "user": {"uid": "u-1", "score": 42}}, "tags": [{"key": "ip", "val": "1.2.3.4"}, {"key": "host", "val": null}], "labels": [{"key": "env", "value": "prod"}]},
+			{"id": 2, "actor": null, "tags": null, "labels": null},
+			{"id": 3, "actor": {"name": "bob", "user": null}, "tags": [{"key": "domain", "val": "example.com"}], "labels": [{"key": "k1", "value": "v1"}, {"key": "k2", "value": null}]},
+			{"id": 4, "actor": {"name": "carol", "user": {"uid": "u-3", "score": null}}, "tags": [], "labels": []}
+		]`)
 	})
 }
 
