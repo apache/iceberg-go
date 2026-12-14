@@ -22,9 +22,9 @@ import (
 	"testing"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/metrics"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -175,9 +175,9 @@ func TestRefreshAllowsMissingTableUUIDOnEitherSide(t *testing.T) {
 		original uuid.UUID
 		fresh    uuid.UUID
 	}{
-		{name: "original missing", original: uuid.Nil, fresh: uuid.New()},
-		{name: "fresh missing", original: uuid.New(), fresh: uuid.Nil},
-		{name: "both missing", original: uuid.Nil, fresh: uuid.Nil},
+		{name: "original missing", original: uuid.UUID{}, fresh: uuid.New()},
+		{name: "fresh missing", original: uuid.New(), fresh: uuid.UUID{}},
+		{name: "both missing", original: uuid.UUID{}, fresh: uuid.UUID{}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			fresh := New(

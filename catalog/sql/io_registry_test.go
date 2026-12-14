@@ -28,10 +28,10 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	sqlcat "github.com/apache/iceberg-go/catalog/sql"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 	"github.com/apache/iceberg-go/view"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 	"github.com/uptrace/bun/driver/sqliteshim"
 )
@@ -45,7 +45,7 @@ func TestSQLCatalogIORegistriesAreIsolated(t *testing.T) {
 	t.Cleanup(func() { iceio.Unregister(scheme) })
 
 	type catalogCase struct {
-		cat *sqlcat.Catalog
+		cat catalog.Catalog
 		fs  *iceio.MemFS
 	}
 	cases := make([]catalogCase, 2)
@@ -57,13 +57,13 @@ func TestSQLCatalogIORegistriesAreIsolated(t *testing.T) {
 			return fs, nil
 		}))
 
-		db, err := sql.Open(sqliteshim.ShimName, filepath.Join(t.TempDir(), "catalog.db"))
-		require.NoError(t, err)
-		t.Cleanup(func() { require.NoError(t, db.Close()) })
-
-		cat, err := sqlcat.NewCatalog(t.Context(), "isolated", db, sqlcat.SQLite,
-			iceberg.Properties{"warehouse": scheme + "://bucket/warehouse"},
-			sqlcat.WithIORegistry(registry))
+		cat, err := catalog.Load(t.Context(), "isolated", iceberg.Properties{
+			"type":            "sql",
+			"uri":             filepath.Join(t.TempDir(), "catalog.db"),
+			"warehouse":       scheme + "://bucket/warehouse",
+			sqlcat.DriverKey:  sqliteshim.ShimName,
+			sqlcat.DialectKey: string(sqlcat.SQLite),
+		}, catalog.WithIORegistry(registry))
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, cat.Close()) })
 		cases[i] = catalogCase{cat: cat, fs: fs}
@@ -73,7 +73,7 @@ func TestSQLCatalogIORegistriesAreIsolated(t *testing.T) {
 		ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true,
 	})
 	for i, tc := range cases {
-		ident := []string{"db", "table_" + uuid.NewString()}
+		ident := []string{"db", "table_" + uuid.New().String()}
 		require.NoError(t, tc.cat.CreateNamespace(t.Context(), []string{"db"}, nil))
 
 		created, err := tc.cat.CreateTable(t.Context(), ident, schema)

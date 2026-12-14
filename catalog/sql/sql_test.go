@@ -47,11 +47,11 @@ import (
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/catalog/internal"
 	sqlcat "github.com/apache/iceberg-go/catalog/sql"
+	"github.com/apache/iceberg-go/internal/uuid"
 	_ "github.com/apache/iceberg-go/io/gocloud"
 	"github.com/apache/iceberg-go/metrics"
 	"github.com/apache/iceberg-go/table"
 	"github.com/apache/iceberg-go/view"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -2256,7 +2256,7 @@ func (s *SqliteCatalogTestSuite) TestStaleAppendWithNoOpExpireRetriesAfterPeerAp
 	s.Require().NoError(err)
 	tx := stale.NewTransaction()
 	s.stageStringRow(ctx, tx, "stale")
-	s.Require().NoError(tx.ExpireSnapshots())
+	s.Require().NoError(tx.ExpireSnapshots(ctx))
 
 	peer, err := cat.LoadTable(ctx, tblID)
 	s.Require().NoError(err)
@@ -2325,7 +2325,7 @@ func (s *SqliteCatalogTestSuite) TestStaleExpireSnapshotsReplansAfterPeerRollbac
 		time.Sleep(time.Millisecond)
 
 		tx := stale.NewTransaction()
-		s.Require().NoError(tx.ExpireSnapshots(table.WithRetainLast(3), table.WithOlderThan(0), table.WithPostCommit(false)))
+		s.Require().NoError(tx.ExpireSnapshots(ctx, table.WithRetainLast(3), table.WithOlderThan(0), table.WithPostCommit(false)))
 		_, err = tx.Commit(ctx)
 		s.Require().NoError(err)
 
@@ -2391,7 +2391,7 @@ func (s *SqliteCatalogTestSuite) TestStaleExpireWithStagedBranchReplansAfterPeer
 		tx, err := stale.NewTransactionOnBranch("feature")
 		s.Require().NoError(err)
 		s.stageStringRow(ctx, tx, "stale")
-		s.Require().NoError(tx.ExpireSnapshots(table.WithRetainLast(1), table.WithOlderThan(0), table.WithPostCommit(false)))
+		s.Require().NoError(tx.ExpireSnapshots(ctx, table.WithRetainLast(1), table.WithOlderThan(0), table.WithPostCommit(false)))
 		_, err = tx.Commit(ctx)
 		s.Require().NoError(err)
 
@@ -2451,7 +2451,7 @@ func (s *SqliteCatalogTestSuite) TestStaleAppendAndExpireReplansAfterPeerRollbac
 
 		tx := stale.NewTransaction()
 		s.stageStringRow(ctx, tx, "a")
-		s.Require().NoError(tx.ExpireSnapshots(table.WithRetainLast(3), table.WithOlderThan(0)))
+		s.Require().NoError(tx.ExpireSnapshots(ctx, table.WithRetainLast(3), table.WithOlderThan(0)))
 
 		peer, err := cat.LoadTable(ctx, tblID)
 		s.Require().NoError(err)
@@ -2490,7 +2490,7 @@ func (s *SqliteCatalogTestSuite) TestStaleExpireSnapshotsKeepsBranchPeerCreated(
 		time.Sleep(time.Millisecond)
 
 		tx := stale.NewTransaction()
-		s.Require().NoError(tx.ExpireSnapshots(table.WithRetainLast(1), table.WithOlderThan(0)))
+		s.Require().NoError(tx.ExpireSnapshots(ctx, table.WithRetainLast(1), table.WithOlderThan(0)))
 
 		// Creating an unread ref causes no conflict, so append to force a retry.
 		_, _, err = cat.CommitTable(ctx, tblID, nil, []table.Update{
@@ -3549,6 +3549,30 @@ func (s *SqliteCatalogTestSuite) TestCommitTable() {
 	}
 }
 
+func (s *SqliteCatalogTestSuite) TestCommitTableRejectsDuplicateFieldIDs() {
+	// A schema with two fields at ID 0 would be written and then fail to load,
+	// so the commit must fail and leave the table unchanged.
+	ctx := context.Background()
+	cat := s.getCatalogSqlite()
+	tblID := s.randomTableIdentifier()
+	s.Require().NoError(cat.CreateNamespace(ctx, catalog.NamespaceFromIdent(tblID), nil))
+
+	tbl, err := cat.CreateTable(ctx, tblID, tableSchemaNested)
+	s.Require().NoError(err)
+
+	dup := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 0, Name: "a", Type: iceberg.PrimitiveTypes.Int32},
+		iceberg.NestedField{ID: 0, Name: "b", Type: iceberg.PrimitiveTypes.String})
+	_, _, err = cat.CommitTable(ctx, tblID, nil, []table.Update{table.NewAddSchemaUpdate(dup)})
+	s.Require().ErrorIs(err, iceberg.ErrInvalidSchema)
+	s.ErrorContains(err, "multiple fields for id 0: a and b")
+
+	loaded, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	s.Equal(tbl.MetadataLocation(), loaded.MetadataLocation())
+	s.Len(loaded.Metadata().Schemas(), 1)
+}
+
 func (s *SqliteCatalogTestSuite) TestCommitTableWithStatisticsUpdate() {
 	ctx := context.Background()
 	cat := s.getCatalogSqlite()
@@ -3644,6 +3668,29 @@ func (s *SqliteCatalogTestSuite) TestCreateView() {
 		foundNested = true
 	}
 	s.True(foundNested)
+}
+
+func (s *SqliteCatalogTestSuite) TestCreateViewRejectsDuplicateFieldIDs() {
+	// A view schema with two fields at ID 0 would be written and then fail to
+	// load, so CreateView must fail and not create the view.
+	ctx := context.Background()
+	db := s.getCatalogSqlite()
+	s.Require().NoError(db.CreateSQLTables(ctx))
+
+	nsName := databaseName()
+	viewID := table.Identifier{nsName, tableName()}
+	s.Require().NoError(db.CreateNamespace(ctx, []string{nsName}, nil))
+
+	dup := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 0, Name: "a", Type: iceberg.PrimitiveTypes.Int32},
+		iceberg.NestedField{ID: 0, Name: "b", Type: iceberg.PrimitiveTypes.String})
+	err := createTestView(ctx, db, viewID, dup, view.Representation{SQL: "SELECT 1", Dialect: "spark"}, nil)
+	s.Require().ErrorIs(err, iceberg.ErrInvalidSchema)
+	s.ErrorContains(err, "multiple fields for id 0: a and b")
+
+	exists, err := db.CheckViewExists(ctx, viewID)
+	s.Require().NoError(err)
+	s.False(exists)
 }
 
 func TestViewOperationsRejectInvalidIdentifiers(t *testing.T) {
@@ -4077,6 +4124,45 @@ func (s *SqliteCatalogTestSuite) TestDropViewRemovesLegacyInvalidView() {
 		db.Name(), nsName, viewName, sqlcat.ViewType,
 	).Scan(&count))
 	s.Zero(count)
+}
+
+func (s *SqliteCatalogTestSuite) TestDropViewWithDuplicateFieldIDs() {
+	// Older releases could write a view whose schema has two fields at ID 0.
+	// Such a view no longer loads, but DropView must still remove it, so it
+	// can be recreated.
+	ctx := context.Background()
+	db := s.getCatalogSqlite()
+	s.Require().NoError(db.CreateSQLTables(ctx))
+
+	nsName := databaseName()
+	viewID := table.Identifier{nsName, tableName()}
+	s.Require().NoError(db.CreateNamespace(ctx, []string{nsName}, nil))
+
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "a", Type: iceberg.PrimitiveTypes.Int32},
+		iceberg.NestedField{ID: 2, Name: "b", Type: iceberg.PrimitiveTypes.String})
+	version := &view.Version{Representations: []view.Representation{
+		view.NewRepresentation(view.Representation{SQL: "SELECT 1", Dialect: "spark"}),
+	}}
+	created, err := db.CreateView(ctx, viewID, version, sc)
+	s.Require().NoError(err)
+
+	// Rewrite the metadata file so both fields have ID 0.
+	path := strings.TrimPrefix(created.MetadataLocation(), "file://")
+	data, err := os.ReadFile(path)
+	s.Require().NoError(err)
+	bad := strings.Replace(string(data), `"id":1,"name":"a"`, `"id":0,"name":"a"`, 1)
+	bad = strings.Replace(bad, `"id":2,"name":"b"`, `"id":0,"name":"b"`, 1)
+	s.Require().NotEqual(string(data), bad)
+	s.Require().NoError(os.WriteFile(path, []byte(bad), 0o644))
+
+	_, err = db.LoadView(ctx, viewID)
+	s.Require().ErrorIs(err, iceberg.ErrInvalidSchema)
+
+	s.Require().NoError(db.DropView(ctx, viewID))
+	exists, err := db.CheckViewExists(ctx, viewID)
+	s.Require().NoError(err)
+	s.False(exists)
 }
 
 func (s *SqliteCatalogTestSuite) TestDropViewWithInvalidMetadataLocation() {

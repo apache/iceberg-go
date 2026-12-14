@@ -27,9 +27,9 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/internal"
+	"github.com/apache/iceberg-go/internal/uuid"
 	icebergio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
-	"github.com/google/uuid"
 )
 
 // MetadataIOOption configures the filesystem used to write view metadata.
@@ -74,7 +74,7 @@ func WriteMetadata(ctx context.Context, metadata Metadata, ioProps iceberg.Prope
 	}
 	// Append without URL encoding or path cleaning, as for table metadata.
 	// Object keys and native file paths can contain literal spaces, ? and #.
-	location := strings.TrimRight(directory, "/") + "/view-" + uuid.NewString() + ".metadata.json"
+	location := strings.TrimRight(directory, "/") + "/view-" + uuid.New().String() + ".metadata.json"
 	data, err := json.Marshal(metadata)
 	if err != nil {
 		return "", nil, fmt.Errorf("failed to marshal view metadata: %w", err)

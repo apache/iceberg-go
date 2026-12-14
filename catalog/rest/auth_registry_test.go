@@ -38,7 +38,7 @@ import (
 
 type staticAuthManager struct{ value string }
 
-func (s staticAuthManager) AuthHeader() (string, string, error) {
+func (s staticAuthManager) AuthHeader(context.Context) (string, string, error) {
 	return "Authorization", s.value, nil
 }
 

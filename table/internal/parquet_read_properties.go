@@ -20,6 +20,7 @@ package internal
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"strconv"
 
@@ -34,9 +35,57 @@ const (
 
 	ParquetMaxUncompressedPageSizeBytesKey     = "read.parquet.max-uncompressed-page-size-bytes"
 	ParquetMaxUncompressedPageSizeBytesDefault = parquet.DefaultMaxUncompressedPageSize
+
+	ParquetPageStreamingEnabledKey     = "read.parquet.page-streaming-enabled"
+	ParquetPageStreamingEnabledDefault = false
+
+	ParquetBufferedStreamEnabledKey     = "read.parquet.buffered-stream-enabled"
+	ParquetBufferedStreamEnabledDefault = false
+
+	ParquetBufferSizeBytesKey     = "read.parquet.buffer-size-bytes"
+	ParquetBufferSizeBytesDefault = parquet.DefaultBufSize
+
+	ParquetPreAllocBinaryDataKey     = "read.parquet.pre-alloc-binary-data"
+	ParquetPreAllocBinaryDataDefault = false
 )
 
-func parquetPageLimit(props iceberg.Properties, key string, fallback int64) (int64, error) {
+var parquetReadPropertyKeys = [...]string{
+	ParquetMaxCompressedPageSizeBytesKey,
+	ParquetMaxUncompressedPageSizeBytesKey,
+	ParquetPageStreamingEnabledKey,
+	ParquetBufferedStreamEnabledKey,
+	ParquetBufferSizeBytesKey,
+	ParquetPreAllocBinaryDataKey,
+}
+
+// ApplyParquetReadOptionOverrides returns base with any Go-specific Parquet
+// reader properties present in options overlaid, cloning base at most once.
+func ApplyParquetReadOptionOverrides(base, options iceberg.Properties) iceberg.Properties {
+	if len(options) == 0 {
+		return base
+	}
+	var out iceberg.Properties
+	for _, key := range parquetReadPropertyKeys {
+		value, ok := options[key]
+		if !ok {
+			continue
+		}
+		if out == nil {
+			out = maps.Clone(base)
+			if out == nil {
+				out = iceberg.Properties{}
+			}
+		}
+		out[key] = value
+	}
+	if out == nil {
+		return base
+	}
+
+	return out
+}
+
+func parquetPositiveInt32(props iceberg.Properties, key string, fallback int64) (int64, error) {
 	raw, ok := props[key]
 	if !ok {
 		return fallback, nil
@@ -50,29 +99,64 @@ func parquetPageLimit(props iceberg.Properties, key string, fallback int64) (int
 	return limit, nil
 }
 
-// ValidateParquetReadProperties rejects invalid explicit page limits before a
-// scan or delete starts reader goroutines. Parquet page sizes are signed int32.
-func ValidateParquetReadProperties(props iceberg.Properties) error {
-	if _, err := parquetPageLimit(props, ParquetMaxCompressedPageSizeBytesKey, ParquetMaxCompressedPageSizeBytesDefault); err != nil {
+func parquetReadBool(props iceberg.Properties, key string, fallback bool) (bool, error) {
+	raw, ok := props[key]
+	if !ok {
+		return fallback, nil
+	}
+	v, err := strconv.ParseBool(raw)
+	if err != nil {
+		return false, fmt.Errorf("%w: %s must be a boolean, got %q",
+			iceberg.ErrInvalidArgument, key, raw)
+	}
+
+	return v, nil
+}
+
+func populateParquetReaderProperties(props *parquet.ReaderProperties, tableProps iceberg.Properties) error {
+	var err error
+	props.MaxCompressedPageSize, err = parquetPositiveInt32(tableProps, ParquetMaxCompressedPageSizeBytesKey, ParquetMaxCompressedPageSizeBytesDefault)
+	if err != nil {
 		return err
 	}
-	_, err := parquetPageLimit(props, ParquetMaxUncompressedPageSizeBytesKey, ParquetMaxUncompressedPageSizeBytesDefault)
+	props.MaxUncompressedPageSize, err = parquetPositiveInt32(tableProps, ParquetMaxUncompressedPageSizeBytesKey, ParquetMaxUncompressedPageSizeBytesDefault)
+	if err != nil {
+		return err
+	}
+	props.PageStreamingEnabled, err = parquetReadBool(tableProps, ParquetPageStreamingEnabledKey, ParquetPageStreamingEnabledDefault)
+	if err != nil {
+		return err
+	}
+	props.BufferedStreamEnabled, err = parquetReadBool(tableProps, ParquetBufferedStreamEnabledKey, ParquetBufferedStreamEnabledDefault)
+	if err != nil {
+		return err
+	}
+	props.BufferSize, err = parquetPositiveInt32(tableProps, ParquetBufferSizeBytesKey, ParquetBufferSizeBytesDefault)
+
+	return err
+}
+
+// ValidateParquetReadProperties rejects invalid Parquet reader properties
+// before a scan or delete starts reader goroutines.
+func ValidateParquetReadProperties(props iceberg.Properties) error {
+	var dst parquet.ReaderProperties
+	if err := populateParquetReaderProperties(&dst, props); err != nil {
+		return err
+	}
+	_, err := parquetReadBool(props, ParquetPreAllocBinaryDataKey, ParquetPreAllocBinaryDataDefault)
 
 	return err
 }
 
 func newParquetReaderProperties(ctx context.Context, mem memory.Allocator) (*parquet.ReaderProperties, error) {
 	props := parquet.NewReaderProperties(mem)
-	tableProps := TablePropertiesFromContext(ctx)
-	var err error
-	props.MaxCompressedPageSize, err = parquetPageLimit(tableProps, ParquetMaxCompressedPageSizeBytesKey, ParquetMaxCompressedPageSizeBytesDefault)
-	if err != nil {
-		return nil, err
-	}
-	props.MaxUncompressedPageSize, err = parquetPageLimit(tableProps, ParquetMaxUncompressedPageSizeBytesKey, ParquetMaxUncompressedPageSizeBytesDefault)
-	if err != nil {
+	if err := populateParquetReaderProperties(props, TablePropertiesFromContext(ctx)); err != nil {
 		return nil, err
 	}
 
 	return props, nil
+}
+
+func parquetPreAllocBinaryData(ctx context.Context) (bool, error) {
+	return parquetReadBool(TablePropertiesFromContext(ctx), ParquetPreAllocBinaryDataKey, ParquetPreAllocBinaryDataDefault)
 }

@@ -92,6 +92,10 @@ func (m *MemFS) Remove(_ context.Context, name string) error {
 	return nil
 }
 
+// Create opens a writer for name. Write sequentially and finish writing before
+// closing. Multiple callers may close the writer concurrently. Every Close
+// returns the first call's result. The first Close releases buffered data
+// whether publishing succeeds or fails.
 func (m *MemFS) Create(ctx context.Context, name string) (FileWriter, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
@@ -344,18 +348,37 @@ func (fi *memFileInfo) IsDir() bool        { return fi.isDir }
 func (fi *memFileInfo) Sys() any           { return nil }
 
 type memWriter struct {
-	fs   *MemFS
-	name string
-	ctx  context.Context
-	buf  bytes.Buffer
+	fs        *MemFS
+	name      string
+	ctx       context.Context
+	buf       bytes.Buffer
+	closed    bool
+	closeOnce sync.Once
+	closeErr  error
 }
 
-func (w *memWriter) Write(p []byte) (int, error)         { return w.buf.Write(p) }
-func (w *memWriter) ReadFrom(r io.Reader) (int64, error) { return w.buf.ReadFrom(r) }
-func (w *memWriter) Close() error {
-	if err := w.ctx.Err(); err != nil {
-		return err
+func (w *memWriter) Write(p []byte) (int, error) {
+	if w.closed {
+		return 0, &fs.PathError{Op: "write", Path: w.name, Err: fs.ErrClosed}
 	}
 
-	return w.fs.WriteFile(w.ctx, w.name, w.buf.Bytes())
+	return w.buf.Write(p)
+}
+
+func (w *memWriter) ReadFrom(r io.Reader) (int64, error) {
+	if w.closed {
+		return 0, &fs.PathError{Op: "readfrom", Path: w.name, Err: fs.ErrClosed}
+	}
+
+	return w.buf.ReadFrom(r)
+}
+
+func (w *memWriter) Close() error {
+	w.closeOnce.Do(func() {
+		w.closed = true
+		w.closeErr = w.fs.WriteFile(w.ctx, w.name, w.buf.Bytes())
+		w.buf = bytes.Buffer{}
+	})
+
+	return w.closeErr
 }

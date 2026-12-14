@@ -27,8 +27,8 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	tblutils "github.com/apache/iceberg-go/table/internal"
-	"github.com/google/uuid"
 )
 
 // PositionDeleteRewriteOptions controls position delete compaction.
@@ -383,7 +383,7 @@ func (t *Transaction) RewritePositionDeleteFiles(
 			record := b.NewRecordBatch()
 			b.Release()
 			task := WriteTask{
-				Uuid: uuid.New(), PartitionID: spec.ID(),
+				UUID: uuid.New(), PartitionID: spec.ID(),
 				FileCount: 1, Schema: iceberg.PositionalDeleteSchema,
 				Batches: []arrow.RecordBatch{record},
 			}

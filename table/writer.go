@@ -29,15 +29,15 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/compress"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/config"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/io"
 	tblutils "github.com/apache/iceberg-go/table/internal"
-	"github.com/google/uuid"
 )
 
 // WriteTask writes all its Batches into one file. The rolling writer bypasses
 // it, naming files via dataFileName directly.
 type WriteTask struct {
-	Uuid        uuid.UUID
+	UUID        uuid.UUID
 	ID          int
 	PartitionID int // PartitionID is the partition identifier used in data file naming.
 	FileCount   int // FileCount is a sequential counter for files written by this task.
@@ -49,7 +49,7 @@ type WriteTask struct {
 }
 
 func (w WriteTask) GenerateDataFileName(extension string) string {
-	return dataFileName(w.Uuid, w.ID, w.PartitionID, w.FileCount, extension)
+	return dataFileName(w.UUID, w.ID, w.PartitionID, w.FileCount, extension)
 }
 
 // dataFileName builds a data file name, mirroring the Java API:
@@ -226,6 +226,9 @@ func (w *defaultDataFileWriter) writeFile(ctx context.Context, partitionValues m
 		}
 		batches[i] = rec
 		defer rec.Release()
+		if err := checkRequiredNulls(w.fileSchema, rec); err != nil {
+			return nil, err
+		}
 	}
 
 	filePath := w.loc.NewDataLocation(
