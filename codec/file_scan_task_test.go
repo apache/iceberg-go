@@ -35,7 +35,7 @@ func TestEncodeDecodeFileScanTaskRoundTrip(t *testing.T) {
 			snapshotID := int64(9192388479229)
 			original.PlanningSnapshotID = &snapshotID
 
-			bytes, err := codec.EncodeFileScanTask(original, spec, schema, version)
+			bytes, err := codec.EncodeCompactionFileScanTask(original, spec, schema, version)
 			require.NoError(t, err)
 			require.NotEmpty(t, bytes)
 
@@ -77,6 +77,41 @@ func TestEncodeDecodeFileScanTaskRoundTrip(t *testing.T) {
 			require.True(t, decoded.Residual.Equals(original.Residual))
 		})
 	}
+}
+
+func TestEncodeFileScanTaskPreservesLegacyWireFormat(t *testing.T) {
+	for _, version := range []int{1, 2, 3} {
+		t.Run("v"+strconv.Itoa(version), func(t *testing.T) {
+			spec, schema, task := fullyPopulatedFileScanTask(t, version)
+			for _, withResidual := range []bool{true, false} {
+				if !withResidual {
+					task.Residual = nil
+				}
+				task.PlanningSnapshotID = nil
+				legacy, err := codec.EncodeFileScanTask(task, spec, schema, version)
+				require.NoError(t, err)
+
+				snapshotID := int64(123456)
+				task.PlanningSnapshotID = &snapshotID
+				encoded, err := codec.EncodeFileScanTask(task, spec, schema, version)
+				require.NoError(t, err)
+				require.Equal(t, legacy, encoded)
+				require.Equal(t, &snapshotID, task.PlanningSnapshotID)
+
+				decoded, err := codec.DecodeFileScanTask(encoded, spec, schema, version)
+				require.NoError(t, err)
+				require.Nil(t, decoded.PlanningSnapshotID)
+			}
+		})
+	}
+}
+
+func TestEncodeCompactionFileScanTaskRequiresSnapshot(t *testing.T) {
+	spec, schema, task := fullyPopulatedFileScanTask(t, 2)
+	encoded, err := codec.EncodeCompactionFileScanTask(task, spec, schema, 2)
+	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+	require.ErrorContains(t, err, "missing planning snapshot ID")
+	require.Nil(t, encoded)
 }
 
 func TestEncodeFileScanTaskRejectsMismatchedDeleteFileSpec(t *testing.T) {
@@ -229,7 +264,7 @@ func TestDecodeFileScanTaskRejectsTruncatedPlanningSnapshot(t *testing.T) {
 	snapshotID := int64(123456)
 	task.PlanningSnapshotID = &snapshotID
 
-	encoded, err := codec.EncodeFileScanTask(task, spec, schema, 2)
+	encoded, err := codec.EncodeCompactionFileScanTask(task, spec, schema, 2)
 	require.NoError(t, err)
 	decoded, err := codec.DecodeFileScanTask(encoded, spec, schema, 2)
 	require.NoError(t, err)

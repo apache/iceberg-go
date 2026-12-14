@@ -888,7 +888,7 @@ func TestCompactionRejectsDeletesCommittedBeforeTransaction(t *testing.T) {
 		{"position-delete", absorbedPositionDelete},
 		{"deletion-vector", absorbedDeletionVector},
 	} {
-		for _, mode := range []string{"atomic", "partial", "distributed", "explicit", "replanned"} {
+		for _, mode := range []string{"atomic", "partial", "distributed", "distributed-legacy", "explicit", "replanned"} {
 			t.Run(tc.name+"/"+mode, func(t *testing.T) {
 				ctx := t.Context()
 				planned, cat, groups, _ := newAbsorbedDeleteFixture(t, tc.kind, 2, 0)
@@ -913,7 +913,7 @@ func TestCompactionRejectsDeletesCommittedBeforeTransaction(t *testing.T) {
 					require.Len(t, result.FailedGroups, 1)
 					require.ErrorIs(t, result.FailedGroups[0].Err, table.ErrConflictingDeleteFiles)
 					require.ElementsMatch(t, before, parquetFiles(t, latest.Location()))
-				case "distributed", "explicit", "replanned":
+				case "distributed", "distributed-legacy", "explicit", "replanned":
 					group := groups[0]
 					switch mode {
 					case "replanned":
@@ -921,9 +921,13 @@ func TestCompactionRejectsDeletesCommittedBeforeTransaction(t *testing.T) {
 						require.NoError(t, err)
 						group.Tasks = tasks
 						group.TotalSizeBytes += groups[1].TotalSizeBytes
-					case "distributed":
+					case "distributed", "distributed-legacy":
 						version := latest.Metadata().FormatVersion()
-						encoded, err := codec.EncodeFileScanTask(group.Tasks[0], latest.Spec(), latest.Schema(), version)
+						encode := codec.EncodeCompactionFileScanTask
+						if mode == "distributed-legacy" {
+							encode = codec.EncodeFileScanTask
+						}
+						encoded, err := encode(group.Tasks[0], latest.Spec(), latest.Schema(), version)
 						require.NoError(t, err)
 						task, err := codec.DecodeFileScanTask(encoded, latest.Spec(), latest.Schema(), version)
 						require.NoError(t, err)
@@ -935,12 +939,16 @@ func TestCompactionRejectsDeletesCommittedBeforeTransaction(t *testing.T) {
 					if mode == "replanned" {
 						wantID = latest.CurrentSnapshot().SnapshotID
 					}
-					require.NotNil(t, worker.PlanningSnapshotID)
-					require.Equal(t, wantID, *worker.PlanningSnapshotID)
+					if mode == "distributed-legacy" {
+						require.Nil(t, worker.PlanningSnapshotID)
+					} else {
+						require.NotNil(t, worker.PlanningSnapshotID)
+						require.Equal(t, wantID, *worker.PlanningSnapshotID)
+					}
 
 					tx := latest.NewTransaction()
 					rewrite := tx.NewRewrite(nil)
-					if mode == "explicit" {
+					if mode == "explicit" || mode == "distributed-legacy" {
 						worker.PlanningSnapshotID = nil
 						rewrite.ValidateFromSnapshot(wantID)
 					}
