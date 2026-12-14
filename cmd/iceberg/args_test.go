@@ -267,6 +267,20 @@ func TestArgsParsing(t *testing.T) {
 			},
 		},
 		{
+			name: "repeatable catalog property flag",
+			args: []string{
+				"--catalog-property", "header.Accept=a,b",
+				"--catalog-property", "rest.auth.type=google",
+				"list",
+			},
+			check: func(t *testing.T, a Args) {
+				assert.Equal(t, []string{
+					"header.Accept=a,b",
+					"rest.auth.type=google",
+				}, a.CatalogProperty)
+			},
+		},
+		{
 			name: "rollback with snapshot id",
 			args: []string{"rollback", "prod.db.events", "--snapshot-id", "123", "--yes"},
 			check: func(t *testing.T, a Args) {
@@ -718,23 +732,39 @@ func TestMergeConfCatalogProperties(t *testing.T) {
 }
 
 func TestCatalogProperties(t *testing.T) {
-	props := catalogProperties(Args{
-		CatalogProps:    map[string]string{"rest.auth.type": "basic", "header.x-goog-user-project": "file-project"},
-		CatalogProperty: "rest.auth.type=google,header.x-extra=value",
+	props, err := catalogProperties(Args{
+		CatalogProps: map[string]string{
+			"rest.auth.type":             "basic",
+			"header.x-goog-user-project": "file-project",
+		},
+		CatalogProperty: []string{
+			"rest.auth.type=google",
+			"header.Accept=a,b",
+			"header.x-extra=value",
+		},
 	})
+	require.NoError(t, err)
 
 	assert.Equal(t, iceberg.Properties{
 		"rest.auth.type":             "google",
 		"header.x-goog-user-project": "file-project",
+		"header.Accept":              "a,b",
 		"header.x-extra":             "value",
 	}, props)
+
+	_, err = catalogProperties(Args{CatalogProperty: []string{"missing-equals"}})
+	require.ErrorContains(t, err, "expected key=value")
+
+	_, err = catalogProperties(Args{CatalogProperty: []string{"=value"}})
+	require.ErrorContains(t, err, "key cannot be empty")
 }
 
 func TestInitCatalogRESTCatalogProperties(t *testing.T) {
-	var header string
+	var googProject, accept string
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		header = r.Header.Get("X-Goog-User-Project")
+		googProject = r.Header.Get("X-Goog-User-Project")
+		accept = r.Header.Get("Accept")
 		w.Header().Set("Content-Type", "application/json")
 		w.Write([]byte(`{"defaults":{},"overrides":{}}`))
 	}))
@@ -744,8 +774,53 @@ func TestInitCatalogRESTCatalogProperties(t *testing.T) {
 		Catalog:      "rest",
 		URI:          srv.URL,
 		CatalogProps: map[string]string{"header.x-goog-user-project": "my-project"},
+		CatalogProperty: []string{
+			"header.Accept=a,b",
+		},
 	})
 	defer cat.Close()
 
-	assert.Equal(t, "my-project", header)
+	assert.Equal(t, "my-project", googProject)
+	assert.Equal(t, "a,b", accept)
+}
+
+func TestCLIRejectsCatalogPropertiesForNonRESTCatalog(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns a subprocess")
+	}
+
+	t.Run("flag", func(t *testing.T) {
+		cmd := exec.Command(os.Args[0],
+			"list", "--catalog", "hadoop",
+			"--warehouse", t.TempDir(),
+			"--catalog-property", "rest.auth.type=google")
+		cmd.Env = append(os.Environ(), icebergCLISubprocessEnv+"=1")
+		out, err := cmd.CombinedOutput()
+
+		var exitErr *exec.ExitError
+		require.ErrorAs(t, err, &exitErr, "output: %s", out)
+		assert.Equal(t, 1, exitErr.ExitCode())
+		assert.Contains(t, string(out), "only supported for REST catalogs")
+	})
+
+	t.Run("config file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		cfg := `catalog:
+  default:
+    type: hadoop
+    warehouse: file:///tmp/warehouse
+    properties:
+      rest.auth.type: google
+`
+		require.NoError(t, os.WriteFile(path, []byte(cfg), 0o600))
+
+		cmd := exec.Command(os.Args[0], "list", "--config", path)
+		cmd.Env = append(os.Environ(), icebergCLISubprocessEnv+"=1")
+		out, err := cmd.CombinedOutput()
+
+		var exitErr *exec.ExitError
+		require.ErrorAs(t, err, &exitErr, "output: %s", out)
+		assert.Equal(t, 1, exitErr.ExitCode())
+		assert.Contains(t, string(out), "only supported for REST catalogs")
+	})
 }

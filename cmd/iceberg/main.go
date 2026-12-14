@@ -220,19 +220,19 @@ type Args struct {
 	Upgrade          *UpgradeCmd          `arg:"subcommand:upgrade" help:"upgrade table format version"`
 	Rollback         *RollbackCmd         `arg:"subcommand:rollback" help:"roll back to a previous snapshot"`
 
-	Catalog         string `arg:"--catalog" default:"rest" help:"catalog type (rest, glue, hive, hadoop, sql, dynamodb)"`
-	CatalogName     string `arg:"--catalog-name" default:"default" help:"catalog name from config"`
-	URI             string `arg:"--uri" help:"catalog URI"`
-	Output          string `arg:"--output" default:"text" help:"output type (json/text)"`
-	Credential      string `arg:"--credential" help:"credentials for the catalog"`
-	Token           string `arg:"--token" help:"OAuth token (skip OAuth flow)"`
-	Warehouse       string `arg:"--warehouse" help:"warehouse to use"`
-	CatalogProperty string `arg:"--catalog-property" help:"additional catalog properties as comma-separated key=value pairs"`
-	Scope           string `arg:"--scope" default:"catalog" help:"OAuth scope"`
-	Config          string `arg:"--config" help:"path to configuration file"`
-	AWSProfile      string `arg:"--aws-profile" help:"AWS profile to use (Glue/DynamoDB catalogs)"`
-	SQLDriver       string `arg:"--sql-driver" help:"database/sql driver name (SQL catalog; default binary includes sqliteshim only)"`
-	SQLDialect      string `arg:"--sql-dialect" help:"SQL dialect (SQL catalog; default binary includes sqlite via sqliteshim; other dialects need a custom build with their drivers)"`
+	Catalog         string   `arg:"--catalog" default:"rest" help:"catalog type (rest, glue, hive, hadoop, sql, dynamodb)"`
+	CatalogName     string   `arg:"--catalog-name" default:"default" help:"catalog name from config"`
+	URI             string   `arg:"--uri" help:"catalog URI"`
+	Output          string   `arg:"--output" default:"text" help:"output type (json/text)"`
+	Credential      string   `arg:"--credential" help:"credentials for the catalog"`
+	Token           string   `arg:"--token" help:"OAuth token (skip OAuth flow)"`
+	Warehouse       string   `arg:"--warehouse" help:"warehouse to use"`
+	CatalogProperty []string `arg:"--catalog-property,separate" help:"additional catalog property as key=value (repeatable, REST catalogs only)"`
+	Scope           string   `arg:"--scope" default:"catalog" help:"OAuth scope"`
+	Config          string   `arg:"--config" help:"path to configuration file"`
+	AWSProfile      string   `arg:"--aws-profile" help:"AWS profile to use (Glue/DynamoDB catalogs)"`
+	SQLDriver       string   `arg:"--sql-driver" help:"database/sql driver name (SQL catalog; default binary includes sqliteshim only)"`
+	SQLDialect      string   `arg:"--sql-dialect" help:"SQL dialect (SQL catalog; default binary includes sqlite via sqliteshim; other dialects need a custom build with their drivers)"`
 
 	DynamoDBTableName string `arg:"--dynamodb-table-name" help:"DynamoDB backing table name (default iceberg)"`
 
@@ -390,7 +390,17 @@ func initCatalog(ctx context.Context, args Args) catalog.Catalog {
 		err error
 	)
 
-	switch catalog.Type(strings.ToLower(args.Catalog)) {
+	props, err := catalogProperties(args)
+	if err != nil {
+		logFatal(err)
+	}
+
+	catalogType := catalog.Type(strings.ToLower(args.Catalog))
+	if len(props) > 0 && catalogType != catalog.REST {
+		logFatalf("catalog properties are only supported for REST catalogs (catalog type %q)", args.Catalog)
+	}
+
+	switch catalogType {
 	case catalog.REST:
 		opts := []rest.Option{}
 		if len(args.Token) > 0 {
@@ -403,7 +413,7 @@ func initCatalog(ctx context.Context, args Args) catalog.Catalog {
 			opts = append(opts, rest.WithWarehouseLocation(args.Warehouse))
 		}
 
-		if props := catalogProperties(args); len(props) > 0 {
+		if len(props) > 0 {
 			opts = append(opts, rest.WithAdditionalProps(props))
 		}
 
@@ -1004,19 +1014,34 @@ func mergeConf(fileConf *config.CatalogConfig, args *Args, explicitFlags map[str
 	}
 }
 
-func catalogProperties(args Args) iceberg.Properties {
+func catalogProperties(args Args) (iceberg.Properties, error) {
 	props := iceberg.Properties{}
 	maps.Copy(props, args.CatalogProps)
 
-	if args.CatalogProperty != "" {
-		cliProps, err := parseProperties(args.CatalogProperty)
+	for _, raw := range args.CatalogProperty {
+		key, value, err := parseCatalogProperty(raw)
 		if err != nil {
-			logFatal(err)
+			return nil, err
 		}
-		maps.Copy(props, cliProps)
+		props[key] = value
 	}
 
-	return props
+	return props, nil
+}
+
+func parseCatalogProperty(prop string) (string, string, error) {
+	parts := strings.SplitN(strings.TrimSpace(prop), "=", 2)
+	if len(parts) != 2 {
+		return "", "", fmt.Errorf("invalid catalog property: %s (expected key=value)", prop)
+	}
+
+	key := strings.TrimSpace(parts[0])
+	value := strings.TrimSpace(parts[1])
+	if key == "" {
+		return "", "", fmt.Errorf("catalog property key cannot be empty in: %s", prop)
+	}
+
+	return key, value, nil
 }
 
 func schemaFromFile(path string) (*iceberg.Schema, error) {
