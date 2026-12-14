@@ -59,7 +59,6 @@ type writerFactory struct {
 	targetFileSize int64
 
 	locProvider      LocationProvider
-	tableProps       iceberg.Properties
 	fileSchema       *iceberg.Schema
 	propertySchema   *iceberg.Schema
 	format           tblutils.FileFormat
@@ -167,7 +166,6 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		taskSchema:       taskSchema,
 		targetFileSize:   targetFileSize,
 		locProvider:      locProvider,
-		tableProps:       meta.props,
 		fileSchema:       fileSchema,
 		propertySchema:   meta.CurrentSchema(),
 		format:           tblutils.GetFileFormat(fileFormat),
