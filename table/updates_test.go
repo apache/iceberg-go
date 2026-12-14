@@ -21,9 +21,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io/fs"
+	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/internal/uuid"
@@ -68,11 +73,12 @@ func (c *trackingCallsIO) Remove(_ context.Context, name string) error {
 	return c.trackingIO.Remove(context.Background(), name)
 }
 
-// writeManifest writes a v2 data manifest with a single ADDED
-// entry pointing at dataPath into tio.files at manifestPath, and returns a
-// ManifestFile descriptor with seqNum pre-assigned so the same descriptor
-// can be referenced from multiple manifest lists.
-func writeManifest(t testing.TB, tio *trackingIO, snapshotID, seqNum int64, manifestPath, dataPath string) iceberg.ManifestFile {
+type manifestEntrySpec struct {
+	status iceberg.ManifestEntryStatus
+	path   string
+}
+
+func writeManifestEntries(t testing.TB, tio *trackingIO, snapshotID, seqNum int64, manifestPath string, specs []manifestEntrySpec) iceberg.ManifestFile {
 	t.Helper()
 
 	dataSchema := iceberg.NewSchema(0,
@@ -80,26 +86,53 @@ func writeManifest(t testing.TB, tio *trackingIO, snapshotID, seqNum int64, mani
 	)
 	spec := iceberg.NewPartitionSpec()
 
-	df, err := iceberg.NewDataFileBuilder(
-		spec, iceberg.EntryContentData, dataPath, iceberg.ParquetFile,
-		nil, nil, nil, 1, 1024,
-	)
-	require.NoError(t, err)
-
-	entry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &snapshotID, df.Build()).
-		DataSequenceNumber(seqNum).
-		Build()
+	entries := make([]iceberg.ManifestEntry, 0, len(specs))
+	var added, existing, deleted int32
+	for _, s := range specs {
+		df, err := iceberg.NewDataFileBuilder(
+			spec, iceberg.EntryContentData, s.path, iceberg.ParquetFile,
+			nil, nil, nil, 1, 1024,
+		)
+		require.NoError(t, err)
+		entries = append(entries, iceberg.NewManifestEntryBuilder(s.status, &snapshotID, df.Build()).
+			DataSequenceNumber(seqNum).
+			Build())
+		switch s.status {
+		case iceberg.EntryStatusADDED:
+			added++
+		case iceberg.EntryStatusEXISTING:
+			existing++
+		case iceberg.EntryStatusDELETED:
+			deleted++
+		}
+	}
 
 	var buf bytes.Buffer
-	_, err = iceberg.WriteManifest(manifestPath, &buf, 2, spec, dataSchema, snapshotID, []iceberg.ManifestEntry{entry})
+	_, err := iceberg.WriteManifest(manifestPath, &buf, 2, spec, dataSchema, snapshotID, entries)
 	require.NoError(t, err)
 	require.NoError(t, tio.WriteFile(context.Background(), manifestPath, buf.Bytes()))
 
 	return iceberg.NewManifestBuilder(2, manifestPath, int64(buf.Len()), 0, snapshotID).
 		SequenceNumber(seqNum, seqNum).
-		AddedFiles(1).
-		AddedRows(1).
+		AddedFiles(added).
+		AddedRows(int64(added)).
+		ExistingFiles(existing).
+		ExistingRows(int64(existing)).
+		DeletedFiles(deleted).
+		DeletedRows(int64(deleted)).
 		Build()
+}
+
+// writeManifest writes a v2 data manifest with a single ADDED
+// entry pointing at dataPath into tio.files at manifestPath, and returns a
+// ManifestFile descriptor with seqNum pre-assigned so the same descriptor
+// can be referenced from multiple manifest lists.
+func writeManifest(t testing.TB, tio *trackingIO, snapshotID, seqNum int64, manifestPath, dataPath string) iceberg.ManifestFile {
+	t.Helper()
+
+	return writeManifestEntries(t, tio, snapshotID, seqNum, manifestPath, []manifestEntrySpec{
+		{status: iceberg.EntryStatusADDED, path: dataPath},
+	})
 }
 
 // writeManifestList writes a v2 manifest list referencing the
@@ -313,54 +346,47 @@ func TestRemoveSnapshotsPostCommitPreservesStatisticsOfSurvivingSnapshots(t *tes
 }
 
 func TestRemoveSnapshotsPostCommitSharedManifestRetained(t *testing.T) {
-	// Manifest M is referenced by both an expired snapshot (1) and a
-	// retained snapshot (2). PostCommit must keep M and its data file
-	// because a retained snapshot still references them; only snap1's
-	// manifest list should be deleted.
+	// Manifest M1 is referenced by both an expired snapshot (1) and a
+	// retained snapshot (2), while M2 is retained-only. PostCommit must
+	// keep M1, M2, and their data files, delete only snap1's manifest list,
+	// and skip opening retained manifests when no data files are candidates.
 	const (
-		dataPath      = "s3://bucket/data/file-1.parquet"
-		manifestPath  = "s3://bucket/meta/manifest-shared.avro"
+		dataPath1     = "s3://bucket/data/file-1.parquet"
+		dataPath2     = "s3://bucket/data/file-2.parquet"
+		manifestPath1 = "s3://bucket/meta/manifest-shared.avro"
+		manifestPath2 = "s3://bucket/meta/manifest-retained.avro"
 		manifestList1 = "s3://bucket/meta/snap-1.avro"
 		manifestList2 = "s3://bucket/meta/snap-2.avro"
 	)
 
-	tio := newTrackingIO()
-	mf := writeManifest(t, tio, 1, 1, manifestPath, dataPath)
-	writeManifestList(t, tio, 1, manifestList1, []iceberg.ManifestFile{mf})
-	writeManifestList(t, tio, 2, manifestList2, []iceberg.ManifestFile{mf})
-	tio.files[dataPath] = []byte("data")
+	tio := newTrackingCallsIO()
+	m1 := writeManifest(t, tio.trackingIO, 1, 1, manifestPath1, dataPath1)
+	m2 := writeManifest(t, tio.trackingIO, 2, 2, manifestPath2, dataPath2)
+	writeManifestList(t, tio.trackingIO, 1, manifestList1, []iceberg.ManifestFile{m1})
+	writeManifestList(t, tio.trackingIO, 2, manifestList2, []iceberg.ManifestFile{m1, m2})
+	tio.files[dataPath1] = []byte("data")
+	tio.files[dataPath2] = []byte("data")
 
-	preMeta := buildMetaJSON(metaJSONOpts{
-		snapshots: fmt.Sprintf(
-			`{"snapshot-id":1,"timestamp-ms":1000,"manifest-list":%q},`+
-				`{"snapshot-id":2,"timestamp-ms":2000,"manifest-list":%q}`,
-			manifestList1, manifestList2),
-	})
-	postMeta := buildMetaJSON(metaJSONOpts{
-		snapshots: fmt.Sprintf(`{"snapshot-id":2,"timestamp-ms":2000,"manifest-list":%q}`, manifestList2),
-	})
+	require.NoError(t, runRemoveSnapshotsPostCommit(t, context.Background(), tio,
+		metaJSONOpts{
+			snapshots: fmt.Sprintf(
+				`{"snapshot-id":1,"timestamp-ms":1000,"manifest-list":%q},`+
+					`{"snapshot-id":2,"timestamp-ms":2000,"manifest-list":%q}`,
+				manifestList1, manifestList2),
+		},
+		metaJSONOpts{
+			snapshots: fmt.Sprintf(`{"snapshot-id":2,"timestamp-ms":2000,"manifest-list":%q}`, manifestList2),
+		},
+		[]int64{1}))
 
-	pre, err := ParseMetadataString(preMeta)
-	require.NoError(t, err)
-	post, err := ParseMetadataString(postMeta)
-	require.NoError(t, err)
-
-	fsF := testFSF(tio)
-	preTable := New(Identifier{"ns", "tbl"}, pre, "metadata.json", fsF, nil)
-	postTable := New(Identifier{"ns", "tbl"}, post, "metadata.json", fsF, nil)
-
-	update := NewRemoveSnapshotsUpdate([]int64{1}, true)
-	err = update.PostCommit(context.Background(), preTable, postTable)
-	require.NoError(t, err)
-
-	// snap1's manifest list must be deleted.
 	assert.NotContains(t, tio.files, manifestList1)
-
-	// The shared manifest, its data file, and the retained snapshot's
-	// manifest list must all survive because snap2 still references them.
-	assert.Contains(t, tio.files, manifestPath)
-	assert.Contains(t, tio.files, dataPath)
+	assert.Contains(t, tio.files, manifestPath1)
+	assert.Contains(t, tio.files, manifestPath2)
+	assert.Contains(t, tio.files, dataPath1)
+	assert.Contains(t, tio.files, dataPath2)
 	assert.Contains(t, tio.files, manifestList2)
+	assert.Zero(t, tio.openCount[manifestPath1])
+	assert.Zero(t, tio.openCount[manifestPath2])
 }
 
 func TestRemoveSnapshotsPostCommitKeepsFilesOfSnapshotStillInPostTable(t *testing.T) {
@@ -479,6 +505,602 @@ func TestRemoveSnapshotsPostCommitSharedManifestExpiredOnce(t *testing.T) {
 		"shared manifest must be deleted exactly once")
 	assert.Equal(t, 1, tio.removeCount[dataPath],
 		"data file must be deleted exactly once")
+}
+
+type openHookIO struct {
+	*trackingCallsIO
+	onOpen   func(ctx context.Context, name string) error
+	onRemove func(ctx context.Context, name string) error
+}
+
+func (h *openHookIO) Open(ctx context.Context, name string) (iceio.File, error) {
+	if h.onOpen != nil {
+		if err := h.onOpen(ctx, name); err != nil {
+			return nil, err
+		}
+	}
+
+	return h.trackingCallsIO.Open(ctx, name)
+}
+
+func (h *openHookIO) Remove(ctx context.Context, name string) error {
+	if h.onRemove != nil {
+		if err := h.onRemove(ctx, name); err != nil {
+			return err
+		}
+	}
+
+	return h.trackingCallsIO.Remove(ctx, name)
+}
+
+func newTwoGoroutineGate() func(context.Context) error {
+	var seen atomic.Int32
+	var once sync.Once
+	ready := make(chan struct{})
+
+	return func(ctx context.Context) error {
+		if seen.Add(1) >= 2 {
+			once.Do(func() { close(ready) })
+
+			return nil
+		}
+		select {
+		case <-ready:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
+func runRemoveSnapshotsPostCommit(t testing.TB, ctx context.Context, fio iceio.IO, preOpts, postOpts metaJSONOpts, expiredIDs []int64) error {
+	t.Helper()
+
+	pre, err := ParseMetadataString(buildMetaJSON(preOpts))
+	require.NoError(t, err)
+	post, err := ParseMetadataString(buildMetaJSON(postOpts))
+	require.NoError(t, err)
+
+	fsF := testFSF(fio)
+	update := NewRemoveSnapshotsUpdate(expiredIDs, true)
+
+	return update.PostCommit(ctx,
+		New(Identifier{"ns", "tbl"}, pre, "metadata.json", fsF, nil),
+		New(Identifier{"ns", "tbl"}, post, "metadata.json", fsF, nil))
+}
+
+func TestRemoveSnapshotsPostCommitParallelAndBounded(t *testing.T) {
+	const (
+		expiredCount  = 12
+		retainedCount = 12
+	)
+
+	var inFlight, maxInFlight atomic.Int32
+	gates := map[string]func(context.Context) error{
+		"snap-":         newTwoGoroutineGate(),
+		"exp-manifest-": newTwoGoroutineGate(),
+		"ret-manifest-": newTwoGoroutineGate(),
+	}
+	obs := &openHookIO{
+		trackingCallsIO: newTrackingCallsIO(),
+		onOpen: func(ctx context.Context, name string) error {
+			cur := inFlight.Add(1)
+			defer inFlight.Add(-1)
+			for {
+				prev := maxInFlight.Load()
+				if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			for prefix, arrive := range gates {
+				if strings.Contains(name, prefix) {
+					return arrive(ctx)
+				}
+			}
+
+			return nil
+		},
+	}
+
+	var preSnaps, postSnaps []string
+	expiredIDs := make([]int64, 0, expiredCount)
+	for i := 1; i <= expiredCount; i++ {
+		id := int64(i)
+		expiredIDs = append(expiredIDs, id)
+		listPath := fmt.Sprintf("s3://bucket/meta/snap-exp-%d.avro", i)
+		manPath := fmt.Sprintf("s3://bucket/meta/exp-manifest-%d.avro", i)
+		dataPath := fmt.Sprintf("s3://bucket/data/exp-file-%d.parquet", i)
+		mf := writeManifest(t, obs.trackingIO, id, id, manPath, dataPath)
+		writeManifestList(t, obs.trackingIO, id, listPath, []iceberg.ManifestFile{mf})
+		obs.files[dataPath] = []byte("data")
+		preSnaps = append(preSnaps, fmt.Sprintf(`{"snapshot-id":%d,"timestamp-ms":%d,"manifest-list":%q}`, id, i*1000, listPath))
+	}
+	for i := 1; i <= retainedCount; i++ {
+		id := int64(expiredCount + i)
+		listPath := fmt.Sprintf("s3://bucket/meta/snap-ret-%d.avro", i)
+		manPath := fmt.Sprintf("s3://bucket/meta/ret-manifest-%d.avro", i)
+		dataPath := fmt.Sprintf("s3://bucket/data/ret-file-%d.parquet", i)
+		mf := writeManifest(t, obs.trackingIO, id, id, manPath, dataPath)
+		writeManifestList(t, obs.trackingIO, id, listPath, []iceberg.ManifestFile{mf})
+		obs.files[dataPath] = []byte("data")
+		snapJSON := fmt.Sprintf(`{"snapshot-id":%d,"timestamp-ms":%d,"manifest-list":%q}`, id, int(id)*1000, listPath)
+		preSnaps = append(preSnaps, snapJSON)
+		postSnaps = append(postSnaps, snapJSON)
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	require.NoError(t, runRemoveSnapshotsPostCommit(t, ctx, obs,
+		metaJSONOpts{snapshots: strings.Join(preSnaps, ",")},
+		metaJSONOpts{snapshots: strings.Join(postSnaps, ",")},
+		expiredIDs))
+
+	assert.GreaterOrEqual(t, int(maxInFlight.Load()), 2)
+	assert.LessOrEqual(t, int(maxInFlight.Load()), expireFilesConcurrency)
+	for i := 1; i <= expiredCount; i++ {
+		assert.NotContains(t, obs.files, fmt.Sprintf("s3://bucket/meta/snap-exp-%d.avro", i))
+		assert.NotContains(t, obs.files, fmt.Sprintf("s3://bucket/meta/exp-manifest-%d.avro", i))
+		assert.NotContains(t, obs.files, fmt.Sprintf("s3://bucket/data/exp-file-%d.parquet", i))
+	}
+	for i := 1; i <= retainedCount; i++ {
+		assert.Contains(t, obs.files, fmt.Sprintf("s3://bucket/meta/snap-ret-%d.avro", i))
+		assert.Contains(t, obs.files, fmt.Sprintf("s3://bucket/meta/ret-manifest-%d.avro", i))
+		assert.Contains(t, obs.files, fmt.Sprintf("s3://bucket/data/ret-file-%d.parquet", i))
+	}
+}
+
+func TestRemoveSnapshotsPostCommitEmptyManifestListSkipsRetainedManifests(t *testing.T) {
+	const (
+		list1   = "s3://bucket/meta/snap-1.avro"
+		list2   = "s3://bucket/meta/snap-2.avro"
+		manRet  = "s3://bucket/meta/manifest-ret.avro"
+		dataRet = "s3://bucket/data/file-ret.parquet"
+	)
+
+	tio := newTrackingCallsIO()
+	mRet := writeManifest(t, tio.trackingIO, 2, 2, manRet, dataRet)
+	writeManifestList(t, tio.trackingIO, 1, list1, nil)
+	writeManifestList(t, tio.trackingIO, 2, list2, []iceberg.ManifestFile{mRet})
+	tio.files[dataRet] = []byte("data")
+
+	require.NoError(t, runRemoveSnapshotsPostCommit(t, context.Background(), tio,
+		metaJSONOpts{
+			snapshots: fmt.Sprintf(
+				`{"snapshot-id":1,"timestamp-ms":1000,"manifest-list":%q},`+
+					`{"snapshot-id":2,"timestamp-ms":2000,"manifest-list":%q}`,
+				list1, list2),
+		},
+		metaJSONOpts{
+			snapshots: fmt.Sprintf(`{"snapshot-id":2,"timestamp-ms":2000,"manifest-list":%q}`, list2),
+		},
+		[]int64{1}))
+
+	assert.NotContains(t, tio.files, list1)
+	assert.Contains(t, tio.files, manRet)
+	assert.Contains(t, tio.files, dataRet)
+	assert.Zero(t, tio.openCount[manRet])
+}
+
+func TestRemoveSnapshotsPostCommitRetainedProtection(t *testing.T) {
+	t.Run("existing deleted and zero-count retained manifests", func(t *testing.T) {
+		const (
+			list1         = "s3://bucket/meta/snap-1.avro"
+			list2         = "s3://bucket/meta/snap-2.avro"
+			manExpired    = "s3://bucket/meta/manifest-exp.avro"
+			manRetMixed   = "s3://bucket/meta/manifest-ret-mixed.avro"
+			manRetZeroCnt = "s3://bucket/meta/manifest-ret-zero-counts.avro"
+			dataKept      = "s3://bucket/data/file-kept.parquet"
+			dataZeroKept  = "s3://bucket/data/file-zero-count-kept.parquet"
+			dataDelMixed  = "s3://bucket/data/file-del-mixed.parquet"
+			dataRetLive   = "s3://bucket/data/file-ret-live.parquet"
+		)
+
+		tio := newTrackingCallsIO()
+		mExp := writeManifestEntries(t, tio.trackingIO, 1, 1, manExpired, []manifestEntrySpec{
+			{status: iceberg.EntryStatusADDED, path: dataKept},
+			{status: iceberg.EntryStatusADDED, path: dataZeroKept},
+			{status: iceberg.EntryStatusADDED, path: dataDelMixed},
+		})
+		mRetMixed := writeManifestEntries(t, tio.trackingIO, 2, 2, manRetMixed, []manifestEntrySpec{
+			{status: iceberg.EntryStatusEXISTING, path: dataKept},
+			{status: iceberg.EntryStatusDELETED, path: dataDelMixed},
+			{status: iceberg.EntryStatusADDED, path: dataRetLive},
+		})
+		// Simulate an external writer (e.g. Athena) producing (0, 0, 0) file counts
+		// on a manifest that still contains a live EXISTING entry.
+		mRetZeroReal := writeManifestEntries(t, tio.trackingIO, 2, 2, manRetZeroCnt, []manifestEntrySpec{
+			{status: iceberg.EntryStatusEXISTING, path: dataZeroKept},
+		})
+		mRetZero := iceberg.NewManifestBuilder(2, manRetZeroCnt, mRetZeroReal.Length(), 0, 2).
+			SequenceNumber(2, 2).
+			Build()
+
+		writeManifestList(t, tio.trackingIO, 1, list1, []iceberg.ManifestFile{mExp})
+		writeManifestList(t, tio.trackingIO, 2, list2, []iceberg.ManifestFile{mRetMixed, mRetZero})
+		for _, p := range []string{dataKept, dataZeroKept, dataDelMixed, dataRetLive} {
+			tio.files[p] = []byte("data")
+		}
+
+		require.NoError(t, runRemoveSnapshotsPostCommit(t, context.Background(), tio,
+			metaJSONOpts{
+				snapshots: fmt.Sprintf(
+					`{"snapshot-id":1,"timestamp-ms":1000,"manifest-list":%q},`+
+						`{"snapshot-id":2,"timestamp-ms":2000,"manifest-list":%q}`,
+					list1, list2),
+			},
+			metaJSONOpts{
+				snapshots: fmt.Sprintf(`{"snapshot-id":2,"timestamp-ms":2000,"manifest-list":%q}`, list2),
+			},
+			[]int64{1}))
+
+		assert.Contains(t, tio.files, dataKept)
+		assert.Contains(t, tio.files, dataZeroKept, "zero-count retained manifest must still be scanned")
+		assert.Contains(t, tio.files, dataRetLive)
+		assert.NotContains(t, tio.files, dataDelMixed)
+		assert.NotContains(t, tio.files, manExpired)
+		assert.NotContains(t, tio.files, list1)
+	})
+
+	t.Run("expired statistics puffin protected by v3 delete manifest DV", func(t *testing.T) {
+		const (
+			list1        = "s3://bucket/meta/snap-1.avro"
+			list2        = "s3://bucket/meta/snap-2.avro"
+			manRetDel    = "s3://bucket/meta/manifest-ret-dv.avro"
+			dataLive     = "s3://bucket/data/file-live.parquet"
+			sharedDVStat = "s3://bucket/stats/snap1-dv.puffin"
+			expiredStat  = "s3://bucket/stats/snap1-only.puffin"
+		)
+
+		tio := newTrackingCallsIO()
+		dataSchema := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "x", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		)
+		spec := iceberg.NewPartitionSpec()
+		snapID := int64(2)
+		seqNum := int64(2)
+
+		dvBuilder, err := iceberg.NewDataFileBuilder(
+			spec, iceberg.EntryContentPosDeletes, sharedDVStat, iceberg.PuffinFile,
+			nil, nil, nil, 1, 100,
+		)
+		require.NoError(t, err)
+		dvFile := dvBuilder.
+			ReferencedDataFile(dataLive).
+			ContentOffset(4).
+			ContentSizeInBytes(64).
+			Build()
+		dvEntry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, &snapID, dvFile).
+			DataSequenceNumber(seqNum).
+			Build()
+
+		var manBuf bytes.Buffer
+		mw, err := iceberg.NewManifestWriter(3, &manBuf, spec, dataSchema, snapID,
+			iceberg.WithManifestWriterContent(iceberg.ManifestContentDeletes))
+		require.NoError(t, err)
+		require.NoError(t, mw.Add(dvEntry))
+		require.NoError(t, mw.Close())
+		require.NoError(t, tio.WriteFile(context.Background(), manRetDel, manBuf.Bytes()))
+
+		mRetDV := iceberg.NewManifestBuilder(3, manRetDel, int64(manBuf.Len()), 0, snapID).
+			Content(iceberg.ManifestContentDeletes).
+			SequenceNumber(seqNum, seqNum).
+			AddedFiles(1).
+			AddedRows(1).
+			Build()
+
+		// Snapshot 1 has an empty manifest list (zero expired data files in Pass 2),
+		// so expired statistics paths are the sole candidates triggering Pass 3.
+		var list1Buf, list2Buf bytes.Buffer
+		seq1 := int64(1)
+		require.NoError(t, iceberg.WriteManifestList(3, &list1Buf, 1, nil, &seq1, 0, nil))
+		require.NoError(t, tio.WriteFile(context.Background(), list1, list1Buf.Bytes()))
+		require.NoError(t, iceberg.WriteManifestList(3, &list2Buf, snapID, nil, &seqNum, 0, []iceberg.ManifestFile{mRetDV}))
+		require.NoError(t, tio.WriteFile(context.Background(), list2, list2Buf.Bytes()))
+
+		tio.files[sharedDVStat] = []byte("puffin-dv")
+		tio.files[expiredStat] = []byte("puffin-stats")
+
+		buildV3Meta := func(snaps, stats string) Metadata {
+			raw := fmt.Sprintf(`{
+				"format-version": 3,
+				"table-uuid": "aaaaaaaa-aaaa-aaaa-aaaa-aaaaaaaaaaaa",
+				"location": "s3://bucket/table",
+				"last-sequence-number": 2,
+				"next-row-id": 0,
+				"last-updated-ms": 2000,
+				"last-column-id": 1,
+				"current-schema-id": 0,
+				"schemas": [{"type":"struct","schema-id":0,"fields":[{"id":1,"name":"x","required":true,"type":"long"}]}],
+				"default-spec-id": 0,
+				"partition-specs": [{"spec-id":0,"fields":[]}],
+				"last-partition-id": 0,
+				"default-sort-order-id": 0,
+				"sort-orders": [{"order-id":0,"fields":[]}],
+				"snapshots": [%s],
+				"statistics": [%s]
+			}`, snaps, stats)
+			meta, err := ParseMetadataString(raw)
+			require.NoError(t, err)
+
+			return meta
+		}
+
+		pre := buildV3Meta(
+			fmt.Sprintf(
+				`{"snapshot-id":1,"sequence-number":1,"timestamp-ms":1000,"manifest-list":%q,"first-row-id":0,"added-rows":0},`+
+					`{"snapshot-id":2,"sequence-number":2,"timestamp-ms":2000,"manifest-list":%q,"first-row-id":0,"added-rows":0}`,
+				list1, list2),
+			fmt.Sprintf(
+				`{"snapshot-id":1,"statistics-path":%q,"file-size-in-bytes":100,"file-footer-size-in-bytes":10,"blob-metadata":[]},`+
+					`{"snapshot-id":1,"statistics-path":%q,"file-size-in-bytes":100,"file-footer-size-in-bytes":10,"blob-metadata":[]}`,
+				sharedDVStat, expiredStat),
+		)
+		post := buildV3Meta(
+			fmt.Sprintf(`{"snapshot-id":2,"sequence-number":2,"timestamp-ms":2000,"manifest-list":%q,"first-row-id":0,"added-rows":0}`, list2),
+			"",
+		)
+
+		fsF := testFSF(tio)
+		update := NewRemoveSnapshotsUpdate([]int64{1}, true)
+		require.NoError(t, update.PostCommit(context.Background(),
+			New(Identifier{"ns", "tbl"}, pre, "metadata.json", fsF, nil),
+			New(Identifier{"ns", "tbl"}, post, "metadata.json", fsF, nil)))
+
+		assert.Contains(t, tio.files, sharedDVStat, "expired Puffin statistics file referenced by a live v3 DV must survive")
+		assert.NotContains(t, tio.files, expiredStat)
+		assert.NotContains(t, tio.files, list1)
+		assert.Equal(t, 1, tio.openCount[manRetDel], "retained delete manifest must be scanned when unretained statistics paths remain")
+	})
+}
+
+func TestRemoveSnapshotsPostCommitPreCanceledContext(t *testing.T) {
+	tio := newTrackingCallsIO()
+	m1 := writeManifest(t, tio.trackingIO, 1, 1, "s3://bucket/meta/manifest-1.avro", "s3://bucket/data/file-1.parquet")
+	writeManifestList(t, tio.trackingIO, 1, "s3://bucket/meta/snap-1.avro", []iceberg.ManifestFile{m1})
+	tio.files["s3://bucket/data/file-1.parquet"] = []byte("data")
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	err := runRemoveSnapshotsPostCommit(t, ctx, tio,
+		metaJSONOpts{snapshots: `{"snapshot-id":1,"timestamp-ms":1000,"manifest-list":"s3://bucket/meta/snap-1.avro"}`},
+		metaJSONOpts{},
+		[]int64{1})
+	require.ErrorIs(t, err, context.Canceled)
+	assert.Empty(t, tio.openCount)
+	assert.Empty(t, tio.removeCount)
+}
+
+func TestRemoveSnapshotsPostCommitReadErrorCancelsAndDeletesNothing(t *testing.T) {
+	tests := []struct {
+		name        string
+		missingPath string
+		blockPath   string
+	}{
+		{
+			name:        "manifest list error",
+			missingPath: "s3://bucket/meta/snap-1.avro",
+			blockPath:   "s3://bucket/meta/snap-2.avro",
+		},
+		{
+			name:        "expired manifest error",
+			missingPath: "s3://bucket/meta/manifest-exp-1.avro",
+			blockPath:   "s3://bucket/meta/manifest-exp-2.avro",
+		},
+		{
+			name:        "retained manifest error",
+			missingPath: "s3://bucket/meta/manifest-ret-1.avro",
+			blockPath:   "s3://bucket/meta/manifest-ret-2.avro",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			blockStarted := make(chan struct{})
+			var startOnce sync.Once
+			var blockedErr atomic.Value
+
+			obs := &openHookIO{
+				trackingCallsIO: newTrackingCallsIO(),
+				onOpen: func(ctx context.Context, name string) error {
+					switch name {
+					case tt.blockPath:
+						startOnce.Do(func() { close(blockStarted) })
+						<-ctx.Done()
+						blockedErr.Store(ctx.Err())
+
+						return ctx.Err()
+					case tt.missingPath:
+						select {
+						case <-blockStarted:
+						case <-ctx.Done():
+							return ctx.Err()
+						}
+
+						return fs.ErrNotExist
+					}
+
+					return nil
+				},
+			}
+
+			mExp1 := writeManifest(t, obs.trackingIO, 1, 1, "s3://bucket/meta/manifest-exp-1.avro", "s3://bucket/data/exp-1.parquet")
+			mExp2 := writeManifest(t, obs.trackingIO, 2, 2, "s3://bucket/meta/manifest-exp-2.avro", "s3://bucket/data/exp-2.parquet")
+			mRet1 := writeManifest(t, obs.trackingIO, 3, 3, "s3://bucket/meta/manifest-ret-1.avro", "s3://bucket/data/ret-1.parquet")
+			mRet2 := writeManifest(t, obs.trackingIO, 4, 4, "s3://bucket/meta/manifest-ret-2.avro", "s3://bucket/data/ret-2.parquet")
+			writeManifestList(t, obs.trackingIO, 1, "s3://bucket/meta/snap-1.avro", []iceberg.ManifestFile{mExp1})
+			writeManifestList(t, obs.trackingIO, 2, "s3://bucket/meta/snap-2.avro", []iceberg.ManifestFile{mExp2})
+			writeManifestList(t, obs.trackingIO, 3, "s3://bucket/meta/snap-3.avro", []iceberg.ManifestFile{mRet1})
+			writeManifestList(t, obs.trackingIO, 4, "s3://bucket/meta/snap-4.avro", []iceberg.ManifestFile{mRet2})
+			for _, p := range []string{
+				"s3://bucket/data/exp-1.parquet",
+				"s3://bucket/data/exp-2.parquet",
+				"s3://bucket/data/ret-1.parquet",
+				"s3://bucket/data/ret-2.parquet",
+			} {
+				obs.files[p] = []byte("data")
+			}
+
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+
+			err := runRemoveSnapshotsPostCommit(t, ctx, obs,
+				metaJSONOpts{
+					snapshots: `{"snapshot-id":1,"timestamp-ms":1000,"manifest-list":"s3://bucket/meta/snap-1.avro"},` +
+						`{"snapshot-id":2,"timestamp-ms":2000,"manifest-list":"s3://bucket/meta/snap-2.avro"},` +
+						`{"snapshot-id":3,"timestamp-ms":3000,"manifest-list":"s3://bucket/meta/snap-3.avro"},` +
+						`{"snapshot-id":4,"timestamp-ms":4000,"manifest-list":"s3://bucket/meta/snap-4.avro"}`,
+				},
+				metaJSONOpts{
+					snapshots: `{"snapshot-id":3,"timestamp-ms":3000,"manifest-list":"s3://bucket/meta/snap-3.avro"},` +
+						`{"snapshot-id":4,"timestamp-ms":4000,"manifest-list":"s3://bucket/meta/snap-4.avro"}`,
+				},
+				[]int64{1, 2})
+			require.ErrorIs(t, err, fs.ErrNotExist)
+			require.NoError(t, ctx.Err(), "parent context must not have timed out")
+			assert.Empty(t, obs.removeCount)
+			gotErr, ok := blockedErr.Load().(error)
+			require.True(t, ok, "in-flight sibling read should observe cancellation")
+			assert.ErrorIs(t, gotErr, context.Canceled)
+		})
+	}
+}
+
+type bulkHookIO struct {
+	*openHookIO
+	onDeleteFiles func(ctx context.Context, paths []string) ([]string, error)
+	bulkCalls     atomic.Int32
+}
+
+func (b *bulkHookIO) DeleteFiles(ctx context.Context, paths []string) ([]string, error) {
+	b.bulkCalls.Add(1)
+	if b.onDeleteFiles != nil {
+		return b.onDeleteFiles(ctx, paths)
+	}
+
+	return paths, nil
+}
+
+func TestRemoveSnapshotsPostCommitDeleteCancellationAndBulkFallback(t *testing.T) {
+	setupTwoSnapshots := func(t *testing.T, tio *trackingIO) (metaJSONOpts, metaJSONOpts) {
+		t.Helper()
+		m1 := writeManifest(t, tio, 1, 1, "s3://bucket/meta/manifest-1.avro", "s3://bucket/data/file-1.parquet")
+		m2 := writeManifest(t, tio, 2, 2, "s3://bucket/meta/manifest-2.avro", "s3://bucket/data/file-2.parquet")
+		writeManifestList(t, tio, 1, "s3://bucket/meta/snap-1.avro", []iceberg.ManifestFile{m1})
+		writeManifestList(t, tio, 2, "s3://bucket/meta/snap-2.avro", []iceberg.ManifestFile{m2})
+		tio.files["s3://bucket/data/file-1.parquet"] = []byte("data")
+		tio.files["s3://bucket/data/file-2.parquet"] = []byte("data")
+
+		return metaJSONOpts{
+				snapshots: `{"snapshot-id":1,"timestamp-ms":1000,"manifest-list":"s3://bucket/meta/snap-1.avro"},` +
+					`{"snapshot-id":2,"timestamp-ms":2000,"manifest-list":"s3://bucket/meta/snap-2.avro"}`,
+			},
+			metaJSONOpts{
+				snapshots: `{"snapshot-id":2,"timestamp-ms":2000,"manifest-list":"s3://bucket/meta/snap-2.avro"}`,
+			}
+	}
+
+	t.Run("pre-delete cancellation skips physical deletion", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		bio := &bulkHookIO{
+			openHookIO: &openHookIO{
+				trackingCallsIO: newTrackingCallsIO(),
+				onOpen: func(_ context.Context, name string) error {
+					if name == "s3://bucket/meta/manifest-2.avro" {
+						cancel()
+					}
+
+					return nil
+				},
+			},
+		}
+		preOpts, postOpts := setupTwoSnapshots(t, bio.trackingIO)
+
+		err := runRemoveSnapshotsPostCommit(t, ctx, bio, preOpts, postOpts, []int64{1})
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Zero(t, bio.bulkCalls.Load())
+		assert.Empty(t, bio.removeCount)
+	})
+
+	t.Run("canceled bulk delete skips per-key fallback", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		bio := &bulkHookIO{
+			openHookIO: &openHookIO{trackingCallsIO: newTrackingCallsIO()},
+			onDeleteFiles: func(_ context.Context, _ []string) ([]string, error) {
+				cancel()
+
+				return nil, context.Canceled
+			},
+		}
+		preOpts, postOpts := setupTwoSnapshots(t, bio.trackingIO)
+
+		err := runRemoveSnapshotsPostCommit(t, ctx, bio, preOpts, postOpts, []int64{1})
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, int32(1), bio.bulkCalls.Load())
+		assert.Empty(t, bio.removeCount)
+	})
+
+	t.Run("bulk delete error with all paths reported deleted is not discarded", func(t *testing.T) {
+		sentinel := errors.New("bulk delete error")
+		bio := &bulkHookIO{
+			openHookIO: &openHookIO{trackingCallsIO: newTrackingCallsIO()},
+			onDeleteFiles: func(_ context.Context, paths []string) ([]string, error) {
+				return paths, sentinel
+			},
+		}
+		preOpts, postOpts := setupTwoSnapshots(t, bio.trackingIO)
+
+		err := runRemoveSnapshotsPostCommit(t, context.Background(), bio, preOpts, postOpts, []int64{1})
+		require.ErrorIs(t, err, sentinel)
+		assert.Equal(t, int32(1), bio.bulkCalls.Load())
+		assert.Empty(t, bio.removeCount)
+	})
+
+	t.Run("bulk delete partial failure succeeds when fallback removes missed path", func(t *testing.T) {
+		sentinel := errors.New("partial bulk failure")
+		var bio *bulkHookIO
+		bio = &bulkHookIO{
+			openHookIO: &openHookIO{trackingCallsIO: newTrackingCallsIO()},
+			onDeleteFiles: func(_ context.Context, paths []string) ([]string, error) {
+				for _, p := range paths[:len(paths)-1] {
+					delete(bio.files, p)
+				}
+
+				return paths[:len(paths)-1], sentinel
+			},
+		}
+		preOpts, postOpts := setupTwoSnapshots(t, bio.trackingIO)
+
+		require.NoError(t, runRemoveSnapshotsPostCommit(t, context.Background(), bio, preOpts, postOpts, []int64{1}))
+		assert.Equal(t, int32(1), bio.bulkCalls.Load())
+		assert.Len(t, bio.removeCount, 1)
+	})
+
+	t.Run("per-key remove loop stops promptly on cancellation", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		var removes atomic.Int32
+		obs := &openHookIO{
+			trackingCallsIO: newTrackingCallsIO(),
+			onRemove: func(_ context.Context, _ string) error {
+				removes.Add(1)
+				cancel()
+
+				return nil
+			},
+		}
+		preOpts, postOpts := setupTwoSnapshots(t, obs.trackingIO)
+
+		err := runRemoveSnapshotsPostCommit(t, ctx, obs, preOpts, postOpts, []int64{1})
+		require.ErrorIs(t, err, context.Canceled)
+		assert.Equal(t, int32(1), removes.Load())
+	})
 }
 
 func TestUnmarshalUpdates(t *testing.T) {
