@@ -1601,7 +1601,6 @@ func WithDictionaryColumns(names ...string) ScanOption {
 	}
 }
 
-
 // WithArrowBufferReuse lets [Scan.ReadTasks] and [Scan.ToArrowRecords] reuse
 // released buffers when using Arrow's Go allocator. Each read can cache up to
 // 8 MiB until iteration ends. Callers can retain record batches after iteration.
