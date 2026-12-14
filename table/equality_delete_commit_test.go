@@ -129,6 +129,39 @@ func TestCommitEqualityDeletesPartitioned(t *testing.T) {
 		"records spanning two partitions must yield two equality delete files")
 }
 
+// TestCommitEqualityDeletesRejectsNullsInRequiredKey checks that a null in a
+// required key column fails the write for both writer paths. Written as 0, it
+// would delete the row with id = 0 instead.
+func TestCommitEqualityDeletesRejectsNullsInRequiredKey(t *testing.T) {
+	partitionedSc, err := table.SchemaToArrowSchema(iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "category", Type: iceberg.PrimitiveTypes.String, Required: true},
+	), nil, true, false)
+	require.NoError(t, err)
+
+	tests := []struct {
+		name string
+		tbl  func(*testing.T) *table.Table
+		sc   *arrow.Schema
+		rows string
+	}{
+		{"unpartitioned", newEqDeleteReadTestTable, idKeyArrowSchema(t), `[{"id": null}]`},
+		{"partitioned", newPartitionedEqDeleteTestTable, partitionedSc, `[{"id": null, "category": "books"}]`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			records, release := makeEqDeleteRecords(t, tt.sc, tt.rows)
+			defer release()
+
+			tx := tt.tbl(t).NewTransaction()
+			err := tx.CommitEqualityDeletes(t.Context(), []int{1}, records, nil)
+			require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+			assert.ErrorContains(t, err, "cannot write null values to required field id")
+		})
+	}
+}
+
 // TestCommitEqualityDeletesRejectsV1 proves the format-version gate is
 // inherited from WriteEqualityDeletes without a second validation path.
 func TestCommitEqualityDeletesRejectsV1(t *testing.T) {

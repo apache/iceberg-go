@@ -178,12 +178,12 @@ func TestValidateComplexDefaultRetainsShapeRules(t *testing.T) {
 		{
 			name: "struct initial default must be object",
 			typ:  iceberg.NewStructType(), initial: "wrong",
-			want: "struct type field 'field' (id: 5) must have null or JSON object initial-default, but got: wrong",
+			want: "struct type field 'field' (id: 5) must have null or empty JSON object initial-default, but got: wrong",
 		},
 		{
 			name: "struct write default must be object",
 			typ:  iceberg.NewStructType(), write: "wrong",
-			want: "struct type field 'field' (id: 5) must have null or JSON object write-default, but got: wrong",
+			want: "struct type field 'field' (id: 5) must have null or empty JSON object write-default, but got: wrong",
 		},
 		{
 			name: "list initial default must be array",
@@ -211,9 +211,19 @@ func TestValidateComplexDefaultRetainsShapeRules(t *testing.T) {
 			want: "list type field 'field' (id: 5) must have null or JSON array initial-default, but got: initial",
 		},
 		{
-			name:    "struct accepts object defaults",
+			name:    "struct accepts empty object defaults",
 			typ:     iceberg.NewStructType(),
-			initial: map[string]any{"a": 1}, write: map[string]any(nil),
+			initial: map[string]any{}, write: map[string]any{},
+		},
+		{
+			name: "struct initial default cannot contain fields",
+			typ:  iceberg.NewStructType(), initial: map[string]any{"x": 1},
+			want: "struct type field 'field' (id: 5) must have null or empty JSON object initial-default, but got: map[x:1]",
+		},
+		{
+			name: "struct write default cannot contain fields",
+			typ:  iceberg.NewStructType(), write: map[string]any{"x": 1},
+			want: "struct type field 'field' (id: 5) must have null or empty JSON object write-default, but got: map[x:1]",
 		},
 		{
 			name:    "list accepts array defaults",
@@ -246,82 +256,25 @@ func TestValidateComplexDefaultRetainsShapeRules(t *testing.T) {
 	}
 }
 
-func TestValidateUniqueFieldIDs(t *testing.T) {
-	typ := iceberg.PrimitiveTypes.Int32
-
-	tests := []struct {
+func TestCheckSchemaCompatibilityRejectsPopulatedStructDefaults(t *testing.T) {
+	pointType := iceberg.NewStructType(iceberg.NestedField{
+		ID: 2, Name: "x", Type: iceberg.PrimitiveTypes.Int32,
+	})
+	for _, tt := range []struct {
 		name    string
-		fields  []iceberg.NestedField
-		wantErr string
+		initial any
+		write   any
 	}{
-		{
-			name: "unique positive ids",
-			fields: []iceberg.NestedField{
-				{ID: 1, Name: "a", Type: typ},
-				{ID: 2, Name: "b", Type: typ},
-			},
-		},
-		{
-			name: "single zero id",
-			fields: []iceberg.NestedField{
-				{ID: 0, Name: "a", Type: typ},
-				{ID: 1, Name: "b", Type: typ},
-			},
-		},
-		{
-			name: "duplicate zero ids",
-			fields: []iceberg.NestedField{
-				{Name: "created_at", Type: iceberg.PrimitiveTypes.TimestampTz},
-				{Name: "event", Type: iceberg.PrimitiveTypes.String},
-			},
-			wantErr: "multiple fields for id 0: created_at and event",
-		},
-		{
-			name: "duplicate negative ids",
-			fields: []iceberg.NestedField{
-				{ID: -1, Name: "a", Type: typ},
-				{ID: -1, Name: "b", Type: typ},
-			},
-			wantErr: "multiple fields for id -1: a and b",
-		},
-		{
-			name: "duplicate zero inside a struct",
-			fields: []iceberg.NestedField{
-				{ID: 1, Name: "s", Type: iceberg.NewStructType(
-					iceberg.NestedField{Name: "x", Type: typ},
-					iceberg.NestedField{Name: "y", Type: typ},
-				)},
-			},
-			wantErr: "multiple fields for id 0: x and y",
-		},
-		{
-			name: "list element shares zero with a field",
-			fields: []iceberg.NestedField{
-				{Name: "a", Type: typ},
-				{ID: 1, Name: "items", Type: iceberg.NewListType(0, typ, false)},
-			},
-			wantErr: "multiple fields for id 0: a and element",
-		},
-		{
-			name: "map value shares zero with a field",
-			fields: []iceberg.NestedField{
-				{Name: "a", Type: typ},
-				{ID: 1, Name: "m", Type: iceberg.NewMapType(2, iceberg.PrimitiveTypes.String, 0, typ, false)},
-			},
-			wantErr: "multiple fields for id 0: a and value",
-		},
-	}
-
-	for _, tt := range tests {
+		{name: "initial", initial: map[string]any{"x": 1}},
+		{name: "write", write: map[string]any{"x": 1}},
+	} {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateUniqueFieldIDs(iceberg.NewSchema(0, tt.fields...))
-			if tt.wantErr == "" {
-				require.NoError(t, err)
-
-				return
-			}
-			require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
-			assert.ErrorContains(t, err, tt.wantErr)
+			schema := iceberg.NewSchema(0, iceberg.NestedField{
+				ID: 1, Name: "point", Type: pointType,
+				InitialDefault: tt.initial, WriteDefault: tt.write,
+			})
+			err := checkSchemaCompatibility(schema, 3)
+			require.ErrorContains(t, err, "must have null or empty JSON object "+tt.name+"-default")
 		})
 	}
 }

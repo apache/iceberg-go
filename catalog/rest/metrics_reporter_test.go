@@ -270,19 +270,14 @@ func TestRESTMetricsReporterEscapesFullPath(t *testing.T) {
 // for a token source that refreshes between reports.
 type rotatingAuthManager struct{ n atomic.Int32 }
 
-func (m *rotatingAuthManager) AuthHeader() (string, string, error) {
+func (m *rotatingAuthManager) AuthHeader(context.Context) (string, string, error) {
 	return "Authorization", fmt.Sprintf("Bearer tok-%d", m.n.Add(1)), nil
 }
 
-// ctxAuthManager records whether the context-aware path was taken and returns a
-// header value identifying which method produced it.
+// ctxAuthManager records whether it was called with a live context.
 type ctxAuthManager struct{ usedContext atomic.Bool }
 
-func (m *ctxAuthManager) AuthHeader() (string, string, error) {
-	return "Authorization", "context-free", nil
-}
-
-func (m *ctxAuthManager) AuthHeaderWithContext(ctx context.Context) (string, string, error) {
+func (m *ctxAuthManager) AuthHeader(ctx context.Context) (string, string, error) {
 	if err := ctx.Err(); err != nil {
 		return "", "", err
 	}
@@ -405,10 +400,10 @@ func TestRESTMetricsReporterRefetchesCredentialPerReport(t *testing.T) {
 		"each report must fetch a fresh credential, got %v", seen)
 }
 
-// TestSessionTransportPrefersContextAuthManager proves sessionTransport uses the
-// context-aware auth path when the manager implements ContextAuthManager, so a
-// request deadline can bound the auth step.
-func TestSessionTransportPrefersContextAuthManager(t *testing.T) {
+// TestSessionTransportPassesContextToAuthManager proves sessionTransport passes
+// the request context to the auth manager, so a request deadline can bound the
+// auth step.
+func TestSessionTransportPassesContextToAuthManager(t *testing.T) {
 	received := make(chan capturedRequest, 1)
 	auth := &ctxAuthManager{}
 	rep := reporterWithSession(t, auth, &captureTransport{ch: received})
@@ -418,7 +413,7 @@ func TestSessionTransportPrefersContextAuthManager(t *testing.T) {
 	select {
 	case req := <-received:
 		assert.Equal(t, "with-context", req.header.Get("Authorization"),
-			"the context-aware auth path must be preferred")
+			"the auth manager must receive the request context")
 		assert.True(t, auth.usedContext.Load())
 	case <-time.After(3 * time.Second):
 		t.Fatal("timed out waiting for the async metrics POST")

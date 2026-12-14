@@ -288,12 +288,6 @@ func resolveArrowField(refs arrowFieldRefsByID, fieldID int, fieldName, filePath
 	return arrowFieldRef{}, fmt.Errorf("equality field ID %d (%s) not found in %s", fieldID, fieldName, location)
 }
 
-func arrowArrayAtField(record arrow.RecordBatch, ref arrowFieldRef, fieldID int, fieldName, filePath string) (arrow.Array, error) {
-	result, _, err := arrowArraysAtField(record, ref, fieldID, fieldName, filePath)
-
-	return result, err
-}
-
 func arrowArraysAtField(record arrow.RecordBatch, ref arrowFieldRef, fieldID int, fieldName, filePath string) (arrow.Array, []arrow.Array, error) {
 	location := filePath
 	if location == "" {
@@ -356,7 +350,25 @@ func makeArrowFieldEncoderWithTypes(
 	}
 
 	var release func()
-	if !sourceType.Equals(targetType) {
+	if canDowncastTimestampPrecision(sourceType, targetType, true) {
+		// A nanosecond column under a microsecond table column, such as Spark
+		// INT96, keys on the microseconds the scan projects it to. This holds
+		// for data files and equality delete files alike, on every format
+		// version.
+		arrowType, err := TypeToArrowType(targetType, false, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		values, okValues := column.(*array.Timestamp)
+		targetArrowType, okTarget := arrowType.(*arrow.TimestampType)
+		if !okValues || !okTarget {
+			return nil, nil, fmt.Errorf("%w: equality delete field %d (%s) is %s, not a timestamp",
+				iceberg.ErrInvalidArgument, fieldID, fieldName, column.DataType())
+		}
+		floored := floorTimestampNanosecondsToMicroseconds(compute.GetAllocator(ctx), values, targetArrowType)
+		column = floored
+		release = floored.Release
+	} else if !sourceType.Equals(targetType) {
 		// Iceberg v3 permits date-to-timestamp promotions, which PromoteType
 		// does not handle; use the same exception as schema projection.
 		if !canPromoteDateToTimestamp(sourceType, targetType) {
@@ -575,7 +587,7 @@ func equalityDeleteReadSchema(
 
 	fields := mergeEqualityProjectionFields(fileSchema.Fields(), missing)
 
-	return iceberg.NewSchemaWithIdentifiers(fileSchema.ID, fileSchema.IdentifierFieldIDs, fields...), nil
+	return iceberg.NewSchemaWithIdentifiers(fileSchema.ID, fileSchema.IdentifierFieldIDs(), fields...), nil
 }
 
 func mergeEqualityProjectionFields(
@@ -1212,7 +1224,7 @@ func readEqualityDeleteFile(ctx context.Context, fs iceio.IO, tableSchema *icebe
 	if hasFieldIDs {
 		fieldRefsByID = resolveArrowFieldsByMetadata(projectedSchema, fieldIDs)
 	} else {
-		fileSchema, err = ArrowSchemaToIcebergWithOptions(projectedSchema, ArrowToIcebergOptions{
+		fileSchema, err = dataFileSchemaToIceberg(projectedSchema, ArrowToIcebergOptions{
 			NameMapping: nameMapping,
 			TableSchema: tableSchema,
 		})
@@ -1955,6 +1967,103 @@ func (m *equalityDeleteMask) applySingleBytesDictionary(
 	return true
 }
 
+const (
+	dictionaryEntryUnknown uint8 = iota
+	dictionaryEntryKept
+	dictionaryEntryDeleted
+)
+
+// dictionaryEntryMemo caches one delete set's results across a file's
+// batches while they share a dictionary object. Batches must be filtered one
+// at a time. Holding the dictionary without Retain still prevents its address
+// from being reused, and on a match the current batch keeps it alive. Reuse
+// relies on Arrow arrays being immutable.
+type dictionaryEntryMemo struct {
+	dict    arrow.ArrayData
+	results []uint8
+}
+
+// apply looks up each dictionary entry that a row references at most once
+// per dictionary. It returns false, leaving m unchanged, for value types other
+// than string and binary.
+func (c *dictionaryEntryMemo) apply(
+	m *equalityDeleteMask,
+	column *array.Dictionary,
+	deleteSet *singleBytesEqualityDeleteSet,
+	mem memory.Allocator,
+) bool {
+	switch d := column.Dictionary().(type) {
+	case *array.String:
+		applyDictionaryEntryResults(m, column, d, d.ValueOffsets(), d.ValueBytes(), deleteSet, mem, c.resultsFor(column))
+	case *array.LargeString:
+		applyDictionaryEntryResults(m, column, d, d.ValueOffsets(), d.ValueBytes(), deleteSet, mem, c.resultsFor(column))
+	case *array.Binary:
+		applyDictionaryEntryResults(m, column, d, d.ValueOffsets(), d.ValueBytes(), deleteSet, mem, c.resultsFor(column))
+	case *array.LargeBinary:
+		applyDictionaryEntryResults(m, column, d, d.ValueOffsets(), d.ValueBytes(), deleteSet, mem, c.resultsFor(column))
+	default:
+		return false
+	}
+
+	return true
+}
+
+// resultsFor returns zeroed per-entry results sized to column's dictionary,
+// reusing them while they belong to the same dictionary data.
+func (c *dictionaryEntryMemo) resultsFor(column *array.Dictionary) []uint8 {
+	if data := column.Data().Dictionary(); c.dict != data {
+		c.dict = data
+		n := column.Dictionary().Len()
+		c.results = slices.Grow(c.results[:0], n)[:n]
+		clear(c.results)
+	}
+
+	return c.results
+}
+
+func applyDictionaryEntryResults[Offset ~int32 | ~int64](
+	m *equalityDeleteMask,
+	column *array.Dictionary,
+	dict arrow.Array,
+	offsets []Offset,
+	data []byte,
+	deleteSet *singleBytesEqualityDeleteSet,
+	mem memory.Allocator,
+	results []uint8,
+) {
+	numRows := column.Len()
+	baseOffset := offsets[0]
+	for row := range numRows {
+		if m.bits != nil && !bitutil.BitIsSet(m.bits, row) {
+			continue
+		}
+		if column.IsNull(row) {
+			if !deleteSet.hasNull {
+				continue
+			}
+		} else {
+			entry := column.GetValueIndex(row)
+			result := results[entry]
+			if result == dictionaryEntryUnknown {
+				result = dictionaryEntryKept
+				if dict.IsNull(entry) {
+					if deleteSet.hasNull {
+						result = dictionaryEntryDeleted
+					}
+				} else if _, deleted := deleteSet.keys[string(data[offsets[entry]-baseOffset:offsets[entry+1]-baseOffset])]; deleted {
+					result = dictionaryEntryDeleted
+				}
+				results[entry] = result
+			}
+			if result != dictionaryEntryDeleted {
+				continue
+			}
+		}
+		m.ensure(mem, numRows)
+		bitutil.ClearBit(m.bits, row)
+	}
+}
+
 // applySingleInt32 returns false for other physical Arrow types, so callers
 // can preserve the generic key encoder for schema evolution.
 func (m *equalityDeleteMask) applySingleInt32(
@@ -2053,6 +2162,8 @@ func processEqualityDeletesColumnarForFile(ctx context.Context, eqDeleteSets []*
 		}
 	}
 
+	var dictMemos []dictionaryEntryMemo
+
 	return func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
 		defer r.Release()
 
@@ -2083,6 +2194,14 @@ func processEqualityDeletesColumnarForFile(ctx context.Context, eqDeleteSets []*
 				}
 				if bytesSet != nil && mask.applySingleBytes(column, bytesSet, mem) {
 					continue
+				}
+				if dictColumn, ok := column.(*array.Dictionary); ok && bytesSet != nil {
+					if dictMemos == nil {
+						dictMemos = make([]dictionaryEntryMemo, len(eqDeleteSets))
+					}
+					if dictMemos[setIdx].apply(&mask, dictColumn, bytesSet, mem) {
+						continue
+					}
 				}
 			}
 

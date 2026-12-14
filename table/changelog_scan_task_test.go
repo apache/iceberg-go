@@ -34,6 +34,49 @@ func changelogTestDataFile(t *testing.T, path string, content iceberg.ManifestEn
 	return b.Build()
 }
 
+type changelogTestFile struct{ iceberg.DataFile }
+
+func TestChangelogTaskConstructorsInitializeFullFileRangeAndRowLineage(t *testing.T) {
+	builder, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec,
+		iceberg.EntryContentData, "data/lineage.parquet", iceberg.ParquetFile,
+		nil, nil, nil, 10, 1024)
+	require.NoError(t, err)
+	data := builder.FirstRowID(123).Build()
+
+	for _, tc := range []struct {
+		name    string
+		newTask func(iceberg.DataFile) (ChangelogScanTask, error)
+	}{
+		{"added rows", func(file iceberg.DataFile) (ChangelogScanTask, error) {
+			return NewAddedRowsScanTask(file, nil, 0, 1)
+		}},
+		{"deleted data file", func(file iceberg.DataFile) (ChangelogScanTask, error) {
+			return NewDeletedDataFileScanTask(file, nil, 0, 1)
+		}},
+		{"deleted rows", func(file iceberg.DataFile) (ChangelogScanTask, error) {
+			return NewDeletedRowsScanTask(file, nil, nil, 0, 1)
+		}},
+	} {
+		t.Run(tc.name+"/range and lineage", func(t *testing.T) {
+			task, err := tc.newTask(data)
+			require.NoError(t, err)
+			scan := task.ScanTask()
+			require.Zero(t, scan.Start)
+			require.Equal(t, data.FileSizeBytes(), scan.Length)
+			require.Equal(t, data.FirstRowID(), scan.FirstRowID)
+		})
+		t.Run(tc.name+"/nil file", func(t *testing.T) {
+			_, err := tc.newTask(nil)
+			require.ErrorIs(t, err, ErrInvalidMetadata)
+		})
+		t.Run(tc.name+"/typed nil file", func(t *testing.T) {
+			var file *changelogTestFile
+			_, err := tc.newTask(file)
+			require.ErrorIs(t, err, ErrInvalidMetadata)
+		})
+	}
+}
+
 func TestAddedRowsScanTaskAppliesSameSnapshotDeletes(t *testing.T) {
 	data := changelogTestDataFile(t, "data/f1.parquet", iceberg.EntryContentData, iceberg.ParquetFile)
 	posDel := changelogTestDataFile(t, "deletes/d1.parquet", iceberg.EntryContentPosDeletes, iceberg.ParquetFile)

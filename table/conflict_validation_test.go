@@ -32,8 +32,8 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/internal"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -113,6 +113,7 @@ func runPosDeleteConflictCheck(t *testing.T, rewrittenFiles []iceberg.DataFile, 
 		SnapshotID:     writerBaseID,
 		SequenceNumber: 1,
 		TimestampMs:    baseMeta.LastUpdatedMillis() + 1,
+		ManifestList:   "s3://test/conflict-base-manifest-list.avro",
 		Summary:        &Summary{Operation: OpAppend},
 	}
 	require.NoError(t, baseBuilder.AddSnapshot(&baseSnap))
@@ -240,6 +241,16 @@ func newConflictTestMetadata(t *testing.T, branchHead *int64) Metadata {
 // need to drive doCommit's retry budget knobs.
 func newConflictTestMetadataWithProps(t *testing.T, branchHead *int64, extraProps iceberg.Properties) Metadata {
 	t.Helper()
+
+	return newConflictTestMetadataWithPropsAndWriter(t, branchHead, extraProps, func(snapshotID int64) string {
+		return writeTestManifestList(t, t.TempDir(), snapshotID, nil)
+	})
+}
+
+// newConflictTestMetadataWithPropsAndWriter lets tests write the fixture's
+// manifest list through the same IO used when reading the table.
+func newConflictTestMetadataWithPropsAndWriter(t *testing.T, branchHead *int64, extraProps iceberg.Properties, writeList func(int64) string) Metadata {
+	t.Helper()
 	schema := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
 	)
@@ -261,6 +272,7 @@ func newConflictTestMetadataWithProps(t *testing.T, branchHead *int64, extraProp
 		SnapshotID:     *branchHead,
 		SequenceNumber: 1,
 		TimestampMs:    meta.LastUpdatedMillis() + 1,
+		ManifestList:   writeList(*branchHead),
 		Summary:        &Summary{Operation: OpAppend},
 	}
 	require.NoError(t, builder.AddSnapshot(&snap))
@@ -293,6 +305,7 @@ func newConflictTestMetadataWithChain(t *testing.T, ids []int64) Metadata {
 			SnapshotID:     id,
 			SequenceNumber: int64(i + 1),
 			TimestampMs:    meta.LastUpdatedMillis() + int64(i+1),
+			ManifestList:   writeTestManifestList(t, t.TempDir(), id, nil),
 			Summary:        &Summary{Operation: OpAppend},
 		}
 		if i > 0 {
@@ -555,7 +568,7 @@ func TestCanonicalPartitionKey(t *testing.T) {
 		{"string", map[int]any{1: "x"}, map[int]any{1: "y"}},
 		{"string vs its bytes", map[int]any{1: "x"}, map[int]any{1: []byte("x")}},
 		{"bytes", map[int]any{1: []byte{0xde}}, map[int]any{1: []byte{0xad}}},
-		{"uuid", map[int]any{1: sampleUUID}, map[int]any{1: uuid.Nil}},
+		{"uuid", map[int]any{1: sampleUUID}, map[int]any{1: uuid.UUID{}}},
 		{"decimal value", map[int]any{1: dec}, map[int]any{1: decOther}},
 		{"decimal scale", map[int]any{1: dec}, map[int]any{1: decOtherScale}},
 		{"different field ids", map[int]any{1: int64(1)}, map[int]any{2: int64(1)}},
@@ -769,8 +782,8 @@ func TestValidateAddedDataFilesMatchingFilter_NoConcurrent(t *testing.T) {
 	ctx, err := newConflictContext(t.Context(), meta, meta, MainBranch, nil, true)
 	require.NoError(t, err)
 
-	require.NoError(t, validateAddedDataFilesMatchingFilter(ctx, iceberg.AlwaysTrue{}))
-	require.NoError(t, validateAddedDataFilesMatchingFilter(ctx, nil))
+	require.NoError(t, validateAddedDataFilesMatchingFilter(ctx, iceberg.AlwaysTrue{}, ctx.caseSensitive))
+	require.NoError(t, validateAddedDataFilesMatchingFilter(ctx, nil, ctx.caseSensitive))
 }
 
 func TestValidateAddedDataFilesMatchingFilterUsesFileMetrics(t *testing.T) {
@@ -795,7 +808,7 @@ func TestValidateAddedDataFilesMatchingFilterUsesFileMetrics(t *testing.T) {
 			ctx := buildPartitionedContext(t, base, listPath, baseID, concID)
 
 			err := validateAddedDataFilesMatchingFilter(ctx,
-				iceberg.EqualTo(iceberg.Reference("id"), int64(5)))
+				iceberg.EqualTo(iceberg.Reference("id"), int64(5)), ctx.caseSensitive)
 			if tt.wantConflict {
 				require.ErrorIs(t, err, ErrConflictingDataFiles)
 			} else {
@@ -815,7 +828,7 @@ func TestValidateAddedDataFilesMatchingFilterWithMissingBounds(t *testing.T) {
 	ctx := buildPartitionedContext(t, base, listPath, baseID, concID)
 
 	err := validateAddedDataFilesMatchingFilter(ctx,
-		iceberg.EqualTo(iceberg.Reference("id"), int64(5)))
+		iceberg.EqualTo(iceberg.Reference("id"), int64(5)), ctx.caseSensitive)
 	require.ErrorIs(t, err, ErrConflictingDataFiles,
 		"missing bounds must not make a data file look non-conflicting")
 }
@@ -1018,7 +1031,7 @@ func TestConflictValidationSharesManifestAfterDataFileEarlyExit(t *testing.T) {
 	require.NoError(t, err)
 
 	require.NoError(t, validateDataFilesExist(ctx, []string{dataPath}))
-	err = validateAddedDataFilesMatchingFilter(ctx, iceberg.AlwaysTrue{})
+	err = validateAddedDataFilesMatchingFilter(ctx, iceberg.AlwaysTrue{}, ctx.caseSensitive)
 	require.ErrorIs(t, err, ErrConflictingDataFiles)
 
 	assert.Equal(t, 1, tio.openCount[manifestListPath])
