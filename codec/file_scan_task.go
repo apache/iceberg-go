@@ -32,9 +32,10 @@ import (
 
 // EncodeFileScanTask encodes a FileScanTask for cross-process transport.
 // Each carried DataFile is encoded with [EncodeDataFile] and wrapped in
-// a small record that also carries the scan range and v3 row lineage. The
-// planning snapshot ID and task residual are appended when present.
-// Tasks carrying a planning snapshot ID require a decoder that supports it.
+// a small record that also carries the scan range and v3 row lineage. A task
+// residual, when present, is appended as a framed JSON extension.
+// The planning snapshot ID is not encoded, so ordinary scans remain compatible
+// with older workers. Use [EncodeCompactionFileScanTask] to preserve the ID.
 // The (spec, schema, version) triple must match what [DecodeFileScanTask]
 // is given on the receiver.
 //
@@ -48,6 +49,27 @@ import (
 // The scan range is checked against the DataFile's recorded file size, which
 // is manifest metadata rather than a filesystem stat.
 func EncodeFileScanTask(task table.FileScanTask, spec iceberg.PartitionSpec, schema *iceberg.Schema, version int) ([]byte, error) {
+	task.PlanningSnapshotID = nil
+
+	return encodeFileScanTask(task, spec, schema, version)
+}
+
+// EncodeCompactionFileScanTask encodes a task with its planning snapshot ID
+// for distributed compaction. The task must have a known planning snapshot.
+// Upgrade workers to a decoder that supports the snapshot extension before
+// using this function. To use the ordinary codec with older workers, retain
+// the planning snapshot on the coordinator and call
+// [table.RewriteFiles.ValidateFromSnapshot] before committing worker results.
+// The remaining encoding requirements are the same as [EncodeFileScanTask].
+func EncodeCompactionFileScanTask(task table.FileScanTask, spec iceberg.PartitionSpec, schema *iceberg.Schema, version int) ([]byte, error) {
+	if task.PlanningSnapshotID == nil {
+		return nil, fmt.Errorf("%w: codec: EncodeCompactionFileScanTask: missing planning snapshot ID", iceberg.ErrInvalidArgument)
+	}
+
+	return encodeFileScanTask(task, spec, schema, version)
+}
+
+func encodeFileScanTask(task table.FileScanTask, spec iceberg.PartitionSpec, schema *iceberg.Schema, version int) ([]byte, error) {
 	if version < 1 || version > 3 {
 		return nil, fmt.Errorf("codec: EncodeFileScanTask: unsupported format version %d", version)
 	}
@@ -122,7 +144,8 @@ func EncodeFileScanTask(task table.FileScanTask, spec iceberg.PartitionSpec, sch
 	return encodedTask, nil
 }
 
-// DecodeFileScanTask reverses [EncodeFileScanTask]. The triple
+// DecodeFileScanTask reverses [EncodeFileScanTask] and
+// [EncodeCompactionFileScanTask]. The triple
 // (spec, schema, version) must match the encoder.
 // Decode accepts non-negative ranges beyond the recorded file size for
 // interoperability with foreign encoders; callers that re-encode the task

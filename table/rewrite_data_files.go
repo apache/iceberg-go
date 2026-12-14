@@ -152,7 +152,9 @@ type CompactionGroupResult struct {
 
 	// PlanningSnapshotID records which snapshot supplied the worker's scan
 	// tasks. Preserve it when transferring results to a coordinator.
-	// Nil means the tasks did not carry a planning snapshot ID.
+	// Nil means the tasks did not carry a planning snapshot ID. If a
+	// coordinator sent tasks using a legacy codec, it must retain the
+	// planning snapshot and call [RewriteFiles.ValidateFromSnapshot].
 	PlanningSnapshotID *int64
 
 	// OldDataFiles are the data files this group replaces.

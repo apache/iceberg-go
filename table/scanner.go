@@ -2244,6 +2244,8 @@ type FileScanTask struct {
 
 	// PlanningSnapshotID identifies the snapshot used by [Scan.PlanFiles].
 	// Nil indicates unknown provenance. Treat the pointer as read-only.
+	// Ordinary scan task encoding omits this field; use compaction encoding
+	// or retain the snapshot ID on the coordinator for distributed rewrites.
 	PlanningSnapshotID *int64
 }
 
