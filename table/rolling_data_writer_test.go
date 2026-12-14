@@ -272,7 +272,7 @@ func (s *RollingDataWriterTestSuite) TestNewWriterFactoryReturnsErrorForInvalidF
 	)
 	s.Require().Error(err)
 	s.Nil(factory)
-	s.ErrorContains(err, "withFactoryFileSchema")
+	s.ErrorContains(err, "unsupportedType")
 }
 
 func (s *RollingDataWriterTestSuite) TestCloseAllFinishesQueuedRecordsWithoutCancellingContext() {

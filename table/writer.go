@@ -87,13 +87,12 @@ type dataWriterInvariants struct {
 }
 
 type dataWriterInvariantParams struct {
-	meta        *MetadataBuilder
-	fileSchema  *iceberg.Schema
-	fileFormat  iceberg.FileFormat
-	format      tblutils.FileFormat
-	content     iceberg.ManifestEntryContent
-	props       iceberg.Properties
-	arrowSchema *arrow.Schema // optional precomputed Arrow schema for fileSchema
+	meta       *MetadataBuilder
+	fileSchema *iceberg.Schema
+	fileFormat iceberg.FileFormat
+	format     tblutils.FileFormat
+	content    iceberg.ManifestEntryContent
+	props      iceberg.Properties
 }
 
 func buildDataWriterInvariants(p dataWriterInvariantParams) (dataWriterInvariants, error) {
@@ -102,15 +101,12 @@ func buildDataWriterInvariants(p dataWriterInvariantParams) (dataWriterInvariant
 		return dataWriterInvariants{}, fmt.Errorf("%w: cannot write files without a current spec", err)
 	}
 
-	arrowSchema := p.arrowSchema
-	if arrowSchema == nil {
-		arrowSchema, err = SchemaToArrowSchemaWithOptions(p.fileSchema, ArrowSchemaOptions{
-			IncludeFieldIDs: true,
-			TableProperties: p.meta.props,
-		})
-		if err != nil {
-			return dataWriterInvariants{}, err
-		}
+	arrowSchema, err := SchemaToArrowSchemaWithOptions(p.fileSchema, ArrowSchemaOptions{
+		IncludeFieldIDs: true,
+		TableProperties: p.meta.props,
+	})
+	if err != nil {
+		return dataWriterInvariants{}, err
 	}
 
 	writeProps := p.props

@@ -100,21 +100,17 @@ type writerFactory struct {
 	created []*RollingDataWriter
 }
 
-type writerFactoryOption func(*writerFactory) error
+type writerFactoryOption func(*writerFactory)
 
 func withContentType(content iceberg.ManifestEntryContent) writerFactoryOption {
-	return func(w *writerFactory) error {
+	return func(w *writerFactory) {
 		w.content = content
-
-		return nil
 	}
 }
 
 func withFactoryEqualityFieldIDs(ids []int) writerFactoryOption {
-	return func(w *writerFactory) error {
+	return func(w *writerFactory) {
 		w.equalityFieldIDs = ids
-
-		return nil
 	}
 }
 
@@ -122,27 +118,15 @@ func withFactoryEqualityFieldIDs(ids []int) writerFactoryOption {
 // sort order with id sortOrderID (UnsortedSortOrderID to make no claim).
 // Each rolled file holds a contiguous run of the input, so it is sorted too.
 func withFactoryPresorted(sortOrderID int) writerFactoryOption {
-	return func(w *writerFactory) error {
+	return func(w *writerFactory) {
 		w.presorted = true
 		w.sortOrderID = sortOrderID
-
-		return nil
 	}
 }
 
 func withFactoryFileSchema(schema *iceberg.Schema) writerFactoryOption {
-	return func(w *writerFactory) error {
+	return func(w *writerFactory) {
 		w.fileSchema = schema
-		arrowSc, err := SchemaToArrowSchemaWithOptions(schema, ArrowSchemaOptions{
-			IncludeFieldIDs: true,
-			TableProperties: w.tableProps,
-		})
-		if err != nil {
-			return fmt.Errorf("withFactoryFileSchema: failed to convert schema: %w", err)
-		}
-		w.arrowSchema = arrowSc
-
-		return nil
 	}
 }
 
@@ -192,19 +176,16 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		recordBufferSize: args.recordBatchBufferSize,
 	}
 	for _, apply := range opts {
-		if err := apply(f); err != nil {
-			return nil, err
-		}
+		apply(f)
 	}
 
 	invariants, err := buildDataWriterInvariants(dataWriterInvariantParams{
-		meta:        meta,
-		fileSchema:  f.fileSchema,
-		fileFormat:  fileFormat,
-		format:      f.format,
-		content:     f.content,
-		props:       meta.props,
-		arrowSchema: f.arrowSchema,
+		meta:       meta,
+		fileSchema: f.fileSchema,
+		fileFormat: fileFormat,
+		format:     f.format,
+		content:    f.content,
+		props:      meta.props,
 	})
 	if err != nil {
 		return nil, err

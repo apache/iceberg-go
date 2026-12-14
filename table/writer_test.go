@@ -320,6 +320,7 @@ func TestWriterInvariantsParityAndValidation(t *testing.T) {
 	t.Run("matching invariants for data and delete content", func(t *testing.T) {
 		props := iceberg.Properties{
 			ParquetRowGroupSizeBytesKey:                               "4194304",
+			DeleteParquetRowGroupSizeBytesKey:                         "2097152",
 			tblutils.ParquetBloomFilterColumnEnabledKeyPrefix + ".id": "true",
 			tblutils.ParquetColumnStatsEnabledKeyPrefix + ".id":       "true",
 			DefaultWriteMetricsModeKey:                                "counts",
@@ -327,38 +328,84 @@ func TestWriterInvariantsParityAndValidation(t *testing.T) {
 		meta := newMeta(t, props)
 		id := uuid.New()
 
-		for _, content := range []iceberg.ManifestEntryContent{
-			iceberg.EntryContentData,
-			iceberg.EntryContentPosDeletes,
-			iceberg.EntryContentEqDeletes,
-		} {
-			fileSchema := schema
-			if content == iceberg.EntryContentPosDeletes {
-				fileSchema = iceberg.PositionalDeleteSchema
-			}
+		wantSchemaOpts := SchemaOptions{
+			DowncastTimestamp: true,
+			IncludeFieldIDs:   true,
+			UseWriteDefault:   true,
+			TableProperties:   props,
+		}
+
+		cases := []struct {
+			content             iceberg.ManifestEntryContent
+			fileSchema          *iceberg.Schema
+			wantRowGroupBytes   int64
+			wantColMapping      map[string]int
+			wantVariantFieldIDs map[int]struct{}
+			wantStatsColIDs     []int
+			wantStatsMode       tblutils.MetricModeType
+		}{
+			{
+				content:             iceberg.EntryContentData,
+				fileSchema:          schema,
+				wantRowGroupBytes:   4194304,
+				wantColMapping:      map[string]int{"id": 1, "payload": 2},
+				wantVariantFieldIDs: map[int]struct{}{2: {}},
+				wantStatsColIDs:     []int{1, 2},
+				wantStatsMode:       tblutils.MetricModeCounts,
+			},
+			{
+				content:             iceberg.EntryContentPosDeletes,
+				fileSchema:          iceberg.PositionalDeleteSchema,
+				wantRowGroupBytes:   2097152,
+				wantColMapping:      map[string]int{"file_path": iceberg.DeleteFilePathFieldID, "pos": iceberg.DeleteFilePosFieldID},
+				wantVariantFieldIDs: map[int]struct{}{},
+				wantStatsColIDs:     []int{iceberg.DeleteFilePosFieldID, iceberg.DeleteFilePathFieldID},
+				wantStatsMode:       tblutils.MetricModeFull,
+			},
+			{
+				content:             iceberg.EntryContentEqDeletes,
+				fileSchema:          schema,
+				wantRowGroupBytes:   2097152,
+				wantColMapping:      map[string]int{"id": 1, "payload": 2},
+				wantVariantFieldIDs: map[int]struct{}{2: {}},
+				wantStatsColIDs:     []int{1, 2},
+				wantStatsMode:       tblutils.MetricModeCounts,
+			},
+		}
+
+		for _, tc := range cases {
+			wantArrowSchema, err := SchemaToArrowSchemaWithOptions(tc.fileSchema, ArrowSchemaOptions{
+				IncludeFieldIDs: true,
+				TableProperties: props,
+			})
+			require.NoError(t, err)
+
 			writer, err := newDataFileWriter(t.TempDir(), io.NewMemFS(), meta, props,
-				withContent(content), withFileSchema(fileSchema))
+				withContent(tc.content), withFileSchema(tc.fileSchema))
 			require.NoError(t, err)
 
 			factory, err := newWriterFactory(t.TempDir(), recordWritingArgs{
 				fs:        io.NewMemFS(),
 				writeUUID: &id,
 				counter:   internal.Counter(0),
-			}, meta, fileSchema, 1024*1024,
-				withContentType(content), withFactoryFileSchema(fileSchema))
+			}, meta, tc.fileSchema, 1024*1024,
+				withContentType(tc.content), withFactoryFileSchema(tc.fileSchema))
 			require.NoError(t, err)
 			t.Cleanup(func() { _ = factory.closeAll() })
 
-			assert.Equal(t, writer.invariants.rowGroupBytes, factory.rowGroupBytes)
-			assert.Equal(t, writer.invariants.colMapping, factory.colMapping)
-			assert.Equal(t, writer.invariants.variantFieldIDs, factory.variantFieldIDs)
-			assert.Equal(t, writer.invariants.extension, factory.extension)
-			assert.Equal(t, writer.invariants.currentSpec, factory.currentSpec)
-			assert.Equal(t, writer.invariants.schemaOpts, factory.schemaOpts)
-			assert.True(t, writer.invariants.arrowSchema.Equal(factory.arrowSchema))
-			assert.Equal(t,
-				slices.Sorted(maps.Keys(writer.invariants.statsCols)),
-				slices.Sorted(maps.Keys(factory.statsCols)))
+			for _, got := range []dataWriterInvariants{writer.invariants, factory.dataWriterInvariants} {
+				assert.Equal(t, tc.wantRowGroupBytes, got.rowGroupBytes)
+				assert.Equal(t, tc.wantColMapping, got.colMapping)
+				assert.Equal(t, tc.wantVariantFieldIDs, got.variantFieldIDs)
+				assert.Equal(t, "parquet", got.extension)
+				assert.True(t, got.currentSpec.Equals(*iceberg.UnpartitionedSpec))
+				assert.Equal(t, wantSchemaOpts, got.schemaOpts)
+				assert.True(t, wantArrowSchema.Equal(got.arrowSchema))
+				assert.Equal(t, tc.wantStatsColIDs, slices.Sorted(maps.Keys(got.statsCols)))
+				for _, col := range got.statsCols {
+					assert.Equal(t, tc.wantStatsMode, col.Mode.Typ)
+				}
+			}
 		}
 	})
 
@@ -378,10 +425,8 @@ func TestWriterInvariantsParityAndValidation(t *testing.T) {
 				fs:        io.NewMemFS(),
 				writeUUID: &id,
 				counter:   internal.Counter(0),
-			}, meta, schema, 1024*1024, func(f *writerFactory) error {
+			}, meta, schema, 1024*1024, func(f *writerFactory) {
 				capturedNext = f.nextCount
-
-				return nil
 			})
 			require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
 			require.NotNil(t, capturedNext)
