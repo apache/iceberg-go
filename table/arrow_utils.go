@@ -682,7 +682,14 @@ func (c convertToArrow) Map(m iceberg.MapType, keyResult, valResult arrow.Field)
 	return arrow.Field{Type: arrow.MapOfFields(keyField, valField)}
 }
 
-func (c convertToArrow) Primitive(iceberg.PrimitiveType) arrow.Field { panic("shouldn't be called") }
+func (c convertToArrow) Primitive(p iceberg.PrimitiveType) arrow.Field {
+	if v, ok := p.(iceberg.VectorType); ok {
+		// Panic to thread the error through iceberg.Visit's recover.
+		panic(fmt.Errorf("%w: converting %s to an Arrow type", iceberg.ErrNotImplemented, v))
+	}
+
+	panic("shouldn't be called")
+}
 
 func (c convertToArrow) Variant(iceberg.VariantType) arrow.Field { panic("shouldn't be called") }
 

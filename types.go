@@ -39,6 +39,7 @@ var (
 	decimalRegex   = regexp.MustCompile(`^decimal\(\s*(\d+)\s*,\s*(\d+)\s*\)$`)
 	geometryRegex  = regexp.MustCompile(`(?i)^geometry\s*(?:\(\s*([^),]+?)\s*\))?$`)
 	geographyRegex = regexp.MustCompile(`(?i)^geography\s*(?:\(\s*([^\s,)]+)\s*(?:,\s*(\w+)\s*)?\))?$`)
+	vectorRegex    = regexp.MustCompile(`^vector\(\s*(\w+)\s*,\s*(\d+)\s*\)$`)
 )
 
 type Properties map[string]string
@@ -227,6 +228,22 @@ func (t *typeIFace) UnmarshalJSON(b []byte) error {
 				}
 
 				t.Type = DecimalType{precision: prec, scale: scale}
+			case strings.HasPrefix(typename, "vector"):
+				matches := vectorRegex.FindStringSubmatch(typename)
+				if len(matches) != 3 {
+					return fmt.Errorf("%w: %s", ErrInvalidTypeString, typename)
+				}
+
+				dim, err := strconv.Atoi(matches[2])
+				if err != nil {
+					return fmt.Errorf("%w: invalid vector dimension %q: %v", ErrInvalidTypeString, matches[2], err)
+				}
+
+				vec, err := VectorTypeOf(VectorElementType(matches[1]), dim)
+				if err != nil {
+					return fmt.Errorf("%w: %w", ErrInvalidTypeString, err)
+				}
+				t.Type = vec
 			// note that geo type names are case insensitive but other type names are case sensitive.
 			// matches java behavior - this behavior is intentional
 			case strings.HasPrefix(strings.ToLower(typename), "geometry"):
@@ -1457,6 +1474,77 @@ func (g GeographyType) Type() string {
 func (g GeographyType) String() string {
 	return g.Type()
 }
+
+// VectorElementType is the element type of a [VectorType]. Its value is the
+// name used in the type string, for example "float32". Vector element types
+// are not Iceberg types and cannot be the type of a field.
+type VectorElementType string
+
+const (
+	VectorElementInt8    VectorElementType = "int8"
+	VectorElementInt16   VectorElementType = "int16"
+	VectorElementInt32   VectorElementType = "int32"
+	VectorElementInt64   VectorElementType = "int64"
+	VectorElementFloat16 VectorElementType = "float16"
+	VectorElementFloat32 VectorElementType = "float32"
+	VectorElementFloat64 VectorElementType = "float64"
+)
+
+// IsValid reports whether e is one of the element types the spec defines.
+func (e VectorElementType) IsValid() bool {
+	switch e {
+	case VectorElementInt8, VectorElementInt16, VectorElementInt32, VectorElementInt64,
+		VectorElementFloat16, VectorElementFloat32, VectorElementFloat64:
+		return true
+	default:
+		return false
+	}
+}
+
+// VectorType is the v4 vector(E, D) type: exactly D elements of element type
+// E, none of them null and, for floating-point elements, all of them finite.
+// It is not a list, and a vector column can only default to null. The zero
+// value is not a valid type; use [VectorTypeOf].
+type VectorType struct {
+	element   VectorElementType
+	dimension int
+}
+
+// VectorTypeOf returns vector(element, dimension). It returns
+// ErrInvalidArgument if the element type is not one of the spec's seven
+// element types or the dimension is not positive.
+func VectorTypeOf(element VectorElementType, dimension int) (VectorType, error) {
+	if !element.IsValid() {
+		return VectorType{}, fmt.Errorf("%w: invalid vector element type %q", ErrInvalidArgument, string(element))
+	}
+	if dimension < 1 {
+		return VectorType{}, fmt.Errorf("%w: vector dimension must be at least 1, got %d", ErrInvalidArgument, dimension)
+	}
+
+	return VectorType{element: element, dimension: dimension}, nil
+}
+
+// Element returns the element type.
+func (v VectorType) Element() VectorElementType { return v.element }
+
+// Dimension returns the number of elements in each value.
+func (v VectorType) Dimension() int { return v.dimension }
+
+func (v VectorType) Equals(other Type) bool {
+	rhs, ok := other.(VectorType)
+	if !ok {
+		return false
+	}
+
+	return v == rhs
+}
+
+func (VectorType) primitive() {}
+func (v VectorType) Type() string {
+	return fmt.Sprintf("vector(%s, %d)", v.element, v.dimension)
+}
+
+func (v VectorType) String() string { return v.Type() }
 
 var PrimitiveTypes = struct {
 	Bool          PrimitiveType
