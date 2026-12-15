@@ -25,8 +25,8 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -129,7 +129,7 @@ func testCreateTableWithLocation(t *testing.T, cfg Config) {
 	cat := cfg.NewCatalog(t)
 
 	defaultIdent, defaultTbl := createTable(t, cat)
-	loc := strings.TrimSuffix(defaultTbl.Location(), "/") + "_custom_" + strings.ReplaceAll(uuid.NewString(), "-", "_")
+	loc := strings.TrimSuffix(defaultTbl.Location(), "/") + "_custom_" + strings.ReplaceAll(uuid.New().String(), "-", "_")
 
 	ident := table.Identifier{defaultIdent[0], "tbl_with_location"}
 	created, err := cat.CreateTable(ctx, ident, Schema, catalog.WithLocation(loc))

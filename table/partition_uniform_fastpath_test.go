@@ -37,7 +37,6 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
-	guuid "github.com/google/uuid"
 	"github.com/stretchr/testify/require"
 )
 
@@ -537,18 +536,18 @@ func TestTryUniformPartitionIdentityTypes(t *testing.T) {
 	})
 
 	t.Run("uuid", func(t *testing.T) {
-		u1 := guuid.MustParse("11111111-2222-3333-4444-555555555555")
-		u2 := guuid.MustParse("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
+		u1 := uuid.MustParse("11111111-2222-3333-4444-555555555555")
+		u2 := uuid.MustParse("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee")
 		ut := extensions.NewUUIDType()
 		b := extensions.NewUUIDBuilder(mem)
-		b.Append(u1)
-		b.Append(u1)
+		b.AppendBytes(u1)
+		b.AppendBytes(u1)
 		runCase(t, iceberg.PrimitiveTypes.UUID, ut, b.NewArray(), true)
 		b.Release()
 
 		b2 := extensions.NewUUIDBuilder(mem)
-		b2.Append(u1)
-		b2.Append(u2)
+		b2.AppendBytes(u1)
+		b2.AppendBytes(u2)
 		runCase(t, iceberg.PrimitiveTypes.UUID, ut, b2.NewArray(), false)
 		b2.Release()
 	})
