@@ -24,8 +24,12 @@ import (
 	"iter"
 	"log"
 	"maps"
+	"net"
+	"net/http"
+	"net/http/httptrace"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/apache/iceberg-go"
@@ -43,6 +47,8 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/glue"
 	"github.com/aws/aws-sdk-go-v2/service/glue/types"
 	"github.com/aws/smithy-go"
+	"github.com/aws/smithy-go/middleware"
+	smithyhttp "github.com/aws/smithy-go/transport/http"
 )
 
 const (
@@ -583,6 +589,7 @@ func (c *Catalog) CommitTable(ctx context.Context, identifier table.Identifier, 
 		return nil, "", err
 	}
 
+	var ambiguous atomic.Bool
 	if current != nil {
 		if currentGlueTable.VersionId == nil {
 			return nil, "", fmt.Errorf("cannot commit table %s.%s: because Glue table version id is missing", database, tableName)
@@ -594,34 +601,128 @@ func (c *Catalog) CommitTable(ctx context.Context, identifier table.Identifier, 
 			// use `VersionId` to implement optimistic locking
 			VersionId:   currentGlueTable.VersionId,
 			SkipArchive: aws.Bool(c.props.GetBool(SkipArchive, SkipArchiveDefault)),
-		})
-		if err != nil {
-			// Glue's optimistic locking surfaces a VersionId mismatch
-			// as ConcurrentModificationException. Wrap with
-			// table.ErrCommitFailed so the retry loop in
-			// Table.doCommit treats it as a retryable conflict.
-			if isConcurrentModificationException(err) {
-				return nil, "", fmt.Errorf("%w: %w", table.ErrCommitFailed, err)
-			}
-
-			return nil, "", err
-		}
+		}, trackAmbiguousCommit(&ambiguous))
 	} else {
 		_, err = c.glueSvc.CreateTable(ctx, &glue.CreateTableInput{
 			CatalogId:    c.catalogId,
 			DatabaseName: aws.String(database),
 			TableInput:   constructTableInput(tableName, staged.Table, nil),
-		})
-		if err != nil {
-			if isAlreadyExistsException(err) {
-				return nil, "", fmt.Errorf("failed to create table %s.%s: %w", database, tableName, catalog.ErrTableAlreadyExists)
-			}
+		}, trackAmbiguousCommit(&ambiguous))
+	}
+	if err != nil {
+		if ambiguous.Load() {
+			return c.confirmAmbiguousCommit(ctx, database, tableName, staged.Table, err)
+		}
+		// Glue's optimistic locking surfaces a VersionId mismatch as
+		// ConcurrentModificationException; wrap with table.ErrCommitFailed so
+		// Table.doCommit retries the conflict.
+		if current != nil && isConcurrentModificationException(err) {
+			return nil, "", fmt.Errorf("%w: %w", table.ErrCommitFailed, err)
+		}
+		if current == nil && isAlreadyExistsException(err) {
+			return nil, "", fmt.Errorf("failed to create table %s.%s: %w", database, tableName, catalog.ErrTableAlreadyExists)
+		}
 
-			return nil, "", err
+		return nil, "", err
+	}
+
+	return staged.Metadata(), staged.MetadataLocation(), nil
+}
+
+// trackAmbiguousCommit observes each HTTP attempt inside the AWS SDK retry loop
+// after protocol error deserialization. An attempt is ambiguous if it fails
+// after connecting (or with a non-dial transport error), receives a non-4xx
+// status, or returns HTTP 400 OperationTimeoutException.
+func trackAmbiguousCommit(ambiguous *atomic.Bool) func(*glue.Options) {
+	return glue.WithAPIOptions(func(stack *middleware.Stack) error {
+		return stack.Deserialize.Add(middleware.DeserializeMiddlewareFunc(
+			"IcebergGlueCommitAttemptTracker",
+			func(ctx context.Context, in middleware.DeserializeInput, next middleware.DeserializeHandler) (
+				middleware.DeserializeOutput, middleware.Metadata, error,
+			) {
+				var connected atomic.Bool
+				traceCtx := httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+					GotConn: func(httptrace.GotConnInfo) { connected.Store(true) },
+				})
+				out, md, err := next.HandleDeserialize(traceCtx, in)
+				resp, _ := out.RawResponse.(*smithyhttp.Response)
+				if isAmbiguousCommitAttempt(resp, err, connected.Load()) {
+					ambiguous.Store(true)
+				}
+
+				return out, md, err
+			},
+		), middleware.Before)
+	})
+}
+
+func isAmbiguousCommitAttempt(resp *smithyhttp.Response, err error, connected bool) bool {
+	if resp == nil || resp.Response == nil || resp.StatusCode == 0 {
+		if !connected {
+			if opErr, ok := errors.AsType[*net.OpError](err); ok && (opErr.Op == "dial" || opErr.Op == "proxyconnect") {
+				return false
+			}
+		}
+
+		return true
+	}
+	if resp.StatusCode >= http.StatusBadRequest && resp.StatusCode < http.StatusInternalServerError {
+		if _, ok := errors.AsType[*smithy.DeserializationError](err); ok {
+			return true
+		}
+
+		return isOperationTimeoutException(err)
+	}
+
+	return true
+}
+
+func isOperationTimeoutException(err error) bool {
+	if _, ok := errors.AsType[*types.OperationTimeoutException](err); ok {
+		return true
+	}
+	apiErr, ok := errors.AsType[smithy.APIError](err)
+
+	return ok && apiErr.ErrorCode() == "OperationTimeoutException"
+}
+
+func (c *Catalog) confirmAmbiguousCommit(ctx context.Context, database, tableName string, staged *table.Table, commitErr error) (table.Metadata, string, error) {
+	landed, checkErr := c.isCommitLanded(ctx, database, tableName, staged.MetadataLocation())
+	if checkErr != nil {
+		// Format with %v so neither commitErr nor checkErr can expose
+		// table.ErrCommitFailed or table.ErrCommitRejected to Table.doCommit.
+		return nil, "", fmt.Errorf("commit state unknown for table %s.%s after ambiguous failure (%v): failed to confirm commit status: %v",
+			database, tableName, commitErr, checkErr)
+	}
+	if landed {
+		return staged.Metadata(), staged.MetadataLocation(), nil
+	}
+
+	return nil, "", fmt.Errorf("commit state unknown for table %s.%s after ambiguous failure: %v",
+		database, tableName, commitErr)
+}
+
+func (c *Catalog) isCommitLanded(ctx context.Context, database, tableName, metadataLocation string) (bool, error) {
+	glueTable, err := c.getTable(ctx, database, tableName)
+	if err != nil {
+		return false, err
+	}
+	if glueTable.Parameters[tableParamMetadataLocation] == metadataLocation ||
+		glueTable.Parameters[tableParamPreviousMetadataLocation] == metadataLocation {
+		return true, nil
+	}
+
+	reloaded, err := c.convertGlueToIceberg(ctx, glueTable)
+	if err != nil {
+		return false, err
+	}
+	for entry := range reloaded.Metadata().PreviousFiles() {
+		if entry.MetadataFile == metadataLocation {
+			return true, nil
 		}
 	}
 
-	return staged.Metadata(), staged.MetadataLocation(), err
+	return false, nil
 }
 
 // DropTable deletes an Iceberg table from the Glue catalog.
