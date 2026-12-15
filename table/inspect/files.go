@@ -364,8 +364,9 @@ func prefetchInspectManifestEntries(
 
 // A worker waiting to deliver a chunk must not hold a connection that an
 // earlier manifest needs. Buffer the encoded bytes and close the file before
-// decoding. Manifests with large or unknown lengths stream only when the
-// consumer reaches them.
+// decoding. With eight reads in flight, the reader can buffer about 64 MiB
+// of encoded data (8 MiB per manifest), in addition to decoded entries.
+// Larger manifests and those of unknown length stream only on their turn.
 type inspectManifestIO struct {
 	iceio.IO
 	manifest iceberg.ManifestFile
@@ -382,8 +383,12 @@ func (m inspectManifestIO) Open(ctx context.Context, name string) (iceio.File, e
 		// Use the advertised length as a hint. Bound the actual read as well.
 		var buf bytes.Buffer
 		buf.Grow(int(size) + bytes.MinRead)
-		n, readErr := buf.ReadFrom(io.LimitReader(file, limit+1))
+		src := manifestPrefetchReader{ctx: ctx, r: io.LimitReader(file, limit+1)}
+		n, readErr := buf.ReadFrom(src)
 		closeErr := file.Close()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		if readErr != nil && n == 0 {
 			return nil, readErr
 		}
@@ -406,6 +411,21 @@ func (m inspectManifestIO) Open(ctx context.Context, name string) (iceio.File, e
 	case <-m.turn:
 		return m.IO.Open(ctx, name)
 	}
+}
+
+// File.Read is not bound to the context passed to Open. Check it between
+// reads so cancellation or early release stops a partial download.
+type manifestPrefetchReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r manifestPrefetchReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	return r.r.Read(p)
 }
 
 type inspectManifestFile struct {

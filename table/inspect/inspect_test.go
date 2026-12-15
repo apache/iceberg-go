@@ -1073,8 +1073,9 @@ func TestInspectDeleteFilesEmpty(t *testing.T) {
 }
 
 type inspectManifestSpec struct {
-	content iceberg.ManifestContent
-	entries []iceberg.ManifestEntry
+	content      iceberg.ManifestContent
+	entries      []iceberg.ManifestEntry
+	listedLength *int64 // Override the size recorded in the manifest list.
 }
 
 func inspectFilesTableWithManifests(t *testing.T, spec iceberg.PartitionSpec, manifests ...inspectManifestSpec) *table.Table {
@@ -1102,7 +1103,11 @@ func inspectFilesTableWithManifests(t *testing.T, spec iceberg.PartitionSpec, ma
 			}
 		}
 		require.NoError(t, writer.Close())
-		manifest, err := writer.ToManifestFile(manifestPath, int64(manifestBuf.Len()),
+		length := int64(manifestBuf.Len())
+		if manifestSpec.listedLength != nil {
+			length = *manifestSpec.listedLength
+		}
+		manifest, err := writer.ToManifestFile(manifestPath, length,
 			iceberg.WithManifestFileContent(manifestSpec.content))
 		require.NoError(t, err)
 		require.NoError(t, memIO.WriteFile(context.Background(), manifestPath, manifestBuf.Bytes()))

@@ -33,10 +33,10 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/internal/iomock"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 	tblutils "github.com/apache/iceberg-go/table/internal"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -161,18 +161,28 @@ func TestInspectManifestEntriesWithSingleConnection(t *testing.T) {
 	})
 }
 
-type lateManifestReadErrorIO struct {
+type inspectFileHookIO struct {
 	iceio.IO
-	readErr error
+	wrap func(context.Context, string, iceio.File) iceio.File
 }
 
-func (fs lateManifestReadErrorIO) Open(ctx context.Context, name string) (iceio.File, error) {
+func (fs inspectFileHookIO) Open(ctx context.Context, name string) (iceio.File, error) {
 	f, err := fs.IO.Open(ctx, name)
-	if err != nil || path.Base(name) != "data-manifest.avro" {
-		return f, err
+	if err != nil {
+		return nil, err
 	}
 
-	return &lateManifestReadErrorFile{File: f, readErr: fs.readErr}, nil
+	return fs.wrap(ctx, path.Base(name), f), nil
+}
+
+func withInspectFileHook(t *testing.T, tbl *table.Table, wrap func(context.Context, string, iceio.File) iceio.File) *table.Table {
+	t.Helper()
+	fs, err := tbl.FS(t.Context())
+	require.NoError(t, err)
+
+	return withFS(tbl, func(context.Context) (iceio.IO, error) {
+		return inspectFileHookIO{IO: fs, wrap: wrap}, nil
+	})
 }
 
 type lateManifestReadErrorFile struct {
@@ -195,11 +205,13 @@ func TestInspectManifestEntriesPreserveFullBatchesBeforeReadError(t *testing.T) 
 	spec := *iceberg.UnpartitionedSpec
 	entries := inspectDataFileEntries(t, spec, tblutils.RecordBatchSize+1)
 	tbl := inspectDataFilesTable(t, spec, entries)
-	fs, err := tbl.FS(t.Context())
-	require.NoError(t, err)
 	readErr := errors.New("late manifest read failure")
-	tbl = withFS(tbl, func(context.Context) (iceio.IO, error) {
-		return lateManifestReadErrorIO{IO: fs, readErr: readErr}, nil
+	tbl = withInspectFileHook(t, tbl, func(_ context.Context, name string, f iceio.File) iceio.File {
+		if name == "data-manifest.avro" {
+			return &lateManifestReadErrorFile{File: f, readErr: readErr}
+		}
+
+		return f
 	})
 
 	reader, err := Files(t.Context(), tbl)
@@ -213,29 +225,122 @@ func TestInspectManifestEntriesPreserveFullBatchesBeforeReadError(t *testing.T) 
 	require.ErrorContains(t, reader.Err(), "data-manifest.avro")
 }
 
-func TestInspectManifestDefersStreamingUntilItsTurn(t *testing.T) {
-	t.Parallel()
+type partialManifestFile struct {
+	iceio.File
+	ctx   context.Context
+	reads *atomic.Int32
+}
 
-	for _, size := range []int64{0, table.ManifestTargetSizeBytesDefault + 1} {
-		t.Run(fmt.Sprintf("length=%d", size), func(t *testing.T) {
+func (f *partialManifestFile) Read(p []byte) (int, error) {
+	if f.reads.Add(1) > 1 {
+		return 0, errors.New("unexpected read after cancellation")
+	}
+	// A read already in progress can return data after cancellation.
+	<-f.ctx.Done()
+
+	return f.File.Read(p[:min(1, len(p))])
+}
+
+func TestInspectManifestEntriesStopBetweenReads(t *testing.T) {
+	const batch = tblutils.RecordBatchSize
+	spec := *iceberg.UnpartitionedSpec
+	entries := inspectDataFileEntries(t, spec, batch+1)
+	tbl := inspectFilesTableWithManifests(t, spec,
+		inspectManifestSpec{entries: entries[:batch]},
+		inspectManifestSpec{entries: entries[batch:]})
+
+	for _, stop := range []string{"cancel", "release"} {
+		t.Run(stop, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				turn := make(chan struct{})
-				probe := &iomock.ContextProbe{}
-				manifest := iceberg.NewManifestBuilder(2, "large.avro", size, 0, 1).Build()
-				fs := inspectManifestIO{IO: probe, manifest: manifest, turn: turn}
-				done := make(chan error, 1)
-				go func() {
-					_, err := fs.Open(t.Context(), manifest.FilePath())
-					done <- err
-				}()
+				ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+				defer cancel()
+				var reads atomic.Int32
+				tracked := withInspectFileHook(t, tbl, func(ctx context.Context, name string, f iceio.File) iceio.File {
+					if name == "inspect-1.avro" {
+						return &partialManifestFile{File: f, ctx: ctx, reads: &reads}
+					}
 
+					return f
+				})
+				reader, err := Files(ctx, tracked)
+				require.NoError(t, err)
+				assert.True(t, reader.Next())
 				synctest.Wait()
-				require.Nil(t, probe.Ctx, "a streaming read must wait before opening the file")
-				close(turn)
-				require.ErrorIs(t, <-done, iomock.ErrContextProbe)
+				assert.NoError(t, ctx.Err())
+				assert.EqualValues(t, 1, reads.Load(), "the second manifest should be mid-read")
+				if stop == "cancel" {
+					cancel()
+					assert.False(t, reader.Next())
+					assert.ErrorIs(t, reader.Err(), context.Canceled)
+				}
+				reader.Release()
+				if stop == "release" {
+					require.NoError(t, ctx.Err(), "release must not wait for the deadline")
+				}
+				require.EqualValues(t, 1, reads.Load(), "prefetch must not issue another read")
 			})
 		})
 	}
+}
+
+func TestInspectManifestEntriesDeferredStreaming(t *testing.T) {
+	const batch = tblutils.RecordBatchSize
+	spec := *iceberg.UnpartitionedSpec
+	entries := inspectDataFileEntries(t, spec, batch+2)
+	// Exercise both streaming paths with small Avro files by varying only
+	// the lengths advertised in the manifest list.
+	tbl := inspectFilesTableWithManifests(t, spec,
+		inspectManifestSpec{entries: entries[:batch]},
+		inspectManifestSpec{entries: entries[batch : batch+1], listedLength: new(int64(table.ManifestTargetSizeBytesDefault + 1))},
+		inspectManifestSpec{entries: entries[batch+1:], listedLength: new(int64(0))})
+
+	readFirstBatch := func(t *testing.T, ctx context.Context) (array.RecordReader, <-chan string) {
+		t.Helper()
+		opened := make(chan string, 2)
+		tracked := withInspectFileHook(t, tbl, func(_ context.Context, name string, f iceio.File) iceio.File {
+			if name == "inspect-1.avro" || name == "inspect-2.avro" {
+				opened <- name
+			}
+
+			return f
+		})
+		reader, err := Files(ctx, tracked)
+		require.NoError(t, err)
+		if assert.True(t, reader.Next()) {
+			assert.EqualValues(t, batch, reader.RecordBatch().NumRows())
+		}
+		synctest.Wait()
+		assert.Empty(t, opened, "both streaming manifests must wait for their turn")
+
+		return reader, opened
+	}
+
+	t.Run("read in order", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			reader, opened := readFirstBatch(t, ctx)
+			paths, _ := inspectFileRows(t, reader)
+			require.Equal(t, []string{
+				entries[batch].DataFile().FilePath(),
+				entries[batch+1].DataFile().FilePath(),
+			}, paths)
+			require.Len(t, opened, 2)
+			require.Equal(t, "inspect-1.avro", <-opened)
+			require.Equal(t, "inspect-2.avro", <-opened)
+		})
+	})
+
+	t.Run("release while waiting", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			defer cancel()
+			reader, opened := readFirstBatch(t, ctx)
+			reader.Release()
+			require.NoError(t, ctx.Err(), "release must not wait for the deadline")
+			require.Empty(t, opened, "release must not open queued manifests")
+		})
+	})
 }
 
 func TestInspectManifestEntriesPreserveOrderAndBoundPrefetch(t *testing.T) {
