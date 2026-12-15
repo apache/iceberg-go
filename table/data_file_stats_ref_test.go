@@ -540,11 +540,13 @@ func TestIdentityPartitionConstantsBorrowedPartition(t *testing.T) {
 
 	gotBuiltIn := identityPartitionConstants(meta, file)
 	assert.Equal(t, map[int]any{1: int64(7), 2: []byte("secret")}, gotBuiltIn)
+	gotBytes := gotBuiltIn[2].([]byte)
+	gotBytes[0] = 'X'
 	assert.Equal(t, []byte("secret"), file.Partition()[1001])
 
 	custom := &publicPartitionDataFile{DataFile: file}
 	gotCustom := identityPartitionConstants(meta, custom)
-	assert.Equal(t, gotBuiltIn, gotCustom)
+	assert.Equal(t, map[int]any{1: int64(7), 2: []byte("secret")}, gotCustom)
 	assert.Equal(t, 1, custom.partitionCalls)
 
 	// Non-identity spec should not fetch the partition map at all.

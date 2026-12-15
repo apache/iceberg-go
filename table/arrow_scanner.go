@@ -2860,6 +2860,9 @@ func identityPartitionConstants(meta Metadata, file iceberg.DataFile) map[int]an
 		if !ok {
 			continue
 		}
+		if b, isBytes := value.([]byte); isBytes {
+			value = slices.Clone(b)
+		}
 		// Partition() returns decimals as DecimalLiteral; the projection's
 		// default path takes the Decimal it wraps.
 		if d, ok := value.(iceberg.DecimalLiteral); ok {
