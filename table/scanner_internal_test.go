@@ -771,6 +771,45 @@ func TestPartitionsMatchUsesFloatSemantics(t *testing.T) {
 	}
 }
 
+func TestCanonicalPartitionKeyForDVPartitionValues(t *testing.T) {
+	tests := []struct {
+		name  string
+		data  any
+		dv    any
+		match bool
+	}{
+		{name: "promoted integer widths", data: int32(7), dv: int64(7), match: true},
+		{name: "different promoted integer values", data: int32(7), dv: int64(8)},
+		{name: "exact float widening", data: float32(0.1), dv: float64(float32(0.1)), match: true},
+		{name: "distinct double value", data: float32(0.1), dv: float64(0.1)},
+		{name: "NaN payloads", data: math.Float32frombits(0x7fc00001), dv: math.Float64frombits(0x7ff8000000000002), match: true},
+		{name: "negative zero widening", data: float32(math.Copysign(0, -1)), dv: math.Copysign(0, -1), match: true},
+		{name: "signed zero mismatch", data: float32(math.Copysign(0, -1)), dv: float64(0)},
+		{name: "reverse exact widening", data: float64(float32(0.1)), dv: float32(0.1), match: true},
+		{name: "reverse widening keeps distinct double unequal", data: float64(0.1), dv: float32(0.1)},
+		{name: "reverse width promotion", data: float64(4.5), dv: float32(4.5), match: true},
+		{name: "reverse NaN payloads", data: math.Float64frombits(0x7ff8000000000001), dv: math.Float32frombits(0x7fc00002), match: true},
+		{name: "reverse negative zero widening", data: math.Copysign(0, -1), dv: float32(math.Copysign(0, -1)), match: true},
+		{name: "reverse signed zero mismatch", data: float64(0), dv: float32(math.Copysign(0, -1))},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			dataKey, err := canonicalPartitionKey(0, map[int]any{1000: tt.data})
+			assert.NoError(t, err)
+			dvKey, err := canonicalPartitionKey(0, map[int]any{1000: tt.dv})
+			assert.NoError(t, err)
+			assert.Equal(t, tt.match, dataKey == dvKey)
+		})
+	}
+
+	dataKey, err := canonicalPartitionKey(0, map[int]any{1000: float64(4.5)})
+	assert.NoError(t, err)
+	dvKey, err := canonicalPartitionKey(0, map[int]any{1001: float32(4.5)})
+	assert.NoError(t, err)
+	assert.NotEqual(t, dataKey, dvKey, "partition field IDs are part of the canonical key")
+}
+
 func TestMatchEqualityDeletesToDataHandlesBinaryPartitions(t *testing.T) {
 	dataSeqNum := int64(1)
 	deleteSeqNum := int64(2)
