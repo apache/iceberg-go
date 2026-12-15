@@ -952,7 +952,7 @@ wrapping <code>iceberg.ErrNotImplemented</code> when called with a non-nil FileI
 <p>Property key constants are in <a href="https://github.com/apache/iceberg-go/blob/main/table/properties.go"><code>table/properties.go</code></a> and Parquet keys in <a href="https://github.com/apache/iceberg-go/blob/main/table/internal/parquet_files.go"><code>table/internal/parquet_files.go</code></a>. The keys below have verified read sites in non-test code.</p>
 <h3 id="format-and-file-sizing"><a class="header" href="#format-and-file-sizing">Format and file sizing</a></h3>
 <div class="table-wrapper"><table><thead><tr><th>Key</th><th>Default</th><th>Description</th></tr></thead><tbody>
-<tr><td><code>write.format.default</code></td><td><code>parquet</code></td><td>File format used when writing data files. Read in <code>table/writer.go</code> and <code>table/rolling_data_writer.go</code>.</td></tr>
+<tr><td><code>write.format.default</code></td><td><code>parquet</code></td><td>File format used when writing data files, equality deletes and v2 position deletes. Only <code>parquet</code> can be written; <code>avro</code> and <code>orc</code> fail with <code>iceberg.ErrNotImplemented</code>. Read in <code>table/writer.go</code>.</td></tr>
 <tr><td><code>write.target-file-size-bytes</code></td><td><code>536870912</code> (512 MB)</td><td>Target size for newly written data files. Read in <code>table/arrow_utils.go</code>.</td></tr>
 <tr><td><code>write.delete.target-file-size-bytes</code></td><td><code>67108864</code> (64 MB)</td><td>Target size for equality-delete and v2 position-delete files where file rolling applies. Read in <code>table/equality_delete_writer.go</code> and <code>table/arrow_utils.go</code>.</td></tr>
 </tbody></table>
