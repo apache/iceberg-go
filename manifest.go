@@ -788,13 +788,7 @@ func newManifestReader(
 			}
 		}
 	}
-	fieldMaps := getFieldIDMap(sc)
-	// day(...) partition values are days since the Unix epoch, but a manifest
-	// may encode them either as an Avro int carrying the "date" logical type or
-	// as a legacy plain Avro int. Overlay the manifest's partition spec so
-	// day-transform fields are always exposed as iceberg.Date, regardless of the
-	// Avro encoding used to write them.
-	applyDayTransformDates(metadata["partition-spec"], fieldMaps.idToType)
+	fieldMaps := manifestReaderFieldMaps(sc, metadata["partition-spec"])
 
 	// A non-nil manifest-list first_row_id is the spec's inheritance signal and
 	// is only assigned by a v3+ manifest-list writer, so it — not the manifest
@@ -1819,17 +1813,10 @@ func NewManifestWriter(version int, out io.Writer, spec PartitionSpec, schema *S
 		return nil, fmt.Errorf("unsupported manifest version: %d", version)
 	}
 
-	sc, err := partitionTypeToAvroSchema(spec.PartitionType(schema))
+	fileSchema, fieldMaps, err := manifestEntrySchemaFor(spec, schema, version)
 	if err != nil {
 		return nil, err
 	}
-
-	fileSchema, err := internal.NewManifestEntrySchema(sc, version)
-	if err != nil {
-		return nil, err
-	}
-
-	fieldMaps := getFieldIDMap(fileSchema)
 	partitionStats, partitionStatsErr := newPartitionSummaryStats(spec, schema)
 
 	w := &ManifestWriter{

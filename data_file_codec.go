@@ -21,6 +21,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/internal/datafileavro"
@@ -28,11 +29,11 @@ import (
 	"github.com/twmb/avro"
 )
 
-// defaultSchemaCacheSize is the initial capacity of dataFileSchemaCache.
-// 8192 covers a few thousand active tables (each contributing 1–3 entries
-// for its partition spec × format version) which is what a long-running
-// consumer like a server-side compaction service typically sees.
-// SetSchemaCacheSize tunes this at runtime.
+// defaultSchemaCacheSize is the initial capacity of dataFileSchemaCache and
+// manifestFieldMapCache. 8192 covers a few thousand active tables (each
+// contributing 1–3 entries for its partition spec × format version) which is
+// what a long-running consumer like a server-side compaction service typically
+// sees. SetSchemaCacheSize tunes both caches at runtime.
 const defaultSchemaCacheSize = 8192
 
 func init() {
@@ -304,32 +305,64 @@ type dataFileSchemaEntry struct {
 	maps   dataFileFieldMaps
 }
 
-var dataFileSchemaCache = mustNewSchemaCache(defaultSchemaCacheSize)
+type manifestFieldMapCacheKey struct {
+	avroSchema    string
+	partitionSpec string
+}
 
-func mustNewSchemaCache(size int) *lru.Cache[dataFileSchemaCacheKey, *dataFileSchemaEntry] {
-	c, err := lru.New[dataFileSchemaCacheKey, *dataFileSchemaEntry](size)
+var (
+	dataFileSchemaCache   = mustNewLRUCache[dataFileSchemaCacheKey, *dataFileSchemaEntry]("schema", defaultSchemaCacheSize)
+	manifestFieldMapCache = mustNewLRUCache[manifestFieldMapCacheKey, dataFileFieldMaps]("field map", defaultSchemaCacheSize)
+	schemaCacheResizeMu   sync.Mutex
+)
+
+func mustNewLRUCache[K comparable, V any](name string, size int) *lru.Cache[K, V] {
+	c, err := lru.New[K, V](size)
 	if err != nil {
-		panic(fmt.Sprintf("iceberg: schema cache size %d invalid: %v", size, err))
+		panic(fmt.Sprintf("iceberg: %s cache size %d invalid: %v", name, size, err))
 	}
 
 	return c
 }
 
 // SetSchemaCacheSize resizes the manifest-entry schema cache used by
-// the DataFile codec. The default capacity is sized for a few thousand
-// active partition specs; long-running consumers with larger working
-// sets (e.g. a compaction service touching many tables) should raise
-// it. Existing entries are preserved on grow; on shrink, least-recently
+// the DataFile codec and manifest readers/writers. The default capacity is
+// sized for a few thousand active partition specs; long-running consumers with
+// larger working sets (e.g. a compaction service touching many tables) should
+// raise it. Existing entries are preserved on grow; on shrink, least-recently
 // used entries are evicted down to the new size. Safe to call concurrently
-// with codec operations: the underlying golang-lru/v2 cache serializes Resize
-// against Get/Add through the same mutex.
+// with codec and manifest operations: the underlying golang-lru/v2 caches
+// serialize Resize against Get/Add through their mutexes, and
+// schemaCacheResizeMu keeps both caches at the same capacity.
 func SetSchemaCacheSize(size int) error {
 	if size <= 0 {
 		return fmt.Errorf("iceberg: SetSchemaCacheSize: size must be positive, got %d", size)
 	}
+	schemaCacheResizeMu.Lock()
+	defer schemaCacheResizeMu.Unlock()
 	dataFileSchemaCache.Resize(size)
+	manifestFieldMapCache.Resize(size)
 
 	return nil
+}
+
+// manifestReaderFieldMaps returns cached partition field-id lookups for a
+// manifest's writer schema and partition-spec metadata, with day-transform
+// logical types already applied. Returned maps must be treated as read-only.
+func manifestReaderFieldMaps(sc *avro.Schema, partSpecJSON []byte) dataFileFieldMaps {
+	key := manifestFieldMapCacheKey{
+		avroSchema:    sc.String(),
+		partitionSpec: string(partSpecJSON),
+	}
+	if cached, ok := manifestFieldMapCache.Get(key); ok {
+		return cached
+	}
+
+	fieldMaps := getFieldIDMap(sc)
+	applyDayTransformDates(partSpecJSON, fieldMaps.idToType)
+	manifestFieldMapCache.Add(key, fieldMaps)
+
+	return fieldMaps
 }
 
 // manifestEntrySchemaFor returns the cached avro schema and partition
