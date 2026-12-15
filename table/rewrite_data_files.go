@@ -200,7 +200,9 @@ type RewriteDataFilesOptions struct {
 	// their data files was committed after the groups were planned. Zero (the
 	// default) and negative values allow unlimited failures. Failures within
 	// the bound are returned in RewriteResult.FailedGroups without making the
-	// operation return an error.
+	// operation return an error. A catalog error while refreshing the table
+	// after a failed batch stops the rewrite and is returned regardless of
+	// this bound.
 	MaxFailedCommits int
 
 	// SnapshotProps are added to the rewrite snapshot's summary.
