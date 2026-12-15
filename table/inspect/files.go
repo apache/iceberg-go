@@ -18,9 +18,14 @@
 package inspect
 
 import (
+	"bytes"
 	"context"
+	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"iter"
+	"sync"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
@@ -127,8 +132,7 @@ func (i inspector) inspectFiles(
 }
 
 // manifestEntryReader streams manifest entries into bounded Arrow record
-// batches. It keeps only the current batch and manifest decoder state in
-// memory instead of materializing every entry before returning a reader.
+// batches, with a limited number of manifest reads in flight.
 func (i inspector) manifestEntryReader(
 	ctx context.Context,
 	arrowSchema *arrow.Schema,
@@ -153,10 +157,12 @@ func (i inspector) manifestEntryReader(
 
 	return i.manifestEntryReaderFromManifestSource(
 		ctx, arrowSchema, fs, discardDeleted, includeManifest, appendEntry,
-		func(yield func(iceberg.ManifestFile, error) bool) {
-			for manifest := range manifests {
-				if !yield(manifest, nil) {
-					return
+		func(context.Context) iter.Seq2[iceberg.ManifestFile, error] {
+			return func(yield func(iceberg.ManifestFile, error) bool) {
+				for manifest := range manifests {
+					if !yield(manifest, nil) {
+						return
+					}
 				}
 			}
 		}), nil
@@ -185,8 +191,12 @@ func (i inspector) allManifestEntryReader(
 
 	return i.manifestEntryReaderFromManifestSource(
 		ctx, arrowSchema, fs, discardDeleted, includeManifest, appendEntry,
-		provider.UniqueManifests(ctx, snapshots)), nil
+		func(ctx context.Context) iter.Seq2[iceberg.ManifestFile, error] {
+			return provider.UniqueManifests(ctx, snapshots)
+		}), nil
 }
+
+type inspectManifestSource func(context.Context) iter.Seq2[iceberg.ManifestFile, error]
 
 func (i inspector) manifestEntryReaderFromManifestSource(
 	ctx context.Context,
@@ -195,7 +205,7 @@ func (i inspector) manifestEntryReaderFromManifestSource(
 	discardDeleted bool,
 	includeManifest func(iceberg.ManifestFile) bool,
 	appendEntry func(*array.RecordBuilder, iceberg.ManifestEntry) error,
-	source iter.Seq2[iceberg.ManifestFile, error],
+	source inspectManifestSource,
 ) array.RecordReader {
 	return array.ReaderFromIter(arrowSchema, func(yield func(arrow.RecordBatch, error) bool) {
 		bldr := array.NewRecordBuilder(i.alloc, arrowSchema)
@@ -223,42 +233,40 @@ func (i inspector) manifestEntryReaderFromManifestSource(
 			_ = yield(nil, err)
 		}
 
-		for manifest, sourceErr := range source {
-			if sourceErr != nil {
-				yieldError(sourceErr)
+		for read := range prefetchInspectManifestEntries(ctx, fs, discardDeleted, includeManifest, source) {
+			if read.err != nil {
+				yieldError(read.err)
 
 				return
 			}
-			if err := ctx.Err(); err != nil {
-				yieldError(err)
+			for chunk := range read.chunks {
+				for _, entry := range chunk.entries {
+					if err := ctx.Err(); err != nil {
+						yieldError(err)
 
-				return
-			}
-			if includeManifest != nil && !includeManifest(manifest) {
-				continue
-			}
+						return
+					}
+					if err := appendEntry(bldr, entry); err != nil {
+						yieldError(fmt.Errorf("append manifest entry from %s: %w", read.path, err))
 
-			for entry, err := range manifest.Entries(ctx, fs, discardDeleted) {
-				if err != nil {
-					yieldError(fmt.Errorf("read manifest %s: %w", manifest.FilePath(), err))
-
-					return
+						return
+					}
+					rows++
+					if rows == tblutils.RecordBatchSize && !emit() {
+						return
+					}
 				}
-				if err := ctx.Err(); err != nil {
-					yieldError(err)
+				if chunk.err != nil {
+					yieldError(fmt.Errorf("read manifest %s: %w", read.path, chunk.err))
 
-					return
-				}
-				if err := appendEntry(bldr, entry); err != nil {
-					yieldError(fmt.Errorf("append manifest entry from %s: %w", manifest.FilePath(), err))
-
-					return
-				}
-				rows++
-				if rows == tblutils.RecordBatchSize && !emit() {
 					return
 				}
 			}
+		}
+		if err := ctx.Err(); err != nil {
+			yieldError(err)
+
+			return
 		}
 
 		if rows > 0 {
@@ -267,6 +275,223 @@ func (i inspector) manifestEntryReaderFromManifestSource(
 			emitEmpty()
 		}
 	})
+}
+
+const (
+	inspectManifestReadConcurrency = 8
+	inspectManifestEntryChunkSize  = 128
+)
+
+type inspectManifestRead struct {
+	path   string
+	chunks <-chan inspectManifestEntryChunk
+	turn   chan struct{}
+	err    error
+}
+
+type inspectManifestEntryChunk struct {
+	entries []iceberg.ManifestEntry
+	err     error
+}
+
+// prefetchInspectManifestEntries starts reads in source order and yields each
+// stream in that order. A read occupies its slot until its stream is consumed,
+// even if decoding has finished. Each stream queues at most one decoded chunk.
+func prefetchInspectManifestEntries(
+	ctx context.Context,
+	fs iceio.IO,
+	discardDeleted bool,
+	includeManifest func(iceberg.ManifestFile) bool,
+	source inspectManifestSource,
+) iter.Seq[inspectManifestRead] {
+	return func(yield func(inspectManifestRead) bool) {
+		readCtx, cancel := context.WithCancel(ctx)
+		var workers sync.WaitGroup
+		defer func() {
+			cancel()
+			workers.Wait()
+		}()
+
+		reads := make(chan inspectManifestRead, inspectManifestReadConcurrency)
+		inFlight := make(chan struct{}, inspectManifestReadConcurrency)
+		workers.Go(func() {
+			defer close(reads)
+			for manifest, err := range source(readCtx) {
+				if err != nil {
+					select {
+					case reads <- inspectManifestRead{err: err}:
+					case <-readCtx.Done():
+					}
+
+					return
+				}
+				if readCtx.Err() != nil {
+					return
+				}
+				if includeManifest != nil && !includeManifest(manifest) {
+					continue
+				}
+				select {
+				case inFlight <- struct{}{}:
+				case <-readCtx.Done():
+					return
+				}
+				chunks := make(chan inspectManifestEntryChunk, 1)
+				turn := make(chan struct{})
+				workers.Go(func() {
+					buffered := inspectManifestIO{IO: fs, manifest: manifest, turn: turn}
+					readInspectManifestChunks(readCtx, buffered, manifest, discardDeleted, chunks)
+				})
+				// A slot reserves space in reads even if the consumer is paused.
+				reads <- inspectManifestRead{path: manifest.FilePath(), chunks: chunks, turn: turn}
+			}
+		})
+
+		for read := range reads {
+			if readCtx.Err() != nil {
+				return
+			}
+			if read.turn != nil {
+				close(read.turn)
+			}
+			if !yield(read) || read.err != nil {
+				return
+			}
+			<-inFlight
+		}
+	}
+}
+
+// A worker waiting to deliver a chunk must not hold a connection that an
+// earlier manifest needs. Buffer the encoded bytes and close the file before
+// decoding. With eight reads in flight, the reader can buffer about 64 MiB
+// of encoded data (8 MiB per manifest), in addition to decoded entries.
+// Larger manifests and those of unknown length stream only on their turn.
+type inspectManifestIO struct {
+	iceio.IO
+	manifest iceberg.ManifestFile
+	turn     <-chan struct{}
+}
+
+func (m inspectManifestIO) Open(ctx context.Context, name string) (iceio.File, error) {
+	const limit = table.ManifestTargetSizeBytesDefault
+	if size := m.manifest.Length(); size > 0 && size <= limit {
+		file, err := m.IO.Open(ctx, name)
+		if err != nil {
+			return nil, err
+		}
+		// Use the advertised length as a hint. Bound the actual read as well.
+		var buf bytes.Buffer
+		buf.Grow(int(size) + bytes.MinRead)
+		src := manifestPrefetchReader{ctx: ctx, r: io.LimitReader(file, limit+1)}
+		n, readErr := buf.ReadFrom(src)
+		closeErr := file.Close()
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		if readErr != nil && n == 0 {
+			return nil, readErr
+		}
+		if n <= limit || readErr != nil {
+			return &inspectManifestFile{
+				Reader:   bytes.NewReader(buf.Bytes()),
+				readErr:  readErr,
+				closeErr: closeErr,
+			}, nil
+		}
+		if closeErr != nil {
+			return nil, closeErr
+		}
+		// The file was larger than advertised. Reopen it in order below.
+	}
+
+	select {
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	case <-m.turn:
+		return m.IO.Open(ctx, name)
+	}
+}
+
+// File.Read is not bound to the context passed to Open. Check it between
+// reads so cancellation or early release stops a partial download.
+type manifestPrefetchReader struct {
+	ctx context.Context
+	r   io.Reader
+}
+
+func (r manifestPrefetchReader) Read(p []byte) (int, error) {
+	if err := r.ctx.Err(); err != nil {
+		return 0, err
+	}
+
+	return r.r.Read(p)
+}
+
+type inspectManifestFile struct {
+	*bytes.Reader
+	readErr  error
+	closeErr error
+}
+
+// Replay a failed read at its original offset so the decoder can emit
+// complete Avro blocks preceding the error.
+func (f *inspectManifestFile) Read(p []byte) (int, error) {
+	if f.readErr != nil && f.Len() == 0 {
+		return 0, f.readErr
+	}
+
+	return f.Reader.Read(p)
+}
+
+// Report close errors at the end of iteration, as ManifestFile.Entries does.
+func (f *inspectManifestFile) Close() error { return f.closeErr }
+
+func (*inspectManifestFile) Stat() (fs.FileInfo, error) { return nil, errors.ErrUnsupported }
+
+func readInspectManifestChunks(
+	ctx context.Context,
+	fs iceio.IO,
+	manifest iceberg.ManifestFile,
+	discardDeleted bool,
+	out chan<- inspectManifestEntryChunk,
+) {
+	defer close(out)
+	if ctx.Err() != nil {
+		return
+	}
+	send := func(chunk inspectManifestEntryChunk) bool {
+		select {
+		case out <- chunk:
+			return true
+		case <-ctx.Done():
+			return false
+		}
+	}
+	var entries []iceberg.ManifestEntry
+	for entry, err := range manifest.Entries(ctx, fs, discardDeleted) {
+		if err != nil {
+			send(inspectManifestEntryChunk{entries: entries, err: err})
+
+			return
+		}
+		if ctx.Err() != nil {
+			return
+		}
+		if entries == nil {
+			entries = make([]iceberg.ManifestEntry, 0, inspectManifestEntryChunkSize)
+		}
+		entries = append(entries, entry)
+		if len(entries) == inspectManifestEntryChunkSize {
+			if !send(inspectManifestEntryChunk{entries: entries}) {
+				return
+			}
+			entries = nil
+		}
+	}
+	if len(entries) > 0 {
+		send(inspectManifestEntryChunk{entries: entries})
+	}
 }
 
 func emptyInspectRecordBatch(alloc memory.Allocator, schema *arrow.Schema) iter.Seq2[arrow.RecordBatch, error] {
