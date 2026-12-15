@@ -147,7 +147,7 @@ func TestAvroScannerUnmappedLeadingColumnDoesNotShiftIDs(t *testing.T) {
 	require.NoError(t, err)
 	data := builder.Build()
 
-	// Before normalization, a filter on id reads the external column instead.
+	// A filter on id must read old_id, not the unmapped leading column.
 	ids, err := runAvroScan(t, fs, FileScanTask{File: data},
 		iceberg.EqualTo(iceberg.Reference("id"), int64(2)))
 	require.NoError(t, err)
