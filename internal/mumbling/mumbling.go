@@ -59,8 +59,9 @@ type Bitmap struct {
 }
 
 // New validates data and returns a Bitmap that reads from it without copying.
-// Like the Java reader, it trusts that sparse positions are ascending and that
-// the header cardinality matches the containers.
+// The caller must not modify data while the Bitmap is in use. Like the Java
+// reader, New trusts that sparse positions are ascending and that the header
+// cardinality matches the containers.
 func New(data []byte) (*Bitmap, error) {
 	if len(data) < headerSize {
 		return nil, fmt.Errorf("%w: header needs %d bytes, have %d", ErrTruncated, headerSize, len(data))
@@ -86,7 +87,9 @@ func New(data []byte) (*Bitmap, error) {
 	offsets[0] = headerSize + read
 	for i, d := range descriptors {
 		switch {
-		case d > 0xFF || d&reservedTypeBits != 0:
+		case d > 0xFF:
+			return nil, fmt.Errorf("%w: descriptor %d for container %d is out of range", ErrMalformed, d, i)
+		case d&reservedTypeBits != 0:
 			return nil, fmt.Errorf("%w: descriptor %d for container %d is not sparse or dense", ErrMalformed, d, i)
 		case d&denseContainerBit != 0: // the spec says to ignore the low bits of a dense descriptor
 			offsets[i+1] = offsets[i] + denseBytes
@@ -156,8 +159,13 @@ func decodeChunk(data []byte, off int, out []int) (int, error) {
 	b2 := int(data[off]) >> 4
 	excCount := int(data[off+1])
 	base := int(data[off+2])
-	if b1 > maxBitWidth || b2 > maxBitWidth {
-		return 0, fmt.Errorf("%w: chunk at %d has bit widths %d and %d (max %d)", ErrMalformed, off, b1, b2, maxBitWidth)
+	switch {
+	case b1+b2 > maxBitWidth:
+		return 0, fmt.Errorf("%w: chunk at %d has bit widths %d and %d (sum must be at most %d)", ErrMalformed, off, b1, b2, maxBitWidth)
+	case b1 == maxBitWidth && excCount > 0:
+		return 0, fmt.Errorf("%w: chunk at %d has %d exceptions with %d-bit primary values", ErrMalformed, off, excCount, maxBitWidth)
+	case excCount > len(out):
+		return 0, fmt.Errorf("%w: chunk at %d has %d exceptions for %d values", ErrMalformed, off, excCount, len(out))
 	}
 	read := chunkHeaderSize
 

@@ -183,14 +183,26 @@ func TestInvalidDescriptors(t *testing.T) {
 	_, err := New(bitmapBytes(1, 1, []byte{0x01, 0x00, 0xFF, 0x80}, make([]byte, 256)))
 	require.ErrorIs(t, err, ErrMalformed)
 	require.ErrorContains(t, err, "descriptor 256")
+	require.ErrorContains(t, err, "out of range")
 }
 
-func TestInvalidBitWidths(t *testing.T) {
-	_, err := New(bitmapBytes(0, 1, []byte{0x09, 0x00, 0x00, 0x00, 0x00}))
-	require.ErrorIs(t, err, ErrMalformed, "b1 = 9")
-
-	_, err = New(bitmapBytes(0, 1, []byte{0x91, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}))
-	require.ErrorIs(t, err, ErrMalformed, "b2 = 9")
+func TestInvalidChunkHeaders(t *testing.T) {
+	cases := []struct {
+		name  string
+		chunk []byte
+	}{
+		{"b1 = 9", []byte{0x09, 0x00, 0x00, 0x00, 0x00}},
+		{"b2 = 9", []byte{0x91, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00}},
+		{"b1 + b2 = 12", []byte{0x84, 0x01, 0x00, 0x00, 0x00, 0x01}},
+		{"exception with b1 = 8", []byte{0x08, 0x01, 0x00, 0x05, 0x00}},
+		{"more exceptions than values", []byte{0x01, 0x02, 0x00, 0x00, 0x00, 0x00}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := New(bitmapBytes(0, 1, tc.chunk, make([]byte, 32)))
+			require.ErrorIs(t, err, ErrMalformed)
+		})
+	}
 }
 
 func TestExceptionOffsetOutOfRange(t *testing.T) {

@@ -80,7 +80,9 @@ func BenchmarkNewAndContains(b *testing.B) {
 			b.ReportAllocs()
 			for b.Loop() {
 				bm, err := New(s.data)
-				require.NoError(b, err)
+				if err != nil {
+					b.Fatal(err)
+				}
 				benchSink = bm.Contains(300)
 			}
 		})
