@@ -3529,11 +3529,12 @@ func TestGlueCommitTableUsesCatalogAwsConfig(t *testing.T) {
 
 type openRecordingFS struct {
 	*iceio.MemFS
-	openConfigs *[]*aws.Config
+	factoryConfigs []*aws.Config
+	openConfigs    []*aws.Config
 }
 
 func (f *openRecordingFS) Open(ctx context.Context, name string) (iceio.File, error) {
-	*f.openConfigs = append(*f.openConfigs, awsconfig.FromContext(ctx))
+	f.openConfigs = append(f.openConfigs, awsconfig.FromContext(ctx))
 
 	return f.MemFS.Open(ctx, name)
 }
@@ -3543,25 +3544,22 @@ func TestGlueTableFSUsesCatalogAwsConfig(t *testing.T) {
 	const tableLoc = scheme + "://bucket/test_table"
 	const metadataLoc = tableLoc + "/metadata/00000-00000000-0000-0000-0000-000000000000.metadata.json"
 
-	newRecordingRegistry := func(t *testing.T) (*iceio.Registry, *iceio.MemFS, *[]*aws.Config, *[]*aws.Config) {
+	newRecordingRegistry := func(t *testing.T) (*iceio.Registry, *openRecordingFS) {
 		t.Helper()
-		memFS := iceio.NewMemFS()
-		writeGluePurgeTableMetadata(t, memFS, tableLoc, metadataLoc, nil)
-		recorded := new([]*aws.Config)
-		readRecorded := new([]*aws.Config)
-		recFS := &openRecordingFS{MemFS: memFS, openConfigs: readRecorded}
+		recFS := &openRecordingFS{MemFS: iceio.NewMemFS()}
+		writeGluePurgeTableMetadata(t, recFS.MemFS, tableLoc, metadataLoc, nil)
 		reg := &iceio.Registry{}
 		require.NoError(t, reg.Register(scheme, func(ctx context.Context, _ *url.URL, _ map[string]string) (iceio.IO, error) {
-			*recorded = append(*recorded, awsconfig.FromContext(ctx))
+			recFS.factoryConfigs = append(recFS.factoryConfigs, awsconfig.FromContext(ctx))
 
 			return recFS, nil
 		}))
 
-		return reg, memFS, recorded, readRecorded
+		return reg, recFS
 	}
 
 	t.Run("load_fs_refresh_commit_and_register_preserve_catalog_aws_config", func(t *testing.T) {
-		reg, _, recorded, readRecorded := newRecordingRegistry(t)
+		reg, recFS := newRecordingRegistry(t)
 		cat, err := NewCatalog(
 			WithAWSConfig(aws.Config{Region: "cred-regression"}),
 			WithIORegistry(reg),
@@ -3586,48 +3584,48 @@ func TestGlueTableFSUsesCatalogAwsConfig(t *testing.T) {
 
 		tbl, err := cat.LoadTable(t.Context(), TableIdentifier("test_database", "test_table"))
 		require.NoError(t, err)
-		require.Len(t, *recorded, 1)
+		require.Len(t, recFS.factoryConfigs, 1)
 
 		// Subsequent table.FS calls with a bare context must still see the catalog AWS config.
 		_, err = tbl.FS(t.Context())
 		require.NoError(t, err)
-		require.Len(t, *recorded, 2)
+		require.Len(t, recFS.factoryConfigs, 2)
 
 		// Catalog AWS config also takes precedence over an unrelated caller context config.
 		callerCtx := awsconfig.NewContext(t.Context(), &aws.Config{Region: "caller-other"})
 		_, err = tbl.FS(callerCtx)
 		require.NoError(t, err)
-		require.Len(t, *recorded, 3)
+		require.Len(t, recFS.factoryConfigs, 3)
 
 		require.NoError(t, tbl.Refresh(t.Context()))
-		require.Len(t, *recorded, 4)
+		require.Len(t, recFS.factoryConfigs, 4)
 		_, err = tbl.FS(t.Context())
 		require.NoError(t, err)
-		require.Len(t, *recorded, 5)
+		require.Len(t, recFS.factoryConfigs, 5)
 
 		txn := tbl.NewTransaction()
 		require.NoError(t, txn.SetProperties(iceberg.Properties{"k": "v"}))
 		committed, err := txn.Commit(t.Context())
 		require.NoError(t, err)
-		beforeCommittedFS := len(*recorded)
+		beforeCommittedFS := len(recFS.factoryConfigs)
 		_, err = committed.FS(t.Context())
 		require.NoError(t, err)
-		require.Equal(t, beforeCommittedFS+1, len(*recorded))
+		require.Equal(t, beforeCommittedFS+1, len(recFS.factoryConfigs))
 
 		registered, err := cat.RegisterTable(t.Context(), TableIdentifier("test_database", "test_table"), metadataLoc)
 		require.NoError(t, err)
-		beforeRegisteredFS := len(*recorded)
+		beforeRegisteredFS := len(recFS.factoryConfigs)
 		_, err = registered.FS(t.Context())
 		require.NoError(t, err)
-		require.Equal(t, beforeRegisteredFS+1, len(*recorded))
+		require.Equal(t, beforeRegisteredFS+1, len(recFS.factoryConfigs))
 
-		assertRecordedConfig(t, cat.awsCfg, recorded)
-		assertRecordedConfig(t, cat.awsCfg, readRecorded)
+		assertRecordedConfig(t, cat.awsCfg, &recFS.factoryConfigs)
+		assertRecordedConfig(t, cat.awsCfg, &recFS.openConfigs)
 		mockGlueSvc.AssertExpectations(t)
 	})
 
 	t.Run("purge_table_uses_catalog_aws_config", func(t *testing.T) {
-		reg, memFS, recorded, readRecorded := newRecordingRegistry(t)
+		reg, recFS := newRecordingRegistry(t)
 		cat, err := NewCatalog(
 			WithAWSConfig(aws.Config{Region: "cred-regression"}),
 			WithIORegistry(reg),
@@ -3645,16 +3643,16 @@ func TestGlueTableFSUsesCatalogAwsConfig(t *testing.T) {
 
 		require.NoError(t, cat.PurgeTable(t.Context(), TableIdentifier("test_database", "test_table")))
 		// LoadTable (initial metadata read) + maintenance.PurgeFiles (tbl.FS).
-		require.GreaterOrEqual(t, len(*recorded), 2)
-		assertRecordedConfig(t, cat.awsCfg, recorded)
-		assertRecordedConfig(t, cat.awsCfg, readRecorded)
-		_, openErr := memFS.Open(t.Context(), metadataLoc)
+		require.GreaterOrEqual(t, len(recFS.factoryConfigs), 2)
+		assertRecordedConfig(t, cat.awsCfg, &recFS.factoryConfigs)
+		assertRecordedConfig(t, cat.awsCfg, &recFS.openConfigs)
+		_, openErr := recFS.MemFS.Open(t.Context(), metadataLoc)
 		require.Error(t, openErr)
 		mockGlueSvc.AssertExpectations(t)
 	})
 
 	t.Run("without_catalog_aws_config_preserves_caller_context", func(t *testing.T) {
-		reg, _, recorded, readRecorded := newRecordingRegistry(t)
+		reg, recFS := newRecordingRegistry(t)
 		callerCfg := &aws.Config{Region: "caller-supplied"}
 		callerCtx := awsconfig.NewContext(t.Context(), callerCfg)
 
@@ -3701,9 +3699,9 @@ func TestGlueTableFSUsesCatalogAwsConfig(t *testing.T) {
 		_, err = registered.FS(callerCtx)
 		require.NoError(t, err)
 
-		require.GreaterOrEqual(t, len(*recorded), 6)
-		assertRecordedConfig(t, callerCfg, recorded)
-		assertRecordedConfig(t, callerCfg, readRecorded)
+		require.GreaterOrEqual(t, len(recFS.factoryConfigs), 6)
+		assertRecordedConfig(t, callerCfg, &recFS.factoryConfigs)
+		assertRecordedConfig(t, callerCfg, &recFS.openConfigs)
 		mockGlueSvc.AssertExpectations(t)
 	})
 }

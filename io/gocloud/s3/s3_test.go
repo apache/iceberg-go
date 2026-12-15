@@ -169,13 +169,16 @@ func TestResolveS3AWSConfigCredentialPrecedence(t *testing.T) {
 		require.ErrorContains(t, err, "invalid s3.connect-timeout")
 	})
 
-	// Standard *http.Client transport settings and custom DialContext are preserved on a cloned client.
+	// Standard *http.Client transport settings, DialContext, and DialTLSContext are preserved on a cloned client.
 	t.Run("http client transport options preserved when applying proxy and timeout", func(t *testing.T) {
 		t.Parallel()
 		var (
-			dialCalled bool
-			hasDL      bool
-			remDL      time.Duration
+			dialCalled    bool
+			hasDL         bool
+			remDL         time.Duration
+			tlsDialCalled bool
+			hasTLSDL      bool
+			remTLSDL      time.Duration
 		)
 		baseTr := &http.Transport{
 			MaxResponseHeaderBytes: 2 << 20,
@@ -188,6 +191,16 @@ func TestResolveS3AWSConfigCredentialPrecedence(t *testing.T) {
 				}
 
 				return nil, errors.New("custom dial sentinel")
+			},
+			DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				tlsDialCalled = true
+				var dl time.Time
+				dl, hasTLSDL = ctx.Deadline()
+				if hasTLSDL {
+					remTLSDL = time.Until(dl)
+				}
+
+				return nil, errors.New("custom tls dial sentinel")
 			},
 		}
 		baseClient := &http.Client{Transport: baseTr, Timeout: 42 * time.Second}
@@ -213,7 +226,57 @@ func TestResolveS3AWSConfigCredentialPrecedence(t *testing.T) {
 		assert.True(t, dialCalled, "custom DialContext must be preserved")
 		assert.True(t, hasDL, "wrapped DialContext must carry a deadline")
 		assert.LessOrEqual(t, remDL, 3*time.Second)
+		require.NotNil(t, gotTr.DialTLSContext)
+		_, tlsErr := gotTr.DialTLSContext(context.Background(), "tcp", "example.com:443")
+		require.ErrorContains(t, tlsErr, "custom tls dial sentinel")
+		assert.True(t, tlsDialCalled, "custom DialTLSContext must be preserved")
+		assert.True(t, hasTLSDL, "wrapped DialTLSContext must carry a deadline")
+		assert.LessOrEqual(t, remTLSDL, 3*time.Second)
 		assert.Nil(t, baseTr.Proxy, "shared transport must not be mutated")
+	})
+
+	// *http.Client with nil Transport uses tuned transport with the configured proxy and timeout.
+	t.Run("http client with nil transport applies proxy and timeout", func(t *testing.T) {
+		t.Parallel()
+		baseClient := &http.Client{Timeout: 42 * time.Second}
+		shared := &aws.Config{Region: "ctx-region", HTTPClient: baseClient}
+
+		cfg, err := resolveS3AWSConfig(awsconfig.NewContext(context.Background(), shared), map[string]string{
+			io.S3ProxyURI:       "http://proxy.example.com:8080",
+			io.S3ConnectTimeout: "60s",
+		})
+		require.NoError(t, err)
+		gotClient, ok := cfg.HTTPClient.(*http.Client)
+		require.True(t, ok)
+		require.NotSame(t, baseClient, gotClient)
+		assert.Equal(t, 42*time.Second, gotClient.Timeout)
+		gotTr, ok := gotClient.Transport.(*http.Transport)
+		require.True(t, ok)
+		assertS3TransportTuning(t, gotTr)
+		assertProxyURL(t, gotTr, "http://proxy.example.com:8080")
+		assert.Nil(t, baseClient.Transport, "shared http client must not be mutated")
+	})
+
+	// *http.Transport with only DialTLSContext still gets a timed fallback DialContext.
+	t.Run("http transport with only DialTLSContext also sets fallback DialContext", func(t *testing.T) {
+		t.Parallel()
+		baseTr := &http.Transport{
+			DialTLSContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				_, ok := ctx.Deadline()
+				require.True(t, ok)
+
+				return nil, errors.New("tls-only sentinel")
+			},
+		}
+		cfg, err := resolveS3AWSConfig(
+			awsconfig.NewContext(context.Background(), &aws.Config{HTTPClient: &http.Client{Transport: baseTr}}),
+			map[string]string{io.S3ConnectTimeout: "3s"},
+		)
+		require.NoError(t, err)
+		gotTr := cfg.HTTPClient.(*http.Client).Transport.(*http.Transport)
+		require.NotNil(t, gotTr.DialContext)
+		_, tlsErr := gotTr.DialTLSContext(context.Background(), "tcp", "example.com:443")
+		require.ErrorContains(t, tlsErr, "tls-only sentinel")
 	})
 
 	// Incompatible custom HTTP clients or RoundTrippers fail loudly instead of being silently dropped.
