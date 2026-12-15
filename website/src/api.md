@@ -634,7 +634,7 @@ if err := txn.ReplaceSortOrder(order); err != nil { /* ... */ }
 
 Replacing the default sort order affects future writes; it does not rewrite existing data files. To physically reorder existing data, run a separate sort compaction.
 
-The Go writers currently support only top-level sort columns. A nested-field order can be registered, as in Java, but a later append fails until the default order is replaced.
+Go writers sort each batch they write by the default sort order. Batches are sorted independently, so written files are not sorted as a whole and record no `sort_order_id`; run a sort compaction to sort and tag them. Sort columns may be nested in structs, where a null struct sorts as a null value. Floats sort as the spec orders them (`-NaN < -Inf < -0 < 0 < Inf < NaN`).
 
 Use `SortOrder.Satisfies(required)` to compare sort metadata using Iceberg's
 transform ordering rules.
@@ -922,10 +922,11 @@ error matches `table.ErrInvalidOperation` through `errors.Is`.
 
 Create the REST catalog with `snapshot-loading-mode=all` (or omit the
 property), for example using `rest.WithAdditionalProps`, then reload the
-table before cleanup. A one-time `LoadTableWithFullSnapshotHistory` load is
-enough for planning and dry runs. Deletion refreshes the table using the
-catalog's configured mode, so its regular loads must also return full
-history. A server override that forces `refs` prevents deletion.
+table before cleanup. Alternatively, load the table once with
+`LoadTableWithFullSnapshotHistory`. Refreshes keep a full-history table
+complete, so planning, dry runs, and deletion all work even when the catalog
+or a server override uses `refs`. The `iceberg clean-orphan-files` command
+loads REST tables this way.
 `maintenance.PurgeFiles`, used when dropping a table, is not subject to
 this restriction; best-effort purge may miss files outside the table
 location that were omitted from refs-only metadata.

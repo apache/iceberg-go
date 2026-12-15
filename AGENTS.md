@@ -28,3 +28,11 @@ When assessing potential vulnerabilities or calibrating automated security
 findings, use [`SECURITY-THREAT-MODEL.md`](SECURITY-THREAT-MODEL.md) as the
 authoritative detailed description of this repository's security boundaries,
 trust assumptions, and non-boundaries.
+
+## Before Opening a Pull Request
+
+Follow [`CONTRIBUTING.md`](CONTRIBUTING.md): check for an existing pull
+request, claim the issue and wait for a maintainer to acknowledge it before
+writing code, run `make test` and `make lint`, and sign off every commit. CI
+also runs `apidiff`: mark an intentionally incompatible exported-API change
+with `!` in the PR title.

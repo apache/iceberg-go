@@ -102,9 +102,10 @@ func newGeoTestWriter(t *testing.T, dir string, props iceberg.Properties) (*defa
 // TestWriteGeometryColumnPopulatesBounds writes a geometry and a geography
 // column end-to-end through the data file writer and checks the manifest-level
 // geo bounds that iceberg-go computes from the WKB values. arrow-go's Parquet
-// writer does not emit native GeoStatistics, so iceberg-go derives the column
-// bounds itself (see geoBoundsAccumulator) and threads them into the DataFile
-// exactly as the manifest carries them. Geometry gets a planar XY bounding box;
+// writer emits native GeoStatistics for GEOMETRY chunks (used for row-group
+// pruning), but those live in the Parquet footer; the manifest bounds are still
+// derived by iceberg-go (see geoBoundsAccumulator) and threaded into the
+// DataFile exactly as the manifest carries them. Geometry gets a planar XY bounding box;
 // geography stays unbounded because a planar box over geodesic edges is unsafe.
 //
 // This is the public-path counterpart to internal.TestWriteDataFileGeoBounds:
@@ -408,4 +409,76 @@ func sumColumnChunkCompressedSize(t *testing.T, path, colName string) int64 {
 	}
 
 	return total
+}
+
+// TestRowGroupPruningBBoxIntersects writes a geometry/geography file with one
+// row per row group and checks that BBoxIntersects prunes row groups from the
+// GEOMETRY chunk's Parquet GeospatialStatistics. Geography has no bbox
+// statistics yet, so its row groups are never pruned.
+func TestRowGroupPruningBBoxIntersects(t *testing.T) {
+	t.Parallel()
+
+	writer, schema, arrowSchema := newGeoTestWriter(t, t.TempDir(),
+		iceberg.Properties{"write.parquet.row-group-limit": "1"})
+
+	west := wktToWKB(t, "POINT (-100 40)")
+	east := wktToWKB(t, "POINT (50 -20)")
+	rec, _, err := array.RecordFromJSON(memory.DefaultAllocator, arrowSchema, strings.NewReader(`[
+		{"id": 1, "geom": "`+west.String()+`", "geog": "`+west.String()+`"},
+		{"id": 2, "geom": "`+east.String()+`", "geog": "`+east.String()+`"},
+		{"id": 3, "geom": null, "geog": null}
+	]`))
+	require.NoError(t, err)
+
+	df, err := writer.writeFile(t.Context(), nil, WriteTask{
+		UUID: uuid.New(), Schema: schema, FileCount: 1, Batches: []arrow.RecordBatch{rec},
+	})
+	require.NoError(t, err)
+
+	rdr, err := file.OpenParquetFile(df.FilePath(), false)
+	require.NoError(t, err)
+	defer rdr.Close()
+	meta := rdr.MetaData()
+	require.Equal(t, 3, meta.NumRowGroups(), "row-group-limit=1 must yield one group per row")
+
+	keep := func(col string, bbox iceberg.BoundingBox, rg int) bool {
+		t.Helper()
+		// Compile through the scan's own plan so the test covers the translation
+		// from the table-schema filter to the pruning filter, which previously
+		// dropped bbox predicates before they reached the row-group evaluator.
+		pred := iceberg.BBoxIntersects(iceberg.Reference(col), bbox)
+		plan, err := compileFileFilterPlan(schema, mustBindGeo(t, schema, pred), true, false, true)
+		require.NoError(t, err)
+		eval := plan.statsEvaluator()
+		require.NotNil(t, eval, "bbox predicate must survive into the row-group stats filter")
+		ok, err := eval(meta, rg, []int{1, 2})
+		require.NoError(t, err)
+
+		return ok
+	}
+
+	// West of the antimeridian box [-110,30]-[-90,50] contains only row group 0.
+	westBox := iceberg.BoundingBox{MinX: -110, MinY: 30, MaxX: -90, MaxY: 50}
+	assert.True(t, keep("geom", westBox, 0))
+	assert.False(t, keep("geom", westBox, 1), "row group 1 bbox is disjoint from the query box")
+	// The all-null group has no bbox, and the footer carries no null count for geo
+	// chunks, so it cannot be proven empty and is conservatively kept.
+	assert.True(t, keep("geom", westBox, 2))
+
+	// Touching edges still intersect (closed intervals).
+	touching := iceberg.BoundingBox{MinX: 50, MinY: -30, MaxX: 60, MaxY: -20}
+	assert.True(t, keep("geom", touching, 1))
+
+	// Geography never prunes from row-group stats.
+	for rg := range 3 {
+		assert.True(t, keep("geog", westBox, rg), "geography row group %d must not be pruned", rg)
+	}
+}
+
+func mustBindGeo(t *testing.T, schema *iceberg.Schema, e iceberg.BooleanExpression) iceberg.BooleanExpression {
+	t.Helper()
+	b, err := iceberg.BindExpr(schema, e, true)
+	require.NoError(t, err)
+
+	return b
 }

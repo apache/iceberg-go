@@ -83,7 +83,7 @@ func (s *FanoutWriterTestSuite) createCustomTestRecord(arrSchema *arrow.Schema, 
 
 			switch t := val.(type) {
 			case uuid.UUID:
-				field.(*extensions.UUIDBuilder).Append(t)
+				field.(*extensions.UUIDBuilder).AppendBytes(t)
 			case []byte:
 				switch builder := field.(type) {
 				case *array.BinaryBuilder:
@@ -582,6 +582,54 @@ func (s *FanoutWriterTestSuite) TestTruncateTransform() {
 
 	s.testTransformPartition(iceberg.TruncateTransform{Width: 3}, "name", "truncate", testRecord, 3)
 	s.testTransformPartition(iceberg.TruncateTransform{Width: 3}, "large_name", "truncate_large_string", testRecord, 4)
+}
+
+func (s *FanoutWriterTestSuite) TestNullAndValuesPrintedAsNullGetSeparateFiles() {
+	arrSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "name", Type: arrow.BinaryTypes.String, Nullable: true},
+		{Name: "data", Type: arrow.BinaryTypes.Binary, Nullable: true},
+	}, nil)
+	// A null value prints as null in a partition path, and so do "null",
+	// truncate[4] of "nullable", and the bytes 9e e9 65 (base64 null).
+	testRecord := s.createCustomTestRecord(arrSchema, [][]any{
+		{nil, nil},
+		{"null", []byte{0x9e, 0xe9, 0x65}},
+		{"nullable", []byte{0x9e, 0xe9, 0x65}},
+	})
+	defer testRecord.Release()
+
+	s.testTransformPartition(iceberg.IdentityTransform{}, "name", "identity", testRecord, 3)
+	s.testTransformPartition(iceberg.TruncateTransform{Width: 4}, "name", "truncate", testRecord, 2)
+	s.testTransformPartition(iceberg.IdentityTransform{}, "data", "identity_binary", testRecord, 2)
+}
+
+// A null and the string "null" share the partition path cat=null, but an
+// append must keep them in separate partitions for filters and deletes to tell them apart.
+func (s *FanoutWriterTestSuite) TestAppendKeepsNullAndNullStringPartitionsApart() {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "cat", Type: iceberg.PrimitiveTypes.String},
+	)
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{2}, FieldID: 1000, Name: "cat", Transform: iceberg.IdentityTransform{},
+	})
+	tbl := identityPartitionTestTable(s.T(), schema, spec, nil)
+
+	arrowSchema, err := SchemaToArrowSchema(schema, nil, true, false)
+	s.Require().NoError(err)
+	data, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema,
+		[]string{`[{"id":1,"cat":null},{"id":2,"cat":"null"}]`})
+	s.Require().NoError(err)
+	defer data.Release()
+	tbl, err = tbl.AppendTable(s.T().Context(), data, data.NumRows(), nil)
+	s.Require().NoError(err)
+
+	cat := iceberg.Reference("cat")
+	s.Equal([]string{"1:<null>"}, scanIDAndColumn(s.T(), tbl, WithRowFilter(iceberg.IsNull(cat))))
+
+	tbl, err = tbl.Delete(s.T().Context(), iceberg.EqualTo(cat, "null"), nil)
+	s.Require().NoError(err)
+	s.Equal([]string{"1:<null>"}, scanIDAndColumn(s.T(), tbl))
 }
 
 func (s *FanoutWriterTestSuite) TestYearTransform() {
@@ -2092,8 +2140,8 @@ func (s *FanoutWriterTestSuite) TestBoundPartitionTransformsMatchArrowValues() {
 			transform:  iceberg.BucketTransform{NumBuckets: 16},
 			build: func() arrow.Array {
 				builder := extensions.NewUUIDBuilder(s.mem)
-				builder.Append(uuid.MustParse("12345678-9abc-def0-1234-56789abcdef0"))
-				builder.Append(uuid.MustParse("fedcba98-7654-3210-fedc-ba9876543210"))
+				builder.AppendBytes(uuid.MustParse("12345678-9abc-def0-1234-56789abcdef0"))
+				builder.AppendBytes(uuid.MustParse("fedcba98-7654-3210-fedc-ba9876543210"))
 				result := builder.NewArray()
 				builder.Release()
 
@@ -2381,20 +2429,14 @@ func (s *FanoutWriterTestSuite) createComprehensiveTestRecord() arrow.RecordBatc
 
 	for i := range 4 {
 		bldr.Field(0).(*array.Int64Builder).Append(int64(i))
-		if i%2 == 0 {
-			val := fmt.Sprintf("%d.%06d", 123, i)
-			arrowDec, _ := arrowdecimal.Decimal128FromString(val, 10, 6)
-			bldr.Field(1).(*array.Decimal128Builder).Append(arrowDec)
-			bldr.Field(2).(*array.Time64Builder).Append(arrow.Time64(time.Duration(i * 1_000_000)))
-			bldr.Field(3).(*array.TimestampBuilder).Append(arrow.Timestamp(1_600_000_000_000_000 + int64(i)*1_000_000))
-			bldr.Field(4).(*array.TimestampBuilder).Append(arrow.Timestamp(1_600_000_000_000_000 + int64(i)*1_000_000))
-			bldr.Field(5).(*extensions.UUIDBuilder).Append(uuid.New())
-			bldr.Field(6).(*array.Date32Builder).Append(arrow.Date32(20000 + i))
-		} else {
-			for j := 1; j <= 6; j++ {
-				bldr.Field(j).AppendNull()
-			}
-		}
+		val := fmt.Sprintf("%d.%06d", 123, i)
+		arrowDec, _ := arrowdecimal.Decimal128FromString(val, 10, 6)
+		bldr.Field(1).(*array.Decimal128Builder).Append(arrowDec)
+		bldr.Field(2).(*array.Time64Builder).Append(arrow.Time64(time.Duration(i * 1_000_000)))
+		bldr.Field(3).(*array.TimestampBuilder).Append(arrow.Timestamp(1_600_000_000_000_000 + int64(i)*1_000_000))
+		bldr.Field(4).(*array.TimestampBuilder).Append(arrow.Timestamp(1_600_000_000_000_000 + int64(i)*1_000_000))
+		bldr.Field(5).(*extensions.UUIDBuilder).AppendBytes(uuid.New())
+		bldr.Field(6).(*array.Date32Builder).Append(arrow.Date32(20000 + i))
 	}
 
 	return bldr.NewRecordBatch()

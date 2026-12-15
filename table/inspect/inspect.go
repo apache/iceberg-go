@@ -289,7 +289,8 @@ func (i inspector) manifests(ctx context.Context) (array.RecordReader, error) {
 	bldr := array.NewRecordBuilder(i.alloc, arrowSchema)
 	defer bldr.Release()
 
-	if err := i.appendManifestRows(ctx, bldr, manifests, nil); err != nil {
+	summaryFields := manifestSummaryFieldCache{metadata: i.tbl.Metadata()}
+	if err := appendManifestRows(ctx, bldr, manifests, nil, &summaryFields); err != nil {
 		return nil, fmt.Errorf("inspect manifests: %w", err)
 	}
 
@@ -301,11 +302,52 @@ func (i inspector) manifests(ctx context.Context) (array.RecordReader, error) {
 	return rr, nil
 }
 
-func (i inspector) appendManifestRows(
+type manifestSummaryField struct {
+	name      string
+	typ       iceberg.Type
+	transform iceberg.Transform
+}
+
+// manifestSummaryFieldCache resolves each partition spec once per reader.
+type manifestSummaryFieldCache struct {
+	metadata table.Metadata
+	schema   *iceberg.Schema
+	bySpec   map[int][]manifestSummaryField
+}
+
+func (c *manifestSummaryFieldCache) fieldsForSpec(specID int) ([]manifestSummaryField, bool) {
+	if fields, ok := c.bySpec[specID]; ok {
+		return fields, true
+	}
+	spec := c.metadata.PartitionSpecByID(specID)
+	if spec == nil {
+		return nil, false
+	}
+	if c.schema == nil {
+		c.schema = c.metadata.CurrentSchema()
+		c.bySpec = make(map[int][]manifestSummaryField)
+	}
+
+	partitionType := spec.PartitionType(c.schema)
+	fields := make([]manifestSummaryField, spec.NumFields())
+	for idx, field := range spec.Fields() {
+		fields[idx] = manifestSummaryField{
+			name:      field.Name,
+			typ:       partitionType.Field(idx).Type,
+			transform: field.Transform,
+		}
+	}
+	c.bySpec[specID] = fields
+
+	return fields, true
+}
+
+func appendManifestRows(
 	ctx context.Context,
 	bldr *array.RecordBuilder,
 	manifests iter.Seq[iceberg.ManifestFile],
 	referenceSnapshotID *int64,
+	summaryFields *manifestSummaryFieldCache,
 ) error {
 	content := bldr.Field(0).(*array.Int32Builder)
 	path := bldr.Field(1).(*array.StringBuilder)
@@ -406,15 +448,14 @@ func (i inspector) appendManifestRows(
 			continue
 		}
 
-		spec := i.tbl.Metadata().PartitionSpecByID(int(manifest.PartitionSpecID()))
-		if spec == nil {
+		fields, ok := summaryFields.fieldsForSpec(int(manifest.PartitionSpecID()))
+		if !ok {
 			return fmt.Errorf("manifest %s references missing partition spec %d",
 				manifest.FilePath(), manifest.PartitionSpecID())
 		}
-		partType := spec.PartitionType(i.tbl.Metadata().CurrentSchema())
-		if len(partitions) > spec.NumFields() {
+		if len(partitions) > len(fields) {
 			return fmt.Errorf("manifest %s has %d partition summaries for partition spec %d with %d fields",
-				manifest.FilePath(), len(partitions), manifest.PartitionSpecID(), spec.NumFields())
+				manifest.FilePath(), len(partitions), manifest.PartitionSpecID(), len(fields))
 		}
 
 		partitionSummaries.Append(true)
@@ -427,15 +468,14 @@ func (i inspector) appendManifestRows(
 				summaryContainsNaN.Append(*summary.ContainsNaN)
 			}
 
-			fieldType := partType.Field(idx).Type
-			transform := spec.Field(idx).Transform
-			if err := appendManifestBound(summaryLower, fieldType, transform, summary.LowerBound); err != nil {
+			field := fields[idx]
+			if err := appendManifestBound(summaryLower, field.typ, field.transform, summary.LowerBound); err != nil {
 				return fmt.Errorf("manifest %s partition field %q lower bound: %w",
-					manifest.FilePath(), partType.Field(idx).Name, err)
+					manifest.FilePath(), field.name, err)
 			}
-			if err := appendManifestBound(summaryUpper, fieldType, transform, summary.UpperBound); err != nil {
+			if err := appendManifestBound(summaryUpper, field.typ, field.transform, summary.UpperBound); err != nil {
 				return fmt.Errorf("manifest %s partition field %q upper bound: %w",
-					manifest.FilePath(), partType.Field(idx).Name, err)
+					manifest.FilePath(), field.name, err)
 			}
 		}
 	}

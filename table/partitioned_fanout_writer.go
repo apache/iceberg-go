@@ -19,6 +19,7 @@ package table
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -196,39 +197,36 @@ func (p *partitionedFanoutWriter) fanout(ctx context.Context, writerCtx context.
 func (p *partitionedFanoutWriter) processRecord(ctx context.Context, writerCtx context.Context, record arrow.RecordBatch, dataFilesChannel chan<- iceberg.DataFile) error {
 	defer record.Release()
 
-	partitions, err := p.getPartitions(record)
+	plan, err := p.ensurePlan(record.Schema())
 	if err != nil {
 		return err
 	}
 
-	for _, val := range partitions {
-		select {
-		case <-ctx.Done():
-			return context.Cause(ctx)
-		default:
-		}
+	return plan.forEachPartition(ctx, record, func(batch arrow.RecordBatch, part *partitionInfo) error {
+		return p.writePartitionBatch(ctx, writerCtx, batch, part, dataFilesChannel)
+	})
+}
 
-		partitionRecord, err := partitionBatchByKey(ctx)(record, val.rows)
-		if err != nil {
-			return err
-		}
-
-		partitionPath := p.partitionPath(val.partitionRec)
-		rollingDataWriter, err := p.writerFactory.getOrCreateRollingDataWriter(writerCtx, partitionPath, val.partitionValues, dataFilesChannel, p.writerFactory.currentSpec)
-		if err != nil {
-			partitionRecord.Release()
-
-			return err
-		}
-
-		addErr := rollingDataWriter.Add(partitionRecord)
-		partitionRecord.Release()
-		if addErr != nil {
-			return addErr
-		}
+func (p *partitionedFanoutWriter) writePartitionBatch(
+	ctx context.Context,
+	writerCtx context.Context,
+	batch arrow.RecordBatch,
+	part *partitionInfo,
+	dataFilesChannel chan<- iceberg.DataFile,
+) error {
+	select {
+	case <-ctx.Done():
+		return context.Cause(ctx)
+	default:
 	}
 
-	return nil
+	partitionPath := p.partitionPath(part.partitionRec)
+	rollingDataWriter, err := p.writerFactory.getOrCreateRollingDataWriter(writerCtx, partitionPath, part.partitionValues, dataFilesChannel, p.writerFactory.currentSpec)
+	if err != nil {
+		return err
+	}
+
+	return rollingDataWriter.Add(batch)
 }
 
 func (p *partitionedFanoutWriter) yieldDataFiles(fanoutWorkers *errgroup.Group, inputRecordsCh <-chan arrow.RecordBatch, outputDataFilesCh chan iceberg.DataFile, cancel context.CancelFunc) iter.Seq2[iceberg.DataFile, error] {
@@ -299,15 +297,24 @@ func yieldDataFiles(
 	}
 }
 
-func (p *partitionedFanoutWriter) getPartitions(record arrow.RecordBatch) ([]*partitionInfo, error) {
+func (p *partitionedFanoutWriter) ensurePlan(recordSchema *arrow.Schema) (*partitionExtractionPlan, error) {
 	p.planOnce.Do(func() {
-		p.plan, p.planErr = newPartitionExtractionPlan(p.partitionSpec, p.schema, record.Schema())
+		p.plan, p.planErr = newPartitionExtractionPlan(p.partitionSpec, p.schema, recordSchema)
 	})
 	if p.planErr != nil {
 		return nil, p.planErr
 	}
 
-	return p.plan.getRecordPartitions(record)
+	return partitionPlanForSchema(p.plan, p.partitionSpec, p.schema, recordSchema)
+}
+
+func (p *partitionedFanoutWriter) getPartitions(record arrow.RecordBatch) ([]*partitionInfo, error) {
+	plan, err := p.ensurePlan(record.Schema())
+	if err != nil {
+		return nil, err
+	}
+
+	return plan.getRecordPartitions(record)
 }
 
 func getRecordPartitions(spec iceberg.PartitionSpec, schema *iceberg.Schema, record arrow.RecordBatch) ([]*partitionInfo, error) {
@@ -589,6 +596,78 @@ func (p *partitionExtractionPlan) getRecordPartitions(record arrow.RecordBatch) 
 
 func (p *partitionExtractionPlan) matchesSchema(recordSchema *arrow.Schema) bool {
 	return recordSchema == p.recordSchema || recordSchema.Equal(p.recordSchema)
+}
+
+func partitionPlanForSchema(
+	plan *partitionExtractionPlan,
+	spec iceberg.PartitionSpec,
+	schema *iceberg.Schema,
+	recordSchema *arrow.Schema,
+) (*partitionExtractionPlan, error) {
+	if plan != nil && plan.matchesSchema(recordSchema) {
+		return plan, nil
+	}
+
+	return newPartitionExtractionPlan(spec, schema, recordSchema)
+}
+
+// forEachPartition routes record by partition using the uniform-batch fast path
+// when possible, invoking fn once per distinct partition in ascending first-row
+// order.
+//
+// Each batch passed to fn is valid only for the duration of the call; callers
+// that retain it beyond fn must call batch.Retain().
+func (p *partitionExtractionPlan) forEachPartition(
+	ctx context.Context,
+	record arrow.RecordBatch,
+	fn func(arrow.RecordBatch, *partitionInfo) error,
+) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+
+	if uniform, ok, err := p.tryUniformPartition(record); err != nil {
+		return err
+	} else if ok {
+		return fn(record, uniform)
+	}
+
+	partitions, err := p.getRecordPartitions(record)
+	if err != nil {
+		return err
+	}
+
+	slices.SortFunc(partitions, func(a, b *partitionInfo) int {
+		return cmp.Compare(a.rows[0], b.rows[0])
+	})
+
+	takeFn := partitionBatchByKey(ctx)
+	for _, part := range partitions {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+
+		if err := callPartitionBatch(takeFn, record, part, fn); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func callPartitionBatch(
+	takeFn partitionBatchFn,
+	record arrow.RecordBatch,
+	part *partitionInfo,
+	fn func(arrow.RecordBatch, *partitionInfo) error,
+) error {
+	subBatch, err := takeFn(record, part.rows)
+	if err != nil {
+		return err
+	}
+	defer subBatch.Release()
+
+	return fn(subBatch, part)
 }
 
 func bindPartitionValue(transform iceberg.Transform, sourceType iceberg.Type) func(arrow.Array, int) (any, error) {
@@ -1255,7 +1334,7 @@ func getArrowValueAsIcebergValue(column arrow.Array, row int, sourceType iceberg
 		return dec, nil
 	case *extensions.UUIDArray:
 
-		return arr.Value(row), nil
+		return iceberg.UUID(arr.Value(row)), nil
 
 	case *array.String:
 
@@ -1268,13 +1347,13 @@ func getArrowValueAsIcebergValue(column arrow.Array, row int, sourceType iceberg
 		return arr.Value(row), nil
 	case *array.Int32:
 
-		return arr.Value(row), nil
+		return widenArrowInt(arr.Value(row), sourceType), nil
 	case *array.Int16:
 
-		return int32(arr.Value(row)), nil
+		return widenArrowInt(int32(arr.Value(row)), sourceType), nil
 	case *array.Int8:
 
-		return int32(arr.Value(row)), nil
+		return widenArrowInt(int32(arr.Value(row)), sourceType), nil
 	case *array.Uint64:
 		value := arr.Value(row)
 		if value > math.MaxInt64 {
@@ -1295,10 +1374,10 @@ func getArrowValueAsIcebergValue(column arrow.Array, row int, sourceType iceberg
 		return int32(value), nil
 	case *array.Uint16:
 
-		return int32(arr.Value(row)), nil
+		return widenArrowInt(int32(arr.Value(row)), sourceType), nil
 	case *array.Uint8:
 
-		return int32(arr.Value(row)), nil
+		return widenArrowInt(int32(arr.Value(row)), sourceType), nil
 	case *array.Float32:
 
 		return arr.Value(row), nil
@@ -1333,6 +1412,14 @@ func getArrowValueAsIcebergValue(column arrow.Array, row int, sourceType iceberg
 
 		return nil, fmt.Errorf("unsupported value type: %T", val)
 	}
+}
+
+func widenArrowInt(value int32, sourceType iceberg.Type) any {
+	if _, ok := sourceType.(iceberg.Int64Type); ok {
+		return int64(value)
+	}
+
+	return value
 }
 
 func timestampValueFromArrow(arr *array.Timestamp, row int, sourceType iceberg.Type) (any, error) {

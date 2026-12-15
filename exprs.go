@@ -1475,8 +1475,11 @@ type BoundBBoxPredicate interface {
 // dropped to AlwaysFalse when a column is absent). It has no record-filter or
 // REST-JSON form at all, so the two visitors that would otherwise rebuild a bound
 // predicate - scanTranslator.VisitBound and sanitizeVisitor.VisitBound -
-// special-case *boundBBoxPredicate and collapse it to AlwaysTrue. Data-file
-// pruning is done separately by inclusiveMetricsEval.
+// special-case *boundBBoxPredicate and collapse it to AlwaysTrue.
+//
+// The exception is pruning: TranslateColumnNamesForPruning keeps the predicate
+// so file and row-group statistics can skip data that cannot match. If the
+// column is missing from a file, it becomes AlwaysTrue and the file is kept.
 type boundBBoxPredicate struct {
 	op   Operation
 	term BoundTerm

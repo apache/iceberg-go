@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"math"
 	"slices"
+	"strings"
 
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/metadata"
@@ -1038,6 +1039,29 @@ func parquetStatsBounds(stats metadata.TypedStatistics, fieldType iceberg.Type) 
 	return lower, upper, true
 }
 
+// geoBBoxStats is the subset of metadata.GeoStatistics that row-group
+// pruning reads.
+type geoBBoxStats interface {
+	Valid() bool
+	HasBoundingBox() bool
+	XMin() float64
+	XMax() float64
+	YMin() float64
+	YMax() float64
+}
+
+// usableGeoBBoxXY reports whether a Parquet GeospatialStatistics bbox can be
+// used to prune a row group. The statistic must be valid and carry a bbox, and
+// both axes must be ordered: the Parquet geospatial spec uses xmin > xmax to
+// mark a box wrapping the antimeridian, which the planar intersection test
+// would misread as disjoint. Every comparison with NaN is false, so the <=
+// checks also reject NaN bounds. Rejecting a bbox keeps the row group, the
+// same as having no statistics.
+func usableGeoBBoxXY(gs geoBBoxStats) bool {
+	return gs.Valid() && gs.HasBoundingBox() &&
+		gs.XMin() <= gs.XMax() && gs.YMin() <= gs.YMax()
+}
+
 func (m *inclusiveMetricsEval) TestRowGroup(meta *metadata.FileMetaData, rowGroup int, colIndices []int) (bool, error) {
 	rgmeta := meta.RowGroup(rowGroup)
 	if !m.includeEmptyFiles && rgmeta.NumRows() == 0 {
@@ -1066,6 +1090,23 @@ func (m *inclusiveMetricsEval) TestRowGroup(meta *metadata.FileMetaData, rowGrou
 		colMeta, err := rgmeta.ColumnChunk(c)
 		if err != nil {
 			return false, err
+		}
+
+		// GEOMETRY chunks carry their bbox in GeospatialStatistics, not in the
+		// min/max Statistics block, whose sort order is undefined for WKB. Feed it
+		// through the same bound maps VisitBBoxIntersects reads. Only a usable
+		// bbox (see usableGeoBBoxXY) is used; anything else leaves the group
+		// unprunable. GeoStatistics is nil for GEOGRAPHY (no bbox is written), so
+		// geography never gets bounds here.
+		if gs := colMeta.GeoStatistics(); gs != nil && usableGeoBBoxXY(gs) {
+			fieldID := int(meta.Schema.Column(c).SchemaNode().FieldID())
+			lower, upper := internal.EncodeGeoBoundsXY(gs.XMin(), gs.YMin(), gs.XMax(), gs.YMax())
+			if m.lowerBounds == nil {
+				m.lowerBounds = make(map[int][]byte, len(colIndices))
+				m.upperBounds = make(map[int][]byte, len(colIndices))
+			}
+			m.lowerBounds[fieldID] = lower
+			m.upperBounds[fieldID] = upper
 		}
 
 		if ok, err := colMeta.StatsSet(); !ok || err != nil {
@@ -1635,6 +1676,8 @@ func (m *inclusiveMetricsEval) VisitBBoxIntersects(t iceberg.BoundTerm, bbox ice
 	// upper_x; spec Appendix D), which scalar XY intersection would mis-handle
 	// and wrongly prune. iceberg-go emits no geography bounds, but files written
 	// by other engines can, so guard on the column type rather than on presence.
+	// Row-group pruning reaches here too, with bounds taken from Parquet
+	// GeospatialStatistics (see TestRowGroup), which exist for geometry only currently.
 	if _, isGeography := t.Ref().Field().Type.(iceberg.GeographyType); isGeography {
 		return rowsMightMatch
 	}
@@ -2039,12 +2082,62 @@ func (m *strictMetricsEval) VisitNotIn(t iceberg.BoundTerm, s iceberg.Set[iceber
 	return rowsMightNotMatch
 }
 
-func (m *strictMetricsEval) VisitStartsWith(iceberg.BoundTerm, iceberg.Literal) bool {
+func (m *strictMetricsEval) VisitStartsWith(t iceberg.BoundTerm, lit iceberg.Literal) bool {
+	field := t.Ref().Field()
+	if m.mayContainNulls(field) {
+		return rowsMightNotMatch
+	}
+
+	lowerBound, upperBound := m.lowerBounds[field.ID], m.upperBounds[field.ID]
+	if lowerBound == nil || upperBound == nil {
+		return rowsMightNotMatch
+	}
+
+	// Strings that start with the prefix sort next to each other. Every value
+	// lies between the bounds, so when both bounds start with the prefix,
+	// every value does too.
+	prefix := prefixOf(lit)
+	if strings.HasPrefix(string(lowerBound), prefix) && strings.HasPrefix(string(upperBound), prefix) {
+		return rowsMustMatch
+	}
+
 	return rowsMightNotMatch
 }
 
-func (m *strictMetricsEval) VisitNotStartsWith(iceberg.BoundTerm, iceberg.Literal) bool {
+func (m *strictMetricsEval) VisitNotStartsWith(t iceberg.BoundTerm, lit iceberg.Literal) bool {
+	fieldID := t.Ref().Field().ID
+	if m.containsNullsOnly(fieldID) {
+		return rowsMustMatch
+	}
+
+	prefix := prefixOf(lit)
+
+	// Compare each bound with only its first len(prefix) bytes. If even the
+	// lower bound sorts after the prefix, or even the upper bound sorts before
+	// it, no value in the file can start with the prefix.
+	if lowerBound := m.lowerBounds[fieldID]; lowerBound != nil {
+		if string(lowerBound[:min(len(lowerBound), len(prefix))]) > prefix {
+			return rowsMustMatch
+		}
+	}
+
+	if upperBound := m.upperBounds[fieldID]; upperBound != nil {
+		if string(upperBound[:min(len(upperBound), len(prefix))]) < prefix {
+			return rowsMustMatch
+		}
+	}
+
 	return rowsMightNotMatch
+}
+
+// prefixOf returns the prefix of a startsWith or notStartsWith literal, which
+// is a string or binary literal.
+func prefixOf(lit iceberg.Literal) string {
+	if val, ok := lit.(iceberg.TypedLiteral[string]); ok {
+		return val.Value()
+	}
+
+	return string(lit.(iceberg.TypedLiteral[[]byte]).Value())
 }
 
 // Strict evaluation asks whether every row must match. Bounds can prove a bbox

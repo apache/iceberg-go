@@ -135,10 +135,11 @@ func (t *Transaction) ConvertEqualityDeletesToDeletionVectors(ctx context.Contex
 			iceberg.ErrNotImplemented, meta.formatVersion)
 	}
 
-	if err := tblutils.ValidateParquetReadProperties(meta.props); err != nil {
+	parquetCfg, err := tblutils.ParseParquetReadConfig(meta.props)
+	if err != nil {
 		return nil, err
 	}
-	ctx = tblutils.WithTableProperties(ctx, meta.props)
+	ctx = tblutils.WithParquetReadConfig(ctx, parquetCfg)
 
 	snapshot := t.planningSnapshot(meta)
 	if snapshot == nil {
@@ -387,7 +388,7 @@ func (t *Transaction) ConvertEqualityDeletesToDeletionVectors(ctx context.Contex
 		result.AddedDeletionVectors = len(deletionVectors)
 	}
 
-	if err := t.replaceFiles(ctx, nil, nil, deleteFilesToRemove, nil, additions, nil,
+	if err := t.replaceFiles(ctx, nil, nil, nil, deleteFilesToRemove, nil, additions, nil,
 		withRewriteSemantics(), withEqualityDeleteToDVConversion(), WithoutAutoNameMapping()); err != nil {
 		return nil, err
 	}

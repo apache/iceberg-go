@@ -42,9 +42,13 @@ func BenchmarkReadDeletesWithFilePathFilter(b *testing.B) {
 	)
 
 	memFS, deleteFile, pathNames := benchmarkPositionDeleteFileWithPaths(b, numPaths, rowsPerPath)
-	ctx := tblutils.WithTableProperties(context.Background(), iceberg.Properties{
+	cfg, err := tblutils.ParseParquetReadConfig(iceberg.Properties{
 		ParquetBatchSizeKey: "65536",
 	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	ctx := tblutils.WithParquetReadConfig(context.Background(), cfg)
 
 	b.Run("all paths", func(b *testing.B) {
 		benchmarkReadDeletesWithFilePathFilter(b, ctx, memFS, deleteFile, nil)
@@ -144,9 +148,13 @@ func BenchmarkReadDeletesProjected(b *testing.B) {
 	for _, numRows := range []int{100_000, 1_000_000} {
 		b.Run(fmt.Sprintf("rows=%d", numRows), func(b *testing.B) {
 			memFS, dataFile := benchmarkPositionDeleteFile(b, numRows)
-			ctx := tblutils.WithTableProperties(context.Background(), iceberg.Properties{
+			cfg, err := tblutils.ParseParquetReadConfig(iceberg.Properties{
 				ParquetBatchSizeKey: "65536",
 			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			ctx := tblutils.WithParquetReadConfig(context.Background(), cfg)
 
 			b.Run("before", func(b *testing.B) {
 				benchmarkReadDeletes(b, ctx, memFS, dataFile, readDeletesBefore)

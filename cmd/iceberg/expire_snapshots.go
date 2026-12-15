@@ -23,7 +23,6 @@ import (
 	"fmt"
 	"os"
 	"strconv"
-	"time"
 
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/table"
@@ -149,7 +148,7 @@ func diffSnapshots(before, after []table.Snapshot) []SnapshotEntry {
 
 		expired = append(expired, SnapshotEntry{
 			SnapshotID:       s.SnapshotID,
-			Timestamp:        time.UnixMilli(s.TimestampMs).UTC().Format(time.RFC3339),
+			Timestamp:        formatTimestampMillis(s.TimestampMs),
 			ParentSnapshotID: s.ParentSnapshotID,
 			Operation:        op,
 			AddedDataFiles:   addedFiles,

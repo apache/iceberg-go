@@ -466,6 +466,17 @@ func GeoBoundsXY(lower, upper []byte) (minX, minY, maxX, maxY float64, ok bool) 
 	return lo[geoDimX], lo[geoDimY], hi[geoDimX], hi[geoDimY], true
 }
 
+// EncodeGeoBoundsXY encodes a planar XY bounding box as the lower and upper
+// single-value bounds (see encodeGeoBound), the form GeoBoundsXY decodes. It
+// lets bboxes read from Parquet GeospatialStatistics reuse the bound-based
+// pruning path.
+func EncodeGeoBoundsXY(minX, minY, maxX, maxY float64) (lower, upper []byte) {
+	lo := [geoNumDims]float64{geoDimX: minX, geoDimY: minY}
+	hi := [geoNumDims]float64{geoDimX: maxX, geoDimY: maxY}
+
+	return encodeGeoBound(lo, geom.XY), encodeGeoBound(hi, geom.XY)
+}
+
 // BBoxIntersectsXY reports whether two planar (XY) bounding boxes intersect.
 // Boxes touching only at an edge or corner count as intersecting (closed
 // intervals), matching Iceberg's inclusive bbox pruning: a box that might

@@ -990,6 +990,11 @@ func TestVariantLiteralConversions(t *testing.T) {
 	ts := arrow.Timestamp(1503066061919234)
 	dec := iceberg.Decimal{Val: decimal128.FromI64(1234), Scale: 2}
 
+	var uuidBuilder variant.Builder
+	require.NoError(t, uuid.PassTo(uuidBuilder.AppendUUID, testUUID))
+	uuidVariant, err := uuidBuilder.Build()
+	require.NoError(t, err)
+
 	tests := []struct {
 		from iceberg.VariantLiteral
 		to   iceberg.Literal
@@ -1007,7 +1012,7 @@ func TestVariantLiteralConversions(t *testing.T) {
 		{variantLiteralOf(t, arrow.Time64(51661919000)), iceberg.NewLiteral(iceberg.Time(51661919000))},
 		{variantLiteralOf(t, ts), iceberg.NewLiteral(iceberg.Timestamp(ts))},
 		{variantLiteralOf(t, ts, variant.OptTimestampNano), iceberg.NewLiteral(iceberg.TimestampNano(ts))},
-		{variantLiteralOf(t, testUUID), iceberg.NewLiteral(testUUID)},
+		{iceberg.VariantLiteral(uuidVariant), iceberg.NewLiteral(testUUID)},
 		{
 			variantLiteralOf(t, variant.DecimalValue[decimal.Decimal32]{Scale: 2, Value: decimal.Decimal32(1234)}),
 			iceberg.NewLiteral(dec),

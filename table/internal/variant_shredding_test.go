@@ -357,7 +357,7 @@ func TestInferredTypedScalarsShred(t *testing.T) {
 			return b.AppendTimestamp(arrow.Timestamp(1700000000000000), true, false)
 		}},
 		{"uuid", func(b *variant.Builder) error {
-			return b.AppendUUID(uuid.MustParse("12345678-1234-1234-1234-123456789abc"))
+			return uuid.PassTo(b.AppendUUID, uuid.MustParse("12345678-1234-1234-1234-123456789abc"))
 		}},
 	}
 	for _, c := range cases {
