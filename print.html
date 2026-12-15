@@ -3496,6 +3496,9 @@ make integration-external-rest
 <li>
 <p><strong>Dropping a source column of the default partition spec fails.</strong> <code>UpdateSchema.DeleteColumn</code> now fails with <code>table.ErrInvalidMetadata</code> when a field of the table's default partition spec uses the column, as in Java. Before, catalogs other than REST wrote metadata whose default spec used a missing column, and Java cannot load such metadata. Remove the partition field with <code>UpdateSpec.RemoveField</code> before dropping the column. Both can be in one transaction when <code>RemoveField</code> comes first. <code>RemoveField</code> after <code>DeleteColumn</code> in the same transaction now fails. Tables already in this state can still be scanned, written and repaired with <code>RemoveField</code>, but a schema change on them fails until the partition field is removed. <code>PartitionSpec.BindToSchema</code> now keeps a <code>void</code> field whose source column was dropped, as in Java. Before, it failed, so a v1 table could not change its partition spec after dropping the source of a removed field.</p>
 </li>
+<li>
+<p><strong>Snapshots require a manifest source.</strong> A snapshot without a non-empty <code>manifest-list</code> or a <code>manifests</code> array now causes the entire table to fail to load with <code>ErrInvalidMetadata</code>, even if the malformed snapshot is old and unreferenced. New snapshots must also include a source. Before upgrading, use an earlier release to remove or expire malformed snapshots and commit the cleaned metadata; this release cannot load the affected table to repair it.</p>
+</li>
 </ul>
 <h3 id="v080-compatibility-notes"><a class="header" href="#v080-compatibility-notes">v0.8.0 compatibility notes</a></h3>
 <ul>
