@@ -155,8 +155,7 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		fileSchema = sanitized
 	}
 
-	fileFormat, err := iceberg.FileFormatFromString(
-		iceberg.Properties(meta.props).Get(WriteFormatDefaultKey, WriteFormatDefaultDefault))
+	fileFormat, format, err := writeFileFormat(meta.props)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +169,7 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		tableProps:       meta.props,
 		fileSchema:       fileSchema,
 		propertySchema:   meta.CurrentSchema(),
-		format:           tblutils.GetFileFormat(fileFormat),
+		format:           format,
 		nextCount:        nextCount,
 		stopCount:        stopCount,
 		recordBufferSize: args.recordBatchBufferSize,
