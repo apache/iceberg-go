@@ -1996,6 +1996,8 @@ func readBatchMatchesFileType(actual arrow.DataType, expected iceberg.Type) bool
 		return ok && readBatchMatchesFileType(m.KeyType(), expected.KeyType()) &&
 			readBatchMatchesFileType(m.ItemType(), expected.ValueType())
 	default:
+		// Only positions and nested field names matter here. Primitive type
+		// validation and casting belong to the later requested projection.
 		return true
 	}
 }

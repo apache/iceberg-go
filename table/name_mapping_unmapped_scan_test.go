@@ -183,11 +183,14 @@ func TestScanWithUnmappedIDLessColumnsAndMissingProjection(t *testing.T) {
 // contain fields that the ordinary pruned projection already ignored.
 func TestScanAndDeleteNestedInitialDefaultWithUnmappedColumns(t *testing.T) {
 	for _, tc := range []struct {
-		name    string
-		withIDs bool
+		name                 string
+		withIDs              bool
+		onlyUnmappedChildren bool
 	}{
 		{name: "idless"},
 		{name: "partial IDs", withIDs: true},
+		{name: "idless, no mapped children", onlyUnmappedChildren: true},
+		{name: "partial IDs, no mapped children", withIDs: true, onlyUnmappedChildren: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			ctx := t.Context()
@@ -215,17 +218,24 @@ func TestScanAndDeleteNestedInitialDefaultWithUnmappedColumns(t *testing.T) {
 
 				return arrow.MetadataFrom(map[string]string{table.ArrowParquetFieldIDKey: id})
 			}
+			nestedFields := []arrow.Field{
+				{Name: "known", Type: arrow.BinaryTypes.String, Nullable: true, Metadata: metadata("3")},
+				{Name: "external_nested", Type: arrow.BinaryTypes.String, Nullable: true},
+			}
+			rows := `[{"external_top":2,"id":1,"payload":{"known":"kept","external_nested":"ignored"}},{"external_top":1,"id":2,"payload":null}]`
+			if tc.onlyUnmappedChildren {
+				// The mapped parent is present, but none of its physical children
+				// resolve. Its null bitmap must survive the physical projection.
+				nestedFields = nestedFields[1:]
+				rows = `[{"external_top":2,"id":1,"payload":{"external_nested":"ignored"}},{"external_top":1,"id":2,"payload":null}]`
+			}
 			fileSchema := arrow.NewSchema([]arrow.Field{
 				{Name: "external_top", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
 				{Name: "id", Type: arrow.PrimitiveTypes.Int64, Metadata: metadata("1")},
-				{Name: "payload", Type: arrow.StructOf(
-					arrow.Field{Name: "known", Type: arrow.BinaryTypes.String, Nullable: true, Metadata: metadata("3")},
-					arrow.Field{Name: "external_nested", Type: arrow.BinaryTypes.String, Nullable: true},
-				), Nullable: true, Metadata: metadata("2")},
+				{Name: "payload", Type: arrow.StructOf(nestedFields...), Nullable: true, Metadata: metadata("2")},
 			}, nil)
 			filePath := tbl.Location() + "/data/nested-default.parquet"
-			writeParquetFile(t, filePath, fileSchema,
-				`[{"external_top":2,"id":1,"payload":{"known":"kept","external_nested":"ignored"}},{"external_top":1,"id":2,"payload":null}]`)
+			writeParquetFile(t, filePath, fileSchema, rows)
 			info, err := os.Stat(filePath)
 			require.NoError(t, err)
 			builder, err := iceberg.NewDataFileBuilder(
@@ -273,6 +283,118 @@ func TestScanAndDeleteNestedInitialDefaultWithUnmappedColumns(t *testing.T) {
 			tbl, err = tbl.Delete(ctx, filter, nil)
 			require.NoError(t, err)
 			require.Equal(t, []int64{2}, filterIDs(iceberg.AlwaysTrue{}))
+		})
+	}
+}
+
+// Unmapped leading Parquet columns must not change the column positions used
+// to match equality delete keys. A nested initial-default filter forces a full
+// physical read, which retains otherwise pruned columns in the reader batch.
+func TestParquetUnmappedLeadingColumnEqualityDeleteKeepsIDs(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		withIDs bool
+	}{
+		{name: "idless"},
+		{name: "partial IDs", withIDs: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			schema := iceberg.NewSchema(0,
+				iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+				iceberg.NestedField{ID: 2, Name: "payload", Type: iceberg.NewStructType(
+					iceberg.NestedField{ID: 3, Name: "known", Type: iceberg.PrimitiveTypes.String},
+				)},
+			)
+			mapping := iceberg.NameMapping{
+				{FieldID: new(1), Names: []string{"id"}},
+				{FieldID: new(2), Names: []string{"payload"}, Fields: []iceberg.MappedField{
+					{FieldID: new(3), Names: []string{"known"}},
+				}},
+			}
+			props := nameMappingProperties(t, mapping)
+			props[table.PropertyFormatVersion] = "3"
+			tbl := newEqDeleteReadTestTableWithSchema(t, schema, props)
+
+			metadata := func(id string) arrow.Metadata {
+				if !tc.withIDs {
+					return arrow.Metadata{}
+				}
+
+				return arrow.MetadataFrom(map[string]string{table.ArrowParquetFieldIDKey: id})
+			}
+			physical := arrow.NewSchema([]arrow.Field{
+				{Name: "external_top", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+				{Name: "id", Type: arrow.PrimitiveTypes.Int64, Metadata: metadata("1")},
+				{Name: "payload", Type: arrow.StructOf(
+					arrow.Field{Name: "known", Type: arrow.BinaryTypes.String, Nullable: true, Metadata: metadata("3")},
+					arrow.Field{Name: "external_nested", Type: arrow.BinaryTypes.String},
+				), Metadata: metadata("2")},
+			}, nil)
+			dataPath := tbl.Location() + "/data/unmapped-before-id.parquet"
+			writeParquetFile(t, dataPath, physical,
+				`[{"external_top":2,"id":1,"payload":{"known":"a","external_nested":"x"}},{"external_top":3,"id":2,"payload":{"known":"b","external_nested":"y"}},{"external_top":1,"id":3,"payload":{"known":"c","external_nested":"z"}}]`)
+			dataInfo, err := os.Stat(dataPath)
+			require.NoError(t, err)
+			builder, err := iceberg.NewDataFileBuilder(
+				*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
+				dataPath, iceberg.ParquetFile, nil, nil, nil, 3, dataInfo.Size(),
+			)
+			require.NoError(t, err)
+			builder.FirstRowID(tbl.Metadata().NextRowID())
+			tx := tbl.NewTransaction()
+			require.NoError(t, tx.AddDataFiles(ctx,
+				[]iceberg.DataFile{builder.Build()}, nil, table.WithoutAutoNameMapping()))
+			tbl, err = tx.Commit(ctx)
+			require.NoError(t, err)
+
+			tx = tbl.NewTransaction()
+			require.NoError(t, tx.UpdateSchema(true, false).
+				AddColumn([]string{"payload", "country"}, iceberg.PrimitiveTypes.String, "", false, iceberg.StringLiteral("DE")).
+				Commit())
+			tbl, err = tx.Commit(ctx)
+			require.NoError(t, err)
+
+			deleteSchema := iceberg.NewSchema(0,
+				iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+			)
+			deleteArrowSchema, err := table.SchemaToArrowSchema(deleteSchema, nil, true, false)
+			require.NoError(t, err)
+			deletePath := tbl.Location() + "/data/delete-id-2.parquet"
+			writeParquetFile(t, deletePath, deleteArrowSchema, `[{"id":2}]`)
+			deleteInfo, err := os.Stat(deletePath)
+			require.NoError(t, err)
+			deleteBuilder, err := iceberg.NewDataFileBuilder(
+				*iceberg.UnpartitionedSpec, iceberg.EntryContentEqDeletes,
+				deletePath, iceberg.ParquetFile, nil, nil, nil, 1, deleteInfo.Size(),
+			)
+			require.NoError(t, err)
+			deleteBuilder.EqualityFieldIDs([]int{1})
+			tx = tbl.NewTransaction()
+			rowDelta := tx.NewRowDelta(nil)
+			rowDelta.AddDeletes(deleteBuilder.Build())
+			require.NoError(t, rowDelta.Commit(ctx))
+			tbl, err = tx.Commit(ctx)
+			require.NoError(t, err)
+
+			result, err := tbl.Scan(
+				table.WithRowFilter(iceberg.EqualTo(iceberg.Reference("payload.country"), "DE")),
+				table.WithSelectedFields("id"),
+			).ToArrowTable(ctx)
+			require.NoError(t, err)
+			defer result.Release()
+
+			var ids []int64
+			for _, chunk := range result.Column(0).Data().Chunks() {
+				values := chunk.(*array.Int64)
+				for i := range values.Len() {
+					ids = append(ids, values.Value(i))
+				}
+			}
+			slices.Sort(ids)
+			// Without batch normalization, the delete matches external_top=2
+			// and removes id=1 rather than the row with id=2.
+			require.Equal(t, []int64{1, 3}, ids)
 		})
 	}
 }

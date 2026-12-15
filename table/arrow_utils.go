@@ -543,6 +543,7 @@ func dataFileSchemaToIceberg(sc *arrow.Schema, opts ArrowToIcebergOptions) (*ice
 		sc = tblutils.DropFieldsWithoutIDs(sc)
 		opts.NameMapping = nil
 	} else if opts.NameMapping != nil {
+		// An explicitly empty mapping also resolves no ID-less columns.
 		sc = tblutils.DropUnmappedFields(sc, opts.NameMapping)
 	}
 
@@ -1414,6 +1415,18 @@ func (a *arrowProjectionVisitor) Struct(st iceberg.StructType, structArr arrow.A
 		} else {
 			nullBitmap = structArr.Data().Buffers()[0]
 		}
+	}
+
+	if len(fieldArrs) == 0 {
+		// A mapped struct may have no mapped physical children. Preserve its
+		// length and validity: a nested initial-default depends on whether the
+		// parent was present, even if none of its old children were resolved.
+		// The convenience constructor cannot infer a length from zero children.
+		data := array.NewData(arrow.StructOf(), structArr.Len(),
+			[]*memory.Buffer{nullBitmap}, nil, structArr.NullN(), 0)
+		defer data.Release()
+
+		return array.NewStructData(data)
 	}
 
 	return retOrPanic(array.NewStructArrayWithFieldsAndNulls(fieldArrs, fields,
