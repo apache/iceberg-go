@@ -1957,11 +1957,78 @@ func fullPhysicalReadSchema(rdr tblutils.FileReader, invariants *arrowScanInvari
 		return nil, err
 	}
 
-	return ArrowSchemaToIcebergWithOptions(physical, ArrowToIcebergOptions{
+	return dataFileSchemaToIceberg(physical, ArrowToIcebergOptions{
 		NameMapping:     invariants.nameMapping,
 		TableSchema:     invariants.tableSchema,
 		TableProperties: invariants.tableProperties,
 	})
+}
+
+// readBatchMatchesFileFields checks field positions, including nested structs
+// and collections. The file schema has already discarded unmapped physical
+// fields; full-file readers may still return those fields in record batches.
+func readBatchMatchesFileFields(actual []arrow.Field, expected []iceberg.NestedField) bool {
+	if len(actual) != len(expected) {
+		return false
+	}
+	for i, field := range expected {
+		if actual[i].Name != field.Name || !readBatchMatchesFileType(actual[i].Type, field.Type) {
+			return false
+		}
+	}
+
+	return true
+}
+
+func readBatchMatchesFileType(actual arrow.DataType, expected iceberg.Type) bool {
+	switch expected := expected.(type) {
+	case *iceberg.StructType:
+		st, ok := actual.(*arrow.StructType)
+
+		return ok && readBatchMatchesFileFields(st.Fields(), expected.Fields())
+	case *iceberg.ListType:
+		list, ok := actual.(arrow.ListLikeType)
+
+		return ok && readBatchMatchesFileType(list.Elem(), expected.Element())
+	case *iceberg.MapType:
+		m, ok := actual.(*arrow.MapType)
+
+		return ok && readBatchMatchesFileType(m.KeyType(), expected.KeyType()) &&
+			readBatchMatchesFileType(m.ItemType(), expected.ValueType())
+	default:
+		return true
+	}
+}
+
+// normalizePhysicalReadBatch removes unrecognized physical columns before
+// filters, equality deletes or positional projections index batch columns.
+// Pruned Parquet batches that already match the resolved file schema pass
+// through without copying or rebuilding arrays.
+func normalizePhysicalReadBatch(
+	ctx context.Context, fileSchema *iceberg.Schema, props iceberg.Properties, useLargeTypes bool,
+) recProcessFn {
+	var lastSchema *arrow.Schema
+	var needsProjection bool
+
+	return func(batch arrow.RecordBatch) (arrow.RecordBatch, error) {
+		if batch.Schema() != lastSchema {
+			lastSchema = batch.Schema()
+			// With no resolved file fields, the original batch acts only as a
+			// row-count carrier; no physical field can be accessed by ID.
+			needsProjection = fileSchema.NumFields() > 0 &&
+				!readBatchMatchesFileFields(lastSchema.Fields(), fileSchema.Fields())
+		}
+		if !needsProjection {
+			return batch, nil
+		}
+		defer batch.Release()
+
+		return projectToRequestedSchema(ctx, fileSchema, fileSchema, batch, SchemaOptions{
+			IncludeFieldIDs: true,
+			UseLargeTypes:   useLargeTypes,
+			TableProperties: props,
+		}, nil, nil)
+	}
 }
 
 func (as *arrowScan) openFileReaderWithDictionaries(
@@ -3338,7 +3405,8 @@ func (p *preparedTaskPipeline) buildPipeline(
 	invariants *arrowScanInvariants,
 	added *addedPipelineStages,
 ) ([]recProcessFn, error) {
-	pipeline := make([]recProcessFn, 0, 5)
+	pipeline := make([]recProcessFn, 0, 6)
+	pipeline = append(pipeline, normalizePhysicalReadBatch(ctx, p.fileSchema, invariants.tableProperties, as.useLargeTypes))
 
 	// Synthesize lineage before any row-dropping step so deletes/filters cannot
 	// renumber survivors' _row_id.
@@ -3588,7 +3656,8 @@ func (as *arrowScan) producePosDeletesFromTask(ctx context.Context, task tblutil
 	// drops no generated deletes; cursors over the shared source keep the
 	// emitted positions correct across the gaps.
 	posSource := &rowPositionSource{}
-	pipeline := make([]recProcessFn, 0, 2)
+	pipeline := make([]recProcessFn, 0, 3)
+	pipeline = append(pipeline, normalizePhysicalReadBatch(ctx, iceSchema, invariants.tableProperties, as.useLargeTypes))
 	pipeline = append(pipeline, enrichRecordsWithPosDeleteFields(ctx, task.Value.File, posSource.cursor()))
 	if len(positionalDeletes) > 0 {
 		deletes, err := collectPosDeletePositions(positionalDeletes)
