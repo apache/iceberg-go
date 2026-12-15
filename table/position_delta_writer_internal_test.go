@@ -105,11 +105,11 @@ func TestPositionDeltaWriter_BuildUnifiedIterator_AbortNoDoubleRelease(t *testin
 	}
 }
 
-// TestPositionDeltaWriter_AppendNullRowIDColumn_NoSourceAliasing verifies that
-// appendNullRowIDColumn does not mutate the source batch's internal field /
+// TestPositionDeltaWriter_AppendNullLineageColumns_NoSourceAliasing verifies that
+// appendNullLineageColumns does not mutate the source batch's internal field /
 // column slices when those slices have spare capacity. A naive append into a
 // shared backing array would silently corrupt the caller's batch.
-func TestPositionDeltaWriter_AppendNullRowIDColumn_NoSourceAliasing(t *testing.T) {
+func TestPositionDeltaWriter_AppendNullLineageColumns_NoSourceAliasing(t *testing.T) {
 	mem := memory.NewCheckedAllocator(memory.NewGoAllocator())
 	defer mem.AssertSize(t, 0)
 
@@ -129,16 +129,19 @@ func TestPositionDeltaWriter_AppendNullRowIDColumn_NoSourceAliasing(t *testing.T
 	src := array.NewRecordBatch(srcSchema, srcCols, 2)
 	defer src.Release()
 
-	enriched, err := appendNullRowIDColumn(mem, src)
+	enriched, err := appendNullLineageColumns(mem, src)
 	require.NoError(t, err)
 	defer enriched.Release()
 
 	require.Equal(t, 1, src.Schema().NumFields(),
-		"appendNullRowIDColumn must not mutate source schema field count")
+		"appendNullLineageColumns must not mutate source schema field count")
 	require.Equal(t, 1, len(src.Columns()),
-		"appendNullRowIDColumn must not mutate source columns")
-	require.Equal(t, 2, enriched.Schema().NumFields())
+		"appendNullLineageColumns must not mutate source columns")
+	require.Equal(t, 3, enriched.Schema().NumFields())
 	require.Equal(t, iceberg.RowIDColumnName, enriched.Schema().Field(1).Name)
+	require.Equal(t, iceberg.LastUpdatedSequenceNumberColumnName, enriched.Schema().Field(2).Name)
+	require.Equal(t, 2, enriched.Column(1).NullN())
+	require.Equal(t, 2, enriched.Column(2).NullN())
 
 	fieldIDStr, ok := enriched.Schema().Field(1).Metadata.GetValue(ArrowParquetFieldIDKey)
 	require.True(t, ok, "appended _row_id field must carry %s metadata", ArrowParquetFieldIDKey)

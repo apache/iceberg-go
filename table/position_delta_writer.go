@@ -40,13 +40,12 @@ import (
 // that pair with reinserts (and that turn an UPDATE into delete-old + reinsert)
 // are not emitted here — the engine driver is responsible for composing this
 // writer with a position-delete writer and committing both via a RowDelta-style
-// snapshot. This mirrors the data-file half of Java's
-// SparkPositionDeltaWrite.reinsert(meta, row) vs insert(row) split.
+// snapshot. The data files carry lineage for reinserted rows and leave it
+// unassigned for fresh inserts.
 //
-// _last_updated_sequence_number is intentionally not written: the row-id-only
-// file schema lets the reader synthesize it from the manifest entry's
-// data_sequence_number, which after the rewrite is the new snapshot's sequence
-// number — the value the spec requires.
+// Reinsert preserves a supplied _last_updated_sequence_number for unchanged
+// rows. A missing or null value inherits the new snapshot's sequence number
+// for modified rows. Insert always uses the new snapshot's sequence number.
 //
 // Memory model: Reinsert and Insert retain each batch and accumulate them in
 // memory until [PositionDeltaWriter.Close] flushes everything to Parquet in a
@@ -58,7 +57,7 @@ import (
 // Usage:
 //
 //	w, err := table.NewPositionDeltaWriter(tbl)
-//	w.Reinsert(survivorBatch)  // batch must include _row_id column with non-null values
+//	w.Reinsert(survivorBatch)  // include _row_id and the original sequence for unchanged rows
 //	w.Insert(freshBatch)       // batch without _row_id (writer appends nulls)
 //	dataFiles, err := w.Close(ctx)
 type PositionDeltaWriter struct {
@@ -105,7 +104,9 @@ func NewPositionDeltaWriter(tbl *Table, opts ...WriteRecordOption) (*PositionDel
 
 // Reinsert adds survivor rows that preserve their original _row_id. The batch
 // MUST contain a _row_id column (field name "_row_id") with non-null int64
-// values representing the preserved row identities.
+// values representing the preserved row identities. Include
+// _last_updated_sequence_number for unchanged rows. Null or missing sequence
+// values mark modified rows and inherit the new snapshot's sequence number.
 //
 // Per the Iceberg spec, only position-delete rewrites and CoW can preserve
 // lineage. Equality deletes cannot preserve lineage because the engine writes
@@ -115,7 +116,7 @@ func (w *PositionDeltaWriter) Reinsert(batch arrow.RecordBatch) error {
 		return fmt.Errorf("%w: writer is already closed", ErrInvalidOperation)
 	}
 
-	rowIDIndex, found, err := rowIDColumnIndex(batch.Schema())
+	rowIDIndex, found, err := lineageColumnIndex(batch.Schema(), iceberg.RowIDColumnName)
 	if err != nil {
 		return err
 	}
@@ -129,6 +130,9 @@ func (w *PositionDeltaWriter) Reinsert(batch arrow.RecordBatch) error {
 		return fmt.Errorf("%w: Reinsert batch %s column must not contain null values",
 			iceberg.ErrInvalidArgument, iceberg.RowIDColumnName)
 	}
+	if _, _, err := lineageColumnIndex(batch.Schema(), iceberg.LastUpdatedSequenceNumberColumnName); err != nil {
+		return err
+	}
 
 	batch.Retain()
 	w.reinsertBatches = append(w.reinsertBatches, batch)
@@ -136,15 +140,14 @@ func (w *PositionDeltaWriter) Reinsert(batch arrow.RecordBatch) error {
 	return nil
 }
 
-// Insert adds fresh rows that get a new _row_id at read time. The batch should
-// NOT contain a _row_id column; if it does, all values must be null. These rows
-// represent genuinely new data (not survivors of a rewrite).
+// Insert adds fresh rows that get a new _row_id and update sequence at read
+// time. If lineage columns are present, all their values must be null.
 func (w *PositionDeltaWriter) Insert(batch arrow.RecordBatch) error {
 	if w.closed {
 		return fmt.Errorf("%w: writer is already closed", ErrInvalidOperation)
 	}
 
-	rowIDIndex, found, err := rowIDColumnIndex(batch.Schema())
+	rowIDIndex, found, err := lineageColumnIndex(batch.Schema(), iceberg.RowIDColumnName)
 	if err != nil {
 		return err
 	}
@@ -153,6 +156,14 @@ func (w *PositionDeltaWriter) Insert(batch arrow.RecordBatch) error {
 			return fmt.Errorf("%w: Insert batch %s column must be all null (use Reinsert for preserved IDs)",
 				iceberg.ErrInvalidArgument, iceberg.RowIDColumnName)
 		}
+	}
+	seqIndex, found, err := lineageColumnIndex(batch.Schema(), iceberg.LastUpdatedSequenceNumberColumnName)
+	if err != nil {
+		return err
+	}
+	if found && batch.Column(seqIndex).NullN() != int(batch.NumRows()) {
+		return fmt.Errorf("%w: Insert batch %s column must be all null (use Reinsert for existing rows)",
+			iceberg.ErrInvalidArgument, iceberg.LastUpdatedSequenceNumberColumnName)
 	}
 
 	batch.Retain()
@@ -187,7 +198,7 @@ func (w *PositionDeltaWriter) Close(ctx context.Context) ([]iceberg.DataFile, er
 		return nil, nil
 	}
 
-	fileSchema := iceberg.SchemaWithRowID(w.tbl.Schema())
+	fileSchema := iceberg.SchemaWithRowLineage(w.tbl.Schema())
 	arrowSc, err := SchemaToArrowSchemaWithOptions(fileSchema, ArrowSchemaOptions{
 		IncludeFieldIDs: true,
 		TableProperties: w.tbl.Metadata().Properties(),
@@ -214,92 +225,84 @@ func (w *PositionDeltaWriter) Close(ctx context.Context) ([]iceberg.DataFile, er
 	return result, nil
 }
 
-// buildUnifiedIterator merges reinsert and insert batches into a single
-// iterator. Reinsert batches already have _row_id; insert batches get a null
-// _row_id column appended.
-//
-// Releases are owned by [WriteRecords]'s releasing wrapper: each batch yielded
-// here will be released exactly once by the consumer, on both the success and
-// the early-stop paths. Releasing again here would drive Arrow's refcount
-// below zero (undefined behavior — happy-path tests don't catch it; any IO
-// error mid-write would silently corrupt the allocator).
+// buildUnifiedIterator adds nulls for lineage columns absent from each batch.
+// WriteRecords owns the yielded references, including when it stops early.
 func (w *PositionDeltaWriter) buildUnifiedIterator() iter.Seq2[arrow.RecordBatch, error] {
 	return func(yield func(arrow.RecordBatch, error) bool) {
 		alloc := memory.NewGoAllocator()
 
-		for _, batch := range w.reinsertBatches {
-			batch.Retain()
-			if !yield(batch, nil) {
-				return
-			}
-		}
+		for _, batches := range [][]arrow.RecordBatch{w.reinsertBatches, w.insertBatches} {
+			for _, batch := range batches {
+				enriched, err := appendNullLineageColumns(alloc, batch)
+				if err != nil {
+					yield(nil, err)
 
-		for _, batch := range w.insertBatches {
-			enriched, err := appendNullRowIDColumn(alloc, batch)
-			if err != nil {
-				yield(nil, err)
-
-				return
-			}
-			if !yield(enriched, nil) {
-				return
+					return
+				}
+				if !yield(enriched, nil) {
+					return
+				}
 			}
 		}
 	}
 }
 
-// appendNullRowIDColumn appends a null-filled _row_id column to a batch that
-// doesn't have one, signaling that these are fresh inserts. If the batch
-// already has _row_id (validated to be all-null by Insert), it is returned
-// retained as-is.
-func appendNullRowIDColumn(alloc memory.Allocator, batch arrow.RecordBatch) (arrow.RecordBatch, error) {
-	_, found, err := rowIDColumnIndex(batch.Schema())
-	if err != nil {
-		return nil, err
+// appendNullLineageColumns returns a retained batch with both lineage columns.
+func appendNullLineageColumns(alloc memory.Allocator, batch arrow.RecordBatch) (arrow.RecordBatch, error) {
+	var missing []arrow.Field
+	for _, column := range []struct {
+		name string
+		id   int
+	}{
+		{iceberg.RowIDColumnName, iceberg.RowIDFieldID},
+		{iceberg.LastUpdatedSequenceNumberColumnName, iceberg.LastUpdatedSequenceNumberFieldID},
+	} {
+		_, found, err := lineageColumnIndex(batch.Schema(), column.name)
+		if err != nil {
+			return nil, err
+		}
+		if !found {
+			missing = append(missing, arrow.Field{
+				Name: column.name, Type: arrow.PrimitiveTypes.Int64, Nullable: true,
+				Metadata: arrow.MetadataFrom(map[string]string{ArrowParquetFieldIDKey: strconv.Itoa(column.id)}),
+			})
+		}
 	}
-	if found {
+	if len(missing) == 0 {
 		batch.Retain()
 
 		return batch, nil
 	}
 
-	nrows := batch.NumRows()
 	bldr := array.NewInt64Builder(alloc)
 	defer bldr.Release()
-	bldr.AppendNulls(int(nrows))
+	bldr.AppendNulls(int(batch.NumRows()))
 	nullCol := bldr.NewArray()
 	defer nullCol.Release()
 
-	rowIDField := arrow.Field{
-		Name:     iceberg.RowIDColumnName,
-		Type:     arrow.PrimitiveTypes.Int64,
-		Nullable: true,
-		Metadata: arrow.MetadataFrom(map[string]string{
-			ArrowParquetFieldIDKey: strconv.Itoa(iceberg.RowIDFieldID),
-		}),
+	// Appending must not mutate the source batch's slices.
+	fields := append(slices.Clip(batch.Schema().Fields()), missing...)
+	cols := slices.Clone(batch.Columns())
+	for range missing {
+		cols = append(cols, nullCol)
 	}
+	metadata := batch.Schema().Metadata()
 
-	// Three-index slice the source field/column slices: append into a
-	// shared backing array would silently mutate the source batch's
-	// internal arrs/fields when len < cap.
-	srcFields := batch.Schema().Fields()
-	srcCols := batch.Columns()
-	fields := append(slices.Clip(srcFields), rowIDField)
-	cols := append(slices.Clip(srcCols), nullCol)
-	newSchema := arrow.NewSchema(fields, nil)
-
-	return array.NewRecordBatch(newSchema, cols, nrows), nil
+	return array.NewRecordBatch(arrow.NewSchema(fields, &metadata), cols, batch.NumRows()), nil
 }
 
-func rowIDColumnIndex(schema *arrow.Schema) (int, bool, error) {
-	indices := schema.FieldIndices(iceberg.RowIDColumnName)
+func lineageColumnIndex(schema *arrow.Schema, name string) (int, bool, error) {
+	indices := schema.FieldIndices(name)
 	switch len(indices) {
 	case 0:
 		return 0, false, nil
 	case 1:
+		if !arrow.TypeEqual(schema.Field(indices[0]).Type, arrow.PrimitiveTypes.Int64) {
+			return 0, false, fmt.Errorf("%w: %s column must be int64", iceberg.ErrInvalidArgument, name)
+		}
+
 		return indices[0], true, nil
 	default:
-		return 0, false, fmt.Errorf("%w: batch contains multiple %s columns",
-			iceberg.ErrInvalidArgument, iceberg.RowIDColumnName)
+		return 0, false, fmt.Errorf("%w: batch contains multiple %s columns", iceberg.ErrInvalidArgument, name)
 	}
 }

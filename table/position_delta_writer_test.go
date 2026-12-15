@@ -132,6 +132,70 @@ func TestPositionDeltaWriter_ReinsertPreservesRowID(t *testing.T) {
 	// will sit in a low range and the high preserved values are unreachable.
 	assert.NotEqual(t, preservedRowID1, rowsByID[99])
 	assert.NotEqual(t, preservedRowID2, rowsByID[99])
+	newSeq := tbl.CurrentSnapshot().SequenceNumber
+	assert.Equal(t, map[int64]int64{1: newSeq, 2: newSeq, 99: newSeq},
+		readLineageColumnByID(t, ctx, tbl, iceberg.LastUpdatedSequenceNumberColumnName))
+}
+
+func TestPositionDeltaWriter_PreservesUpdateSequences(t *testing.T) {
+	ctx := t.Context()
+	mem := memory.DefaultAllocator
+	tbl := newV3RowLineageTestTable(t)
+	dataSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+		{Name: "data", Type: arrow.BinaryTypes.String, Nullable: true},
+	}, nil)
+	initial, err := array.TableFromJSON(mem, dataSchema, []string{
+		`[{"id":1,"data":"a"},{"id":2,"data":"b"}]`,
+	})
+	require.NoError(t, err)
+	defer initial.Release()
+	tbl, err = tbl.Append(ctx, array.NewTableReader(initial, -1), nil)
+	require.NoError(t, err)
+	originalSeq := tbl.CurrentSnapshot().SequenceNumber
+	files, err := planFilesAll(ctx, tbl)
+	require.NoError(t, err)
+	require.Len(t, files, 1)
+
+	schema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+		{Name: "data", Type: arrow.BinaryTypes.String, Nullable: true},
+		{Name: iceberg.RowIDColumnName, Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+		{Name: iceberg.LastUpdatedSequenceNumberColumnName, Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+	}, nil)
+	builder := array.NewRecordBuilder(mem, schema)
+	defer builder.Release()
+	builder.Field(0).(*array.Int64Builder).AppendValues([]int64{1, 2}, nil)
+	builder.Field(1).(*array.StringBuilder).AppendValues([]string{"updated", "b"}, nil)
+	builder.Field(2).(*array.Int64Builder).AppendValues([]int64{0, 1}, nil)
+	seq := builder.Field(3).(*array.Int64Builder)
+	seq.AppendNull()
+	seq.Append(originalSeq)
+	reinsert := builder.NewRecordBatch()
+	defer reinsert.Release()
+
+	writer, err := table.NewPositionDeltaWriter(tbl)
+	require.NoError(t, err)
+	require.NoError(t, writer.Reinsert(reinsert))
+	insert := buildInsertBatch(mem, []int64{3}, []string{"new"})
+	defer insert.Release()
+	require.NoError(t, writer.Insert(insert))
+	output, err := writer.Close(ctx)
+	require.NoError(t, err)
+
+	tx := tbl.NewTransaction()
+	rewrite := tx.NewRewrite(nil)
+	rewrite.DeleteFile(files[0])
+	for _, file := range output {
+		rewrite.AddDataFile(file)
+	}
+	require.NoError(t, rewrite.Commit(ctx))
+	tbl, err = tx.Commit(ctx)
+	require.NoError(t, err)
+	newSeq := tbl.CurrentSnapshot().SequenceNumber
+	require.Greater(t, newSeq, originalSeq)
+	require.Equal(t, map[int64]int64{1: newSeq, 2: originalSeq, 3: newSeq},
+		readLineageColumnByID(t, ctx, tbl, iceberg.LastUpdatedSequenceNumberColumnName))
 }
 
 // buildReinsertBatch creates an Arrow record batch with id, data, and _row_id
@@ -323,6 +387,57 @@ func TestPositionDeltaWriter_RejectsDuplicateRowIDColumns(t *testing.T) {
 					require.ErrorContains(t, err, "multiple _row_id columns")
 				})
 			}
+		})
+	}
+}
+
+func TestPositionDeltaWriter_ValidatesUpdateSequenceColumns(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		reinsert  bool
+		seqFields int
+		seqType   arrow.DataType
+		nonNull   bool
+		wantError string
+	}{
+		{"duplicate on reinsert", true, 2, arrow.PrimitiveTypes.Int64, false, "multiple " + iceberg.LastUpdatedSequenceNumberColumnName},
+		{"duplicate on insert", false, 2, arrow.PrimitiveTypes.Int64, false, "multiple " + iceberg.LastUpdatedSequenceNumberColumnName},
+		{"wrong type", true, 1, arrow.BinaryTypes.String, true, "must be int64"},
+		{"insert with existing sequence", false, 1, arrow.PrimitiveTypes.Int64, true, "must be all null"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := []arrow.Field{{Name: "id", Type: arrow.PrimitiveTypes.Int64}}
+			if tc.reinsert {
+				fields = append(fields, arrow.Field{Name: iceberg.RowIDColumnName, Type: arrow.PrimitiveTypes.Int64})
+			}
+			for range tc.seqFields {
+				fields = append(fields, arrow.Field{Name: iceberg.LastUpdatedSequenceNumberColumnName, Type: tc.seqType, Nullable: true})
+			}
+			builder := array.NewRecordBuilder(memory.DefaultAllocator, arrow.NewSchema(fields, nil))
+			defer builder.Release()
+			for i := range fields {
+				switch b := builder.Field(i).(type) {
+				case *array.Int64Builder:
+					if i < len(fields)-tc.seqFields || tc.nonNull {
+						b.Append(1)
+					} else {
+						b.AppendNull()
+					}
+				case *array.StringBuilder:
+					b.Append("invalid")
+				}
+			}
+			batch := builder.NewRecordBatch()
+			defer batch.Release()
+			writer, err := table.NewPositionDeltaWriter(newV3RowLineageTestTable(t))
+			require.NoError(t, err)
+			if tc.reinsert {
+				err = writer.Reinsert(batch)
+			} else {
+				err = writer.Insert(batch)
+			}
+			require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+			require.ErrorContains(t, err, tc.wantError)
 		})
 	}
 }
