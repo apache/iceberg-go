@@ -59,6 +59,8 @@ type Bitmap struct {
 }
 
 // New validates data and returns a Bitmap that reads from it without copying.
+// Like the Java reader, it trusts that sparse positions are ascending and that
+// the header cardinality matches the containers.
 func New(data []byte) (*Bitmap, error) {
 	if len(data) < headerSize {
 		return nil, fmt.Errorf("%w: header needs %d bytes, have %d", ErrTruncated, headerSize, len(data))
