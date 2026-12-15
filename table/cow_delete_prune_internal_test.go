@@ -22,6 +22,7 @@ import (
 
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
@@ -61,10 +62,10 @@ func deletePartitions(t *testing.T, entries []iceberg.ManifestEntry) []string {
 	return regions
 }
 
-// A copy-on-write delete reads only the delete manifests whose partitions overlap the files it removes or rewrites (#2160).
+// A copy-on-write delete keeps only the deletes whose partitions overlap the files it removes or rewrites (#2160).
 // The table is v2: on v3 the second merge-on-read delete rewrites both deletion vectors into one manifest, which
-// spans both partitions and so is always read.
-func TestLiveDeletesForFilesPrunesDeleteManifests(t *testing.T) {
+// spans both partitions and so is never ruled out.
+func TestLiveDeletesForFilesPrunesDeletes(t *testing.T) {
 	region, id := iceberg.Reference("region"), iceberg.Reference("id")
 	tbl := regionTestTable(t, iceberg.Properties{PropertyFormatVersion: "2", WriteDeleteModeKey: WriteModeMergeOnRead})
 	tbl = morDelete(t, tbl, iceberg.NewAnd(iceberg.EqualTo(region, "west"), iceberg.EqualTo(id, int64(3))))
@@ -124,6 +125,90 @@ func TestLiveDeletesForFilesReadsUnpartitionedDeleteManifests(t *testing.T) {
 	require.Equal(t, iceberg.EntryContentPosDeletes, entries[0].DataFile().ContentType())
 }
 
+type deleteFileBuilder func(t *testing.T, spec iceberg.PartitionSpec, path string, partition map[int]any, target string) iceberg.DataFile
+
+func newTestDeletionVectorForSpec(t *testing.T, spec iceberg.PartitionSpec, path string, partition map[int]any, target string) iceberg.DataFile {
+	t.Helper()
+
+	builder, err := iceberg.NewDataFileBuilder(
+		spec, iceberg.EntryContentPosDeletes, path, iceberg.PuffinFile, partition, nil, nil, 1, 128)
+	require.NoError(t, err)
+
+	return builder.ReferencedDataFile(target).ContentOffset(4).ContentSizeInBytes(16).Build()
+}
+
+// misplacedDeletes are specs and partitions under which older versions could store a delete that names the east data
+// file, whose own spec is 0 (#2521, #2639).
+var misplacedDeletes = []struct {
+	name      string
+	specID    int
+	partition map[int]any
+}{
+	{"other partition", 0, map[int]any{1000: "north"}},
+	{"other spec", 1, map[int]any{1000: "east", 1001: nil}},
+}
+
+// regionTableWithMisplacedDelete stores two deletes under the given spec and partition: "named", which build makes for
+// the east data file, and "partition-scoped", which applies by partition and so to no data file.
+func regionTableWithMisplacedDelete(t *testing.T, version string, specID int, partition map[int]any, build deleteFileBuilder) *Table {
+	t.Helper()
+
+	tbl := regionTestTable(t, iceberg.Properties{PropertyFormatVersion: version})
+	target := dataFilesByPartition(t, tbl)["east"].DataFile().FilePath()
+	txn := tbl.NewTransaction()
+	require.NoError(t, txn.UpdateSpec(true).AddIdentity("id").Commit())
+	tbl, err := txn.Commit(t.Context())
+	require.NoError(t, err)
+
+	spec := tbl.Metadata().PartitionSpecByID(specID)
+	require.NotNil(t, spec)
+	txn = tbl.NewTransaction()
+	commitPosDeleteSkippingRowDelta(t, txn, iceio.LocalFS{}, build(t, *spec, "named", partition, target))
+	commitPosDeleteSkippingRowDelta(t, txn, iceio.LocalFS{}, posDeletePartitionScopedFile(t, *spec, "partition-scoped", partition))
+	tbl, err = txn.Commit(t.Context())
+	require.NoError(t, err)
+
+	return tbl
+}
+
+// A delete that names its data file applies by path, so it is kept for that file even when its own spec and partition
+// rule the file out. A delete that applies by partition is not.
+func TestLiveDeletesForFilesKeepsDeletesNamingFile(t *testing.T) {
+	kinds := []struct {
+		name    string
+		version string
+		build   deleteFileBuilder
+	}{
+		{"deletion vector", "3", newTestDeletionVectorForSpec},
+		{"referenced data file", "2", newTestPosDeleteFileForSpec},
+		{"file path bounds", "2", func(t *testing.T, spec iceberg.PartitionSpec, path string, partition map[int]any, target string) iceberg.DataFile {
+			return posDeleteBoundsFile(t, spec, path, target, partition)
+		}},
+	}
+	for _, kind := range kinds {
+		for _, place := range misplacedDeletes {
+			t.Run(kind.name+" in "+place.name, func(t *testing.T) {
+				tbl := regionTableWithMisplacedDelete(t, kind.version, place.specID, place.partition, kind.build)
+				files := dataFilesByPartition(t, tbl)
+				read := func(region string) []string {
+					entries, err := liveDeletesForFiles(t.Context(), iceio.LocalFS{}, tbl.CurrentSnapshot(), tbl.Metadata(),
+						[]iceberg.DataFile{files[region].DataFile()}, 0)
+					require.NoError(t, err)
+					paths := make([]string, 0, len(entries))
+					for _, entry := range entries {
+						paths = append(paths, entry.DataFile().FilePath())
+					}
+
+					return paths
+				}
+
+				assert.Equal(t, []string{"named"}, read("east"))
+				assert.Empty(t, read("west"))
+			})
+		}
+	}
+}
+
 // Pruning keeps the deletes of the rewritten partition: a copy-on-write rewrite of east still drops the row an
 // earlier merge-on-read delete removed, while the delete in west keeps applying.
 func TestCopyOnWriteDeleteAppliesDeletesOfRewrittenPartition(t *testing.T) {
@@ -171,4 +256,38 @@ func TestCopyOnWriteDeleteDropsDeletionVectorOfRemovedFile(t *testing.T) {
 	require.NotContains(t, dvTargets, eastPath)
 	require.Equal(t, []string{westPath}, dvTargets)
 	require.Equal(t, []string{"1:west"}, scanIDAndColumn(t, tbl))
+}
+
+// A scan rejects a v2 position delete stored under another spec or partition than the data file it names. A
+// copy-on-write rewrite must reject it too, since skipping it would write the deleted rows back.
+func TestCopyOnWriteDeleteRejectsMisplacedPositionDelete(t *testing.T) {
+	for _, place := range misplacedDeletes {
+		t.Run(place.name, func(t *testing.T) {
+			tbl := regionTableWithMisplacedDelete(t, "2", place.specID, place.partition, newTestPosDeleteFileForSpec)
+
+			err := tbl.NewTransaction().Delete(t.Context(), iceberg.EqualTo(iceberg.Reference("id"), int64(2)), nil)
+			require.ErrorIs(t, err, ErrInvalidMetadata)
+		})
+	}
+}
+
+// A dropped data file takes its deletion vector with it even when the vector is stored under another spec or partition.
+func TestCopyOnWriteDeleteDropsMisplacedDeletionVector(t *testing.T) {
+	for _, place := range misplacedDeletes {
+		t.Run(place.name, func(t *testing.T) {
+			tbl := regionTableWithMisplacedDelete(t, "3", place.specID, place.partition, newTestDeletionVectorForSpec)
+
+			txn := tbl.NewTransaction()
+			require.NoError(t, txn.Delete(t.Context(), iceberg.AlwaysTrue{}, nil))
+			tbl, err := txn.Commit(t.Context())
+			require.NoError(t, err)
+
+			var live []string
+			for entry, err := range tbl.CurrentSnapshot().entries(t.Context(), iceio.LocalFS{}, iceberg.ManifestContentDeletes, true) {
+				require.NoError(t, err)
+				live = append(live, entry.DataFile().FilePath())
+			}
+			require.Equal(t, []string{"partition-scoped"}, live)
+		})
+	}
 }
