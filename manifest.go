@@ -1983,7 +1983,7 @@ func (w *ManifestWriter) meta() (map[string][]byte, error) {
 	}, nil
 }
 
-func (w *ManifestWriter) addEntry(entry *manifestEntry) error {
+func (w *ManifestWriter) addEntry(entry *manifestEntry, inheritFirstRowID bool) error {
 	if w.closed {
 		return errors.New("cannot add entry to closed manifest writer")
 	}
@@ -2013,12 +2013,26 @@ func (w *ManifestWriter) addEntry(entry *manifestEntry) error {
 
 	var partition map[int]any
 	entryToEncode := *entry
-	if dataFile, ok := entry.DataFile().(*dataFile); ok {
+	if inheritFirstRowID && w.version == 3 && entry.DataFile().ContentType() == EntryContentData {
+		// New files get their row IDs from the manifest list at commit time.
+		// A retry may allocate a different range.
+		if _, ok := entry.DataFile().(*dataFile); !ok {
+			file, err := dataFileForAppend(entry.DataFile(), w.spec, w.partFieldMaps)
+			if err != nil {
+				return err
+			}
+			entryToEncode.Data = file
+		}
+	}
+	if dataFile, ok := entryToEncode.Data.(*dataFile); ok {
 		if err := dataFile.validateForWrite(); err != nil {
 			return err
 		}
 		partition = dataFile.DataFilePartitionRef(internal.DataFileRef{})
 		encodeDataFile := cloneDataFileAvroFields(dataFile)
+		if inheritFirstRowID && w.version == 3 && dataFile.ContentType() == EntryContentData {
+			encodeDataFile.FirstRowIDField = nil
+		}
 		encodePartition, err := avroEncodePartitionData(
 			partition, w.partFieldMaps)
 		if err != nil {
@@ -2064,23 +2078,25 @@ func (w *ManifestWriter) addEntry(entry *manifestEntry) error {
 	return nil
 }
 
+// Add writes a new entry. In v3 data manifests, its first row ID is assigned
+// through inheritance when the manifest is committed.
 func (w *ManifestWriter) Add(entry ManifestEntry) error {
 	w.reusedEntry.wrap(EntryStatusADDED, &w.snapshotID, entry.(*manifestEntry).SeqNum, nil, entry.DataFile())
 
-	return w.addEntry(&w.reusedEntry)
+	return w.addEntry(&w.reusedEntry, true)
 }
 
 func (w *ManifestWriter) Delete(entry ManifestEntry) error {
 	w.reusedEntry.wrap(EntryStatusDELETED, &w.snapshotID, entry.(*manifestEntry).SeqNum, entry.FileSequenceNumber(), entry.DataFile())
 
-	return w.addEntry(&w.reusedEntry)
+	return w.addEntry(&w.reusedEntry, false)
 }
 
 func (w *ManifestWriter) Existing(entry ManifestEntry) error {
 	snapshotID := entry.SnapshotID()
 	w.reusedEntry.wrap(EntryStatusEXISTING, &snapshotID, entry.(*manifestEntry).SeqNum, entry.FileSequenceNumber(), entry.DataFile())
 
-	return w.addEntry(&w.reusedEntry)
+	return w.addEntry(&w.reusedEntry, false)
 }
 
 type ManifestListWriter struct {
@@ -2374,7 +2390,7 @@ func WriteManifest(
 	}()
 
 	for _, entry := range entries {
-		if err := w.addEntry(entry.(*manifestEntry)); err != nil {
+		if err := w.addEntry(entry.(*manifestEntry), false); err != nil {
 			return nil, err
 		}
 	}
@@ -2419,7 +2435,7 @@ func WriteManifestV3(
 	}()
 
 	for _, entry := range entries {
-		if err := w.addEntry(entry.(*manifestEntry)); err != nil {
+		if err := w.addEntry(entry.(*manifestEntry), false); err != nil {
 			return nil, 0, err
 		}
 	}
