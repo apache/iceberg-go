@@ -146,6 +146,16 @@ func inspectTableWithManifestListAndSchemas(t testing.TB, initialSchema, current
 		require.NoError(t, err)
 		require.NoError(t, builder.AddSchema(currentSchema))
 		require.NoError(t, builder.SetCurrentSchemaID(currentSchema.ID))
+		// A spec whose source column the current schema drops can only
+		// remain as an older spec.
+		for _, field := range spec.Fields() {
+			if _, ok := currentSchema.FindFieldByID(field.SourceIDs[0]); !ok {
+				require.NoError(t, builder.AddPartitionSpec(iceberg.UnpartitionedSpec, false))
+				require.NoError(t, builder.SetDefaultSpecID(-1))
+
+				break
+			}
+		}
 		base, err = builder.Build()
 		require.NoError(t, err)
 	}

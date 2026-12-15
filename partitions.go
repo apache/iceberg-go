@@ -348,7 +348,9 @@ func (p *PartitionSpec) BindToSchema(schema *Schema, lastPartitionID *int, newSp
 	}
 
 	for _, field := range p.Fields() {
-		if len(field.SourceIDs) == 1 && field.SourceIDs[0] == 0 {
+		// A void field is also kept when its source column was dropped, as in
+		// Java. v1 keeps a removed partition field as void with its old source ID.
+		if len(field.SourceIDs) == 1 && (field.SourceIDs[0] == 0 || isSourceMissing(schema, field.SourceIDs[0])) {
 			if _, isVoid := field.Transform.(VoidTransform); isVoid {
 				opts = append(opts, func(spec *PartitionSpec) error {
 					spec.fields = append(spec.fields, clonePartitionField(field))
@@ -373,6 +375,16 @@ func (p *PartitionSpec) BindToSchema(schema *Schema, lastPartitionID *int, newSp
 	}
 
 	return freshSpec, err
+}
+
+// isSourceMissing reports whether the schema has no column with the given ID.
+func isSourceMissing(schema *Schema, sourceID int) bool {
+	if schema == nil {
+		return false
+	}
+	_, ok := schema.FindFieldByID(sourceID)
+
+	return !ok
 }
 
 // NewPartitionSpecOpts assembles a brand new spec and validates it as authored,
