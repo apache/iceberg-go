@@ -31,8 +31,8 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/geoarrow/geoarrow-go"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -149,10 +149,10 @@ func buildNestedInputBatch(t *testing.T, mem memory.Allocator, _ *iceberg.Schema
 	u1 := uuid.MustParse("11111111-1111-1111-1111-111111111111")
 	u2 := uuid.MustParse("22222222-2222-2222-2222-222222222222")
 	uuidBldr := bldr.Field(4).(*extensions.UUIDBuilder)
-	uuidBldr.Append(u1)
+	uuidBldr.AppendBytes(u1)
 	uuidBldr.AppendNull()
-	uuidBldr.Append(u2)
-	uuidBldr.Append(u1)
+	uuidBldr.AppendBytes(u2)
+	uuidBldr.AppendBytes(u1)
 
 	actorBldr := bldr.Field(5).(*array.StructBuilder)
 	actorNameBldr := actorBldr.FieldBuilder(0).(*array.StringBuilder)
