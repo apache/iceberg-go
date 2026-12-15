@@ -18,9 +18,15 @@
 package table
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/apache/iceberg-go"
+	iceio "github.com/apache/iceberg-go/io"
 )
 
 var benchmarkUpdates Updates
@@ -114,4 +120,111 @@ func benchmarkUpdatesPayload(count int, legacyProperties bool) ([]byte, error) {
 	}
 
 	return json.Marshal(updates)
+}
+
+type noopRemoveIO struct {
+	*trackingIO
+	delay time.Duration
+}
+
+func (n *noopRemoveIO) Open(ctx context.Context, name string) (iceio.File, error) {
+	if n.delay > 0 {
+		time.Sleep(n.delay)
+	}
+
+	return n.trackingIO.Open(ctx, name)
+}
+
+func (n *noopRemoveIO) Remove(_ context.Context, _ string) error {
+	return nil
+}
+
+func buildExpireBenchmarkTables(b *testing.B, expiredCount, retainedCount, filesPerMan int, sharedOnly bool, delay time.Duration) (*Table, *Table, *removeSnapshotsUpdate) {
+	b.Helper()
+
+	bio := &noopRemoveIO{trackingIO: newTrackingIO(), delay: delay}
+	writeBenchManifest := func(id int64, prefix string, idx int) iceberg.ManifestFile {
+		specs := make([]manifestEntrySpec, filesPerMan)
+		for j := range filesPerMan {
+			specs[j] = manifestEntrySpec{
+				status: iceberg.EntryStatusADDED,
+				path:   fmt.Sprintf("s3://bucket/data/%s-%d-%d.parquet", prefix, idx, j),
+			}
+		}
+
+		return writeManifestEntries(b, bio.trackingIO, id, id, fmt.Sprintf("s3://bucket/meta/man-%s-%d.avro", prefix, idx), specs)
+	}
+
+	var preSnaps, postSnaps []string
+	expiredIDs := make([]int64, 0, expiredCount)
+	retainedManifests := make([]iceberg.ManifestFile, 0, retainedCount)
+
+	for i := 1; i <= retainedCount; i++ {
+		id := int64(expiredCount + i)
+		mf := writeBenchManifest(id, "ret", i)
+		retainedManifests = append(retainedManifests, mf)
+		listPath := fmt.Sprintf("s3://bucket/meta/snap-ret-%d.avro", i)
+		writeManifestList(b, bio.trackingIO, id, listPath, []iceberg.ManifestFile{mf})
+		snapJSON := fmt.Sprintf(`{"snapshot-id":%d,"timestamp-ms":%d,"manifest-list":%q}`, id, int(id)*1000, listPath)
+		preSnaps = append(preSnaps, snapJSON)
+		postSnaps = append(postSnaps, snapJSON)
+	}
+
+	for i := 1; i <= expiredCount; i++ {
+		id := int64(i)
+		expiredIDs = append(expiredIDs, id)
+		listPath := fmt.Sprintf("s3://bucket/meta/snap-exp-%d.avro", i)
+		var mans []iceberg.ManifestFile
+		if sharedOnly {
+			mans = retainedManifests[:i]
+		} else {
+			mans = []iceberg.ManifestFile{writeBenchManifest(id, "exp", i)}
+		}
+		writeManifestList(b, bio.trackingIO, id, listPath, mans)
+		preSnaps = append(preSnaps, fmt.Sprintf(`{"snapshot-id":%d,"timestamp-ms":%d,"manifest-list":%q}`, id, i*1000, listPath))
+	}
+
+	pre, err := ParseMetadataString(buildMetaJSON(metaJSONOpts{snapshots: strings.Join(preSnaps, ",")}))
+	if err != nil {
+		b.Fatal(err)
+	}
+	post, err := ParseMetadataString(buildMetaJSON(metaJSONOpts{snapshots: strings.Join(postSnaps, ",")}))
+	if err != nil {
+		b.Fatal(err)
+	}
+
+	fsF := testFSF(bio)
+
+	return New(Identifier{"ns", "tbl"}, pre, "metadata.json", fsF, nil),
+		New(Identifier{"ns", "tbl"}, post, "metadata.json", fsF, nil),
+		NewRemoveSnapshotsUpdate(expiredIDs, true)
+}
+
+func BenchmarkDeleteExpiredFiles(b *testing.B) {
+	cases := []struct {
+		name          string
+		expiredCount  int
+		retainedCount int
+		sharedOnly    bool
+		delay         time.Duration
+	}{
+		{name: "data_expiration/zero_latency", expiredCount: 16, retainedCount: 16, delay: 0},
+		{name: "data_expiration/io_delay=1ms", expiredCount: 16, retainedCount: 16, delay: time.Millisecond},
+		{name: "metadata_only/io_delay=1ms", expiredCount: 8, retainedCount: 32, sharedOnly: true, delay: time.Millisecond},
+	}
+
+	for _, tc := range cases {
+		b.Run(tc.name, func(b *testing.B) {
+			preTable, postTable, update := buildExpireBenchmarkTables(b, tc.expiredCount, tc.retainedCount, 10, tc.sharedOnly, tc.delay)
+			ctx := context.Background()
+
+			b.ReportAllocs()
+			b.ResetTimer()
+			for b.Loop() {
+				if err := deleteExpiredFiles(ctx, preTable, postTable, update); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
 }
