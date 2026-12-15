@@ -202,11 +202,16 @@ func NewCatalog(opts ...Option) (*Catalog, error) {
 		catalogId = nil
 	}
 
+	var sdkCfg aws.Config
+	if glueOps.awsConfig != nil {
+		sdkCfg = *glueOps.awsConfig
+	}
+
 	cat := &Catalog{
 		name:       glueOps.name,
-		glueSvc:    glue.NewFromConfig(glueOps.awsConfig),
+		glueSvc:    glue.NewFromConfig(sdkCfg),
 		catalogId:  catalogId,
-		awsCfg:     &glueOps.awsConfig,
+		awsCfg:     glueOps.awsConfig,
 		props:      iceberg.Properties(glueOps.awsProperties),
 		ioRegistry: glueOps.ioRegistry,
 	}
@@ -332,7 +337,7 @@ func (c *Catalog) CreateTable(ctx context.Context, identifier table.Identifier, 
 	}
 
 	// Use the catalog's AWS config, not the ambient chain, for the metadata write.
-	ctx = awsconfig.NewContext(ctx, c.awsCfg)
+	ctx = c.withAWSConfig(ctx)
 	if err := internal.WriteMetadata(ctx, staged.Table); err != nil {
 		return nil, err
 	}
@@ -449,7 +454,7 @@ func (c *Catalog) createS3TablesTable(ctx context.Context, database, tableName s
 // the Glue entry; the caller reloads, so a read failure never triggers rollback.
 func (c *Catalog) commitS3TablesTable(ctx context.Context, database, tableName string, identifier table.Identifier, schema *iceberg.Schema, opts ...catalog.CreateTableOpt) error {
 	// Use the catalog's AWS config for WriteMetadata and the staged.FS cleanup below.
-	ctx = awsconfig.NewContext(ctx, c.awsCfg)
+	ctx = c.withAWSConfig(ctx)
 
 	allocated, err := c.glueSvc.GetTable(ctx, &glue.GetTableInput{
 		CatalogId:    c.catalogId,
@@ -516,16 +521,14 @@ func (c *Catalog) RegisterTable(ctx context.Context, identifier table.Identifier
 		return nil, err
 	}
 
-	// Load the metadata file to get table properties
-	ctx = awsconfig.NewContext(ctx, c.awsCfg)
 	// Read the metadata file. The reporter is intentionally not wired here: the
 	// tail c.LoadTable(...) re-resolves it through convertGlueToIceberg, and the
 	// table built below is discarded after constructTableInput.
 	tbl, err := table.NewFromLocation(
-		ctx,
+		c.withAWSConfig(ctx),
 		[]string{tableName},
 		metadataLocation,
-		internal.LoadFSFuncWithRegistry(c.ioRegistry, c.props, metadataLocation),
+		c.fileSystem(metadataLocation),
 		c,
 		table.WithScanPlanningIOProperties(c.props),
 	)
@@ -578,7 +581,7 @@ func (c *Catalog) CommitTable(ctx context.Context, identifier table.Identifier, 
 		return current.Metadata(), current.MetadataLocation(), nil
 	}
 	// Use the catalog's AWS config, not the ambient chain, for the metadata write.
-	ctx = awsconfig.NewContext(ctx, c.awsCfg)
+	ctx = c.withAWSConfig(ctx)
 	if err := internal.WriteMetadata(ctx, staged.Table); err != nil {
 		return nil, "", err
 	}
@@ -1124,10 +1127,10 @@ func (c *Catalog) convertGlueToIceberg(ctx context.Context, glueTable *types.Tab
 	}
 
 	icebergTable, err := table.NewFromLocation(
-		awsconfig.NewContext(ctx, c.awsCfg),
+		c.withAWSConfig(ctx),
 		TableIdentifier(database, tableName),
 		metadataLocation,
-		internal.LoadFSFuncWithRegistry(c.ioRegistry, c.props, metadataLocation),
+		c.fileSystem(metadataLocation),
 		c,
 		table.WithMetricsReporter(reporter),
 		table.WithScanPlanningIOProperties(c.props),
@@ -1137,6 +1140,22 @@ func (c *Catalog) convertGlueToIceberg(ctx context.Context, glueTable *types.Tab
 	}
 
 	return icebergTable, nil
+}
+
+func (c *Catalog) withAWSConfig(ctx context.Context) context.Context {
+	if c.awsCfg == nil {
+		return ctx
+	}
+
+	return awsconfig.NewContext(ctx, c.awsCfg)
+}
+
+func (c *Catalog) fileSystem(location string) table.FSysF {
+	loadFS := internal.LoadFSFuncWithRegistry(c.ioRegistry, c.props, location)
+
+	return func(ctx context.Context) (io.IO, error) {
+		return loadFS(c.withAWSConfig(ctx))
+	}
 }
 
 // GetDatabase loads a database from the Glue Catalog using the given database name.

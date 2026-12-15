@@ -36,7 +36,8 @@ func WithName(name string) Option {
 // WithAWSConfig sets the AWS configuration for the catalog.
 func WithAWSConfig(cfg aws.Config) Option {
 	return func(o *options) {
-		o.awsConfig = cfg
+		cfgCopy := cfg.Copy()
+		o.awsConfig = &cfgCopy
 	}
 }
 
@@ -55,7 +56,7 @@ func WithIORegistry(registry *io.Registry) Option {
 
 type options struct {
 	name          string
-	awsConfig     aws.Config
+	awsConfig     *aws.Config
 	awsProperties AWSProperties
 
 	ioRegistry *io.Registry

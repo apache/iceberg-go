@@ -19,8 +19,10 @@ package s3
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	stdio "io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -115,6 +117,121 @@ func TestResolveS3AWSConfigCredentialPrecedence(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, "props-region", cfg.Region)
 		assert.Equal(t, "ctx-region", shared.Region, "shared ctx config must not be mutated")
+	})
+
+	// Explicit proxy and connect timeout apply over a context config without mutating it.
+	t.Run("explicit proxy and connect timeout apply over ctx config", func(t *testing.T) {
+		t.Parallel()
+		shared := &aws.Config{Region: "ctx-region", Credentials: credentials.NewStaticCredentialsProvider("CTX", "s", "")}
+		cfg, err := resolveS3AWSConfig(awsconfig.NewContext(context.Background(), shared), map[string]string{
+			io.S3ProxyURI:       "http://proxy.example.com:8080",
+			io.S3ConnectTimeout: "5s",
+		})
+		require.NoError(t, err)
+		client, ok := cfg.HTTPClient.(*awshttp.BuildableClient)
+		require.True(t, ok)
+		assert.Equal(t, 5*time.Second, client.GetDialer().Timeout)
+		assertS3TransportTuning(t, client.GetTransport())
+		assertProxyURL(t, client.GetTransport(), "http://proxy.example.com:8080")
+		assert.Nil(t, shared.HTTPClient, "shared ctx config must not be mutated")
+	})
+
+	// Existing BuildableClient transport options are preserved when applying proxy/timeout.
+	t.Run("buildable client options preserved when applying proxy and timeout", func(t *testing.T) {
+		t.Parallel()
+		baseClient := newS3BuildableClient().WithTransportOptions(func(tr *http.Transport) {
+			tr.MaxResponseHeaderBytes = 1 << 20
+		})
+		origTimeout := baseClient.GetDialer().Timeout
+		shared := &aws.Config{Region: "ctx-region", HTTPClient: baseClient}
+		cfg, err := resolveS3AWSConfig(awsconfig.NewContext(context.Background(), shared), map[string]string{
+			io.S3ProxyURI:       "http://proxy.example.com:8080",
+			io.S3ConnectTimeout: "7s",
+		})
+		require.NoError(t, err)
+		client, ok := cfg.HTTPClient.(*awshttp.BuildableClient)
+		require.True(t, ok)
+		assert.Equal(t, int64(1<<20), client.GetTransport().MaxResponseHeaderBytes)
+		assert.Equal(t, 7*time.Second, client.GetDialer().Timeout)
+		assertProxyURL(t, client.GetTransport(), "http://proxy.example.com:8080")
+		assert.Equal(t, origTimeout, baseClient.GetDialer().Timeout, "shared buildable client dialer must not be mutated")
+		baseProxy, err := baseClient.GetTransport().Proxy(&http.Request{URL: &url.URL{Scheme: "https", Host: "s3.amazonaws.com"}})
+		require.NoError(t, err)
+		assert.NotEqual(t, "http://proxy.example.com:8080", fmt.Sprint(baseProxy), "shared buildable client proxy must not be mutated")
+	})
+
+	// Invalid proxy or connect timeout fails even when a context config is present.
+	t.Run("invalid transport props rejected with ctx config", func(t *testing.T) {
+		t.Parallel()
+		_, err := resolveS3AWSConfig(ctxWith, map[string]string{io.S3ProxyURI: "://bad"})
+		require.ErrorContains(t, err, "invalid s3 proxy url")
+		_, err = resolveS3AWSConfig(ctxWith, map[string]string{io.S3ConnectTimeout: "not-a-duration"})
+		require.ErrorContains(t, err, "invalid s3.connect-timeout")
+	})
+
+	// Standard *http.Client transport settings and custom DialContext are preserved on a cloned client.
+	t.Run("http client transport options preserved when applying proxy and timeout", func(t *testing.T) {
+		t.Parallel()
+		var (
+			dialCalled bool
+			hasDL      bool
+			remDL      time.Duration
+		)
+		baseTr := &http.Transport{
+			MaxResponseHeaderBytes: 2 << 20,
+			DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+				dialCalled = true
+				var dl time.Time
+				dl, hasDL = ctx.Deadline()
+				if hasDL {
+					remDL = time.Until(dl)
+				}
+
+				return nil, errors.New("custom dial sentinel")
+			},
+		}
+		baseClient := &http.Client{Transport: baseTr, Timeout: 42 * time.Second}
+		shared := &aws.Config{Region: "ctx-region", HTTPClient: baseClient}
+
+		cfg, err := resolveS3AWSConfig(awsconfig.NewContext(context.Background(), shared), map[string]string{
+			io.S3ProxyURI:       "http://proxy.example.com:8080",
+			io.S3ConnectTimeout: "3s",
+		})
+		require.NoError(t, err)
+		gotClient, ok := cfg.HTTPClient.(*http.Client)
+		require.True(t, ok)
+		require.NotSame(t, baseClient, gotClient)
+		assert.Equal(t, 42*time.Second, gotClient.Timeout)
+		gotTr, ok := gotClient.Transport.(*http.Transport)
+		require.True(t, ok)
+		require.NotSame(t, baseTr, gotTr)
+		assert.Equal(t, int64(2<<20), gotTr.MaxResponseHeaderBytes)
+		assertProxyURL(t, gotTr, "http://proxy.example.com:8080")
+		require.NotNil(t, gotTr.DialContext)
+		_, dialErr := gotTr.DialContext(context.Background(), "tcp", "example.com:443")
+		require.ErrorContains(t, dialErr, "custom dial sentinel")
+		assert.True(t, dialCalled, "custom DialContext must be preserved")
+		assert.True(t, hasDL, "wrapped DialContext must carry a deadline")
+		assert.LessOrEqual(t, remDL, 3*time.Second)
+		assert.Nil(t, baseTr.Proxy, "shared transport must not be mutated")
+	})
+
+	// Incompatible custom HTTP clients or RoundTrippers fail loudly instead of being silently dropped.
+	t.Run("incompatible custom http client and transport return error", func(t *testing.T) {
+		t.Parallel()
+		customClient := &wrappedHTTPClient{Client: &http.Client{}}
+		_, err := resolveS3AWSConfig(
+			awsconfig.NewContext(context.Background(), &aws.Config{HTTPClient: customClient}),
+			map[string]string{io.S3ProxyURI: "http://proxy.example.com:8080"},
+		)
+		require.ErrorContains(t, err, "cannot apply s3 proxy or connect timeout to HTTP client")
+
+		customRTClient := &http.Client{Transport: remoteSigningRoundTripFunc(func(*http.Request) (*http.Response, error) { return nil, nil })}
+		_, err = resolveS3AWSConfig(
+			awsconfig.NewContext(context.Background(), &aws.Config{HTTPClient: customRTClient}),
+			map[string]string{io.S3ConnectTimeout: "3s"},
+		)
+		require.ErrorContains(t, err, "cannot apply s3 proxy or connect timeout to HTTP transport")
 	})
 }
 

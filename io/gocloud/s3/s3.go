@@ -46,7 +46,6 @@ import (
 // ParseAWSConfig parses S3 properties and returns a configuration.
 func ParseAWSConfig(ctx context.Context, props map[string]string) (*aws.Config, error) {
 	opts := []func(*config.LoadOptions) error{}
-	var httpClient *awshttp.BuildableClient
 
 	if tok, ok := props["token"]; ok {
 		opts = append(opts, config.WithBearerAuthTokenProvider(
@@ -73,45 +72,120 @@ func ParseAWSConfig(ctx context.Context, props map[string]string) (*aws.Config, 
 		)))
 	}
 
-	if proxy, ok := props[io.S3ProxyURI]; ok {
-		proxyURL, err := url.Parse(proxy)
-		if err != nil {
-			return nil, fmt.Errorf("invalid s3 proxy url %q: %w", proxy, err)
-		}
-
-		httpClient = newS3BuildableClient().WithTransportOptions(
-			func(t *http.Transport) {
-				t.Proxy = http.ProxyURL(proxyURL)
-			},
-		)
+	httpClient, err := configureS3HTTPClient(nil, props)
+	if err != nil {
+		return nil, err
 	}
-
-	if timeout, ok := props[io.S3ConnectTimeout]; ok {
-		duration, err := parseS3ConnectTimeout(timeout)
-		if err != nil {
-			return nil, err
-		}
-
-		if httpClient == nil {
-			httpClient = newS3BuildableClient()
-		}
-		httpClient = httpClient.WithDialerOptions(func(d *net.Dialer) {
-			d.Timeout = duration
-		})
-	}
-
 	if httpClient != nil {
 		opts = append(opts, config.WithHTTPClient(httpClient))
 	}
 
 	awscfg := new(aws.Config)
-	var err error
 	*awscfg, err = config.LoadDefaultConfig(ctx, opts...)
 	if err != nil {
 		return nil, err
 	}
 
 	return awscfg, nil
+}
+
+func configureS3HTTPClient(base aws.HTTPClient, props map[string]string) (aws.HTTPClient, error) {
+	var (
+		proxyURL *url.URL
+		timeout  time.Duration
+		hasProxy bool
+		hasTO    bool
+		err      error
+	)
+	if proxy, ok := props[io.S3ProxyURI]; ok {
+		proxyURL, err = url.Parse(proxy)
+		if err != nil {
+			return nil, fmt.Errorf("invalid s3 proxy url %q: %w", proxy, err)
+		}
+		hasProxy = true
+	}
+	if rawTimeout, ok := props[io.S3ConnectTimeout]; ok {
+		timeout, err = parseS3ConnectTimeout(rawTimeout)
+		if err != nil {
+			return nil, err
+		}
+		hasTO = true
+	}
+	if !hasProxy && !hasTO {
+		return nil, nil
+	}
+
+	switch client := base.(type) {
+	case nil:
+		return applyS3BuildableTransport(newS3BuildableClient(), proxyURL, hasProxy, timeout, hasTO), nil
+	case *awshttp.BuildableClient:
+		if client == nil {
+			client = newS3BuildableClient()
+		}
+
+		return applyS3BuildableTransport(client, proxyURL, hasProxy, timeout, hasTO), nil
+	case *http.Client:
+		if client == nil {
+			return applyS3BuildableTransport(newS3BuildableClient(), proxyURL, hasProxy, timeout, hasTO), nil
+		}
+
+		var tr *http.Transport
+		switch baseTr := client.Transport.(type) {
+		case nil:
+			tr = newS3BuildableClient().GetTransport()
+		case *http.Transport:
+			if baseTr == nil {
+				tr = newS3BuildableClient().GetTransport()
+			} else {
+				tr = baseTr.Clone()
+			}
+		default:
+			return nil, fmt.Errorf("cannot apply s3 proxy or connect timeout to HTTP transport %T", client.Transport)
+		}
+		if hasProxy {
+			tr.Proxy = http.ProxyURL(proxyURL)
+		}
+		if hasTO {
+			if prevDial := tr.DialContext; prevDial != nil {
+				tr.DialContext = func(ctx context.Context, network, addr string) (net.Conn, error) {
+					dialCtx, cancel := context.WithTimeout(ctx, timeout)
+					defer cancel()
+
+					return prevDial(dialCtx, network, addr)
+				}
+			} else {
+				dialer := &net.Dialer{Timeout: timeout, KeepAlive: 30 * time.Second}
+				tr.DialContext = dialer.DialContext
+			}
+		}
+		copyClient := *client
+		copyClient.Transport = tr
+
+		return &copyClient, nil
+	default:
+		return nil, fmt.Errorf("cannot apply s3 proxy or connect timeout to HTTP client %T", base)
+	}
+}
+
+func applyS3BuildableTransport(
+	client *awshttp.BuildableClient,
+	proxyURL *url.URL,
+	hasProxy bool,
+	timeout time.Duration,
+	hasTO bool,
+) *awshttp.BuildableClient {
+	if hasProxy {
+		client = client.WithTransportOptions(func(t *http.Transport) {
+			t.Proxy = http.ProxyURL(proxyURL)
+		})
+	}
+	if hasTO {
+		client = client.WithDialerOptions(func(d *net.Dialer) {
+			d.Timeout = timeout
+		})
+	}
+
+	return client
 }
 
 func parseS3ConnectTimeout(timeout string) (time.Duration, error) {
@@ -181,11 +255,13 @@ func resolveS3AWSConfig(ctx context.Context, props map[string]string) (*aws.Conf
 	}
 
 	var (
-		base *aws.Config
-		err  error
+		base    *aws.Config
+		fromCtx bool
+		err     error
 	)
 	if v := awsconfig.FromContext(ctx); v != nil {
 		base = v
+		fromCtx = true
 	} else if base, err = ParseAWSConfig(ctx, props); err != nil {
 		return nil, err
 	}
@@ -193,6 +269,16 @@ func resolveS3AWSConfig(ctx context.Context, props map[string]string) (*aws.Conf
 	// Always copy so overrides (and the caller's later HTTPClient assignment)
 	// never touch a shared context config.
 	cfg := *base
+
+	if fromCtx {
+		httpClient, err := configureS3HTTPClient(cfg.HTTPClient, props)
+		if err != nil {
+			return nil, err
+		}
+		if httpClient != nil {
+			cfg.HTTPClient = httpClient
+		}
+	}
 
 	// Explicit region overrides the context config; an unset region falls through.
 	if r := props[io.S3Region]; r != "" {
