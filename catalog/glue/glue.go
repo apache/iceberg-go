@@ -98,6 +98,10 @@ const (
 	renameCleanupTimeout    = 5 * time.Second
 )
 
+// ErrCommitStateUnknown is returned when CommitTable cannot determine whether
+// an ambiguous Glue write landed.
+var ErrCommitStateUnknown = errors.New("commit state unknown")
+
 var (
 	_ catalog.Catalog             = (*Catalog)(nil)
 	_ catalog.RegisterableCatalog = (*Catalog)(nil)
@@ -632,7 +636,8 @@ func (c *Catalog) CommitTable(ctx context.Context, identifier table.Identifier, 
 // trackAmbiguousCommit observes each HTTP attempt inside the AWS SDK retry loop
 // after protocol error deserialization. An attempt is ambiguous if it fails
 // after connecting (or with a non-dial transport error), receives a non-4xx
-// status, or returns HTTP 400 OperationTimeoutException.
+// status, fails body deserialization on a 4xx response, or returns HTTP 400
+// OperationTimeoutException.
 func trackAmbiguousCommit(ambiguous *atomic.Bool) func(*glue.Options) {
 	return glue.WithAPIOptions(func(stack *middleware.Stack) error {
 		return stack.Deserialize.Add(middleware.DeserializeMiddlewareFunc(
@@ -691,20 +696,24 @@ func (c *Catalog) confirmAmbiguousCommit(ctx context.Context, database, tableNam
 	if checkErr != nil {
 		// Format with %v so neither commitErr nor checkErr can expose
 		// table.ErrCommitFailed or table.ErrCommitRejected to Table.doCommit.
-		return nil, "", fmt.Errorf("commit state unknown for table %s.%s after ambiguous failure (%v): failed to confirm commit status: %v",
-			database, tableName, commitErr, checkErr)
+		return nil, "", fmt.Errorf("%w for table %s.%s after ambiguous failure (%v): failed to confirm commit status: %v",
+			ErrCommitStateUnknown, database, tableName, commitErr, checkErr)
 	}
 	if landed {
 		return staged.Metadata(), staged.MetadataLocation(), nil
 	}
 
-	return nil, "", fmt.Errorf("commit state unknown for table %s.%s after ambiguous failure: %v",
-		database, tableName, commitErr)
+	return nil, "", fmt.Errorf("%w for table %s.%s after ambiguous failure: %v",
+		ErrCommitStateUnknown, database, tableName, commitErr)
 }
 
 func (c *Catalog) isCommitLanded(ctx context.Context, database, tableName, metadataLocation string) (bool, error) {
 	glueTable, err := c.getTable(ctx, database, tableName)
 	if err != nil {
+		if errors.Is(err, catalog.ErrNoSuchTable) {
+			return false, nil
+		}
+
 		return false, err
 	}
 	if glueTable.Parameters[tableParamMetadataLocation] == metadataLocation ||

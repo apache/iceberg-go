@@ -150,7 +150,7 @@ func seedGlueTable(t *testing.T, name string) *glueWireTable {
 	}
 }
 
-func writePeerMetadata(baseLoc, nextLoc string) error {
+func writePeerMetadata(baseLoc, nextLoc, peerVal string) error {
 	raw, err := os.ReadFile(baseLoc)
 	if err != nil {
 		return err
@@ -163,7 +163,7 @@ func writePeerMetadata(baseLoc, nextLoc string) error {
 	if err != nil {
 		return err
 	}
-	if err := b.SetProperties(iceberg.Properties{"peer": "advanced"}); err != nil {
+	if err := b.SetProperties(iceberg.Properties{"peer": peerVal}); err != nil {
 		return err
 	}
 	next, err := b.Build()
@@ -177,9 +177,9 @@ func writePeerMetadata(baseLoc, nextLoc string) error {
 func assertUnknownCommitErr(t *testing.T, err error, substr string) {
 	t.Helper()
 	require.Error(t, err)
+	require.ErrorIs(t, err, ErrCommitStateUnknown)
 	require.NotErrorIs(t, err, table.ErrCommitFailed)
 	require.NotErrorIs(t, err, table.ErrCommitRejected)
-	require.ErrorContains(t, err, "commit state unknown")
 	if substr != "" {
 		require.ErrorContains(t, err, substr)
 	}
@@ -293,21 +293,44 @@ func TestGlueCommitTableRetryState(t *testing.T) {
 								tableParamPreviousMetadataLocation: tbl.Parameters[tableParamMetadataLocation],
 							},
 						}
-					case "peer-on-staged", "peer-on-init":
-						base := tbl.Parameters[tableParamMetadataLocation]
-						if tc.effect == "peer-on-init" {
-							base = initLoc
+					case "peer-on-staged":
+						peer1Loc := filepath.Join(filepath.Dir(initLoc), "peer1.metadata.json")
+						peer2Loc := filepath.Join(filepath.Dir(initLoc), "peer2.metadata.json")
+						if err := writePeerMetadata(tbl.Parameters[tableParamMetadataLocation], peer1Loc, "peer1"); err != nil {
+							t.Errorf("writePeerMetadata peer1: %v", err)
+							writeGlueErr(w, http.StatusInternalServerError, "TestSetupError")
+
+							return
 						}
+						if err := writePeerMetadata(peer1Loc, peer2Loc, "peer2"); err != nil {
+							t.Errorf("writePeerMetadata peer2: %v", err)
+							writeGlueErr(w, http.StatusInternalServerError, "TestSetupError")
+
+							return
+						}
+						f.table = &glueWireTable{
+							Name: "test_table", DatabaseName: "test_database", TableType: glueTableType, VersionId: "v4",
+							Parameters: map[string]string{
+								tableParamTableType:                glueTypeIceberg,
+								tableParamMetadataLocation:         peer2Loc,
+								tableParamPreviousMetadataLocation: peer1Loc,
+							},
+						}
+					case "peer-on-init":
 						peerLoc := filepath.Join(filepath.Dir(initLoc), "peer.metadata.json")
-						if err := writePeerMetadata(base, peerLoc); err != nil {
+						if err := writePeerMetadata(initLoc, peerLoc, "peer1"); err != nil {
 							t.Errorf("writePeerMetadata: %v", err)
 							writeGlueErr(w, http.StatusInternalServerError, "TestSetupError")
 
 							return
 						}
 						f.table = &glueWireTable{
-							Name: "test_table", DatabaseName: "test_database", TableType: glueTableType, VersionId: "v3",
-							Parameters: map[string]string{tableParamTableType: glueTypeIceberg, tableParamMetadataLocation: peerLoc},
+							Name: "test_table", DatabaseName: "test_database", TableType: glueTableType, VersionId: "v2",
+							Parameters: map[string]string{
+								tableParamTableType:                glueTypeIceberg,
+								tableParamMetadataLocation:         peerLoc,
+								tableParamPreviousMetadataLocation: initLoc,
+							},
 						}
 					case "renaming":
 						f.table.Parameters[tableParamTableType] = glueTypeIcebergRenaming
@@ -415,6 +438,7 @@ func TestGlueTransactionAndCreateRetryState(t *testing.T) {
 		{"create/plain", "plain", faultCME, 1, 1},
 		{"create/500-landed", "landed", fault500, 2, 2},
 		{"create/500-peer", "peer", fault500, 2, 2},
+		{"create/500-not-found", "not-found", faultAll500, 2, 3},
 		{"create/op-timeout-landed", "landed", faultOpTimeout, 2, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -428,10 +452,16 @@ func TestGlueTransactionAndCreateRetryState(t *testing.T) {
 				opts.retryCodes = []string{"OperationTimeoutException"}
 			}
 			srv, cat := newFakeGlueCatalog(t, nil, opts, func(f *fakeGlueServer, call int, tbl glueWireTable, w http.ResponseWriter) {
+				if tc.firstFault == faultAll500 {
+					writeGlueErr(w, http.StatusInternalServerError, "InternalServiceException")
+
+					return
+				}
 				if tc.mode != "plain" && call == 1 {
-					if tc.mode == "landed" {
+					switch tc.mode {
+					case "landed":
 						f.applyWrite(tbl, "v1")
-					} else {
+					case "peer":
 						f.table = peerTable
 					}
 					if tc.firstFault == faultOpTimeout {
@@ -457,6 +487,9 @@ func TestGlueTransactionAndCreateRetryState(t *testing.T) {
 				require.NotEmpty(t, loc)
 			case "peer":
 				assertUnknownCommitErr(t, err, "AlreadyExistsException")
+			case "not-found":
+				assertUnknownCommitErr(t, err, "")
+				require.NotContains(t, err.Error(), "failed to confirm commit status")
 			}
 			require.Equal(t, tc.wantGets, srv.gets.Load())
 			require.Equal(t, tc.wantWrites, srv.writes.Load())
