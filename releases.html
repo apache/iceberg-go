@@ -249,6 +249,9 @@
 <h3 id="unreleased-compatibility-notes"><a class="header" href="#unreleased-compatibility-notes">Unreleased compatibility notes</a></h3>
 <ul>
 <li>
+<p><strong>V3 imports inherit row IDs.</strong> <code>AddDataFiles</code> and replacement operations now assign row IDs at commit time. Supplied <code>FirstRowID</code> values on newly added files are ignored. Existing entries retain their IDs.</p>
+</li>
+<li>
 <p><strong>Variant extract paths reject raw ASCII controls.</strong> Quoted path members containing unescaped U+0000 through U+001F now fail in <code>Extract(...).Bind</code> with <code>ErrInvalidArgument</code>; previously these paths were accepted. Scans using these expressions also return the binding error. Use JSONPath escapes such as <code>\t</code>, <code>\n</code>, or <code>\u0001</code> instead of raw control characters. In Go interpreted string literals, write <code>\\t</code> to pass a JSONPath <code>\t</code> escape rather than a literal tab.</p>
 </li>
 <li>
