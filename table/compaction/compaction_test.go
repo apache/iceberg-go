@@ -462,6 +462,98 @@ func TestPlanCompaction_DeleteFilesForcesCompaction(t *testing.T) {
 	assert.Equal(t, 25, totalDeletes)
 }
 
+func TestPlanCompaction_DeleteThresholdsOverrideMinInputFiles(t *testing.T) {
+	const mib = 1024 * 1024
+
+	cfg := compaction.DefaultConfig()
+	countTriggered := makeTask(newDataFile("delete-count.parquet", 500), cfg.DeleteFileThreshold, 0)
+	ratioTriggered := makeTaskWithDV(newDataFile("delete-ratio.parquet", 500), 30)
+	ordinary := makeTask(newDataFile("ordinary.parquet", 300), 0, 0)
+
+	for _, tt := range []struct {
+		name            string
+		tasks           []table.FileScanTask
+		wantGroups      int
+		wantPaths       []string
+		wantDeleteCount int
+		wantOutputMiB   int64
+	}{
+		{
+			name:  "ordinary undersized file below minimum input count",
+			tasks: []table.FileScanTask{ordinary},
+		},
+		{
+			name:            "single file meets delete count threshold",
+			tasks:           []table.FileScanTask{countTriggered},
+			wantGroups:      1,
+			wantPaths:       []string{"delete-count.parquet"},
+			wantDeleteCount: cfg.DeleteFileThreshold,
+			wantOutputMiB:   500,
+		},
+		{
+			name:            "single file meets delete ratio threshold",
+			tasks:           []table.FileScanTask{ratioTriggered},
+			wantGroups:      1,
+			wantPaths:       []string{"delete-ratio.parquet"},
+			wantDeleteCount: 1,
+			wantOutputMiB:   500,
+		},
+		{
+			name: "delete-triggered group keeps an ordinary companion",
+			tasks: []table.FileScanTask{
+				makeTask(newDataFile("co-packed-delete-count.parquet", 400), cfg.DeleteFileThreshold, 0),
+				makeTask(newDataFile("co-packed-ordinary.parquet", 100), 0, 0),
+			},
+			wantGroups:      1,
+			wantPaths:       []string{"co-packed-delete-count.parquet", "co-packed-ordinary.parquet"},
+			wantDeleteCount: cfg.DeleteFileThreshold,
+			wantOutputMiB:   500,
+		},
+		{
+			// The partition has five candidates, but none can share a bin.
+			// Only the bins with delete-triggered files should be kept.
+			name: "minimum input count after packing",
+			tasks: []table.FileScanTask{
+				countTriggered, ratioTriggered, ordinary,
+				makeTask(newDataFile("ordinary-2.parquet", 300), 0, 0),
+				makeTask(newDataFile("ordinary-3.parquet", 300), 0, 0),
+			},
+			wantGroups:      2,
+			wantPaths:       []string{"delete-count.parquet", "delete-ratio.parquet"},
+			wantDeleteCount: cfg.DeleteFileThreshold + 1,
+			wantOutputMiB:   1000,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			plan, err := cfg.PlanCompaction(tt.tasks)
+			require.NoError(t, err)
+			require.Len(t, plan.Groups, tt.wantGroups)
+
+			var inputBytes int64
+			for _, task := range tt.tasks {
+				inputBytes += task.File.FileSizeBytes()
+			}
+			assert.Equal(t, len(tt.tasks), plan.TotalInputFiles)
+			assert.Equal(t, inputBytes, plan.TotalInputBytes)
+			assert.Equal(t, len(tt.tasks)-len(tt.wantPaths), plan.SkippedFiles)
+			assert.Equal(t, tt.wantGroups, plan.EstOutputFiles)
+			assert.Equal(t, tt.wantOutputMiB*mib, plan.EstOutputBytes)
+
+			var paths []string
+			var deleteCount int
+			for _, group := range plan.Groups {
+				require.NotEmpty(t, group.Tasks)
+				for _, task := range group.Tasks {
+					paths = append(paths, task.File.FilePath())
+				}
+				deleteCount += group.DeleteFileCount
+			}
+			assert.ElementsMatch(t, tt.wantPaths, paths)
+			assert.Equal(t, tt.wantDeleteCount, deleteCount)
+		})
+	}
+}
+
 // dvRatioConfig sizes files (500 MB) well under target (2600 MB) so candidates
 // co-pack into one bin, while keeping each file right-sized (>= 384 MB min) so
 // size-based selection alone would skip it — isolating the deletion-vector

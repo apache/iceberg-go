@@ -18,12 +18,16 @@
 package table
 
 import (
+	"maps"
+	"slices"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/io"
+	tblutils "github.com/apache/iceberg-go/table/internal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -310,4 +314,166 @@ func TestMetricsPropsFor(t *testing.T) {
 			assert.Equal(t, tt.want, metricsPropsFor(tt.content, tableProps))
 		})
 	}
+}
+
+func TestWriterInvariantsParityAndValidation(t *testing.T) {
+	t.Parallel()
+
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "payload", Type: iceberg.VariantType{}, Required: false},
+	)
+
+	newMeta := func(t *testing.T, props iceberg.Properties) *MetadataBuilder {
+		t.Helper()
+		b, err := NewMetadataBuilder(3)
+		require.NoError(t, err)
+		require.NoError(t, b.AddSchema(schema))
+		require.NoError(t, b.SetCurrentSchemaID(0))
+		unpartitioned := *iceberg.UnpartitionedSpec
+		require.NoError(t, b.AddPartitionSpec(&unpartitioned, true))
+		require.NoError(t, b.SetDefaultSpecID(0))
+		unsorted := UnsortedSortOrder
+		require.NoError(t, b.AddSortOrder(&unsorted))
+		require.NoError(t, b.SetDefaultSortOrderID(UnsortedSortOrderID))
+		require.NoError(t, b.SetProperties(props))
+
+		return b
+	}
+
+	t.Run("matching invariants for data and delete content", func(t *testing.T) {
+		props := iceberg.Properties{
+			ParquetRowGroupSizeBytesKey:                               "4194304",
+			DeleteParquetRowGroupSizeBytesKey:                         "2097152",
+			tblutils.ParquetBloomFilterColumnEnabledKeyPrefix + ".id": "true",
+			tblutils.ParquetColumnStatsEnabledKeyPrefix + ".id":       "true",
+			DefaultWriteMetricsModeKey:                                "counts",
+		}
+		meta := newMeta(t, props)
+		id := uuid.New()
+
+		wantSchemaOpts := SchemaOptions{
+			DowncastTimestamp: true,
+			IncludeFieldIDs:   true,
+			UseWriteDefault:   true,
+			TableProperties:   props,
+		}
+
+		cases := []struct {
+			content             iceberg.ManifestEntryContent
+			fileSchema          *iceberg.Schema
+			wantRowGroupBytes   int64
+			wantColMapping      map[string]int
+			wantVariantFieldIDs map[int]struct{}
+			wantStatsColIDs     []int
+			wantStatsMode       tblutils.MetricModeType
+		}{
+			{
+				content:             iceberg.EntryContentData,
+				fileSchema:          schema,
+				wantRowGroupBytes:   4194304,
+				wantColMapping:      map[string]int{"id": 1, "payload": 2},
+				wantVariantFieldIDs: map[int]struct{}{2: {}},
+				wantStatsColIDs:     []int{1, 2},
+				wantStatsMode:       tblutils.MetricModeCounts,
+			},
+			{
+				content:             iceberg.EntryContentPosDeletes,
+				fileSchema:          iceberg.PositionalDeleteSchema,
+				wantRowGroupBytes:   2097152,
+				wantColMapping:      map[string]int{"file_path": iceberg.DeleteFilePathFieldID, "pos": iceberg.DeleteFilePosFieldID},
+				wantVariantFieldIDs: map[int]struct{}{},
+				wantStatsColIDs:     []int{iceberg.DeleteFilePosFieldID, iceberg.DeleteFilePathFieldID},
+				wantStatsMode:       tblutils.MetricModeFull,
+			},
+			{
+				content:             iceberg.EntryContentEqDeletes,
+				fileSchema:          schema,
+				wantRowGroupBytes:   2097152,
+				wantColMapping:      map[string]int{"id": 1, "payload": 2},
+				wantVariantFieldIDs: map[int]struct{}{2: {}},
+				wantStatsColIDs:     []int{1, 2},
+				wantStatsMode:       tblutils.MetricModeCounts,
+			},
+		}
+
+		for _, tc := range cases {
+			wantArrowSchema, err := SchemaToArrowSchemaWithOptions(tc.fileSchema, ArrowSchemaOptions{
+				IncludeFieldIDs: true,
+				TableProperties: props,
+			})
+			require.NoError(t, err)
+
+			writer, err := newDataFileWriter(t.TempDir(), io.NewMemFS(), meta, props,
+				withContent(tc.content), withFileSchema(tc.fileSchema))
+			require.NoError(t, err)
+
+			factory, err := newWriterFactory(t.TempDir(), recordWritingArgs{
+				fs:        io.NewMemFS(),
+				writeUUID: &id,
+				counter:   internal.Counter(0),
+			}, meta, tc.fileSchema, 1024*1024,
+				withContentType(tc.content), withFactoryFileSchema(tc.fileSchema))
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = factory.closeAll() })
+
+			for _, got := range []dataWriterInvariants{writer.invariants, factory.dataWriterInvariants} {
+				assert.Equal(t, tc.wantRowGroupBytes, got.rowGroupBytes)
+				assert.Equal(t, tc.wantColMapping, got.colMapping)
+				assert.Equal(t, tc.wantVariantFieldIDs, got.variantFieldIDs)
+				assert.Equal(t, "parquet", got.extension)
+				assert.True(t, got.currentSpec.Equals(*iceberg.UnpartitionedSpec))
+				assert.Equal(t, wantSchemaOpts, got.schemaOpts)
+				assert.True(t, wantArrowSchema.Equal(got.arrowSchema))
+				assert.Equal(t, tc.wantStatsColIDs, slices.Sorted(maps.Keys(got.statsCols)))
+				for _, col := range got.statsCols {
+					assert.Equal(t, tc.wantStatsMode, col.Mode.Typ)
+				}
+			}
+		}
+	})
+
+	t.Run("invalid parquet properties rejected by both paths", func(t *testing.T) {
+		for _, props := range []iceberg.Properties{
+			{ParquetRowGroupSizeBytesKey: "0"},
+			{tblutils.ParquetBloomFilterMaxBytesKey: "1"},
+		} {
+			meta := newMeta(t, props)
+			id := uuid.New()
+
+			_, err := newDataFileWriter(t.TempDir(), io.NewMemFS(), meta, props)
+			require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+
+			var capturedNext func() (int, bool)
+			_, err = newWriterFactory(t.TempDir(), recordWritingArgs{
+				fs:        io.NewMemFS(),
+				writeUUID: &id,
+				counter:   internal.Counter(0),
+			}, meta, schema, 1024*1024, func(f *writerFactory) {
+				capturedNext = f.nextCount
+			})
+			require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+			require.NotNil(t, capturedNext)
+			_, more := capturedNext()
+			assert.False(t, more, "stopCount must stop the counter pull iterator on error")
+		}
+	})
+
+	t.Run("missing current spec rejected by both paths", func(t *testing.T) {
+		meta, err := NewMetadataBuilder(3)
+		require.NoError(t, err)
+		require.NoError(t, meta.AddSchema(schema))
+		require.NoError(t, meta.SetCurrentSchemaID(0))
+
+		id := uuid.New()
+		_, err = newDataFileWriter(t.TempDir(), io.NewMemFS(), meta, iceberg.Properties{})
+		require.ErrorContains(t, err, "cannot write files without a current spec")
+
+		_, err = newWriterFactory(t.TempDir(), recordWritingArgs{
+			fs:        io.NewMemFS(),
+			writeUUID: &id,
+			counter:   internal.Counter(0),
+		}, meta, schema, 1024*1024)
+		require.ErrorContains(t, err, "cannot write files without a current spec")
+	})
 }

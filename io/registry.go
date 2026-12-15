@@ -90,12 +90,14 @@ func (r *Registry) Clone() *Registry {
 	return &Registry{factories: maps.Clone(r.factories)}
 }
 
-// Register adds a scheme factory. Unlike MustRegister, it returns errors for
-// invalid or duplicate registrations rather than panicking.
+// Register adds a scheme factory. Scheme names are case-insensitive and stored
+// in lowercase. Unlike MustRegister, it returns errors for invalid or duplicate
+// registrations rather than panicking.
 func (r *Registry) Register(scheme string, factory SchemeFactory) error {
 	if factory == nil {
 		return ErrInvalidSchemeFactory
 	}
+	scheme = strings.ToLower(scheme)
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -125,7 +127,7 @@ func (r *Registry) Unregister(scheme string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	delete(r.factories, scheme)
+	delete(r.factories, strings.ToLower(scheme))
 }
 
 // Names returns the registered scheme names in sorted order.

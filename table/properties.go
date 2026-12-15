@@ -122,12 +122,20 @@ const (
 	ParquetBloomFilterColumnNDVKeyPrefix     = internal.ParquetBloomFilterColumnNDVKeyPrefix
 	ParquetColumnStatsEnabledKeyPrefix       = internal.ParquetColumnStatsEnabledKeyPrefix
 
-	// Parquet read page limits are Go-specific bounds on page body sizes.
-	// Table properties provide defaults; WithOptions overrides them per scan.
+	// Go-specific Parquet reader properties. Table properties provide defaults;
+	// WithOptions overrides them per scan.
 	ParquetMaxCompressedPageSizeBytesKey       = internal.ParquetMaxCompressedPageSizeBytesKey
 	ParquetMaxCompressedPageSizeBytesDefault   = internal.ParquetMaxCompressedPageSizeBytesDefault
 	ParquetMaxUncompressedPageSizeBytesKey     = internal.ParquetMaxUncompressedPageSizeBytesKey
 	ParquetMaxUncompressedPageSizeBytesDefault = internal.ParquetMaxUncompressedPageSizeBytesDefault
+	ParquetPageStreamingEnabledKey             = internal.ParquetPageStreamingEnabledKey
+	ParquetPageStreamingEnabledDefault         = internal.ParquetPageStreamingEnabledDefault
+	ParquetBufferedStreamEnabledKey            = internal.ParquetBufferedStreamEnabledKey
+	ParquetBufferedStreamEnabledDefault        = internal.ParquetBufferedStreamEnabledDefault
+	ParquetBufferSizeBytesKey                  = internal.ParquetBufferSizeBytesKey
+	ParquetBufferSizeBytesDefault              = internal.ParquetBufferSizeBytesDefault
+	ParquetPreAllocBinaryDataKey               = internal.ParquetPreAllocBinaryDataKey
+	ParquetPreAllocBinaryDataDefault           = internal.ParquetPreAllocBinaryDataDefault
 
 	ParquetBatchSizeKey     = internal.ParquetBatchSizeKey
 	ParquetBatchSizeDefault = internal.ParquetBatchSizeDefault

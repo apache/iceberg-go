@@ -384,15 +384,24 @@ func (s *IncrementalChangelogScan) planDeletedRowTasks(
 		if err != nil {
 			return nil, err
 		}
-		// Each snapshot that adds deletes reads that snapshot's live data
-		// manifests. Equality deletes and position deletes without a referenced
-		// data file cannot be narrowed to one path, so those snapshots scan the
-		// manifests the partition filter keeps. Entries that fail the scan's
-		// partition or metrics evaluators are dropped while the manifest is
-		// opened, then cached by path.
-		live, err := liveDataEntries(ctx, plan.fs, dataManifests, decodedManifests, sequences, partitionFilter, metricsEval)
+		// Skip manifests whose partitions no added delete can apply to. Entries
+		// are filtered while a kept manifest is opened, then cached by path.
+		added := state.added[snapshot.SnapshotID]
+		kept := dataManifestsForAddedDeletes(dataManifests, added, plan.scan.metadata, plan.schema)
+		live, err := liveDataEntries(ctx, plan.fs, kept, decodedManifests, sequences, partitionFilter, metricsEval)
 		if err != nil {
 			return nil, err
+		}
+		// A position delete or deletion vector that names a data file is
+		// matched by that path, not by its partition. A delete written before
+		// #2521 can carry another partition than its file, so the file may sit
+		// in a skipped manifest. Read every manifest the filter kept so that
+		// delete is still matched to its file or rejected.
+		if len(kept) < len(dataManifests) && !liveEntriesHoldNamedFiles(live, added) {
+			live, err = liveDataEntries(ctx, plan.fs, dataManifests, decodedManifests, sequences, partitionFilter, metricsEval)
+			if err != nil {
+				return nil, err
+			}
 		}
 		ordinal := plan.snapshotOrdinals[snapshot.SnapshotID]
 		seen := make(map[string]struct{})
@@ -435,6 +444,115 @@ func (s *IncrementalChangelogScan) planDeletedRowTasks(
 	}
 
 	return tasks, nil
+}
+
+// addedDeletePartitions is the set of partitions added deletes can apply to
+// for one spec. keepAll is set when that spec is unpartitioned or missing, so
+// every manifest of it must be read.
+type addedDeletePartitions struct {
+	spec       *iceberg.PartitionSpec
+	partitions []map[int]any
+	keepAll    bool
+}
+
+// dataManifestsForAddedDeletes returns the data manifests that can hold a row
+// one of deletes applies to by spec and partition. An equality delete written
+// with an unpartitioned spec, or whose spec is not in metadata, applies to
+// every data file, so manifests is returned unchanged. Any other delete is
+// matched within its own spec: a manifest of a spec no delete uses is
+// dropped, every manifest of an unpartitioned or missing spec is kept, and a
+// manifest of a partitioned spec is dropped when its partition summaries
+// cannot contain one of the deletes' partitions. Missing or inconclusive
+// summaries are kept. The summary check is deleteManifestEvaluator, the same
+// one copy-on-write uses, so more than inPredicateLimit distinct partitions
+// keeps every manifest of that spec.
+//
+// A delete that names a data file is matched by path. The caller reads the
+// dropped manifests when such a file is not in the kept ones.
+func dataManifestsForAddedDeletes(
+	manifests []iceberg.ManifestFile,
+	deletes []iceberg.ManifestEntry,
+	specs partitionSpecLookup,
+	schema *iceberg.Schema,
+) []iceberg.ManifestFile {
+	if len(manifests) == 0 || len(deletes) == 0 {
+		return manifests
+	}
+
+	bySpec := make(map[int32]*addedDeletePartitions)
+	for _, entry := range deletes {
+		file := entry.DataFile()
+		specID := file.SpecID()
+		spec := specs.PartitionSpecByID(int(specID))
+		if file.ContentType() == iceberg.EntryContentEqDeletes && (spec == nil || spec.IsUnpartitioned()) {
+			return manifests
+		}
+
+		group := bySpec[specID]
+		if group == nil {
+			group = &addedDeletePartitions{spec: spec}
+			bySpec[specID] = group
+		}
+		if spec == nil || spec.IsUnpartitioned() {
+			group.keepAll = true
+
+			continue
+		}
+		group.partitions = append(group.partitions, file.Partition())
+	}
+
+	evaluators := make(map[int32]func(iceberg.ManifestFile) (bool, error), len(bySpec))
+	kept := make([]iceberg.ManifestFile, 0, len(manifests))
+	for _, manifest := range manifests {
+		specID := manifest.PartitionSpecID()
+		group := bySpec[specID]
+		if group == nil {
+			continue
+		}
+		if group.keepAll {
+			kept = append(kept, manifest)
+
+			continue
+		}
+
+		eval, ok := evaluators[specID]
+		if !ok {
+			eval = deleteManifestEvaluator(*group.spec, schema, group.partitions)
+			evaluators[specID] = eval
+		}
+		if mightMatch, err := eval(manifest); err != nil || mightMatch {
+			kept = append(kept, manifest)
+		}
+	}
+
+	return kept
+}
+
+// liveEntriesHoldNamedFiles reports whether every data file named by a
+// position delete or deletion vector in deletes is among live.
+func liveEntriesHoldNamedFiles(live, deletes []iceberg.ManifestEntry) bool {
+	var paths map[string]struct{}
+	for _, entry := range deletes {
+		file := entry.DataFile()
+		if file.ContentType() != iceberg.EntryContentPosDeletes {
+			continue
+		}
+		path := referencedDataFilePath(file)
+		if path == "" {
+			continue
+		}
+		if paths == nil {
+			paths = make(map[string]struct{}, len(live))
+			for _, data := range live {
+				paths[data.DataFile().FilePath()] = struct{}{}
+			}
+		}
+		if _, ok := paths[path]; !ok {
+			return false
+		}
+	}
+
+	return true
 }
 
 func (st *changelogDeleteState) deletesFor(entry iceberg.ManifestEntry) ([]iceberg.DataFile, error) {

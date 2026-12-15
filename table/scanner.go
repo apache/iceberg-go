@@ -1835,10 +1835,14 @@ func (scan *Scan) planFilesLocal(
 	if len(manifestList) == 0 {
 		return nil, scan.validateRowFilter(schema)
 	}
-	if scan.canLimitLocalPlanning(acc) {
+	if scan.canLimitLocalPlanning() {
 		// The manifest counters above describe partition pruning. Keep them
 		// unchanged when a row limit narrows the manifest list afterwards.
-		if limitedManifests, limited := limitManifestListByRows(manifestList, scan.limit); limited {
+		limitManifests := limitManifestListByRows
+		if acc.totalDeleteManifests > 0 {
+			limitManifests = limitDataManifestsAboveDeletes
+		}
+		if limitedManifests, limited := limitManifests(manifestList, scan.limit); limited {
 			manifestList = limitedManifests
 		}
 	}
@@ -1923,14 +1927,13 @@ func dataFilesWithoutColumnStats(
 	return projected
 }
 
-// canLimitLocalPlanning reports whether the manifest-list row counts are
-// sufficient to safely narrow local planning for this scan. A row filter can
-// remove rows from a data file, and delete manifests can remove rows at read
-// time, so both cases keep the existing full planning path.
-func (scan *Scan) canLimitLocalPlanning(acc *scanMetricsAccumulator) bool {
+// canLimitLocalPlanning reports whether a row limit may narrow local planning
+// for this scan. A row filter can remove rows from a data file, so filtered
+// scans keep the existing full planning path. Delete manifests can remove rows
+// at read time; limitDataManifestsAboveDeletes decides whether they can apply.
+func (scan *Scan) canLimitLocalPlanning() bool {
 	return scan.limit > 0 &&
-		(scan.rowFilter == nil || scan.rowFilter.Equals(iceberg.AlwaysTrue{})) &&
-		acc.totalDeleteManifests == 0
+		(scan.rowFilter == nil || scan.rowFilter.Equals(iceberg.AlwaysTrue{}))
 }
 
 // limitManifestListByRows returns the shortest manifest prefix whose live row
@@ -1955,6 +1958,66 @@ func limitManifestListByRows(manifestList []iceberg.ManifestFile, limit int64) (
 			}
 
 			return manifestList[:i+1], true
+		}
+		remaining -= rows
+	}
+
+	return manifestList, false
+}
+
+// limitDataManifestsAboveDeletes returns the shortest prefix of the data
+// manifests whose live row counts reach limit, without any delete manifest,
+// when no delete file in the snapshot can apply to a data file in that prefix.
+//
+// A position delete or deletion vector applies only to data files whose data
+// sequence number is less than or equal to its own, and an equality delete
+// only to data files with a strictly lower one. A delete manifest's sequence
+// number bounds the data sequence numbers of the delete files it tracks, and a
+// data manifest's minimum sequence number bounds those of its live data files.
+// So no delete can apply to a data manifest whose minimum sequence number is
+// strictly greater than every delete manifest's sequence number. Using the
+// minimum keeps rewritten manifests that carry old data files on the full
+// path, and the strict comparison does the same for position deletes
+// committed together with their data files.
+//
+// It falls back to the complete list when a count or sequence number is
+// unknown, when a data manifest in the prefix fails the check, or when the
+// data manifests cannot reach limit.
+func limitDataManifestsAboveDeletes(manifestList []iceberg.ManifestFile, limit int64) ([]iceberg.ManifestFile, bool) {
+	if limit <= 0 {
+		return manifestList, false
+	}
+
+	maxDeleteSeq := int64(-1)
+	for _, manifest := range manifestList {
+		if manifest.ManifestContent() != iceberg.ManifestContentDeletes {
+			continue
+		}
+		seq := manifest.SequenceNumber()
+		if seq < 0 {
+			return manifestList, false
+		}
+		maxDeleteSeq = max(maxDeleteSeq, seq)
+	}
+
+	remaining := limit
+	prefix := make([]iceberg.ManifestFile, 0, len(manifestList))
+	for _, manifest := range manifestList {
+		if manifest.ManifestContent() == iceberg.ManifestContentDeletes {
+			continue
+		}
+		if manifest.MinSequenceNumber() <= maxDeleteSeq {
+			return manifestList, false
+		}
+		addedRows, existingRows := manifest.AddedRows(), manifest.ExistingRows()
+		if addedRows < 0 || existingRows < 0 || existingRows > math.MaxInt64-addedRows {
+			return manifestList, false
+		}
+
+		prefix = append(prefix, manifest)
+		rows := addedRows + existingRows
+		if rows >= remaining {
+			return prefix, true
 		}
 		remaining -= rows
 	}
