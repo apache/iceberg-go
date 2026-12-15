@@ -124,7 +124,7 @@
 
         <nav id="sidebar" class="sidebar" aria-label="Table of contents">
             <div class="sidebar-scrollbox">
-                <ol class="chapter"><li class="chapter-item expanded "><a href="introduction.html">Introduction</a></li><li class="chapter-item expanded affix "><li class="part-title">User Guide</li><li class="chapter-item expanded "><a href="install.html">Install</a></li><li class="chapter-item expanded "><a href="getting-started.html">Getting Started</a></li><li class="chapter-item expanded "><a href="configuration.html">Configuration</a></li><li class="chapter-item expanded "><a href="cli.html">CLI</a></li><li class="chapter-item expanded "><a href="api.html">API</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="variant.html">Variant Type</a></li><li class="chapter-item expanded "><a href="row-filter-syntax.html">Row Filter Syntax</a></li><li class="chapter-item expanded "><a href="expression-dsl.html">Expression DSL</a></li><li class="chapter-item expanded "><a href="concurrent-writes.html">Concurrent Writes</a></li><li class="chapter-item expanded "><a href="metrics-reporting.html">Metrics Reporting</a></li></ol></li><li class="chapter-item expanded "><a href="feature-status.html">Feature Status</a></li><li class="chapter-item expanded affix "><li class="part-title">Developer Guide</li><li class="chapter-item expanded "><a href="contributing.html">Contributing</a></li><li class="chapter-item expanded "><a href="community.html">Community</a></li><li class="chapter-item expanded "><a href="glossary.html">Glossary</a></li><li class="chapter-item expanded affix "><li class="part-title">Releases</li><li class="chapter-item expanded "><a href="releases.html">Releases</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="verify-release.html">Verify a release</a></li><li class="chapter-item expanded "><a href="how-to-release.html">How to release</a></li></ol></li><li class="chapter-item expanded "><li class="part-title">Ecosystem</li><li class="chapter-item expanded "><a href="ecosystem.html">Other Iceberg implementations</a></li></ol>
+                <ol class="chapter"><li class="chapter-item expanded "><a href="introduction.html">Introduction</a></li><li class="chapter-item expanded affix "><li class="part-title">User Guide</li><li class="chapter-item expanded "><a href="install.html">Install</a></li><li class="chapter-item expanded "><a href="download.html">Download</a></li><li class="chapter-item expanded "><a href="getting-started.html">Getting Started</a></li><li class="chapter-item expanded "><a href="configuration.html">Configuration</a></li><li class="chapter-item expanded "><a href="cli.html">CLI</a></li><li class="chapter-item expanded "><a href="api.html">API</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="variant.html">Variant Type</a></li><li class="chapter-item expanded "><a href="row-filter-syntax.html">Row Filter Syntax</a></li><li class="chapter-item expanded "><a href="expression-dsl.html">Expression DSL</a></li><li class="chapter-item expanded "><a href="concurrent-writes.html">Concurrent Writes</a></li><li class="chapter-item expanded "><a href="metrics-reporting.html">Metrics Reporting</a></li></ol></li><li class="chapter-item expanded "><a href="feature-status.html">Feature Status</a></li><li class="chapter-item expanded affix "><li class="part-title">Developer Guide</li><li class="chapter-item expanded "><a href="contributing.html">Contributing</a></li><li class="chapter-item expanded "><a href="community.html">Community</a></li><li class="chapter-item expanded "><a href="glossary.html">Glossary</a></li><li class="chapter-item expanded affix "><li class="part-title">Releases</li><li class="chapter-item expanded "><a href="releases.html">Releases</a></li><li><ol class="section"><li class="chapter-item expanded "><a href="verify-release.html">Verify a release</a></li><li class="chapter-item expanded "><a href="how-to-release.html">How to release</a></li></ol></li><li class="chapter-item expanded "><li class="part-title">Ecosystem</li><li class="chapter-item expanded "><a href="ecosystem.html">Other Iceberg implementations</a></li></ol>
             </div>
             <div id="sidebar-resize-handle" class="sidebar-resize-handle">
                 <div class="sidebar-resize-indicator"></div>
@@ -282,6 +282,43 @@ Go requirement in that tag's <code>go.mod</code>.</p>
 <pre><code class="language-sh">go install github.com/apache/iceberg-go/cmd/iceberg@latest
 </code></pre>
 <p>See the <a href="./cli.html">CLI guide</a> for command examples and source builds.</p>
+<div style="break-before: page; page-break-before: always;"></div><!--
+  ~ Licensed to the Apache Software Foundation (ASF) under one
+  ~ or more contributor license agreements.  See the NOTICE file
+  ~ distributed with this work for additional information
+  ~ regarding copyright ownership.  The ASF licenses this file
+  ~ to you under the Apache License, Version 2.0 (the
+  ~ "License"); you may not use this file except in compliance
+  ~ with the License.  You may obtain a copy of the License at
+  ~
+  ~   http://www.apache.org/licenses/LICENSE-2.0
+  ~
+  ~ Unless required by applicable law or agreed to in writing,
+  ~ software distributed under the License is distributed on an
+  ~ "AS IS" BASIS, WITHOUT WARRANTIES OR CONDITIONS OF ANY
+  ~ KIND, either express or implied.  See the License for the
+  ~ specific language governing permissions and limitations
+  ~ under the License.
+-->
+<h1 id="download"><a class="header" href="#download">Download</a></h1>
+<p>Each Apache Iceberg Go release is a signed source tarball. To use Iceberg Go in
+a Go module, run <code>go get</code> as shown in <a href="./install.html">Install</a>.</p>
+<h2 id="latest-release"><a class="header" href="#latest-release">Latest release</a></h2>
+<p>The latest release is <a href="https://github.com/apache/iceberg-go/releases/tag/v0.8.0">0.8.0</a>.</p>
+<ul>
+<li><a href="https://www.apache.org/dyn/closer.lua/iceberg/apache-iceberg-go-0.8.0/apache-iceberg-go-0.8.0.tar.gz">0.8.0 source tar.gz</a> -- <a href="https://downloads.apache.org/iceberg/apache-iceberg-go-0.8.0/apache-iceberg-go-0.8.0.tar.gz.asc">signature</a> -- <a href="https://downloads.apache.org/iceberg/apache-iceberg-go-0.8.0/apache-iceberg-go-0.8.0.tar.gz.sha512">sha512</a></li>
+</ul>
+<p>Older releases are in the <a href="https://archive.apache.org/dist/iceberg/">Apache archive</a>.</p>
+<h2 id="verify-a-download"><a class="header" href="#verify-a-download">Verify a download</a></h2>
+<p>Download the <a href="https://downloads.apache.org/iceberg/KEYS">KEYS</a> file, the source
+tarball, and its signature and checksum files. Then run:</p>
+<pre><code class="language-sh">gpg --import KEYS
+gpg --verify apache-iceberg-go-0.8.0.tar.gz.asc apache-iceberg-go-0.8.0.tar.gz
+shasum -a 512 --check apache-iceberg-go-0.8.0.tar.gz.sha512
+</code></pre>
+<p>On systems without <code>shasum</code>, run <code>sha512sum -c apache-iceberg-go-0.8.0.tar.gz.sha512</code>.
+See <a href="https://www.apache.org/info/verification.html">Verifying Apache Software Foundation Releases</a>
+for details.</p>
 <div style="break-before: page; page-break-before: always;"></div><!--
   ~ Licensed to the Apache Software Foundation (ASF) under one
   ~ or more contributor license agreements.  See the NOTICE file
@@ -3353,10 +3390,11 @@ make integration-external-rest
 -->
 <h1 id="releases"><a class="header" href="#releases">Releases</a></h1>
 <p>Apache Iceberg Go follows the standard Apache release process. Releases are cut from <code>main</code>, voted on by the Apache Iceberg PMC, and published as signed source tarballs to <code>https://downloads.apache.org/iceberg/</code> and as Go module versions tagged <code>vX.Y.Z</code>.</p>
-<h2 id="latest-release"><a class="header" href="#latest-release">Latest release</a></h2>
+<h2 id="latest-release-1"><a class="header" href="#latest-release-1">Latest release</a></h2>
 <ul>
 <li><a href="https://github.com/apache/iceberg-go/releases/latest">Latest release on GitHub</a></li>
 <li>All releases: <a href="https://github.com/apache/iceberg-go/releases">github.com/apache/iceberg-go/releases</a></li>
+<li>Source tarballs with signatures and checksums: <a href="./download.html">Download</a></li>
 </ul>
 <h2 id="using-a-release"><a class="header" href="#using-a-release">Using a release</a></h2>
 <p>Pin a tagged version directly with Go modules:</p>
@@ -4006,8 +4044,9 @@ GH_TOKEN=${YOUR_GITHUB_TOKEN} dev/release/release_rc.sh ${VERSION} ${RC}
 <ol>
 <li>Add the release to ASF's report database at the <a href="https://reporter.apache.org/addrelease.html?iceberg">Apache Committee Report Helper</a>.</li>
 <li>Verify the GitHub Release at <code>https://github.com/apache/iceberg-go/releases</code> is correctly tagged, has generated release notes against the prior tag, and is marked as latest. <code>release.sh</code> runs <code>gh release create ... --generate-notes --verify-tag</code> so the release should already exist; double-check the notes and the &quot;Latest&quot; badge.</li>
+<li>Wait at least an hour after <code>release.sh</code> finishes, then update the <a href="./download.html">Download</a> page to the new version: the release-tag link, the tarball, signature and sha512 links, and the <code>gpg --verify</code>, <code>shasum</code> and <code>sha512sum</code> commands. ASF policy requires the page to link to the current release, and <code>release.sh</code> removes the previous one from <code>https://downloads.apache.org/iceberg/</code> (it stays on <code>https://archive.apache.org/dist/iceberg/</code>).</li>
 <li>Update <a href="./getting-started.html#install">Getting Started</a> to pin the new release. Check the Go minimum and dependency versions against the tag's <code>go.mod</code>, then run the walkthrough in a fresh module. Update the release-tag link and version-specific flag notes in the <a href="./cli.html">CLI guide</a>.</li>
-<li>Send the <code>[ANNOUNCE]</code> email to <code>dev@iceberg.apache.org</code> and <code>announce@apache.org</code>.</li>
+<li>Send the <code>[ANNOUNCE]</code> email to <code>dev@iceberg.apache.org</code> and <code>announce@apache.org</code>, with a link to <code>https://go.iceberg.apache.org/download.html</code>. <a href="https://www.apache.org/legal/release-policy.html#release-announcements">ASF release policy</a> requires announcements to link to the project's download page for the source.</li>
 <li>File a release blog post in <a href="https://github.com/apache/iceberg"><code>apache/iceberg</code></a> under <code>site/docs/blog/posts/</code>. See the prior 0.5.0 post (<code>2026-03-05-iceberg-go-0.5.0-release.md</code>) for the frontmatter and structure.</li>
 </ol>
 <h2 id="patch-releases"><a class="header" href="#patch-releases">Patch releases</a></h2>
