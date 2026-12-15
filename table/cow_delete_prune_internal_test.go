@@ -18,8 +18,12 @@
 package table
 
 import (
+	"io/fs"
+	"os"
 	"testing"
 
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/stretchr/testify/assert"
@@ -85,7 +89,7 @@ func TestLiveDeletesForFilesPrunesDeletes(t *testing.T) {
 	files := dataFilesByPartition(t, tbl)
 	east, west := files["east"].DataFile(), files["west"].DataFile()
 	read := func(minSeq int64, files ...iceberg.DataFile) []string {
-		entries, err := liveDeletesForFiles(t.Context(), iceio.LocalFS{}, snap, tbl.Metadata(), files, minSeq)
+		entries, err := liveDeletesForFiles(t.Context(), iceio.LocalFS{}, snap, tbl.Metadata(), files, minSeq, 2)
 		require.NoError(t, err)
 
 		return deletePartitions(t, entries)
@@ -98,6 +102,31 @@ func TestLiveDeletesForFilesPrunesDeletes(t *testing.T) {
 	// Both deletes are older than a data file with a higher sequence number, so neither can apply to it.
 	newest := max(deleteManifests[0].SequenceNumber(), deleteManifests[1].SequenceNumber())
 	require.Empty(t, read(newest+1, east, west))
+}
+
+// The delete manifests are read in parallel, and one that can't be read still fails the read.
+func TestLiveDeletesForFilesFailsOnUnreadableManifest(t *testing.T) {
+	id := iceberg.Reference("id")
+	tbl := regionTestTable(t, iceberg.Properties{PropertyFormatVersion: "2", WriteDeleteModeKey: WriteModeMergeOnRead})
+	tbl = morDelete(t, tbl, iceberg.EqualTo(id, int64(2)))
+	tbl = morDelete(t, tbl, iceberg.EqualTo(id, int64(3)))
+
+	snap := tbl.CurrentSnapshot()
+	manifests, err := snap.Manifests(t.Context(), iceio.LocalFS{})
+	require.NoError(t, err)
+	var deleteManifests []string
+	for _, m := range manifests {
+		if m.ManifestContent() == iceberg.ManifestContentDeletes {
+			deleteManifests = append(deleteManifests, m.FilePath())
+		}
+	}
+	require.Len(t, deleteManifests, 2)
+	require.NoError(t, os.Remove(deleteManifests[0]))
+
+	files := dataFilesByPartition(t, tbl)
+	_, err = liveDeletesForFiles(t.Context(), iceio.LocalFS{}, snap, tbl.Metadata(),
+		[]iceberg.DataFile{files["east"].DataFile(), files["west"].DataFile()}, 0, 2)
+	require.ErrorIs(t, err, fs.ErrNotExist)
 }
 
 // A delete file whose spec is unpartitioned can apply to a data file in any partition, so it is always read.
@@ -119,7 +148,7 @@ func TestLiveDeletesForFilesReadsUnpartitionedDeleteManifests(t *testing.T) {
 
 	files := dataFilesByPartition(t, tbl)
 	entries, err := liveDeletesForFiles(t.Context(), iceio.LocalFS{}, tbl.CurrentSnapshot(), tbl.Metadata(),
-		[]iceberg.DataFile{files["west"].DataFile()}, 0)
+		[]iceberg.DataFile{files["west"].DataFile()}, 0, 2)
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 	require.Equal(t, iceberg.EntryContentPosDeletes, entries[0].DataFile().ContentType())
@@ -192,7 +221,7 @@ func TestLiveDeletesForFilesKeepsDeletesNamingFile(t *testing.T) {
 				files := dataFilesByPartition(t, tbl)
 				read := func(region string) []string {
 					entries, err := liveDeletesForFiles(t.Context(), iceio.LocalFS{}, tbl.CurrentSnapshot(), tbl.Metadata(),
-						[]iceberg.DataFile{files[region].DataFile()}, 0)
+						[]iceberg.DataFile{files[region].DataFile()}, 0, 2)
 					require.NoError(t, err)
 					paths := make([]string, 0, len(entries))
 					for _, entry := range entries {
@@ -226,6 +255,31 @@ func TestCopyOnWriteDeleteAppliesDeletesOfRewrittenPartition(t *testing.T) {
 			require.NoError(t, err)
 
 			require.Equal(t, []string{"1:west"}, scanIDAndColumn(t, tbl))
+		})
+	}
+}
+
+// An equality delete applies by partition, not by file, so a copy-on-write rewrite of its partition keeps applying it.
+func TestCopyOnWriteDeleteAppliesEqualityDeleteOfRewrittenPartition(t *testing.T) {
+	region, id := iceberg.Reference("region"), iceberg.Reference("id")
+	for _, version := range []string{"2", "3"} {
+		t.Run("v"+version, func(t *testing.T) {
+			tbl := regionTestTable(t, iceberg.Properties{PropertyFormatVersion: version})
+			schema, err := SchemaToArrowSchema(tbl.Schema(), nil, true, false)
+			require.NoError(t, err)
+			deletes, err := array.TableFromJSON(memory.DefaultAllocator, schema, []string{`[{"id":2,"region":"east"}]`})
+			require.NoError(t, err)
+			defer deletes.Release()
+			rdr := array.NewTableReader(deletes, -1)
+			defer rdr.Release()
+
+			txn := tbl.NewTransaction()
+			require.NoError(t, txn.CommitEqualityDeletes(t.Context(), []int{1}, array.IterFromReader(rdr), nil))
+			require.NoError(t, txn.Delete(t.Context(), iceberg.NewAnd(iceberg.EqualTo(region, "east"), iceberg.EqualTo(id, int64(1))), nil))
+			tbl, err = txn.Commit(t.Context())
+			require.NoError(t, err)
+
+			require.Equal(t, []string{"1:west", "3:west"}, scanIDAndColumn(t, tbl))
 		})
 	}
 }
