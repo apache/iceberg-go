@@ -524,8 +524,8 @@ func snapshotsTestTable() *table.Table {
 					Properties: iceberg.Properties{"added-records": "10", "total-records": "10"},
 				},
 			},
-			// s2 intentionally carries no summary and no manifest-list path.
-			{SnapshotID: s2, ParentSnapshotID: new(s1), TimestampMs: 1200},
+			// s2 has legacy embedded manifests, no summary, and no manifest-list path.
+			{SnapshotID: s2, ParentSnapshotID: new(s1), TimestampMs: 1200, ManifestLocations: []string{}},
 		},
 		CurrentSnapshotID:  &current,
 		SortOrderList:      []table.SortOrder{table.UnsortedSortOrder},
