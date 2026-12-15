@@ -273,7 +273,7 @@ func (t *Transaction) dynamicPartitionOverwriteDataFiles(
 
 	// Dynamic overwrite adds new rows, so v3 first_row_id can be inherited
 	// from the manifest. Java ReplacePartitions uses the same inheritance.
-	addedPaths, err := t.validateDataFilesToAdd(filesToAdd, "DynamicPartitionOverwriteDataFiles", false)
+	addedPaths, err := t.validateDataFilesToAdd(filesToAdd, "DynamicPartitionOverwriteDataFiles")
 	if err != nil {
 		return err
 	}
