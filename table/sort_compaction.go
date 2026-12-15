@@ -836,7 +836,7 @@ func presortedPartitions(meta Metadata, spec iceberg.PartitionSpec, order SortOr
 			return nil, false
 		}
 
-		values := task.File.Partition()
+		values := dataFilePartition(task.File)
 		key := make(partitionRecord, 0, spec.NumFields())
 		for _, field := range spec.Fields() {
 			key = append(key, values[field.FieldID])

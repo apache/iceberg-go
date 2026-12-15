@@ -670,7 +670,7 @@ func liveDeletesForFiles(ctx context.Context, fs io.IO, snap *Snapshot, meta Met
 	partitionsBySpec := make(map[int][]map[int]any)
 	for _, f := range files {
 		specID := int(f.SpecID())
-		partitionsBySpec[specID] = append(partitionsBySpec[specID], f.Partition())
+		partitionsBySpec[specID] = append(partitionsBySpec[specID], dataFilePartition(f))
 	}
 
 	manifests, err := snap.Manifests(ctx, fs)
