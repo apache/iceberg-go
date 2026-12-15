@@ -26,7 +26,7 @@ test-assert:
 	go test -tags=assert -v -run='^(TestInspectFilesTablesEarlyRelease|TestInspectDataFilesEmitsEmptyBatchWhenAllEntriesAreDeleted|TestInspectDataFilesEmptyTableEarlyRelease|TestInspectPositionDeletesEarlyRelease)$$' ./table
 
 test-race:
-	go test -race -v ./...
+	go test -race -shuffle=on -v ./...
 
 # vet also type-checks the //go:build integration files, which the default
 # toolchain skips. Without the tagged pass, code behind that tag (for example
