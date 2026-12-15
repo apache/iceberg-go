@@ -1574,27 +1574,7 @@ func (t *Transaction) validateDeleteFilesToAdd(deleteFiles []rewriteDeleteFileAd
 // history. Rewriting an existing equality delete must preserve its original
 // key even after a key column has been dropped from the current schema.
 func validateRewriteEqualityFieldIDs(schemas []*iceberg.Schema, fieldIDs []int) error {
-	for _, id := range fieldIDs {
-		var field iceberg.NestedField
-		found := false
-		for _, schema := range schemas {
-			if candidate, ok := schema.FindFieldByID(id); ok {
-				field = candidate
-				found = true
-
-				break
-			}
-		}
-		if !found {
-			return fmt.Errorf("%w: field ID %d not found in table schema history", iceberg.ErrInvalidSchema, id)
-		}
-		if isFloatingPointType(field.Type) {
-			return fmt.Errorf("%w: equality field ID %d (%s) has unsupported floating-point type %s: floating-point columns cannot be used as equality delete keys",
-				iceberg.ErrInvalidSchema, id, field.Name, field.Type)
-		}
-	}
-
-	return nil
+	return validateEqualityKeyFields(schemas, fieldIDs)
 }
 
 type rewriteFileState struct {

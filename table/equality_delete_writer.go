@@ -44,8 +44,8 @@ func equalityDeleteSchema(tableSchema *iceberg.Schema, fieldIDs []int) (*iceberg
 }
 
 func validateEqualityFieldIDs(tableSchema *iceberg.Schema, fieldIDs []int) ([]string, error) {
-	if len(fieldIDs) == 0 {
-		return nil, ErrEmptyEqualityFieldIDs
+	if err := validateEqualityKeyFields([]*iceberg.Schema{tableSchema}, fieldIDs); err != nil {
+		return nil, err
 	}
 
 	names := make([]string, 0, len(fieldIDs))
@@ -55,27 +55,75 @@ func validateEqualityFieldIDs(tableSchema *iceberg.Schema, fieldIDs []int) ([]st
 			return nil, fmt.Errorf("%w: field ID %d not found in table schema", iceberg.ErrInvalidSchema, id)
 		}
 
-		// Keep both lookups: FindColumnName returns the dotted path Schema.Select
-		// needs for nested fields, while FindFieldByID exposes the field type.
-		field, ok := tableSchema.FindFieldByID(id)
-		if !ok {
-			// Defensive only: FindColumnName already found this field ID.
-			return nil, fmt.Errorf("%w: field ID %d not found in table schema", iceberg.ErrInvalidSchema, id)
-		}
-		if isFloatingPointType(field.Type) {
-			return nil, fmt.Errorf("%w: equality field ID %d (%s) has unsupported floating-point type %s: floating-point columns cannot be used as equality delete keys",
-				iceberg.ErrInvalidSchema, id, name, field.Type)
-		}
-
 		names = append(names, name)
 	}
 
 	return names, nil
 }
 
+// Equality keys may be optional, including under optional structs. Other
+// identifier-field restrictions still apply.
+func validateEqualityKeyFields(schemas []*iceberg.Schema, fieldIDs []int) error {
+	if len(fieldIDs) == 0 {
+		return ErrEmptyEqualityFieldIDs
+	}
+
+	seen := make(map[int]struct{}, len(fieldIDs))
+	parentsBySchema := make(map[*iceberg.Schema]map[int]int)
+	for _, id := range fieldIDs {
+		if _, exists := seen[id]; exists {
+			return fmt.Errorf("%w: duplicate equality field ID %d", iceberg.ErrInvalidSchema, id)
+		}
+		seen[id] = struct{}{}
+
+		var schema *iceberg.Schema
+		var field iceberg.NestedField
+		for i := len(schemas) - 1; i >= 0; i-- {
+			if schemas[i] == nil {
+				continue
+			}
+			if candidate, ok := schemas[i].FindFieldByID(id); ok {
+				schema, field = schemas[i], candidate
+				break
+			}
+		}
+		if schema == nil {
+			return fmt.Errorf("%w: equality field ID %d not found in table schema", iceberg.ErrInvalidSchema, id)
+		}
+		if _, ok := field.Type.(iceberg.PrimitiveType); !ok {
+			return fmt.Errorf("%w: equality field ID %d (%s) must be primitive", iceberg.ErrInvalidSchema, id, field.Name)
+		}
+		if isFloatingPointType(field.Type) {
+			return fmt.Errorf("%w: equality field ID %d (%s) has unsupported floating-point type %s: floating-point columns cannot be used as equality delete keys",
+				iceberg.ErrInvalidSchema, id, field.Name, field.Type)
+		}
+
+		parents, ok := parentsBySchema[schema]
+		if !ok {
+			var err error
+			parents, err = iceberg.IndexParents(schema)
+			if err != nil {
+				return fmt.Errorf("%w: index equality field parents: %v", iceberg.ErrInvalidSchema, err)
+			}
+			parentsBySchema[schema] = parents
+		}
+		for parentID, exists := parents[id]; exists; parentID, exists = parents[parentID] {
+			parent, ok := schema.FindFieldByID(parentID)
+			if !ok {
+				return fmt.Errorf("%w: equality field ID %d has unknown parent %d", iceberg.ErrInvalidSchema, id, parentID)
+			}
+			if _, ok := parent.Type.(*iceberg.StructType); !ok {
+				return fmt.Errorf("%w: equality field ID %d (%s) cannot be nested in %s", iceberg.ErrInvalidSchema, id, field.Name, parent.Name)
+			}
+		}
+	}
+
+	return nil
+}
+
 func isFloatingPointType(typ iceberg.Type) bool {
 	switch typ.(type) {
-	case iceberg.Float32Type, iceberg.Float64Type:
+	case iceberg.Float32Type, iceberg.Float64Type, *iceberg.Float32Type, *iceberg.Float64Type:
 		return true
 	default:
 		return false
