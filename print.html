@@ -3455,6 +3455,9 @@ make integration-external-rest
 <li>
 <p><strong>Row lineage reads null <code>_last_updated_sequence_number</code> before a v3 upgrade.</strong> A scan with <code>WithRowLineage</code> now returns null <code>_last_updated_sequence_number</code> for a data file with a null <code>first_row_id</code>, such as every file of a snapshot written before the table was upgraded to v3, as the spec requires and as Java does. Previously it returned the file's data sequence number while <code>_row_id</code> was null.</p>
 </li>
+<li>
+<p><strong>Dropping a source column of the default partition spec fails.</strong> <code>UpdateSchema.DeleteColumn</code> now fails with <code>table.ErrInvalidMetadata</code> when a field of the table's default partition spec uses the column, as in Java. Before, catalogs other than REST wrote metadata whose default spec used a missing column, and Java cannot load such metadata. Remove the partition field with <code>UpdateSpec.RemoveField</code> before dropping the column. Both can be in one transaction when <code>RemoveField</code> comes first. <code>RemoveField</code> after <code>DeleteColumn</code> in the same transaction now fails. Tables already in this state can still be scanned, written and repaired with <code>RemoveField</code>, but a schema change on them fails until the partition field is removed. <code>PartitionSpec.BindToSchema</code> now keeps a <code>void</code> field whose source column was dropped, as in Java. Before, it failed, so a v1 table could not change its partition spec after dropping the source of a removed field.</p>
+</li>
 </ul>
 <h3 id="v080-compatibility-notes"><a class="header" href="#v080-compatibility-notes">v0.8.0 compatibility notes</a></h3>
 <ul>
