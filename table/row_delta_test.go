@@ -82,6 +82,23 @@ func newRowDeltaFloatingPointTestTable(t *testing.T) *table.Table {
 	)
 }
 
+func newRowDeltaEqualityKeyValidationTable(t *testing.T) *table.Table {
+	t.Helper()
+
+	location := filepath.ToSlash(t.TempDir())
+	meta, err := table.NewMetadata(equalityDeleteKeyValidationSchema(), iceberg.UnpartitionedSpec,
+		table.UnsortedSortOrder, location,
+		iceberg.Properties{table.PropertyFormatVersion: "2"})
+	require.NoError(t, err)
+
+	return table.New(
+		table.Identifier{"db", "equality_key_validation_test"},
+		meta, location+"/metadata/v1.metadata.json",
+		func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil },
+		&rowDeltaCatalog{metadata: meta},
+	)
+}
+
 func formatVersionStr(v int) string {
 	return string(rune('0' + v))
 }
@@ -291,6 +308,35 @@ func TestRowDeltaRejectsEqDeleteWithFloatAndDoubleFieldIDs(t *testing.T) {
 			assert.ErrorContains(t, err, tt.fieldType)
 		})
 	}
+}
+
+func TestRowDeltaValidatesEqualityKeyShape(t *testing.T) {
+	tbl := newRowDeltaEqualityKeyValidationTable(t)
+
+	for _, tt := range []struct {
+		name     string
+		fieldIDs []int
+		want     string
+	}{
+		{name: "struct", fieldIDs: []int{2}, want: "must be primitive"},
+		{name: "list element", fieldIDs: []int{5}, want: "cannot be nested in items"},
+		{name: "map key", fieldIDs: []int{7}, want: "cannot be nested in lookup"},
+		{name: "map value", fieldIDs: []int{8}, want: "cannot be nested in lookup"},
+		{name: "duplicate IDs", fieldIDs: []int{1, 1}, want: "duplicate equality field ID 1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rd := tbl.NewTransaction().NewRowDelta(nil)
+			rd.AddDeletes(buildEqDeleteFile(t, tbl.Location()+"/data/eq-del.parquet", tt.fieldIDs))
+
+			err := rd.Commit(t.Context())
+			require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+			assert.ErrorContains(t, err, tt.want)
+		})
+	}
+
+	rd := tbl.NewTransaction().NewRowDelta(nil)
+	rd.AddDeletes(buildEqDeleteFile(t, tbl.Location()+"/data/optional-key.parquet", []int{10}))
+	require.NoError(t, rd.Commit(t.Context()), "optional keys under optional structs are valid")
 }
 
 // rowDeltaCatalog simulates catalog behavior for RowDelta commit tests.

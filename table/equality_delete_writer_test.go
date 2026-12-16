@@ -40,12 +40,18 @@ import (
 func newEqDeleteTestTable(t *testing.T, formatVersion string) *table.Table {
 	t.Helper()
 
-	location := filepath.ToSlash(t.TempDir())
-
 	iceSchema := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
 		iceberg.NestedField{ID: 2, Name: "data", Type: iceberg.PrimitiveTypes.String, Required: false},
 	)
+
+	return newEqDeleteTestTableWithSchema(t, formatVersion, iceSchema)
+}
+
+func newEqDeleteTestTableWithSchema(t *testing.T, formatVersion string, iceSchema *iceberg.Schema) *table.Table {
+	t.Helper()
+
+	location := filepath.ToSlash(t.TempDir())
 
 	meta, err := table.NewMetadata(iceSchema, iceberg.UnpartitionedSpec,
 		table.UnsortedSortOrder, location,
@@ -343,6 +349,48 @@ func TestWriteEqualityDeleteFilesRejectsFloatAndDoubleFieldIDs(t *testing.T) {
 			assert.ErrorContains(t, err, tt.fieldType)
 		})
 	}
+}
+
+func equalityDeleteKeyValidationSchema() *iceberg.Schema {
+	return iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "struct_key", Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 3, Name: "nested", Type: iceberg.PrimitiveTypes.String, Required: false},
+		), Required: false},
+		iceberg.NestedField{ID: 4, Name: "items", Type: iceberg.NewListType(5, iceberg.PrimitiveTypes.String, false), Required: false},
+		iceberg.NestedField{ID: 6, Name: "lookup", Type: iceberg.NewMapType(
+			7, iceberg.PrimitiveTypes.String, 8, iceberg.PrimitiveTypes.Int32, false,
+		), Required: false},
+		iceberg.NestedField{ID: 9, Name: "optional_record", Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 10, Name: "key", Type: iceberg.PrimitiveTypes.String, Required: false},
+		), Required: false},
+	)
+}
+
+func TestWriteEqualityDeleteFilesValidatesEqualityKeyShape(t *testing.T) {
+	tbl := newEqDeleteTestTableWithSchema(t, "2", equalityDeleteKeyValidationSchema())
+	records := func(yield func(arrow.RecordBatch, error) bool) {}
+
+	for _, tt := range []struct {
+		name     string
+		fieldIDs []int
+		want     string
+	}{
+		{name: "struct", fieldIDs: []int{2}, want: "must be primitive"},
+		{name: "list element", fieldIDs: []int{5}, want: "cannot be nested in items"},
+		{name: "map key", fieldIDs: []int{7}, want: "cannot be nested in lookup"},
+		{name: "map value", fieldIDs: []int{8}, want: "cannot be nested in lookup"},
+		{name: "duplicate IDs", fieldIDs: []int{1, 1}, want: "duplicate equality field ID 1"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			_, err := tbl.NewTransaction().WriteEqualityDeletes(t.Context(), tt.fieldIDs, records)
+			require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+			assert.ErrorContains(t, err, tt.want)
+		})
+	}
+
+	_, err := tbl.NewTransaction().WriteEqualityDeletes(t.Context(), []int{10}, records)
+	require.NoError(t, err, "optional keys under optional structs are valid")
 }
 
 func newPartitionedEqDeleteTestTable(t *testing.T) *table.Table {

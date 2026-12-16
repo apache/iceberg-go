@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/iceberg-go"
@@ -78,12 +79,13 @@ func validateEqualityKeyFields(schemas []*iceberg.Schema, fieldIDs []int) error 
 
 		var schema *iceberg.Schema
 		var field iceberg.NestedField
-		for i := len(schemas) - 1; i >= 0; i-- {
-			if schemas[i] == nil {
+		for _, candidateSchema := range slices.Backward(schemas) {
+			if candidateSchema == nil {
 				continue
 			}
-			if candidate, ok := schemas[i].FindFieldByID(id); ok {
-				schema, field = schemas[i], candidate
+			if candidate, ok := candidateSchema.FindFieldByID(id); ok {
+				schema, field = candidateSchema, candidate
+
 				break
 			}
 		}

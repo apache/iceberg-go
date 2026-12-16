@@ -42,14 +42,18 @@ func newReplaceFilesTestTable(t *testing.T) *table.Table {
 }
 
 func newReplaceFilesTestTableVersion(t *testing.T, version int) *table.Table {
-	t.Helper()
-
-	location := filepath.ToSlash(t.TempDir())
-
 	schema := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
 		iceberg.NestedField{ID: 2, Name: "data", Type: iceberg.PrimitiveTypes.String, Required: false},
 	)
+
+	return newReplaceFilesTestTableWithSchema(t, schema, version)
+}
+
+func newReplaceFilesTestTableWithSchema(t *testing.T, schema *iceberg.Schema, version int) *table.Table {
+	t.Helper()
+
+	location := filepath.ToSlash(t.TempDir())
 
 	meta, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec,
 		table.UnsortedSortOrder, location,
@@ -776,6 +780,40 @@ func TestRewriteDeleteFilesAllowsDroppedEqualityField(t *testing.T) {
 	require.NoError(t, stageDeleteFileRewrite(t.Context(), tx,
 		[]iceberg.DataFile{oldDelete},
 		[]rewriteDeleteAddition{{File: newDelete, DataSequenceNumber: sequence}}))
+}
+
+func TestRewriteDeleteFilesRejectsDroppedListElementEqualityField(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "items", Type: iceberg.NewListType(3, iceberg.PrimitiveTypes.String, false), Required: false},
+	)
+	tbl := newReplaceFilesTestTableWithSchema(t, schema, 2)
+
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.UpdateSchema(true, false).DeleteColumn([]string{"items"}).Commit())
+	tbl, err := tx.Commit(t.Context())
+	require.NoError(t, err)
+	_, currentHasElement := tbl.Schema().FindFieldByID(3)
+	require.False(t, currentHasElement)
+
+	oldDeleteBuilder, err := iceberg.NewDataFileBuilder(
+		*iceberg.UnpartitionedSpec, iceberg.EntryContentEqDeletes,
+		tbl.Location()+"/data/old-list-equality-delete.parquet", iceberg.ParquetFile,
+		nil, nil, nil, 1, 128)
+	require.NoError(t, err)
+	oldDelete := oldDeleteBuilder.EqualityFieldIDs([]int{3}).Build()
+	newDeleteBuilder, err := iceberg.NewDataFileBuilder(
+		*iceberg.UnpartitionedSpec, iceberg.EntryContentEqDeletes,
+		tbl.Location()+"/data/new-list-equality-delete.parquet", iceberg.ParquetFile,
+		nil, nil, nil, 1, 128)
+	require.NoError(t, err)
+	newDelete := newDeleteBuilder.EqualityFieldIDs([]int{3}).Build()
+
+	err = stageDeleteFileRewrite(t.Context(), tbl.NewTransaction(),
+		[]iceberg.DataFile{oldDelete},
+		[]rewriteDeleteAddition{{File: newDelete, DataSequenceNumber: 0}})
+	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+	assert.ErrorContains(t, err, "cannot be nested in items")
 }
 
 // currentManifestEntry returns the manifest entry for path in the current
