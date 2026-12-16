@@ -286,6 +286,7 @@ type assertRefSnapshotID struct {
 	Ref           string `json:"ref"`
 	SnapshotID    *int64 `json:"snapshot-id"`
 	requireBranch bool
+	requireTag    bool
 }
 
 // AssertRefSnapshotID creates a requirement which ensures that the table branch
@@ -308,6 +309,15 @@ func assertBranchRefSnapshotID(ref string, id *int64) Requirement {
 	}
 }
 
+func assertTagRefSnapshotID(ref string, id *int64) Requirement {
+	return &assertRefSnapshotID{
+		baseRequirement: baseRequirement{Type: reqAssertRefSnapshotID},
+		Ref:             ref,
+		SnapshotID:      id,
+		requireTag:      true,
+	}
+}
+
 func (a *assertRefSnapshotID) Validate(meta Metadata) error {
 	if meta == nil {
 		return requirementFailed("Requirement failed: current table metadata does not exist")
@@ -325,6 +335,9 @@ func (a *assertRefSnapshotID) Validate(meta Metadata) error {
 	if r != nil {
 		if a.requireBranch && r.Type != BranchRef {
 			return fmt.Errorf("requirement failed: ref %q is a %s; tags cannot be transaction targets", a.Ref, r.Type)
+		}
+		if a.requireTag && r.Type != TagRef {
+			return fmt.Errorf("requirement failed: ref %q is a %s, expected tag", a.Ref, r.Type)
 		}
 
 		if a.SnapshotID == nil {

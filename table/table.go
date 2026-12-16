@@ -845,7 +845,7 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 			// just because a peer advanced the head with a
 			// non-conflicting commit.
 			load := t.cat.LoadTable
-			if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok && co.replay.hasExpirationRecords() {
+			if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok && (t.snapshotHistoryFull || co.replay.hasExpirationRecords()) {
 				load = loader.LoadTableWithFullSnapshotHistory
 			}
 			fresh, refreshErr := load(retryCtx, slices.Clone(t.identifier))

@@ -58,8 +58,17 @@ func (t Table) RenameBranch(ctx context.Context, from, to string) (*Table, error
 // REST requirements only compare snapshot IDs, so retention-only changes or
 // type changes with an unchanged ID cannot be detected by the REST catalog.
 func (t *Transaction) RenameBranch(from, to string) error {
+	if err := t.checkNotNil(); err != nil {
+		return err
+	}
+	t.mx.Lock()
+	defer t.mx.Unlock()
+
 	meta, err := t.txnMeta()
 	if err != nil {
+		return err
+	}
+	if err := t.checkUsable(); err != nil {
 		return err
 	}
 	if from == "" || to == "" {
@@ -101,9 +110,9 @@ func (t *Transaction) RenameBranch(from, to string) error {
 		NewRemoveSnapshotRefUpdate(from),
 	}
 	requirements := []Requirement{
-		assertBranchRefSnapshotID(from, t.baseRefSnapshotID(from)),
+		t.assertBaseRefTypeSnapshotID(from, BranchRef),
 		AssertRefSnapshotID(to, t.baseRefSnapshotID(to)),
 	}
 
-	return t.applyPinned(updates, requirements, []string{from, to})
+	return t.applyPinnedLocked(updates, requirements, []string{from, to})
 }

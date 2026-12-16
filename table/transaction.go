@@ -203,14 +203,14 @@ func (t *Transaction) applyLocked(updates []Update, reqs []Requirement) error {
 	// was validated when first added.
 	stagedReqs := t.reqs
 	if len(reqs) > 0 {
-		existing := make(map[string]Requirement, len(t.reqs))
-		for _, r := range t.reqs {
+		existing := make(map[string]int, len(t.reqs))
+		for i, r := range t.reqs {
 			key, err := requirementSemanticKey(r)
 			if err != nil {
 				return err
 			}
 
-			existing[key] = r
+			existing[key] = i
 		}
 
 		copiedReqs := false
@@ -220,9 +220,23 @@ func (t *Transaction) applyLocked(updates []Update, reqs []Requirement) error {
 				return err
 			}
 
-			if prev, ok := existing[key]; ok {
+			if idx, ok := existing[key]; ok {
+				prev := stagedReqs[idx]
 				if err := checkRequirementConflict(prev, r); err != nil {
 					return err
+				}
+				if shouldUpgradeRefRequirement(prev, r) {
+					if t.tbl != nil && t.tbl.metadata != nil {
+						if err := r.Validate(t.tbl.metadata); err != nil {
+							return err
+						}
+					}
+					if !copiedReqs {
+						stagedReqs = make([]Requirement, len(t.reqs), len(t.reqs)+len(reqs))
+						copy(stagedReqs, t.reqs)
+						copiedReqs = true
+					}
+					stagedReqs[idx] = r
 				}
 
 				continue
@@ -248,12 +262,14 @@ func (t *Transaction) applyLocked(updates []Update, reqs []Requirement) error {
 				copy(stagedReqs, t.reqs)
 				copiedReqs = true
 			}
-			existing[key] = r
+			existing[key] = len(stagedReqs)
 			stagedReqs = append(stagedReqs, r)
 		}
 	}
 	if stagedMeta == nil {
 		if len(updates) == 0 {
+			t.reqs = stagedReqs
+
 			return nil
 		}
 		stagedMeta = meta.clone()
@@ -328,8 +344,18 @@ func checkRequirementConflict(prev, next Requirement) error {
 		return fmt.Errorf("conflicting snapshot-id assertions for ref %q: %s vs %s",
 			a.Ref, formatSnapshotID(a.SnapshotID), formatSnapshotID(b.SnapshotID))
 	}
+	if (a.requireBranch && b.requireTag) || (a.requireTag && b.requireBranch) {
+		return fmt.Errorf("conflicting ref type assertions for ref %q", a.Ref)
+	}
 
 	return nil
+}
+
+func shouldUpgradeRefRequirement(prev, next Requirement) bool {
+	a, aok := prev.(*assertRefSnapshotID)
+	b, bok := next.(*assertRefSnapshotID)
+
+	return aok && bok && !a.requireBranch && !a.requireTag && (b.requireBranch || b.requireTag)
 }
 
 // formatSnapshotID renders a required snapshot id for error messages; a
@@ -560,6 +586,11 @@ func (t *Transaction) applyPinned(updates []Update, reqs []Requirement, refs []s
 	t.mx.Lock()
 	defer t.mx.Unlock()
 
+	return t.applyPinnedLocked(updates, reqs, refs)
+}
+
+// The caller must hold t.mx.
+func (t *Transaction) applyPinnedLocked(updates []Update, reqs []Requirement, refs []string) error {
 	if err := t.applyLocked(updates, reqs); err != nil {
 		return err
 	}
