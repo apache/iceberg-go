@@ -503,8 +503,9 @@ func executeOrphanCleanupPlan(ctx context.Context, tbl *table.Table, plan Orphan
 				ErrStaleOrphanCleanupPlan, plan.nonReconcilableRef,
 			)
 		}
+		tableRequiresURL := tableRequiresURLRef(plan.tableLocation)
 		for _, f := range plan.orphanFiles {
-			if !isReconcilablePath(plan.tableLocation, f.Path) {
+			if !isReconcilablePath(tableRequiresURL, f.Path) {
 				return OrphanCleanupResult{}, fmt.Errorf(
 					"%w: cannot reconcile candidate path %q against table location %q",
 					ErrStaleOrphanCleanupPlan, f.Path, plan.tableLocation,
@@ -536,17 +537,17 @@ func executeOrphanCleanupPlan(ctx context.Context, tbl *table.Table, plan Orphan
 	return executeOrphanCleanup(ctx, fs, plan, cfg)
 }
 
-func isAbsoluteLocalPath(p string) bool {
-	norm := strings.ReplaceAll(p, "\\", "/")
-	if strings.HasPrefix(norm, "/") {
-		return true
+func isAbsoluteLocalPathForOS(p string, isWindows bool) bool {
+	if !isWindows {
+		return strings.HasPrefix(p, "/")
 	}
+	norm := strings.ReplaceAll(p, "\\", "/")
 	vol, _, rooted := splitPortableVolume(norm)
 
 	return vol != "" && rooted
 }
 
-func isAbsoluteOrphanPath(p string) bool {
+func isAbsoluteOrphanPathForOS(p string, isWindows bool) bool {
 	if strings.HasPrefix(strings.ToLower(p), "file:") {
 		fileURI, err := fileuri.Parse(p)
 		if err != nil {
@@ -554,29 +555,35 @@ func isAbsoluteOrphanPath(p string) bool {
 		}
 		if fileURI.Host() != "" && !strings.EqualFold(fileURI.Host(), "localhost") {
 			if fileuri.IsWindowsDriveHost(fileURI.Host()) {
-				return isAbsoluteLocalPath(fileURI.LocalPath(true))
+				return isAbsoluteLocalPathForOS(fileURI.LocalPath(true), true)
 			}
 
-			return isAbsoluteLocalPath("//" + fileURI.Host() + fileURI.LocalPath(false))
+			return isAbsoluteLocalPathForOS("//"+fileURI.Host()+fileURI.LocalPath(false), true)
 		}
 
-		return isAbsoluteLocalPath(fileURI.LocalPathForOS())
+		return isAbsoluteLocalPathForOS(fileURI.LocalPath(isWindows), isWindows)
 	}
 	if _, ok := splitURLPath(p); ok {
 		return true
 	}
 
-	return isAbsoluteLocalPath(p)
+	return isAbsoluteLocalPathForOS(p, isWindows)
 }
 
-func isReconcilablePath(tableLocation, p string) bool {
-	if parts, ok := splitURLPath(tableLocation); ok && !strings.EqualFold(parts.scheme, "file") {
+func tableRequiresURLRef(tableLocation string) bool {
+	parts, ok := splitURLPath(tableLocation)
+
+	return ok && !strings.EqualFold(parts.scheme, "file")
+}
+
+func isReconcilablePath(tableRequiresURL bool, p string) bool {
+	if tableRequiresURL {
 		_, ok := splitURLPath(p)
 
 		return ok
 	}
 
-	return isAbsoluteOrphanPath(p)
+	return isAbsoluteOrphanPathForOS(p, runtime.GOOS == "windows")
 }
 
 func reconcileOrphanCleanupPlan(
@@ -595,11 +602,19 @@ func reconcileOrphanCleanupPlan(
 		plan.knownSnapshots, plan.knownManifestPaths, true,
 	)
 	if err != nil {
-		return OrphanCleanupPlan{}, err
+		if errors.Is(err, context.Canceled) ||
+			errors.Is(err, context.DeadlineExceeded) ||
+			errors.Is(err, table.ErrInvalidOperation) ||
+			errors.Is(err, ErrStaleOrphanCleanupPlan) {
+			return OrphanCleanupPlan{}, err
+		}
+
+		return OrphanCleanupPlan{}, fmt.Errorf("%w: %w", ErrStaleOrphanCleanupPlan, err)
 	}
 
+	tableRequiresURL := tableRequiresURLRef(plan.tableLocation)
 	for refPath := range collected.referenced {
-		if !isReconcilablePath(plan.tableLocation, refPath) {
+		if !isReconcilablePath(tableRequiresURL, refPath) {
 			return OrphanCleanupPlan{}, fmt.Errorf(
 				"%w: cannot reconcile relative referenced path %q against table location %q",
 				ErrStaleOrphanCleanupPlan, refPath, plan.tableLocation,
@@ -714,10 +729,13 @@ func planOrphanFiles(ctx context.Context, tbl *table.Table, cfg *orphanCleanupCo
 	plan.tableLocation = tbl.Metadata().Location()
 	plan.knownSnapshots = collected.snapshots
 	plan.knownManifestPaths = collected.manifestPaths
-	for refPath := range collected.referenced {
-		if !isReconcilablePath(plan.tableLocation, refPath) &&
-			(plan.nonReconcilableRef == "" || refPath < plan.nonReconcilableRef) {
-			plan.nonReconcilableRef = refPath
+	if len(plan.orphanFiles) > 0 {
+		tableRequiresURL := tableRequiresURLRef(plan.tableLocation)
+		for refPath := range collected.referenced {
+			if !isReconcilablePath(tableRequiresURL, refPath) &&
+				(plan.nonReconcilableRef == "" || refPath < plan.nonReconcilableRef) {
+				plan.nonReconcilableRef = refPath
+			}
 		}
 	}
 	plan.prefixMismatchMode = cfg.prefixMismatchMode
@@ -866,6 +884,22 @@ func collectReferencedFiles(
 			}
 		}
 		snapshots = append(snapshots, snap)
+	}
+	var (
+		missingID  int64
+		hasMissing bool
+	)
+	for id := range knownSnapshots {
+		if _, ok := seenSnapshots[id]; !ok && (!hasMissing || id < missingID) {
+			missingID = id
+			hasMissing = true
+		}
+	}
+	if hasMissing {
+		return referencedFilesResult{}, fmt.Errorf(
+			"%w: snapshot %d was removed after planning",
+			ErrStaleOrphanCleanupPlan, missingID,
+		)
 	}
 	if len(snapshots) == 0 {
 		return referencedFilesResult{
