@@ -3573,6 +3573,34 @@ func (s *SqliteCatalogTestSuite) TestCommitTableRejectsDuplicateFieldIDs() {
 	s.Len(loaded.Metadata().Schemas(), 1)
 }
 
+func (s *SqliteCatalogTestSuite) TestRequiredUnknownPointerDoesNotCommit() {
+	ctx := context.Background()
+	cat := s.getCatalogSqlite()
+	tblID := s.randomTableIdentifier()
+	s.Require().NoError(cat.CreateNamespace(ctx, catalog.NamespaceFromIdent(tblID), nil))
+
+	valid := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.Int64Type{}, Required: true})
+	invalid := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.Int64Type{}, Required: true},
+		iceberg.NestedField{ID: 2, Name: "future", Type: &iceberg.UnknownType{}, Required: true},
+	)
+	opts := catalog.WithProperties(iceberg.Properties{"format-version": "3"})
+	_, err := cat.CreateTable(ctx, tblID, invalid, opts)
+	s.Require().ErrorContains(err, "must be optional")
+	exists, err := cat.CheckTableExists(ctx, tblID)
+	s.Require().NoError(err)
+	s.False(exists)
+
+	tbl, err := cat.CreateTable(ctx, tblID, valid, opts)
+	s.Require().NoError(err)
+	txn := tbl.NewTransaction()
+	err = txn.UpdateSchema(true, true).AddColumn([]string{"future"}, &iceberg.UnknownType{}, "", true, nil).Commit()
+	s.Require().ErrorContains(err, "must be optional")
+	loaded, err := cat.LoadTable(ctx, tblID)
+	s.Require().NoError(err)
+	s.Equal(tbl.MetadataLocation(), loaded.MetadataLocation())
+}
+
 func (s *SqliteCatalogTestSuite) TestCommitTableWithStatisticsUpdate() {
 	ctx := context.Background()
 	cat := s.getCatalogSqlite()

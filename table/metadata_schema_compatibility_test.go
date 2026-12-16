@@ -167,6 +167,74 @@ func TestUnknownTypeValidatorPreservesChildErrorPriority(t *testing.T) {
 	require.ErrorIs(t, validator.Map(mapType, nil, childErr), childErr)
 }
 
+func TestUnknownPointerSchemaCompatibility(t *testing.T) {
+	unknown := &iceberg.UnknownType{}
+	tests := []struct {
+		name    string
+		field   iceberg.NestedField
+		version int
+		want    string
+	}{
+		{
+			name:    "required field",
+			field:   iceberg.NestedField{ID: 1, Name: "field", Type: unknown, Required: true},
+			version: 3,
+			want:    "must be optional",
+		},
+		{
+			name:    "required list element",
+			field:   iceberg.NestedField{ID: 1, Name: "field", Type: iceberg.NewListType(2, unknown, true)},
+			version: 3,
+			want:    "must be optional",
+		},
+		{
+			name:    "map key",
+			field:   iceberg.NestedField{ID: 1, Name: "field", Type: iceberg.NewMapType(2, unknown, 3, iceberg.StringType{}, false)},
+			version: 3,
+			want:    "must be optional",
+		},
+		{
+			name:    "required map value",
+			field:   iceberg.NestedField{ID: 1, Name: "field", Type: iceberg.NewMapType(2, iceberg.StringType{}, 3, unknown, true)},
+			version: 3,
+			want:    "must be optional",
+		},
+		{
+			name:    "initial default",
+			field:   iceberg.NestedField{ID: 1, Name: "field", Type: unknown, InitialDefault: "wrong"},
+			version: 3,
+			want:    "must have null initial-default",
+		},
+		{
+			name:    "write default",
+			field:   iceberg.NestedField{ID: 1, Name: "field", Type: unknown, WriteDefault: "wrong"},
+			version: 3,
+			want:    "must have null write-default",
+		},
+		{
+			name:    "v2",
+			field:   iceberg.NestedField{ID: 1, Name: "field", Type: unknown},
+			version: 2,
+			want:    "not supported until v3",
+		},
+		{
+			name:    "optional v3",
+			field:   iceberg.NestedField{ID: 1, Name: "field", Type: unknown},
+			version: 3,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			err := checkSchemaCompatibility(iceberg.NewSchema(0, tt.field), tt.version)
+			if tt.want == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorContains(t, err, tt.want)
+			}
+		})
+	}
+}
+
 func TestValidateComplexDefaultRetainsShapeRules(t *testing.T) {
 	tests := []struct {
 		name    string

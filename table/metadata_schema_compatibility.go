@@ -239,7 +239,7 @@ func validateUniqueFieldIDs(sc *iceberg.Schema) error {
 // version number for types that require newer format versions.
 func minFormatVersionForType(t iceberg.Type) int {
 	switch t.(type) {
-	case iceberg.TimestampNsType, iceberg.TimestampTzNsType, iceberg.UnknownType, iceberg.VariantType, iceberg.GeometryType, iceberg.GeographyType:
+	case iceberg.TimestampNsType, iceberg.TimestampTzNsType, iceberg.UnknownType, *iceberg.UnknownType, iceberg.VariantType, iceberg.GeometryType, iceberg.GeographyType:
 		return 3
 	default:
 		// All other types supported in v1+
@@ -275,7 +275,7 @@ func (v *unknownTypeValidator) Struct(_ iceberg.StructType, fieldResults []error
 
 func typeRequiresNullDefaults(t iceberg.Type) bool {
 	switch t.(type) {
-	case iceberg.UnknownType, iceberg.VariantType:
+	case iceberg.UnknownType, *iceberg.UnknownType, iceberg.VariantType:
 		return true
 	default:
 		return false
@@ -285,9 +285,12 @@ func typeRequiresNullDefaults(t iceberg.Type) bool {
 // isRequiredUnknownField identifies unknown fields that violate the optionality
 // rule, regardless of whether they appear in a struct, list, or map.
 func isRequiredUnknownField(field iceberg.NestedField) bool {
-	_, isUnknown := field.Type.(iceberg.UnknownType)
-
-	return isUnknown && field.Required
+	switch field.Type.(type) {
+	case iceberg.UnknownType, *iceberg.UnknownType:
+		return field.Required
+	default:
+		return false
+	}
 }
 
 // validateUnknownFieldDefaults keeps the null-default rule for unknown and

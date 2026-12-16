@@ -573,9 +573,21 @@ func decodeNestedFieldDefault(raw json.RawMessage, typ Type, allowExpression boo
 	return value, nil
 }
 
-func validateRequiredUnknown(field NestedField) error {
-	if _, ok := field.Type.(UnknownType); ok && field.Required {
+func validateUnknownField(field NestedField) error {
+	switch field.Type.(type) {
+	case UnknownType, *UnknownType:
+	default:
+		return nil
+	}
+
+	if field.Required {
 		return fmt.Errorf("%w: unknown type field %q (id: %d) must be optional", ErrInvalidSchema, field.Name, field.ID)
+	}
+	if field.InitialDefault != nil {
+		return fmt.Errorf("%w: unknown type field %q (id: %d) must have null initial-default", ErrInvalidSchema, field.Name, field.ID)
+	}
+	if field.WriteDefault != nil {
+		return fmt.Errorf("%w: unknown type field %q (id: %d) must have null write-default", ErrInvalidSchema, field.Name, field.ID)
 	}
 
 	return nil
@@ -626,7 +638,7 @@ func (n *NestedField) UnmarshalJSON(b []byte) error {
 		ID:   *aux.ID, Name: aux.Name, Required: *aux.Required, Doc: aux.Doc,
 		InitialDefault: initialDefault, WriteDefault: writeDefault,
 	}
-	if err := validateRequiredUnknown(field); err != nil {
+	if err := validateUnknownField(field); err != nil {
 		return err
 	}
 	*n = field
@@ -816,7 +828,7 @@ func (l *ListType) UnmarshalJSON(b []byte) error {
 	}
 
 	decoded := ListType{elementID: *aux.ID, element: aux.Elem.Type, elementRequired: *aux.Req}
-	if err := validateRequiredUnknown(decoded.ElementField()); err != nil {
+	if err := validateUnknownField(decoded.ElementField()); err != nil {
 		return err
 	}
 	*l = decoded
@@ -948,10 +960,10 @@ func (m *MapType) UnmarshalJSON(b []byte) error {
 		keyID: *aux.KeyID, keyType: aux.Key.Type,
 		valueID: *aux.ValueID, valueType: aux.Value.Type, valueRequired: *aux.ValueReq,
 	}
-	if err := validateRequiredUnknown(decoded.KeyField()); err != nil {
+	if err := validateUnknownField(decoded.KeyField()); err != nil {
 		return err
 	}
-	if err := validateRequiredUnknown(decoded.ValueField()); err != nil {
+	if err := validateUnknownField(decoded.ValueField()); err != nil {
 		return err
 	}
 	*m = decoded
