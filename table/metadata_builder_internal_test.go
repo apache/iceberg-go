@@ -4183,18 +4183,20 @@ func TestSetSnapshotRefMainSnapshotLogMonotonic(t *testing.T) {
 	}
 
 	for _, tc := range []struct {
-		name       string
-		secondSnap int64
+		name               string
+		secondSnap         int64
+		secondIsFutureSnap bool
 	}{
-		{"two moves to existing snapshots after future staged non-main snapshot", 2},
-		{"move to existing snapshot then to future staged snapshot", 4},
+		{"two moves to existing snapshots after future staged non-main snapshot", 2, false},
+		{"move to existing snapshot then to future staged snapshot", 4, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			base := newBaseWithSnapshots(t)
 			b, err := MetadataBuilderFromBase(base, "")
 			require.NoError(t, err)
 
-			futureTS := time.Now().Add(30 * time.Second).UnixMilli()
+			beforeTS := time.Now().UnixMilli()
+			futureTS := beforeTS + 30_000
 			staged := freshBuilderSnapshot(4, new(int64(1)), 4, futureTS)
 			require.NoError(t, b.AddSnapshot(&staged))
 			require.NoError(t, b.SetSnapshotRef("staging", staged.SnapshotID, BranchRef))
@@ -4206,9 +4208,15 @@ func TestSetSnapshotRefMainSnapshotLogMonotonic(t *testing.T) {
 
 			logs := slices.Collect(meta.SnapshotLogs())
 			require.Len(t, logs, 2)
-			assert.GreaterOrEqual(t, logs[0].TimestampMs, futureTS)
+			assert.GreaterOrEqual(t, logs[0].TimestampMs, beforeTS)
+			assert.Less(t, logs[0].TimestampMs, futureTS)
 			assert.Greater(t, logs[1].TimestampMs, logs[0].TimestampMs)
-			assert.Equal(t, logs[1].TimestampMs, meta.LastUpdatedMillis())
+			if tc.secondIsFutureSnap {
+				assert.Equal(t, futureTS, logs[1].TimestampMs)
+			} else {
+				assert.Less(t, logs[1].TimestampMs, futureTS)
+			}
+			assert.Equal(t, futureTS, meta.LastUpdatedMillis())
 
 			got, ok := SnapshotLogEntryAsOf(meta.SnapshotLogs(), logs[1].TimestampMs, true)
 			require.True(t, ok)
@@ -4228,15 +4236,17 @@ func TestSetSnapshotRefMainSnapshotLogMonotonic(t *testing.T) {
 		require.NoError(t, b.SetSnapshotRef(MainBranch, 1, BranchRef))
 		require.NoError(t, b.SetSnapshotRef(MainBranch, 2, BranchRef))
 
-		stagedC := freshBuilderSnapshot(5, new(int64(2)), 5, futureTS)
+		stagedC := freshBuilderSnapshot(5, new(int64(2)), 5, futureTS-10_000)
 		require.NoError(t, b.AddSnapshot(&stagedC))
 		require.NoError(t, b.SetSnapshotRef("staging-c", stagedC.SnapshotID, BranchRef))
 
 		meta, err := b.Build()
 		require.NoError(t, err)
 
-		assert.GreaterOrEqual(t, meta.LastUpdatedMillis(), futureTS+1)
-		got, ok := SnapshotLogEntryAsOf(meta.SnapshotLogs(), meta.LastUpdatedMillis(), true)
+		logs := slices.Collect(meta.SnapshotLogs())
+		require.Len(t, logs, 2)
+		assert.Equal(t, futureTS, meta.LastUpdatedMillis())
+		got, ok := SnapshotLogEntryAsOf(meta.SnapshotLogs(), logs[1].TimestampMs, true)
 		require.True(t, ok)
 		assert.Equal(t, int64(2), got.SnapshotID)
 	})

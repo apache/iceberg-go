@@ -1495,15 +1495,17 @@ func (b *MetadataBuilder) SetSnapshotRef(
 	b.updates = append(b.updates, NewSetSnapshotRefUpdate(name, snapshotID, refType, maxRefAgeMs, maxSnapshotAgeMs, minSnapshotsToKeep))
 	if name == MainBranch {
 		b.currentSnapshotID = &snapshotID
+		entryTS := snapshot.TimestampMs
 		if !isAddedSnapshot {
-			b.lastUpdatedMS = max(b.lastUpdatedMS, time.Now().Local().UnixMilli())
+			entryTS = time.Now().UnixMilli()
 		}
 		for _, entry := range b.snapshotLog {
-			b.lastUpdatedMS = max(b.lastUpdatedMS, entry.TimestampMs+1)
+			entryTS = max(entryTS, entry.TimestampMs+1)
 		}
+		b.lastUpdatedMS = max(b.lastUpdatedMS, entryTS)
 		b.snapshotLog = append(b.snapshotLog, SnapshotLogEntry{
 			SnapshotID:  snapshotID,
-			TimestampMs: b.lastUpdatedMS,
+			TimestampMs: entryTS,
 		})
 	}
 
