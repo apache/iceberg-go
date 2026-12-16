@@ -91,7 +91,7 @@ func TestVerificationTypes(t *testing.T) {
 
 func checkTypesFixtureCase(c typesFixtureCase) error {
 	// Parse the input the way a schema field's type is read.
-	fieldJSON := fmt.Sprintf(`{"id":1,"name":"f","required":true,"type":%s}`, c.Input)
+	fieldJSON := fmt.Sprintf(`{"id":1,"name":"f","required":false,"type":%s}`, c.Input)
 	var field iceberg.NestedField
 	err := json.Unmarshal([]byte(fieldJSON), &field)
 	if !c.Valid {
