@@ -26,6 +26,9 @@ on:
   pull_request:
     branches:
       - main
+  schedule:
+    - cron: '17 6 * * *'
+  workflow_dispatch:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}-${{ github.event_name }}
@@ -49,6 +52,14 @@ jobs:
         with:
           mdbook-version: '0.4.36'
 
+      - name: Fill in the latest release
+        run: |
+          version=$(curl -fsSL --retry 3 https://downloads.apache.org/iceberg/ |
+            grep -oP 'href="apache-iceberg-go-\K[0-9]+\.[0-9]+\.[0-9]+(?=/")' |
+            sort -V | tail -n 1)
+          test -n "${version}"
+          sed -i "s/ICEBERG_GO_VERSION/${version}/g" website/src/download.md
+
       - name: Build
         working-directory: website
         run: mdbook build
@@ -59,7 +70,7 @@ jobs:
 
       - name: Deploy to gh-pages
         uses: peaceiris/actions-gh-pages@84c30a85c19949d7eee79c4ff27748b70285e453 # v4.1.0
-        if: github.event_name == 'push' && github.ref_name == 'main'
+        if: github.event_name != 'pull_request' && github.ref_name == 'main'
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           publish_dir: website/book
