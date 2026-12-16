@@ -401,6 +401,21 @@ func TestTagConcurrencyConflicts(t *testing.T) {
 			assert.Equal(t, int32(1), cat.attempts.Load())
 		}
 	})
+
+	t.Run("rename branch absent destination created as tag fails with ErrCommitFailed", func(t *testing.T) {
+		current := buildPeerMeta(t, base, func(b *MetadataBuilder) error { return b.SetSnapshotRef("review", 300, TagRef) })
+		cat := &localRejectCatalog{headTrackingCatalog: headTrackingCatalog{metadata: current}}
+		tbl := New(Identifier{"db", "rename-dest-tag"}, base, "metadata.json", func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, cat)
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.RenameBranch("qa", "review"))
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitFailed)
+		require.ErrorIs(t, err, ErrTransactionUnusable)
+		require.NotErrorIs(t, err, ErrCommitRejected)
+		assert.ErrorContains(t, err, "was created concurrently")
+		assert.NotContains(t, err.Error(), "tags cannot be transaction targets")
+		assert.Equal(t, int32(1), cat.attempts.Load())
+	})
 }
 
 func TestTagRetriesAndStagedSnapshotPinning(t *testing.T) {
@@ -718,6 +733,58 @@ func TestTagWithExpireSnapshots(t *testing.T) {
 		require.True(t, ok)
 		assert.Equal(t, BranchRef, devRef.Type)
 		assert.Equal(t, int64(100), devRef.SnapshotID)
+	})
+
+	t.Run("expire ref then recreate rejects peer type swap at same snapshot", func(t *testing.T) {
+		base := buildPeerMeta(t, newExpiryFixture(t, time.Hour), func(b *MetadataBuilder) error {
+			return b.SetSnapshotRef("other", 200, BranchRef)
+		})
+		for _, tc := range []struct {
+			name     string
+			ref      string
+			baseType RefType
+			peerType RefType
+			stage    func(*Transaction) error
+		}{
+			{"create tag", "dev", BranchRef, TagRef, func(tx *Transaction) error {
+				return tx.CreateTag("dev", 200)
+			}},
+			{"replace branch", "release", TagRef, BranchRef, func(tx *Transaction) error {
+				return errors.Join(tx.FastForwardBranch("release", MainBranch), tx.ReplaceBranch("release", 300))
+			}},
+			{"rename branch", "release", TagRef, BranchRef, func(tx *Transaction) error {
+				return tx.RenameBranch("other", "release")
+			}},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				current := buildPeerMeta(t, base, func(b *MetadataBuilder) error {
+					return b.SetSnapshotRef(tc.ref, 100, tc.peerType)
+				})
+				cat := &localRejectCatalog{headTrackingCatalog: headTrackingCatalog{metadata: current}}
+				tbl := New(Identifier{"db", "expire-recreate"}, base, "metadata.json",
+					func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, cat)
+				tx := tbl.NewTransaction()
+				require.NoError(t, tx.ExpireSnapshots(t.Context(), WithRetainLast(5), WithPostCommit(false)))
+				require.NoError(t, tc.stage(tx))
+
+				commit, err := tx.TableCommit()
+				require.NoError(t, err)
+				req := soleRefRequirement(t, commit.Requirements, tc.ref)
+				assert.Equal(t, tc.baseType, req.expectedType)
+				rawReq, err := json.Marshal(req)
+				require.NoError(t, err)
+				require.JSONEq(t, fmt.Sprintf(`{"type":"assert-ref-snapshot-id","ref":%q,"snapshot-id":100}`, tc.ref), string(rawReq))
+
+				_, err = tx.Commit(t.Context())
+				require.ErrorIs(t, err, ErrCommitRejected)
+				require.NotErrorIs(t, err, ErrCommitFailed)
+				assert.Equal(t, int32(1), cat.attempts.Load())
+				ref, ok := maps.Collect(cat.metadata.Refs())[tc.ref]
+				require.True(t, ok)
+				assert.Equal(t, tc.peerType, ref.Type)
+				assert.Equal(t, int64(100), ref.SnapshotID)
+			})
+		}
 	})
 
 	for _, tc := range []struct {

@@ -85,7 +85,7 @@ func (t *Transaction) moveBranchToRef(target, source string, fastForward bool) e
 		if exists && targetRef.Type != BranchRef {
 			return fmt.Errorf("%w: target ref %q is a %s, not a branch", iceberg.ErrInvalidArgument, target, targetRef.Type)
 		}
-		requirements := []Requirement{t.assertBaseRefTypeSnapshotID(target, BranchRef)}
+		requirements := []Requirement{t.assertBaseRefSnapshotID(target)}
 		if source != target {
 			requirements = append(requirements, AssertRefSnapshotID(source, t.baseRefSnapshotID(source)))
 		}
@@ -189,7 +189,7 @@ func (t *Transaction) ReplaceBranch(name string, snapshotID int64) error {
 		if err != nil {
 			return err
 		}
-		requirements := []Requirement{t.assertBaseRefTypeSnapshotID(name, BranchRef)}
+		requirements := []Requirement{t.assertBaseRefSnapshotID(name)}
 		extraReqs, refsToPin := t.stagedSnapshotPins(snapshotID, name)
 		requirements = append(requirements, extraReqs...)
 		if existing.SnapshotID == snapshotID {
@@ -244,22 +244,15 @@ func applyTagOptions(opts []TagOption) (tagConfig, error) {
 	return cfg, nil
 }
 
-func (t *Transaction) assertBaseRefTypeSnapshotID(name string, expected RefType) Requirement {
+func (t *Transaction) assertBaseRefSnapshotID(name string) Requirement {
 	if t.tbl != nil && t.tbl.metadata != nil {
 		for refName, ref := range t.tbl.metadata.Refs() {
 			if refName == name {
 				id := ref.SnapshotID
-				if ref.Type == expected {
-					return assertRefTypeSnapshotID(name, &id, expected)
-				}
 
-				return AssertRefSnapshotID(name, &id)
+				return assertRefTypeSnapshotID(name, &id, ref.Type)
 			}
 		}
-	}
-
-	if expected == BranchRef {
-		return assertBranchRefSnapshotID(name, nil)
 	}
 
 	return AssertRefSnapshotID(name, nil)
@@ -271,13 +264,16 @@ func (t *Transaction) assertBaseRefTypeSnapshotID(name string, expected RefType)
 // can be provided via TagOption values such as WithTagMaxRefAgeMs.
 //
 // Commit pins the tag's base state (absent, or its pre-transaction snapshot ID
-// when removed by RemoveTag or renamed away earlier in this transaction), so a
-// concurrent creation fails Commit and prevents retry of co-staged appends
-// when the pinned ref changes. A snapshot staged in this transaction also pins
-// the commit branch, preventing retry from rebuilding that snapshot on a
-// different lineage. If that commit branch is newly forked from main, main is
-// pinned as well. A REST catalog using snapshot-loading-mode=refs may omit a
-// requested historical snapshot; reload with snapshot-loading-mode=all.
+// when removed, renamed away, or expired earlier in this transaction), so a
+// concurrent creation or move fails Commit and prevents retry of co-staged
+// appends when the pinned ref changes. Catalogs that validate requirements
+// locally also reject a concurrent ref type change with the same snapshot ID;
+// REST catalogs only compare snapshot IDs and miss type swaps with an unchanged
+// ID. A snapshot staged in this transaction also pins the commit branch,
+// preventing retry from rebuilding that snapshot on a different lineage. If
+// that commit branch is newly forked from main, main is pinned as well. A REST
+// catalog using snapshot-loading-mode=refs may omit a requested historical
+// snapshot; reload with snapshot-loading-mode=all.
 func (t *Transaction) CreateTag(name string, snapshotID int64, opts ...TagOption) error {
 	return t.withLockedMeta(func(meta *MetadataBuilder) error {
 		if name == "" {
@@ -297,7 +293,7 @@ func (t *Transaction) CreateTag(name string, snapshotID int64, opts ...TagOption
 			return fmt.Errorf("%w: ref %q already exists", iceberg.ErrInvalidArgument, name)
 		}
 
-		requirements := []Requirement{AssertRefSnapshotID(name, t.baseRefSnapshotID(name))}
+		requirements := []Requirement{t.assertBaseRefSnapshotID(name)}
 		extraReqs, refsToPin := t.stagedSnapshotPins(snapshotID, name)
 		requirements = append(requirements, extraReqs...)
 		update := NewSetSnapshotRefUpdate(name, snapshotID, TagRef, cfg.maxRefAgeMs, 0, 0)
@@ -339,7 +335,7 @@ func (t *Transaction) ReplaceTag(name string, snapshotID int64, opts ...TagOptio
 			return err
 		}
 
-		requirements := []Requirement{t.assertBaseRefTypeSnapshotID(name, TagRef)}
+		requirements := []Requirement{t.assertBaseRefSnapshotID(name)}
 		extraReqs, refsToPin := t.stagedSnapshotPins(snapshotID, name)
 		requirements = append(requirements, extraReqs...)
 		sameAge := cfg.maxRefAgeMs == 0 || (existing.MaxRefAgeMs != nil && *existing.MaxRefAgeMs == cfg.maxRefAgeMs)
@@ -376,7 +372,7 @@ func (t *Transaction) RemoveTag(name string) error {
 			return err
 		}
 
-		requirements := []Requirement{t.assertBaseRefTypeSnapshotID(name, TagRef)}
+		requirements := []Requirement{t.assertBaseRefSnapshotID(name)}
 		update := NewRemoveSnapshotRefUpdate(name)
 
 		return t.applyPinnedLocked([]Update{update}, requirements, []string{name})

@@ -54,7 +54,7 @@ func (t Table) RenameBranch(ctx context.Context, from, to string) (*Table, error
 //
 // Both refs are pinned to their values in the transaction's base metadata.
 // Concurrent source snapshot moves and destination creation fail the commit.
-// Catalogs that validate requirements locally also reject source type changes.
+// Catalogs that validate requirements locally also reject ref type changes.
 // REST requirements only compare snapshot IDs, so retention-only changes or
 // type changes with an unchanged ID cannot be detected by the REST catalog.
 func (t *Transaction) RenameBranch(from, to string) error {
@@ -95,8 +95,8 @@ func (t *Transaction) RenameBranch(from, to string) error {
 			NewRemoveSnapshotRefUpdate(from),
 		}
 		requirements := []Requirement{
-			t.assertBaseRefTypeSnapshotID(from, BranchRef),
-			AssertRefSnapshotID(to, t.baseRefSnapshotID(to)),
+			t.assertBaseRefSnapshotID(from),
+			t.assertBaseRefSnapshotID(to),
 		}
 
 		return t.applyPinnedLocked(updates, requirements, []string{from, to})
