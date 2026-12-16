@@ -22,9 +22,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"strconv"
 	"sync"
-	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
@@ -32,28 +34,13 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func lookupRef(meta Metadata, target string) (SnapshotRef, bool) {
-	for name, ref := range meta.Refs() {
-		if name == target {
-			return ref, true
-		}
-	}
-
-	return SnapshotRef{}, false
-}
-
 func requireTagRef(t *testing.T, meta Metadata, name string, wantSnap int64, wantMaxAge *int64) {
 	t.Helper()
-	ref, ok := lookupRef(meta, name)
+	ref, ok := maps.Collect(meta.Refs())[name]
 	require.True(t, ok, "expected ref %q", name)
 	assert.Equal(t, TagRef, ref.Type)
 	assert.Equal(t, wantSnap, ref.SnapshotID)
-	if wantMaxAge == nil {
-		assert.Nil(t, ref.MaxRefAgeMs)
-	} else {
-		require.NotNil(t, ref.MaxRefAgeMs)
-		assert.Equal(t, *wantMaxAge, *ref.MaxRefAgeMs)
-	}
+	assert.Equal(t, wantMaxAge, ref.MaxRefAgeMs)
 }
 
 func buildPeerMeta(t *testing.T, base Metadata, edit func(*MetadataBuilder) error) Metadata {
@@ -100,28 +87,6 @@ func (c *localRejectCatalog) CommitTable(_ context.Context, _ Identifier, reqs [
 	return meta, "", nil
 }
 
-type fullHistoryRetryCatalog struct {
-	headTrackingCatalog
-	refsOnlyMeta         Metadata
-	fullLoads, refsLoads atomic.Int32
-}
-
-func (c *fullHistoryRetryCatalog) LoadTable(_ context.Context, ident Identifier) (*Table, error) {
-	c.refsLoads.Add(1)
-	tbl := New(ident, c.refsOnlyMeta, "", func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, c)
-	tbl.snapshotHistoryRefsOnly = true
-
-	return tbl, nil
-}
-
-func (c *fullHistoryRetryCatalog) LoadTableWithFullSnapshotHistory(_ context.Context, ident Identifier) (*Table, error) {
-	c.fullLoads.Add(1)
-	tbl := New(ident, c.metadata, "", func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, c)
-	tbl.snapshotHistoryFull = true
-
-	return tbl, nil
-}
-
 func TestTagCRUD(t *testing.T) {
 	base := manageSnapshotRefsFixture(t)
 	withPlain := buildPeerMeta(t, base, func(b *MetadataBuilder) error { return b.SetSnapshotRef("plain", 300, TagRef) })
@@ -150,8 +115,7 @@ func TestTagCRUD(t *testing.T) {
 			cat := commitTagTx(t, tc.base, tc.stage)
 			assert.Equal(t, tc.wantAtt, cat.attempts.Load())
 			if tc.wantMiss {
-				_, ok := lookupRef(cat.metadata, tc.ref)
-				assert.False(t, ok)
+				assert.NotContains(t, maps.Collect(cat.metadata.Refs()), tc.ref)
 
 				return
 			}
@@ -240,8 +204,7 @@ func TestTagValidationAndLifecycle(t *testing.T) {
 			require.ErrorIs(t, tx.CreateTag(tc.branch, 200), iceberg.ErrInvalidArgument)
 			_, err = tx.Commit(t.Context())
 			require.NoError(t, err)
-			_, ok := lookupRef(cat.metadata, tc.branch)
-			assert.False(t, ok)
+			assert.NotContains(t, maps.Collect(cat.metadata.Refs()), tc.branch)
 		}
 	})
 
@@ -291,8 +254,7 @@ func TestTagValidationAndLifecycle(t *testing.T) {
 				require.ErrorIs(t, errors.Join(errs...), iceberg.ErrInvalidArgument)
 				_, err := tx.Commit(t.Context())
 				require.NoError(t, err)
-				_, ok := lookupRef(cat.metadata, "v1")
-				require.True(t, ok)
+				require.Contains(t, maps.Collect(cat.metadata.Refs()), "v1")
 			})
 		}
 	})
@@ -302,7 +264,7 @@ func TestTagMultiOpTransactions(t *testing.T) {
 	base := manageSnapshotRefsFixture(t)
 	requireBranchRef := func(t *testing.T, m Metadata, name string, snap int64) {
 		t.Helper()
-		ref, ok := lookupRef(m, name)
+		ref, ok := maps.Collect(m.Refs())[name]
 		require.True(t, ok)
 		assert.Equal(t, BranchRef, ref.Type)
 		assert.Equal(t, snap, ref.SnapshotID)
@@ -328,7 +290,7 @@ func TestTagMultiOpTransactions(t *testing.T) {
 		}, func(t *testing.T, m Metadata) { requireTagRef(t, m, "v1", 200, nil) }},
 		{"create then remove", func(_ *testing.T, tx *Transaction) error {
 			return errors.Join(tx.CreateTag("v1", 100), tx.RemoveTag("v1"))
-		}, func(t *testing.T, m Metadata) { _, ok := lookupRef(m, "v1"); assert.False(t, ok) }},
+		}, func(t *testing.T, m Metadata) { assert.NotContains(t, maps.Collect(m.Refs()), "v1") }},
 		{"remove then recreate same tag name", func(_ *testing.T, tx *Transaction) error {
 			return errors.Join(tx.RemoveTag("release"), tx.CreateTag("release", 200))
 		}, func(t *testing.T, m Metadata) { requireTagRef(t, m, "release", 200, nil) }},
@@ -341,8 +303,7 @@ func TestTagMultiOpTransactions(t *testing.T) {
 		{"remove tag then fast-forward then rename branch", func(_ *testing.T, tx *Transaction) error {
 			return errors.Join(tx.RemoveTag("release"), tx.FastForwardBranch("release", "audit"), tx.RenameBranch("release", "published"))
 		}, func(t *testing.T, m Metadata) {
-			_, ok := lookupRef(m, "release")
-			assert.False(t, ok)
+			assert.NotContains(t, maps.Collect(m.Refs()), "release")
 			requireBranchRef(t, m, "published", 300)
 		}},
 	} {
@@ -384,41 +345,39 @@ func TestTagWireFormat(t *testing.T) {
 func TestTagConcurrencyConflicts(t *testing.T) {
 	base := manageSnapshotRefsRetryFixture(t)
 	for _, tc := range []struct {
-		name      string
-		stage     func(*Transaction) error
-		peer      func(*MetadataBuilder) error
-		wantErr   error
-		notCommit bool
-		checkReq  bool
+		name    string
+		stage   func(*Transaction) error
+		peer    func(*MetadataBuilder) error
+		wantErr error
 	}{
-		{"create peer creation", func(tx *Transaction) error { return tx.CreateTag("v1", 200) }, func(b *MetadataBuilder) error { return b.SetSnapshotRef("v1", 100, TagRef) }, ErrCommitFailed, false, false},
-		{"replace peer move", func(tx *Transaction) error { return tx.ReplaceTag("release", 200) }, func(b *MetadataBuilder) error { return b.SetSnapshotRef("release", 100, TagRef) }, ErrCommitFailed, false, false},
-		{"replace peer delete", func(tx *Transaction) error { return tx.ReplaceTag("release", 200) }, func(b *MetadataBuilder) error { return b.RemoveSnapshotRef("release") }, ErrCommitFailed, false, false},
-		{"remove peer move", func(tx *Transaction) error { return tx.RemoveTag("release") }, func(b *MetadataBuilder) error { return b.SetSnapshotRef("release", 100, TagRef) }, ErrCommitFailed, false, false},
-		{"remove peer delete", func(tx *Transaction) error { return tx.RemoveTag("release") }, func(b *MetadataBuilder) error { return b.RemoveSnapshotRef("release") }, ErrCommitFailed, false, false},
-		{"replace tag->branch swap", func(tx *Transaction) error { return tx.ReplaceTag("release", 200) }, func(b *MetadataBuilder) error { return b.SetSnapshotRef("release", 300, BranchRef) }, ErrTransactionUnusable, true, true},
-		{"remove tag->branch swap", func(tx *Transaction) error { return tx.RemoveTag("release") }, func(b *MetadataBuilder) error { return b.SetSnapshotRef("release", 300, BranchRef) }, ErrTransactionUnusable, true, true},
+		{"create peer creation", func(tx *Transaction) error { return tx.CreateTag("v1", 200) }, func(b *MetadataBuilder) error { return b.SetSnapshotRef("v1", 100, TagRef) }, ErrCommitFailed},
+		{"replace peer move", func(tx *Transaction) error { return tx.ReplaceTag("release", 200) }, func(b *MetadataBuilder) error { return b.SetSnapshotRef("release", 100, TagRef) }, ErrCommitFailed},
+		{"replace peer delete", func(tx *Transaction) error { return tx.ReplaceTag("release", 200) }, func(b *MetadataBuilder) error { return b.RemoveSnapshotRef("release") }, ErrCommitFailed},
+		{"remove peer move", func(tx *Transaction) error { return tx.RemoveTag("release") }, func(b *MetadataBuilder) error { return b.SetSnapshotRef("release", 100, TagRef) }, ErrCommitFailed},
+		{"remove peer delete", func(tx *Transaction) error { return tx.RemoveTag("release") }, func(b *MetadataBuilder) error { return b.RemoveSnapshotRef("release") }, ErrCommitFailed},
+		{"replace tag->branch swap", func(tx *Transaction) error { return tx.ReplaceTag("release", 200) }, func(b *MetadataBuilder) error { return b.SetSnapshotRef("release", 300, BranchRef) }, ErrTransactionUnusable},
+		{"remove tag->branch swap", func(tx *Transaction) error { return tx.RemoveTag("release") }, func(b *MetadataBuilder) error { return b.SetSnapshotRef("release", 300, BranchRef) }, ErrTransactionUnusable},
 		{"AssertRef then ReplaceTag upgrade", func(tx *Transaction) error {
 			return errors.Join(tx.AssertRefSnapshotID("release"), tx.ReplaceTag("release", 200))
-		}, func(b *MetadataBuilder) error { return b.SetSnapshotRef("release", 300, BranchRef) }, ErrTransactionUnusable, true, true},
+		}, func(b *MetadataBuilder) error { return b.SetSnapshotRef("release", 300, BranchRef) }, ErrTransactionUnusable},
 		{"AssertRef then no-op ReplaceTag upgrade", func(tx *Transaction) error {
 			return errors.Join(tx.SetProperties(iceberg.Properties{"marker": "staged"}), tx.AssertRefSnapshotID("release"), tx.ReplaceTag("release", 300))
-		}, func(b *MetadataBuilder) error { return b.SetSnapshotRef("release", 300, BranchRef) }, ErrTransactionUnusable, true, true},
+		}, func(b *MetadataBuilder) error { return b.SetSnapshotRef("release", 300, BranchRef) }, ErrTransactionUnusable},
 		{"FastForward then RemoveTag upgrade", func(tx *Transaction) error {
 			return errors.Join(tx.FastForwardBranch("qa", "release"), tx.RemoveTag("release"))
-		}, func(b *MetadataBuilder) error { return b.SetSnapshotRef("release", 300, BranchRef) }, ErrTransactionUnusable, true, true},
+		}, func(b *MetadataBuilder) error { return b.SetSnapshotRef("release", 300, BranchRef) }, ErrTransactionUnusable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			current := buildPeerMeta(t, base, tc.peer)
 			tbl, cat := newAssertRefTestTable(t, base, current)
 			tx := tbl.NewTransaction()
 			require.NoError(t, tc.stage(tx))
-			if tc.checkReq {
-				assert.True(t, soleRefRequirement(t, tx.reqs, "release").requireTag)
+			if errors.Is(tc.wantErr, ErrTransactionUnusable) {
+				assert.Equal(t, TagRef, soleRefRequirement(t, tx.reqs, "release").expectedType)
 			}
 			_, err := tx.Commit(t.Context())
 			require.ErrorIs(t, err, tc.wantErr)
-			if tc.notCommit {
+			if errors.Is(tc.wantErr, ErrTransactionUnusable) {
 				require.NotErrorIs(t, err, ErrCommitFailed)
 			}
 			assert.Equal(t, int32(1), cat.attempts.Load())
@@ -456,7 +415,7 @@ func TestTagRetriesAndStagedSnapshotPinning(t *testing.T) {
 		}{
 			{"create", func(tx *Transaction) error { return tx.CreateTag("v1", 300) }, func(t *testing.T, m Metadata) { requireTagRef(t, m, "v1", 300, nil) }},
 			{"replace", func(tx *Transaction) error { return tx.ReplaceTag("release", 200) }, func(t *testing.T, m Metadata) { requireTagRef(t, m, "release", 200, new(int64(5000))) }},
-			{"remove", func(tx *Transaction) error { return tx.RemoveTag("release") }, func(t *testing.T, m Metadata) { _, ok := lookupRef(m, "release"); assert.False(t, ok) }},
+			{"remove", func(tx *Transaction) error { return tx.RemoveTag("release") }, func(t *testing.T, m Metadata) { assert.NotContains(t, maps.Collect(m.Refs()), "release") }},
 		} {
 			t.Run(tc.name, func(t *testing.T) {
 				tbl, cat := newAssertRefTestTable(t, base, current)
@@ -473,19 +432,91 @@ func TestTagRetriesAndStagedSnapshotPinning(t *testing.T) {
 
 	t.Run("full snapshot history preserved on retry", func(t *testing.T) {
 		fullCurrent := buildPeerMeta(t, base, func(b *MetadataBuilder) error { return b.SetSnapshotRef(MainBranch, 300, BranchRef) })
-		refsOnlyCurrent := buildPeerMeta(t, fullCurrent, func(b *MetadataBuilder) error { return b.RemoveSnapshots([]int64{200}, false) })
-		cat := &fullHistoryRetryCatalog{headTrackingCatalog: headTrackingCatalog{metadata: fullCurrent}, refsOnlyMeta: refsOnlyCurrent}
-		tbl := New(Identifier{"db", "full-history"}, base, "metadata.json", func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, cat)
-		tbl.snapshotHistoryFull = true
+		cat := &fullHistoryReloadCatalog{
+			refsOnlyReloadCatalog: &refsOnlyReloadCatalog{
+				reqValidatingCatalog: &reqValidatingCatalog{metadata: fullCurrent},
+				partial:              refsOnlySnapshotMetadata(t, fullCurrent, 100, 300, 900),
+			},
+		}
+		tbl := New(Identifier{"db", "full-history"}, base, "metadata.json",
+			func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, cat,
+			WithSnapshotHistoryLimitedToRefs(false))
 
 		tx := tbl.NewTransaction()
 		require.NoError(t, tx.CreateTag("v-historical", 200))
 		committed, err := tx.Commit(t.Context())
 		require.NoError(t, err)
 		assert.Equal(t, int32(2), cat.attempts.Load())
-		assert.Equal(t, int32(1), cat.fullLoads.Load())
-		assert.Zero(t, cat.refsLoads.Load())
+		assert.Equal(t, 1, cat.fullLoads)
+		assert.Zero(t, cat.loads)
 		requireTagRef(t, committed.Metadata(), "v-historical", 200, nil)
+	})
+
+	t.Run("refs-only retry falls back to full history when target snapshot leaves refs", func(t *testing.T) {
+		refsBase := buildPeerMeta(t, base, func(b *MetadataBuilder) error { return b.RemoveSnapshotRef("qa") })
+		fullCurrent := buildPeerMeta(t, refsBase, func(b *MetadataBuilder) error { return b.SetSnapshotRef(MainBranch, 300, BranchRef) })
+		partialCurrent := refsOnlySnapshotMetadata(t, fullCurrent, 300, 900)
+		cat := &fullHistoryReloadCatalog{
+			refsOnlyReloadCatalog: &refsOnlyReloadCatalog{
+				reqValidatingCatalog: &reqValidatingCatalog{metadata: fullCurrent},
+				partial:              partialCurrent,
+			},
+		}
+		tbl := New(Identifier{"db", "refs-fallback"}, refsOnlySnapshotMetadata(t, refsBase, 100, 300, 900), "metadata.json",
+			func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, cat,
+			WithSnapshotHistoryLimitedToRefs(true))
+
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.CreateTag("v-main", 100))
+		committed, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, int32(2), cat.attempts.Load())
+		assert.Equal(t, 1, cat.loads)
+		assert.Equal(t, 1, cat.fullLoads)
+		requireTagRef(t, committed.Metadata(), "v-main", 100, nil)
+	})
+
+	t.Run("refs-only retry skips full history when target snapshot remains in refs", func(t *testing.T) {
+		fullCurrent := buildPeerMeta(t, base, func(b *MetadataBuilder) error { return b.SetSnapshotRef(MainBranch, 300, BranchRef) })
+		partialCurrent := refsOnlySnapshotMetadata(t, fullCurrent, 100, 300, 900)
+		cat := &fullHistoryReloadCatalog{
+			refsOnlyReloadCatalog: &refsOnlyReloadCatalog{
+				reqValidatingCatalog: &reqValidatingCatalog{metadata: fullCurrent},
+				partial:              partialCurrent,
+			},
+		}
+		tbl := New(Identifier{"db", "refs-kept"}, refsOnlySnapshotMetadata(t, base, 100, 300, 900), "metadata.json",
+			func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, cat,
+			WithSnapshotHistoryLimitedToRefs(true))
+
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.CreateTag("v-main", 100))
+		committed, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, int32(2), cat.attempts.Load())
+		assert.Equal(t, 1, cat.loads)
+		assert.Zero(t, cat.fullLoads)
+		requireTagRef(t, committed.Metadata(), "v-main", 100, nil)
+	})
+
+	t.Run("refs-only retry without full history loader fails unusable when target leaves refs", func(t *testing.T) {
+		refsBase := buildPeerMeta(t, base, func(b *MetadataBuilder) error { return b.RemoveSnapshotRef("qa") })
+		fullCurrent := buildPeerMeta(t, refsBase, func(b *MetadataBuilder) error { return b.SetSnapshotRef(MainBranch, 300, BranchRef) })
+		cat := &refsOnlyReloadCatalog{
+			reqValidatingCatalog: &reqValidatingCatalog{metadata: fullCurrent},
+			partial:              refsOnlySnapshotMetadata(t, fullCurrent, 300, 900),
+		}
+		tbl := New(Identifier{"db", "refs-no-loader"}, refsOnlySnapshotMetadata(t, refsBase, 100, 300, 900), "metadata.json",
+			func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, cat,
+			WithSnapshotHistoryLimitedToRefs(true))
+
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.CreateTag("v-main", 100))
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrTransactionUnusable)
+		require.ErrorIs(t, err, ErrSnapshotNotFound)
+		assert.Equal(t, int32(1), cat.attempts.Load())
+		assert.Equal(t, 1, cat.loads)
 	})
 
 	t.Run("staged snapshot pins commit branch and forked main", func(t *testing.T) {
@@ -549,4 +580,177 @@ func TestTagRetriesAndStagedSnapshotPinning(t *testing.T) {
 			})
 		}
 	})
+}
+
+func TestTagOlderStagedSnapshotPreservesLastUpdatedMS(t *testing.T) {
+	base := manageSnapshotRefsFixture(t)
+	tbl, _ := newAssertRefTestTable(t, base, base)
+	tx := tbl.NewTransaction()
+
+	snapATs := base.LastUpdatedMillis() + 1000
+	snapBTs := snapATs + 2*time.Minute.Milliseconds()
+	stageAt := func(id, parentID, seq, ts int64) {
+		t.Helper()
+		parent := parentID
+		snap := &Snapshot{
+			SnapshotID: id, ParentSnapshotID: &parent,
+			SequenceNumber: seq, TimestampMs: ts,
+			ManifestList: fmt.Sprintf("staged-%d.avro", id),
+			Summary:      &Summary{Operation: OpAppend},
+		}
+		require.NoError(t, tx.apply(
+			[]Update{NewAddSnapshotUpdate(snap), tx.meta.NewRetainingSnapshotRefUpdate(MainBranch, id, BranchRef)},
+			[]Requirement{AssertRefSnapshotID(MainBranch, tx.baseRefSnapshotID(MainBranch))},
+		))
+	}
+
+	stageAt(1001, 100, base.LastSequenceNumber()+1, snapATs)
+	stageAt(1002, 1001, base.LastSequenceNumber()+2, snapBTs)
+
+	require.NoError(t, tx.CreateTag("v1", 1001))
+	require.NoError(t, tx.ReplaceTag("v1", 1001, WithTagMaxRefAgeMs(5000)))
+
+	staged, err := tx.StagedTable()
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, staged.Metadata().LastUpdatedMillis(), snapBTs)
+
+	committed, err := tx.Commit(t.Context())
+	require.NoError(t, err)
+	assert.GreaterOrEqual(t, committed.Metadata().LastUpdatedMillis(), snapBTs)
+	requireTagRef(t, committed.Metadata(), "v1", 1001, new(int64(5000)))
+}
+
+func TestTagWithExpireSnapshots(t *testing.T) {
+	newExpiryFixture := func(t *testing.T, defaultMaxRefAge time.Duration) Metadata {
+		t.Helper()
+		nowMs := time.Now().UnixMilli()
+		oldTs := nowMs - (2 * time.Hour).Milliseconds()
+		freshTs := nowMs - time.Minute.Milliseconds()
+		spec := iceberg.NewPartitionSpec()
+		props := iceberg.Properties{
+			MaxRefAgeMsKey: strconv.FormatInt(defaultMaxRefAge.Milliseconds(), 10),
+		}
+		maps.Copy(props, assertRefRetryProps)
+
+		b, err := NewMetadataBuilder(2)
+		require.NoError(t, err)
+		require.NoError(t, b.SetLoc("s3://test/expire-tag"))
+		require.NoError(t, b.AddSchema(simpleSchema()))
+		require.NoError(t, b.SetCurrentSchemaID(-1))
+		require.NoError(t, b.AddPartitionSpec(&spec, true))
+		require.NoError(t, b.SetDefaultSpecID(-1))
+		require.NoError(t, b.AddSortOrder(&UnsortedSortOrder))
+		require.NoError(t, b.SetDefaultSortOrderID(-1))
+		require.NoError(t, b.SetProperties(props))
+		b.lastUpdatedMS = oldTs
+		require.NoError(t, b.AddSnapshot(&Snapshot{
+			SnapshotID: 100, SequenceNumber: 1, TimestampMs: oldTs,
+			ManifestList: "s3://test/s100.avro", Summary: &Summary{Operation: OpAppend},
+		}))
+		require.NoError(t, b.SetSnapshotRef("dev", 100, BranchRef))
+		require.NoError(t, b.AddSnapshot(&Snapshot{
+			SnapshotID: 200, ParentSnapshotID: new(int64(100)), SequenceNumber: 2, TimestampMs: freshTs,
+			ManifestList: "s3://test/s200.avro", Summary: &Summary{Operation: OpAppend},
+		}))
+		require.NoError(t, b.SetSnapshotRef(MainBranch, 200, BranchRef))
+		require.NoError(t, b.SetSnapshotRef("release", 100, TagRef))
+		require.NoError(t, b.AddSnapshot(&Snapshot{
+			SnapshotID: 300, ParentSnapshotID: new(int64(200)), SequenceNumber: 3, TimestampMs: freshTs + 1000,
+			ManifestList: "s3://test/s300.avro", Summary: &Summary{Operation: OpAppend},
+		}))
+		out, err := b.Build()
+		require.NoError(t, err)
+
+		return out
+	}
+
+	t.Run("expire branch then create tag succeeds in one transaction", func(t *testing.T) {
+		base := newExpiryFixture(t, time.Hour)
+		tbl, cat := newAssertRefTestTable(t, base, base)
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithRetainLast(5), WithPostCommit(false)))
+		require.NoError(t, tx.CreateTag("dev", 200))
+
+		committed, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, int32(1), cat.attempts.Load())
+		requireTagRef(t, committed.Metadata(), "dev", 200, nil)
+	})
+
+	t.Run("expire branch then create tag retries when peer advances main without extending retention", func(t *testing.T) {
+		base := newExpiryFixture(t, time.Hour)
+		current := buildPeerMeta(t, base, func(b *MetadataBuilder) error {
+			return b.SetSnapshotRef(MainBranch, 300, BranchRef)
+		})
+		tbl, cat := newAssertRefTestTable(t, base, current)
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithRetainLast(5), WithPostCommit(false)))
+		require.NoError(t, tx.CreateTag("dev", 200))
+
+		committed, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, int32(2), cat.attempts.Load())
+		assert.Equal(t, int64(300), committed.CurrentSnapshot().SnapshotID)
+		requireTagRef(t, committed.Metadata(), "dev", 200, nil)
+	})
+
+	t.Run("expire branch then create tag fails safely on retry when peer extends retention", func(t *testing.T) {
+		base := newExpiryFixture(t, time.Hour)
+		current := buildPeerMeta(t, base, func(b *MetadataBuilder) error {
+			if err := b.SetProperties(iceberg.Properties{
+				MaxRefAgeMsKey: strconv.FormatInt((24 * time.Hour).Milliseconds(), 10),
+			}); err != nil {
+				return err
+			}
+
+			return b.SetSnapshotRef(MainBranch, 300, BranchRef)
+		})
+		tbl, cat := newAssertRefTestTable(t, base, current)
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.ExpireSnapshots(t.Context(), WithRetainLast(5), WithPostCommit(false)))
+		require.NoError(t, tx.CreateTag("dev", 200))
+
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrTransactionUnusable)
+		require.ErrorIs(t, err, ErrCommitFailed)
+		assert.Equal(t, int32(1), cat.attempts.Load())
+		devRef, ok := maps.Collect(cat.metadata.Refs())["dev"]
+		require.True(t, ok)
+		assert.Equal(t, BranchRef, devRef.Type)
+		assert.Equal(t, int64(100), devRef.SnapshotID)
+	})
+
+	for _, tc := range []struct {
+		name  string
+		stage func(*Transaction) error
+	}{
+		{"replace tag", func(tx *Transaction) error { return tx.ReplaceTag("release", 200) }},
+		{"no-op replace tag", func(tx *Transaction) error {
+			return errors.Join(tx.ReplaceTag("release", 100), tx.SetProperties(iceberg.Properties{"marker": "staged"}))
+		}},
+	} {
+		t.Run("expire keeping tag then "+tc.name+" fails safely on retry when peer shortens retention", func(t *testing.T) {
+			base := newExpiryFixture(t, 24*time.Hour)
+			current := buildPeerMeta(t, base, func(b *MetadataBuilder) error {
+				if err := b.SetProperties(iceberg.Properties{
+					MaxRefAgeMsKey: strconv.FormatInt(time.Hour.Milliseconds(), 10),
+				}); err != nil {
+					return err
+				}
+
+				return b.SetSnapshotRef(MainBranch, 300, BranchRef)
+			})
+			tbl, cat := newAssertRefTestTable(t, base, current)
+			tx := tbl.NewTransaction()
+			require.NoError(t, tx.ExpireSnapshots(t.Context(), WithRetainLast(5), WithPostCommit(false)))
+			require.NoError(t, tc.stage(tx))
+
+			_, err := tx.Commit(t.Context())
+			require.ErrorIs(t, err, ErrTransactionUnusable)
+			require.ErrorIs(t, err, ErrCommitFailed)
+			assert.Equal(t, int32(1), cat.attempts.Load())
+			requireTagRef(t, cat.metadata, "release", 100, nil)
+			assert.NotContains(t, cat.metadata.Properties(), "marker")
+		})
+	}
 }

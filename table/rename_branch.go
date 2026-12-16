@@ -58,61 +58,47 @@ func (t Table) RenameBranch(ctx context.Context, from, to string) (*Table, error
 // REST requirements only compare snapshot IDs, so retention-only changes or
 // type changes with an unchanged ID cannot be detected by the REST catalog.
 func (t *Transaction) RenameBranch(from, to string) error {
-	if err := t.checkNotNil(); err != nil {
-		return err
-	}
-	t.mx.Lock()
-	defer t.mx.Unlock()
+	return t.withLockedMeta(func(meta *MetadataBuilder) error {
+		if from == "" || to == "" {
+			return fmt.Errorf("%w: branch names must not be empty", iceberg.ErrInvalidArgument)
+		}
+		if from == to {
+			return fmt.Errorf("%w: source and destination branch names must differ", iceberg.ErrInvalidArgument)
+		}
+		if from == MainBranch || to == MainBranch {
+			return fmt.Errorf("%w: cannot rename or replace the main branch", iceberg.ErrInvalidArgument)
+		}
 
-	meta, err := t.txnMeta()
-	if err != nil {
-		return err
-	}
-	if err := t.checkUsable(); err != nil {
-		return err
-	}
-	if from == "" || to == "" {
-		return fmt.Errorf("%w: branch names must not be empty", iceberg.ErrInvalidArgument)
-	}
-	if from == to {
-		return fmt.Errorf("%w: source and destination branch names must differ", iceberg.ErrInvalidArgument)
-	}
-	if from == MainBranch || to == MainBranch {
-		return fmt.Errorf("%w: cannot rename or replace the main branch", iceberg.ErrInvalidArgument)
-	}
+		source, err := lookupExistingRef(meta, from, BranchRef)
+		if err != nil {
+			return err
+		}
+		if _, exists := meta.refs[to]; exists {
+			return fmt.Errorf("%w: ref %q already exists", iceberg.ErrInvalidArgument, to)
+		}
 
-	source, ok := meta.refs[from]
-	if !ok {
-		return fmt.Errorf("%w: branch %q does not exist", iceberg.ErrInvalidArgument, from)
-	}
-	if source.Type != BranchRef {
-		return fmt.Errorf("%w: ref %q is a %s, not a branch", iceberg.ErrInvalidArgument, from, source.Type)
-	}
-	if _, exists := meta.refs[to]; exists {
-		return fmt.Errorf("%w: ref %q already exists", iceberg.ErrInvalidArgument, to)
-	}
+		var maxRefAgeMs, maxSnapshotAgeMs int64
+		var minSnapshotsToKeep int
+		if source.MaxRefAgeMs != nil {
+			maxRefAgeMs = *source.MaxRefAgeMs
+		}
+		if source.MaxSnapshotAgeMs != nil {
+			maxSnapshotAgeMs = *source.MaxSnapshotAgeMs
+		}
+		if source.MinSnapshotsToKeep != nil {
+			minSnapshotsToKeep = *source.MinSnapshotsToKeep
+		}
 
-	var maxRefAgeMs, maxSnapshotAgeMs int64
-	var minSnapshotsToKeep int
-	if source.MaxRefAgeMs != nil {
-		maxRefAgeMs = *source.MaxRefAgeMs
-	}
-	if source.MaxSnapshotAgeMs != nil {
-		maxSnapshotAgeMs = *source.MaxSnapshotAgeMs
-	}
-	if source.MinSnapshotsToKeep != nil {
-		minSnapshotsToKeep = *source.MinSnapshotsToKeep
-	}
+		updates := []Update{
+			NewSetSnapshotRefUpdate(to, source.SnapshotID, BranchRef,
+				maxRefAgeMs, maxSnapshotAgeMs, minSnapshotsToKeep),
+			NewRemoveSnapshotRefUpdate(from),
+		}
+		requirements := []Requirement{
+			t.assertBaseRefTypeSnapshotID(from, BranchRef),
+			AssertRefSnapshotID(to, t.baseRefSnapshotID(to)),
+		}
 
-	updates := []Update{
-		NewSetSnapshotRefUpdate(to, source.SnapshotID, BranchRef,
-			maxRefAgeMs, maxSnapshotAgeMs, minSnapshotsToKeep),
-		NewRemoveSnapshotRefUpdate(from),
-	}
-	requirements := []Requirement{
-		t.assertBaseRefTypeSnapshotID(from, BranchRef),
-		AssertRefSnapshotID(to, t.baseRefSnapshotID(to)),
-	}
-
-	return t.applyPinnedLocked(updates, requirements, []string{from, to})
+		return t.applyPinnedLocked(updates, requirements, []string{from, to})
+	})
 }

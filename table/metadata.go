@@ -1489,25 +1489,19 @@ func (b *MetadataBuilder) SetSnapshotRef(
 		return u.Action() == UpdateAddSnapshot && u.(*addSnapshotUpdate).Snapshot.SnapshotID == snapshotID
 	})
 	if isAddedSnapshot {
-		b.lastUpdatedMS = snapshot.TimestampMs
+		b.lastUpdatedMS = max(b.lastUpdatedMS, snapshot.TimestampMs)
 	}
 
 	b.updates = append(b.updates, NewSetSnapshotRefUpdate(name, snapshotID, refType, maxRefAgeMs, maxSnapshotAgeMs, minSnapshotsToKeep))
 	if name == MainBranch {
 		b.currentSnapshotID = &snapshotID
 		if !isAddedSnapshot {
-			b.lastUpdatedMS = time.Now().Local().UnixMilli()
+			b.lastUpdatedMS = max(b.lastUpdatedMS, time.Now().Local().UnixMilli())
 		}
 		b.snapshotLog = append(b.snapshotLog, SnapshotLogEntry{
 			SnapshotID:  snapshotID,
 			TimestampMs: b.lastUpdatedMS,
 		})
-	}
-
-	if slices.ContainsFunc(b.updates, func(u Update) bool {
-		return u.Action() == UpdateAddSnapshot && u.(*addSnapshotUpdate).Snapshot.SnapshotID == snapshotID
-	}) {
-		b.lastUpdatedMS = snapshot.TimestampMs
 	}
 
 	b.refs[name] = ref

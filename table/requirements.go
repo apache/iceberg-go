@@ -283,10 +283,9 @@ func (a *assertTableUuid) Validate(meta Metadata) error {
 
 type assertRefSnapshotID struct {
 	baseRequirement
-	Ref           string `json:"ref"`
-	SnapshotID    *int64 `json:"snapshot-id"`
-	requireBranch bool
-	requireTag    bool
+	Ref          string `json:"ref"`
+	SnapshotID   *int64 `json:"snapshot-id"`
+	expectedType RefType
 }
 
 // AssertRefSnapshotID creates a requirement which ensures that the table branch
@@ -301,20 +300,15 @@ func AssertRefSnapshotID(ref string, id *int64) Requirement {
 }
 
 func assertBranchRefSnapshotID(ref string, id *int64) Requirement {
-	return &assertRefSnapshotID{
-		baseRequirement: baseRequirement{Type: reqAssertRefSnapshotID},
-		Ref:             ref,
-		SnapshotID:      id,
-		requireBranch:   true,
-	}
+	return assertRefTypeSnapshotID(ref, id, BranchRef)
 }
 
-func assertTagRefSnapshotID(ref string, id *int64) Requirement {
+func assertRefTypeSnapshotID(ref string, id *int64, expected RefType) Requirement {
 	return &assertRefSnapshotID{
 		baseRequirement: baseRequirement{Type: reqAssertRefSnapshotID},
 		Ref:             ref,
 		SnapshotID:      id,
-		requireTag:      true,
+		expectedType:    expected,
 	}
 }
 
@@ -333,11 +327,12 @@ func (a *assertRefSnapshotID) Validate(meta Metadata) error {
 	}
 
 	if r != nil {
-		if a.requireBranch && r.Type != BranchRef {
-			return fmt.Errorf("requirement failed: ref %q is a %s; tags cannot be transaction targets", a.Ref, r.Type)
-		}
-		if a.requireTag && r.Type != TagRef {
-			return fmt.Errorf("requirement failed: ref %q is a %s, expected tag", a.Ref, r.Type)
+		if a.expectedType != "" && r.Type != a.expectedType {
+			if a.expectedType == BranchRef {
+				return fmt.Errorf("requirement failed: ref %q is a %s; tags cannot be transaction targets", a.Ref, r.Type)
+			}
+
+			return fmt.Errorf("requirement failed: ref %q is a %s, expected %s", a.Ref, r.Type, a.expectedType)
 		}
 
 		if a.SnapshotID == nil {

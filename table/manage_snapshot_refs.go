@@ -69,58 +69,47 @@ func (t *Transaction) ReplaceBranchFromRef(target, source string) error {
 }
 
 func (t *Transaction) moveBranchToRef(target, source string, fastForward bool) error {
-	if err := t.checkNotNil(); err != nil {
-		return err
-	}
-	t.mx.Lock()
-	defer t.mx.Unlock()
-
-	meta, err := t.txnMeta()
-	if err != nil {
-		return err
-	}
-	if err := t.checkUsable(); err != nil {
-		return err
-	}
-	if target == "" || source == "" {
-		return fmt.Errorf("%w: target and source ref names must not be empty", iceberg.ErrInvalidArgument)
-	}
-
-	sourceRef, ok := meta.refs[source]
-	if !ok {
-		return fmt.Errorf("%w: source ref %q does not exist", iceberg.ErrInvalidArgument, source)
-	}
-
-	targetRef, exists := meta.refs[target]
-	if exists && targetRef.Type != BranchRef {
-		return fmt.Errorf("%w: target ref %q is a %s, not a branch", iceberg.ErrInvalidArgument, target, targetRef.Type)
-	}
-	requirements := []Requirement{t.assertBaseRefTypeSnapshotID(target, BranchRef)}
-	if source != target {
-		requirements = append(requirements, AssertRefSnapshotID(source, t.baseRefSnapshotID(source)))
-	}
-	extraReqs, refsToPin := t.stagedSnapshotPins(sourceRef.SnapshotID, target, source)
-	requirements = append(requirements, extraReqs...)
-	if exists {
-		if targetRef.SnapshotID == sourceRef.SnapshotID {
-			// No metadata update is needed, but pin both refs so that a
-			// staged metadata-only commit cannot miss a concurrent move.
-			return t.applyPinnedLocked(nil, requirements, refsToPin)
+	return t.withLockedMeta(func(meta *MetadataBuilder) error {
+		if target == "" || source == "" {
+			return fmt.Errorf("%w: target and source ref names must not be empty", iceberg.ErrInvalidArgument)
 		}
-		lookup := func(id int64) *Snapshot {
-			snap, _ := meta.SnapshotByID(id)
 
-			return snap
+		sourceRef, ok := meta.refs[source]
+		if !ok {
+			return fmt.Errorf("%w: source ref %q does not exist", iceberg.ErrInvalidArgument, source)
 		}
-		if fastForward && !IsAncestorOf(sourceRef.SnapshotID, targetRef.SnapshotID, lookup) {
-			return fmt.Errorf("%w: branch %q snapshot %d is not an ancestor of %q snapshot %d (REST snapshot-loading-mode=refs may omit ancestors; reload with snapshot-loading-mode=all)",
-				iceberg.ErrInvalidArgument, target, targetRef.SnapshotID, source, sourceRef.SnapshotID)
+
+		targetRef, exists := meta.refs[target]
+		if exists && targetRef.Type != BranchRef {
+			return fmt.Errorf("%w: target ref %q is a %s, not a branch", iceberg.ErrInvalidArgument, target, targetRef.Type)
 		}
-	}
+		requirements := []Requirement{t.assertBaseRefTypeSnapshotID(target, BranchRef)}
+		if source != target {
+			requirements = append(requirements, AssertRefSnapshotID(source, t.baseRefSnapshotID(source)))
+		}
+		extraReqs, refsToPin := t.stagedSnapshotPins(sourceRef.SnapshotID, target, source)
+		requirements = append(requirements, extraReqs...)
+		if exists {
+			if targetRef.SnapshotID == sourceRef.SnapshotID {
+				// No metadata update is needed, but pin both refs so that a
+				// staged metadata-only commit cannot miss a concurrent move.
+				return t.applyPinnedLocked(nil, requirements, refsToPin)
+			}
+			lookup := func(id int64) *Snapshot {
+				snap, _ := meta.SnapshotByID(id)
 
-	update := meta.NewRetainingSnapshotRefUpdate(target, sourceRef.SnapshotID, BranchRef)
+				return snap
+			}
+			if fastForward && !IsAncestorOf(sourceRef.SnapshotID, targetRef.SnapshotID, lookup) {
+				return fmt.Errorf("%w: branch %q snapshot %d is not an ancestor of %q snapshot %d (REST snapshot-loading-mode=refs may omit ancestors; reload with snapshot-loading-mode=all)",
+					iceberg.ErrInvalidArgument, target, targetRef.SnapshotID, source, sourceRef.SnapshotID)
+			}
+		}
 
-	return t.applyPinnedLocked([]Update{update}, requirements, refsToPin)
+		update := meta.NewRetainingSnapshotRefUpdate(target, sourceRef.SnapshotID, BranchRef)
+
+		return t.applyPinnedLocked([]Update{update}, requirements, refsToPin)
+	})
 }
 
 // stagedSnapshotPins pins the commit branch when a ref operation targets a
@@ -162,6 +151,21 @@ func (t *Transaction) stagedSnapshotPins(snapshotID int64, refs ...string) ([]Re
 	return nil, refs
 }
 
+func lookupExistingRef(meta *MetadataBuilder, name string, refType RefType) (SnapshotRef, error) {
+	if name == "" {
+		return SnapshotRef{}, fmt.Errorf("%w: %s name must not be empty", iceberg.ErrInvalidArgument, refType)
+	}
+	existing, ok := meta.refs[name]
+	if !ok {
+		return SnapshotRef{}, fmt.Errorf("%w: %s %q does not exist", iceberg.ErrInvalidArgument, refType, name)
+	}
+	if existing.Type != refType {
+		return SnapshotRef{}, fmt.Errorf("%w: ref %q is a %s, not a %s", iceberg.ErrInvalidArgument, name, existing.Type, refType)
+	}
+
+	return existing, nil
+}
+
 // ReplaceBranch sets the named branch to an existing snapshot without an
 // ancestry restriction. Unlike FastForwardBranch, this can move a branch
 // backwards or onto a different lineage. The branch must already exist; its
@@ -177,46 +181,29 @@ func (t *Transaction) stagedSnapshotPins(snapshotID int64, refs ...string) ([]Re
 // snapshot-loading-mode=refs may omit a requested historical snapshot; reload
 // with snapshot-loading-mode=all.
 func (t *Transaction) ReplaceBranch(name string, snapshotID int64) error {
-	if err := t.checkNotNil(); err != nil {
+	return t.withLockedMeta(func(meta *MetadataBuilder) error {
+		existing, err := lookupExistingRef(meta, name, BranchRef)
+		if err != nil {
+			return err
+		}
+		requirements := []Requirement{t.assertBaseRefTypeSnapshotID(name, BranchRef)}
+		extraReqs, refsToPin := t.stagedSnapshotPins(snapshotID, name)
+		requirements = append(requirements, extraReqs...)
+		if existing.SnapshotID == snapshotID {
+			// A no-op still fences a co-staged metadata update.
+			return t.applyPinnedLocked(nil, requirements, refsToPin)
+		}
+
+		update := meta.NewRetainingSnapshotRefUpdate(name, snapshotID, BranchRef)
+
+		err = t.applyPinnedLocked([]Update{update}, requirements, refsToPin)
+		if errors.Is(err, ErrSnapshotNotFound) {
+			return fmt.Errorf("cannot replace branch %q with snapshot %d (REST snapshot-loading-mode=refs may omit historical snapshots; reload with snapshot-loading-mode=all): %w",
+				name, snapshotID, err)
+		}
+
 		return err
-	}
-	t.mx.Lock()
-	defer t.mx.Unlock()
-
-	meta, err := t.txnMeta()
-	if err != nil {
-		return err
-	}
-	if err := t.checkUsable(); err != nil {
-		return err
-	}
-	if name == "" {
-		return fmt.Errorf("%w: branch name must not be empty", iceberg.ErrInvalidArgument)
-	}
-	existing, ok := meta.refs[name]
-	if !ok {
-		return fmt.Errorf("%w: branch %q does not exist", iceberg.ErrInvalidArgument, name)
-	}
-	if existing.Type != BranchRef {
-		return fmt.Errorf("%w: ref %q is a %s, not a branch", iceberg.ErrInvalidArgument, name, existing.Type)
-	}
-	requirements := []Requirement{t.assertBaseRefTypeSnapshotID(name, BranchRef)}
-	extraReqs, refsToPin := t.stagedSnapshotPins(snapshotID, name)
-	requirements = append(requirements, extraReqs...)
-	if existing.SnapshotID == snapshotID {
-		// A no-op still fences a co-staged metadata update.
-		return t.applyPinnedLocked(nil, requirements, refsToPin)
-	}
-
-	update := meta.NewRetainingSnapshotRefUpdate(name, snapshotID, BranchRef)
-
-	err = t.applyPinnedLocked([]Update{update}, requirements, refsToPin)
-	if errors.Is(err, ErrSnapshotNotFound) {
-		return fmt.Errorf("cannot replace branch %q with snapshot %d (REST snapshot-loading-mode=refs may omit historical snapshots; reload with snapshot-loading-mode=all): %w",
-			name, snapshotID, err)
-	}
-
-	return err
+	})
 }
 
 // TagOption configures optional settings on a tag created or replaced
@@ -260,11 +247,7 @@ func (t *Transaction) assertBaseRefTypeSnapshotID(name string, expected RefType)
 			if refName == name {
 				id := ref.SnapshotID
 				if ref.Type == expected {
-					if expected == BranchRef {
-						return assertBranchRefSnapshotID(name, &id)
-					}
-
-					return assertTagRefSnapshotID(name, &id)
+					return assertRefTypeSnapshotID(name, &id, expected)
 				}
 
 				return AssertRefSnapshotID(name, &id)
@@ -293,48 +276,37 @@ func (t *Transaction) assertBaseRefTypeSnapshotID(name string, expected RefType)
 // lineage. A REST catalog using snapshot-loading-mode=refs may omit a
 // requested historical snapshot; reload with snapshot-loading-mode=all.
 func (t *Transaction) CreateTag(name string, snapshotID int64, opts ...TagOption) error {
-	if err := t.checkNotNil(); err != nil {
-		return err
-	}
-	t.mx.Lock()
-	defer t.mx.Unlock()
+	return t.withLockedMeta(func(meta *MetadataBuilder) error {
+		if name == "" {
+			return fmt.Errorf("%w: tag name must not be empty", iceberg.ErrInvalidArgument)
+		}
+		if name == MainBranch {
+			return fmt.Errorf("%w: main snapshot ref must be a branch", iceberg.ErrInvalidArgument)
+		}
+		if t.branch != "" && name == t.branch {
+			return fmt.Errorf("%w: cannot create tag %q matching transaction commit branch", iceberg.ErrInvalidArgument, name)
+		}
+		cfg, err := applyTagOptions(opts)
+		if err != nil {
+			return err
+		}
+		if _, exists := meta.refs[name]; exists {
+			return fmt.Errorf("%w: ref %q already exists", iceberg.ErrInvalidArgument, name)
+		}
 
-	meta, err := t.txnMeta()
-	if err != nil {
-		return err
-	}
-	if err := t.checkUsable(); err != nil {
-		return err
-	}
-	if name == "" {
-		return fmt.Errorf("%w: tag name must not be empty", iceberg.ErrInvalidArgument)
-	}
-	if name == MainBranch {
-		return fmt.Errorf("%w: main snapshot ref must be a branch", iceberg.ErrInvalidArgument)
-	}
-	if t.branch != "" && name == t.branch {
-		return fmt.Errorf("%w: cannot create tag %q matching transaction commit branch", iceberg.ErrInvalidArgument, name)
-	}
-	cfg, err := applyTagOptions(opts)
-	if err != nil {
-		return err
-	}
-	if _, exists := meta.refs[name]; exists {
-		return fmt.Errorf("%w: ref %q already exists", iceberg.ErrInvalidArgument, name)
-	}
+		requirements := []Requirement{AssertRefSnapshotID(name, t.baseRefSnapshotID(name))}
+		extraReqs, refsToPin := t.stagedSnapshotPins(snapshotID, name)
+		requirements = append(requirements, extraReqs...)
+		update := NewSetSnapshotRefUpdate(name, snapshotID, TagRef, cfg.maxRefAgeMs, 0, 0)
 
-	requirements := []Requirement{AssertRefSnapshotID(name, t.baseRefSnapshotID(name))}
-	extraReqs, refsToPin := t.stagedSnapshotPins(snapshotID, name)
-	requirements = append(requirements, extraReqs...)
-	update := NewSetSnapshotRefUpdate(name, snapshotID, TagRef, cfg.maxRefAgeMs, 0, 0)
+		err = t.applyPinnedLocked([]Update{update}, requirements, refsToPin)
+		if errors.Is(err, ErrSnapshotNotFound) {
+			return fmt.Errorf("cannot create tag %q for snapshot %d (REST snapshot-loading-mode=refs may omit historical snapshots; reload with snapshot-loading-mode=all): %w",
+				name, snapshotID, err)
+		}
 
-	err = t.applyPinnedLocked([]Update{update}, requirements, refsToPin)
-	if errors.Is(err, ErrSnapshotNotFound) {
-		return fmt.Errorf("cannot create tag %q for snapshot %d (REST snapshot-loading-mode=refs may omit historical snapshots; reload with snapshot-loading-mode=all): %w",
-			name, snapshotID, err)
-	}
-
-	return err
+		return err
+	})
 }
 
 // ReplaceTag updates an existing tag to point to the given snapshot ID. The tag
@@ -354,62 +326,37 @@ func (t *Transaction) CreateTag(name string, snapshotID int64, opts ...TagOption
 // may omit a requested historical snapshot; reload with
 // snapshot-loading-mode=all.
 func (t *Transaction) ReplaceTag(name string, snapshotID int64, opts ...TagOption) error {
-	if err := t.checkNotNil(); err != nil {
+	return t.withLockedMeta(func(meta *MetadataBuilder) error {
+		cfg, err := applyTagOptions(opts)
+		if err != nil {
+			return err
+		}
+		existing, err := lookupExistingRef(meta, name, TagRef)
+		if err != nil {
+			return err
+		}
+
+		requirements := []Requirement{t.assertBaseRefTypeSnapshotID(name, TagRef)}
+		extraReqs, refsToPin := t.stagedSnapshotPins(snapshotID, name)
+		requirements = append(requirements, extraReqs...)
+		sameAge := cfg.maxRefAgeMs == 0 || (existing.MaxRefAgeMs != nil && *existing.MaxRefAgeMs == cfg.maxRefAgeMs)
+		if existing.SnapshotID == snapshotID && sameAge {
+			return t.applyPinnedLocked(nil, requirements, refsToPin)
+		}
+
+		update := meta.NewRetainingSnapshotRefUpdate(name, snapshotID, TagRef)
+		if cfg.maxRefAgeMs > 0 {
+			update.MaxRefAgeMs = cfg.maxRefAgeMs
+		}
+
+		err = t.applyPinnedLocked([]Update{update}, requirements, refsToPin)
+		if errors.Is(err, ErrSnapshotNotFound) {
+			return fmt.Errorf("cannot replace tag %q with snapshot %d (REST snapshot-loading-mode=refs may omit historical snapshots; reload with snapshot-loading-mode=all): %w",
+				name, snapshotID, err)
+		}
+
 		return err
-	}
-	t.mx.Lock()
-	defer t.mx.Unlock()
-
-	meta, err := t.txnMeta()
-	if err != nil {
-		return err
-	}
-	if err := t.checkUsable(); err != nil {
-		return err
-	}
-	if name == "" {
-		return fmt.Errorf("%w: tag name must not be empty", iceberg.ErrInvalidArgument)
-	}
-	cfg, err := applyTagOptions(opts)
-	if err != nil {
-		return err
-	}
-	existing, ok := meta.refs[name]
-	if !ok {
-		return fmt.Errorf("%w: tag %q does not exist", iceberg.ErrInvalidArgument, name)
-	}
-	if existing.Type != TagRef {
-		return fmt.Errorf("%w: ref %q is a %s, not a tag", iceberg.ErrInvalidArgument, name, existing.Type)
-	}
-
-	var existingMaxRefAgeMs int64
-	if existing.MaxRefAgeMs != nil {
-		existingMaxRefAgeMs = *existing.MaxRefAgeMs
-	}
-	targetMaxRefAgeMs := existingMaxRefAgeMs
-	if cfg.maxRefAgeMs > 0 {
-		targetMaxRefAgeMs = cfg.maxRefAgeMs
-	}
-
-	requirements := []Requirement{t.assertBaseRefTypeSnapshotID(name, TagRef)}
-	extraReqs, refsToPin := t.stagedSnapshotPins(snapshotID, name)
-	requirements = append(requirements, extraReqs...)
-	if existing.SnapshotID == snapshotID && existingMaxRefAgeMs == targetMaxRefAgeMs {
-		return t.applyPinnedLocked(nil, requirements, refsToPin)
-	}
-
-	update := meta.NewRetainingSnapshotRefUpdate(name, snapshotID, TagRef)
-	if cfg.maxRefAgeMs > 0 {
-		update.MaxRefAgeMs = cfg.maxRefAgeMs
-	}
-
-	err = t.applyPinnedLocked([]Update{update}, requirements, refsToPin)
-	if errors.Is(err, ErrSnapshotNotFound) {
-		return fmt.Errorf("cannot replace tag %q with snapshot %d (REST snapshot-loading-mode=refs may omit historical snapshots; reload with snapshot-loading-mode=all): %w",
-			name, snapshotID, err)
-	}
-
-	return err
+	})
 }
 
 // RemoveTag removes an existing tag from the table. The ref must exist and must
@@ -421,32 +368,14 @@ func (t *Transaction) ReplaceTag(name string, snapshotID int64, opts ...TagOptio
 // conversion to a branch with the same snapshot ID. REST catalogs only compare
 // snapshot IDs and cannot detect a ref type change with an unchanged ID.
 func (t *Transaction) RemoveTag(name string) error {
-	if err := t.checkNotNil(); err != nil {
-		return err
-	}
-	t.mx.Lock()
-	defer t.mx.Unlock()
+	return t.withLockedMeta(func(meta *MetadataBuilder) error {
+		if _, err := lookupExistingRef(meta, name, TagRef); err != nil {
+			return err
+		}
 
-	meta, err := t.txnMeta()
-	if err != nil {
-		return err
-	}
-	if err := t.checkUsable(); err != nil {
-		return err
-	}
-	if name == "" {
-		return fmt.Errorf("%w: tag name must not be empty", iceberg.ErrInvalidArgument)
-	}
-	existing, ok := meta.refs[name]
-	if !ok {
-		return fmt.Errorf("%w: tag %q does not exist", iceberg.ErrInvalidArgument, name)
-	}
-	if existing.Type != TagRef {
-		return fmt.Errorf("%w: ref %q is a %s, not a tag", iceberg.ErrInvalidArgument, name, existing.Type)
-	}
+		requirements := []Requirement{t.assertBaseRefTypeSnapshotID(name, TagRef)}
+		update := NewRemoveSnapshotRefUpdate(name)
 
-	requirements := []Requirement{t.assertBaseRefTypeSnapshotID(name, TagRef)}
-	update := NewRemoveSnapshotRefUpdate(name)
-
-	return t.applyPinnedLocked([]Update{update}, requirements, []string{name})
+		return t.applyPinnedLocked([]Update{update}, requirements, []string{name})
+	})
 }

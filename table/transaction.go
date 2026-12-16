@@ -97,10 +97,11 @@ type Transaction struct {
 	// pinnedRefs names refs whose AssertRefSnapshotID requirement guards
 	// the commit. These include refs from AssertRefSnapshotID,
 	// RollbackToSnapshot, CherryPickSnapshot, FastForwardBranch,
-	// ReplaceBranchFromRef, and ReplaceBranch. A promotion of a staged source
-	// snapshot also pins the commit branch. On retry, these assertions are not
-	// rewritten, so a changed ref fails the commit. ExpireSnapshots instead
-	// replans against refreshed metadata.
+	// ReplaceBranchFromRef, ReplaceBranch, RenameBranch, CreateTag,
+	// ReplaceTag, and RemoveTag. A promotion or tag targeting a staged
+	// snapshot also pins the commit branch (and main when newly forked).
+	// On retry, these assertions are not rewritten, so a changed ref fails
+	// the commit. ExpireSnapshots instead replans against refreshed metadata.
 	pinnedRefs map[string]struct{}
 
 	expirations []expirationRecord
@@ -167,6 +168,24 @@ func (t *Transaction) checkNotNil() error {
 	return nil
 }
 
+func (t *Transaction) withLockedMeta(fn func(*MetadataBuilder) error) error {
+	if err := t.checkNotNil(); err != nil {
+		return err
+	}
+	t.mx.Lock()
+	defer t.mx.Unlock()
+
+	meta, err := t.txnMeta()
+	if err != nil {
+		return err
+	}
+	if err := t.checkUsable(); err != nil {
+		return err
+	}
+
+	return fn(meta)
+}
+
 func (t *Transaction) apply(updates []Update, reqs []Requirement) error {
 	if err := t.checkNotNil(); err != nil {
 		return err
@@ -214,6 +233,13 @@ func (t *Transaction) applyLocked(updates []Update, reqs []Requirement) error {
 		}
 
 		copiedReqs := false
+		copyReqs := func() {
+			if !copiedReqs {
+				stagedReqs = make([]Requirement, len(t.reqs), len(t.reqs)+len(reqs))
+				copy(stagedReqs, t.reqs)
+				copiedReqs = true
+			}
+		}
 		for _, r := range reqs {
 			key, err := requirementSemanticKey(r)
 			if err != nil {
@@ -231,37 +257,35 @@ func (t *Transaction) applyLocked(updates []Update, reqs []Requirement) error {
 							return err
 						}
 					}
-					if !copiedReqs {
-						stagedReqs = make([]Requirement, len(t.reqs), len(t.reqs)+len(reqs))
-						copy(stagedReqs, t.reqs)
-						copiedReqs = true
-					}
+					copyReqs()
 					stagedReqs[idx] = r
 				}
 
 				continue
 			}
-			if stagedMeta == nil {
-				stagedMeta = meta.clone()
-				if stagedMeta == nil {
-					return errors.New("cannot apply updates to nil metadata")
-				}
-			}
-			if current == nil {
-				built, err := stagedMeta.Build()
-				if err != nil {
+			if _, isRefReq := r.(*assertRefSnapshotID); isRefReq && t.tbl != nil && t.tbl.metadata != nil {
+				if err := r.Validate(t.tbl.metadata); err != nil {
 					return err
 				}
-				current = built
+			} else {
+				if stagedMeta == nil {
+					stagedMeta = meta.clone()
+					if stagedMeta == nil {
+						return errors.New("cannot apply updates to nil metadata")
+					}
+				}
+				if current == nil {
+					built, err := stagedMeta.Build()
+					if err != nil {
+						return err
+					}
+					current = built
+				}
+				if err := r.Validate(current); err != nil {
+					return err
+				}
 			}
-			if err := r.Validate(current); err != nil {
-				return err
-			}
-			if !copiedReqs {
-				stagedReqs = make([]Requirement, len(t.reqs), len(t.reqs)+len(reqs))
-				copy(stagedReqs, t.reqs)
-				copiedReqs = true
-			}
+			copyReqs()
 			existing[key] = len(stagedReqs)
 			stagedReqs = append(stagedReqs, r)
 		}
@@ -269,6 +293,7 @@ func (t *Transaction) applyLocked(updates []Update, reqs []Requirement) error {
 	if stagedMeta == nil {
 		if len(updates) == 0 {
 			t.reqs = stagedReqs
+			t.recordExpirationCheckedRefs(reqs)
 
 			return nil
 		}
@@ -290,14 +315,32 @@ func (t *Transaction) applyLocked(updates []Update, reqs []Requirement) error {
 	// changes added and thus need to update the lastupdated value.
 	if prevUpdates < len(stagedMeta.updates) {
 		if prevLastUpdated == stagedMeta.lastUpdatedMS {
-			stagedMeta.lastUpdatedMS = time.Now().UnixMilli()
+			stagedMeta.lastUpdatedMS = max(stagedMeta.lastUpdatedMS, time.Now().UnixMilli())
 		}
 	}
 
 	t.reqs = stagedReqs
 	t.meta = stagedMeta
+	t.recordExpirationCheckedRefs(reqs)
 
 	return nil
+}
+
+func (t *Transaction) recordExpirationCheckedRefs(reqs []Requirement) {
+	if len(t.expirations) == 0 || len(reqs) == 0 {
+		return
+	}
+	for _, r := range reqs {
+		a, ok := r.(*assertRefSnapshotID)
+		if !ok {
+			continue
+		}
+		for i := range t.expirations {
+			if !slices.Contains(t.expirations[i].laterCheckedRefs, a.Ref) {
+				t.expirations[i].laterCheckedRefs = append(t.expirations[i].laterCheckedRefs, a.Ref)
+			}
+		}
+	}
 }
 
 // requirementSemanticKey computes the dedupe key for a requirement.
@@ -344,7 +387,7 @@ func checkRequirementConflict(prev, next Requirement) error {
 		return fmt.Errorf("conflicting snapshot-id assertions for ref %q: %s vs %s",
 			a.Ref, formatSnapshotID(a.SnapshotID), formatSnapshotID(b.SnapshotID))
 	}
-	if (a.requireBranch && b.requireTag) || (a.requireTag && b.requireBranch) {
+	if a.expectedType != "" && b.expectedType != "" && a.expectedType != b.expectedType {
 		return fmt.Errorf("conflicting ref type assertions for ref %q", a.Ref)
 	}
 
@@ -355,7 +398,7 @@ func shouldUpgradeRefRequirement(prev, next Requirement) bool {
 	a, aok := prev.(*assertRefSnapshotID)
 	b, bok := next.(*assertRefSnapshotID)
 
-	return aok && bok && !a.requireBranch && !a.requireTag && (b.requireBranch || b.requireTag)
+	return aok && bok && a.expectedType == "" && b.expectedType != ""
 }
 
 // formatSnapshotID renders a required snapshot id for error messages; a
@@ -472,7 +515,7 @@ func transactionRequirements(reqs []Requirement, branch string, base Metadata) [
 	out := slices.Clone(reqs)
 	for i, req := range out {
 		if ref, ok := req.(*assertRefSnapshotID); ok && ref.Ref == branch {
-			if ref.requireBranch {
+			if ref.expectedType == BranchRef {
 				return out
 			}
 
@@ -805,7 +848,7 @@ type expirationRecord struct {
 
 	walked []string
 
-	removedBranch bool
+	laterCheckedRefs []string
 }
 
 type ExpireSnapshotsOpt func(*expireSnapshotsCfg)
@@ -955,10 +998,9 @@ func (t *Transaction) ExpireSnapshots(ctx context.Context, opts ...ExpireSnapsho
 	}
 
 	rec := expirationRecord{
-		cfg:           cfg,
-		nowMs:         nowMs,
-		walked:        walked,
-		removedBranch: removesRef(updates, cmp.Or(t.branch, MainBranch)),
+		cfg:    cfg,
+		nowMs:  nowMs,
+		walked: walked,
 	}
 	rec.pos = len(meta.updates)
 	original := t.meta
@@ -975,12 +1017,15 @@ func (t *Transaction) ExpireSnapshots(ctx context.Context, opts ...ExpireSnapsho
 	return nil
 }
 
-func removesRef(updates []Update, name string) bool {
-	return slices.ContainsFunc(updates, func(u Update) bool {
-		r, ok := u.(*removeSnapshotRefUpdate)
+func removedRefs(updates []Update) []string {
+	var refs []string
+	for _, u := range updates {
+		if r, ok := u.(*removeSnapshotRefUpdate); ok {
+			refs = append(refs, r.RefName)
+		}
+	}
 
-		return ok && r.RefName == name
-	})
+	return refs
 }
 
 func planExpiration(meta *MetadataBuilder, cfg expireSnapshotsCfg, nowMs int64) ([]Update, []string, error) {

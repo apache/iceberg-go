@@ -845,12 +845,22 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 			// just because a peer advanced the head with a
 			// non-conflicting commit.
 			load := t.cat.LoadTable
+			usedFullHistory := false
 			if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok && (t.snapshotHistoryFull || co.replay.hasExpirationRecords()) {
 				load = loader.LoadTableWithFullSnapshotHistory
+				usedFullHistory = true
 			}
 			fresh, refreshErr := load(retryCtx, slices.Clone(t.identifier))
 			if refreshErr != nil {
 				return nil, fmt.Errorf("refresh table for retry: %w", refreshErr)
+			}
+			if !usedFullHistory && fresh.snapshotHistoryRefsOnly && co.replay.missingBaseRefTarget(fresh.metadata) {
+				if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok {
+					fresh, refreshErr = loader.LoadTableWithFullSnapshotHistory(retryCtx, slices.Clone(t.identifier))
+					if refreshErr != nil {
+						return nil, fmt.Errorf("refresh table with full snapshot history for retry: %w", refreshErr)
+					}
+				}
 			}
 			if t.metadata != nil && fresh.metadata != nil {
 				if err := validateTableUUID(t.identifier, t.metadata.TableUUID(), fresh.metadata.TableUUID()); err != nil {
@@ -1083,8 +1093,8 @@ func (t Table) withMetadata(meta Metadata, loc string) *Table {
 //
 // Assertions on refs in pinned guard the commit (an explicit
 // Transaction.AssertRefSnapshotID, a rollback, CherryPickSnapshot, or a
-// branch fast-forward/replacement) and are never rewritten: a ref that has
-// changed must fail the commit, not be replayed against the new head.
+// branch/tag mutation) and are never rewritten: a ref that has changed must
+// fail the commit, not be replayed against the new head.
 func rewriteRefSnapshotRequirements(reqs []Requirement, branch string, fresh Metadata, pinned map[string]struct{}) []Requirement {
 	if branch == "" || fresh == nil {
 		return reqs
@@ -1099,7 +1109,7 @@ func rewriteRefSnapshotRequirements(reqs []Requirement, branch string, fresh Met
 		if a, ok := r.(*assertRefSnapshotID); ok && a.Ref == branch {
 			if _, isPinned := pinned[a.Ref]; !isPinned {
 				newID := head.SnapshotID
-				if a.requireBranch {
+				if a.expectedType == BranchRef {
 					out[i] = assertBranchRefSnapshotID(branch, &newID)
 				} else {
 					out[i] = AssertRefSnapshotID(branch, &newID)
@@ -1179,7 +1189,7 @@ func committedFiles(ctx context.Context, fs icebergio.IO, updates []Update) (map
 
 func validateBranchRequirement(reqs []Requirement, branch string, meta Metadata) error {
 	for _, req := range reqs {
-		if ref, ok := req.(*assertRefSnapshotID); ok && ref.requireBranch && ref.Ref == branch {
+		if ref, ok := req.(*assertRefSnapshotID); ok && ref.expectedType == BranchRef && ref.Ref == branch {
 			return ref.Validate(meta)
 		}
 	}
