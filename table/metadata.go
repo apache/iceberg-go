@@ -1026,7 +1026,7 @@ func (b *MetadataBuilder) addSnapshotInternal(snapshot *Snapshot, preserveUpdate
 		upd = NewAddSnapshotUpdate(snapshot)
 	}
 	b.updates = append(b.updates, upd)
-	b.lastUpdatedMS = snapshot.TimestampMs
+	b.lastUpdatedMS = max(b.lastUpdatedMS, snapshot.TimestampMs)
 	b.lastSequenceNumber = &snapshot.SequenceNumber
 	b.ensureSnapshotIndexMutable()
 	b.snapshotList = append(b.snapshotList, *snapshot)
@@ -1497,6 +1497,9 @@ func (b *MetadataBuilder) SetSnapshotRef(
 		b.currentSnapshotID = &snapshotID
 		if !isAddedSnapshot {
 			b.lastUpdatedMS = max(b.lastUpdatedMS, time.Now().Local().UnixMilli())
+		}
+		for _, entry := range b.snapshotLog {
+			b.lastUpdatedMS = max(b.lastUpdatedMS, entry.TimestampMs+1)
 		}
 		b.snapshotLog = append(b.snapshotLog, SnapshotLogEntry{
 			SnapshotID:  snapshotID,
