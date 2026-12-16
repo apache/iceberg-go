@@ -53,6 +53,7 @@ jobs:
           mdbook-version: '0.4.36'
 
       - name: Fill in the latest release
+        shell: bash
         run: |
           version=$(curl -fsSL --retry 3 https://downloads.apache.org/iceberg/ |
             grep -oP 'href="apache-iceberg-go-\K[0-9]+\.[0-9]+\.[0-9]+(?=/")' |
