@@ -1415,7 +1415,7 @@ func (r *Catalog) tableFromResponse(
 	if err != nil {
 		return nil, err
 	}
-	routingFP := internal.StorageRoutingFingerprint(config)
+	routingFP := internal.StorageRoutingFingerprint(loc, config)
 	var (
 		fsF        func(context.Context) (iceio.IO, error)
 		loadWithFP func(context.Context) (iceio.IO, [32]byte, error)

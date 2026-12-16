@@ -25,6 +25,7 @@ import (
 	"strings"
 
 	"github.com/apache/iceberg-go/internal/remotesigning"
+	"github.com/apache/iceberg-go/internal/schemes"
 	iceio "github.com/apache/iceberg-go/io"
 )
 
@@ -105,12 +106,14 @@ func projectADLSConnectionString(raw string) string {
 	return b.String()
 }
 
-// StorageRoutingFingerprint merges propMaps in order (later maps override
+// StorageRoutingFingerprint hashes the backend scheme and authority/container
+// selected from location (falling back to warehouse when empty, excluding the
+// metadata path/filename), merges propMaps in order (later maps override
 // earlier keys), excludes rotating credentials, expiries, and automatic name
 // mapping, projects ADLS connection strings to their non-secret routing
 // segments (including ADLS auth-selector precedence when a connection string is
 // present), and returns a canonical SHA-256 digest.
-func StorageRoutingFingerprint[M ~map[string]string](propMaps ...M) [32]byte {
+func StorageRoutingFingerprint[M ~map[string]string](location string, propMaps ...M) [32]byte {
 	total := 0
 	for _, m := range propMaps {
 		total += len(m)
@@ -126,6 +129,28 @@ func StorageRoutingFingerprint[M ~map[string]string](propMaps ...M) [32]byte {
 		binary.BigEndian.PutUint64(lenBuf[:], uint64(len(s)))
 		h.Write(lenBuf[:])
 		h.Write([]byte(s))
+	}
+
+	if location == "" {
+		location = mergedRaw["warehouse"]
+	}
+	parsed, err := schemes.ParseLocation(location)
+	if err != nil || (parsed.Opaque != "" && parsed.Scheme != "file") {
+		h.Write([]byte{0x01})
+		writeString(location)
+	} else {
+		var user string
+		if parsed.User != nil {
+			user = parsed.User.String()
+		}
+		host := parsed.Host
+		if parsed.Scheme == "file" && user == "" && strings.EqualFold(host, "localhost") {
+			host = ""
+		}
+		h.Write([]byte{0x00})
+		writeString(parsed.Scheme)
+		writeString(user)
+		writeString(host)
 	}
 
 	var (

@@ -620,6 +620,7 @@ func isReconcilablePath(tableRequiresURL bool, p string) bool {
 func storageRoutingIdentityFor(tbl *table.Table, ioFP [32]byte, hasIOFP bool) storageRoutingIdentity {
 	return storageRoutingIdentity{
 		baseFP: iceberginternal.StorageRoutingFingerprint(
+			tbl.MetadataLocation(),
 			tbl.Metadata().Properties(),
 			tbl.SavedConfig(),
 		),

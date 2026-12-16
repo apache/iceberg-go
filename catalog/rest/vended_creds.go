@@ -240,7 +240,7 @@ func (v *vendedCredentialRefresher) loadFSWithRoutingFingerprint(ctx context.Con
 		}
 
 		newIO = loaded
-		newFP = internal.StorageRoutingFingerprint(config)
+		newFP = internal.StorageRoutingFingerprint(v.location, config)
 		expiresAt = v.expiresAtFrom(config, vended)
 		issuedAt = v.now()
 	}

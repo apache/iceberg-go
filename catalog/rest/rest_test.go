@@ -26,6 +26,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -2731,6 +2733,67 @@ func TestOrphanCleanupRejectsAutomaticCredentialRenewalRoutingChange(t *testing.
 		_, err = fsA.Open(ctx, orphan)
 		require.Error(t, err)
 	})
+}
+
+func TestOrphanCleanupRejectsMetadataLocationBackendChangeOnRESTRefresh(t *testing.T) {
+	ctx := t.Context()
+	tableDir := t.TempDir()
+	orphan := filepath.Join(tableDir, "data", "orphan.parquet")
+	require.NoError(t, os.MkdirAll(filepath.Dir(orphan), 0o755))
+	require.NoError(t, os.WriteFile(orphan, []byte("local-orphan"), 0o644))
+
+	metadata, err := table.NewMetadata(tableSchemaSimple, iceberg.UnpartitionedSpec,
+		table.UnsortedSortOrder, tableDir, nil)
+	require.NoError(t, err)
+
+	otherFS := iceio.NewMemFS()
+	require.NoError(t, otherFS.WriteFile(ctx, orphan, []byte("other-store-file")))
+
+	registry := iceio.NewRegistry()
+	var s3Calls int
+	registry.Unregister("s3")
+	require.NoError(t, registry.Register("s3", func(_ context.Context, _ *url.URL, _ map[string]string) (iceio.IO, error) {
+		s3Calls++
+
+		return otherFS, nil
+	}))
+
+	metaLoc := filepath.Join(tableDir, "metadata", "v1.metadata.json")
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/config", func(w http.ResponseWriter, _ *http.Request) {
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"endpoints": rest.AllEndpointStrings,
+		}))
+	})
+	mux.HandleFunc("GET /v1/namespaces/db/tables/tbl", func(w http.ResponseWriter, _ *http.Request) {
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"metadata-location": metaLoc,
+			"metadata":          metadata,
+		}))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	cat, err := rest.NewCatalog(ctx, "rest", srv.URL, rest.WithIORegistry(registry))
+	require.NoError(t, err)
+	tbl, err := cat.LoadTable(ctx, catalog.ToIdentifier("db", "tbl"))
+	require.NoError(t, err)
+
+	plan, err := maintenance.PlanOrphanFiles(ctx, tbl, maintenance.WithCleanupFilesOlderThan(0))
+	require.NoError(t, err)
+	require.Equal(t, []string{orphan}, plan.Files())
+
+	metaLoc = "s3://other-store/tbl/metadata/v2.metadata.json"
+	_, err = maintenance.ExecuteOrphanCleanup(ctx, tbl, plan, maintenance.WithReconcileConcurrentCommits())
+	require.ErrorIs(t, err, maintenance.ErrStaleOrphanCleanupPlan)
+	require.ErrorContains(t, err, "storage routing configuration changed")
+	require.Zero(t, s3Calls, "must reject before opening refreshed FileIO")
+
+	_, err = os.Stat(orphan)
+	require.NoError(t, err, "local orphan file must remain intact")
+	f, err := otherFS.Open(ctx, orphan)
+	require.NoError(t, err, "other-store file must remain intact")
+	require.NoError(t, f.Close())
 }
 
 func (r *RestCatalogSuite) TestRenameTable409() {
