@@ -723,12 +723,20 @@ func TestMergeConfCatalogProperties(t *testing.T) {
 		},
 	}
 
-	var a Args
-	mergeConf(fileCfg, &a, map[string]bool{})
-	assert.Equal(t, map[string]string{
-		"rest.auth.type":             "google",
-		"header.x-goog-user-project": "file-project",
-	}, a.CatalogProps)
+	t.Run("file properties applied when catalog flag absent", func(t *testing.T) {
+		var a Args
+		mergeConf(fileCfg, &a, map[string]bool{})
+		assert.Equal(t, map[string]string{
+			"rest.auth.type":             "google",
+			"header.x-goog-user-project": "file-project",
+		}, a.CatalogProps)
+	})
+
+	t.Run("file properties skipped when catalog flag explicit", func(t *testing.T) {
+		var a Args
+		mergeConf(fileCfg, &a, map[string]bool{"catalog": true})
+		assert.Nil(t, a.CatalogProps)
+	})
 }
 
 func TestCatalogProperties(t *testing.T) {
@@ -782,6 +790,33 @@ func TestInitCatalogRESTCatalogProperties(t *testing.T) {
 
 	assert.Equal(t, "my-project", googProject)
 	assert.Equal(t, "a,b", accept)
+}
+
+func TestInitCatalogDedicatedFlagsOverrideProperties(t *testing.T) {
+	var warehouse, authorization string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		warehouse = r.URL.Query().Get("warehouse")
+		authorization = r.Header.Get("Authorization")
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"defaults":{},"overrides":{}}`))
+	}))
+	defer srv.Close()
+
+	cat := initCatalog(context.Background(), Args{
+		Catalog:   "rest",
+		URI:       srv.URL,
+		Warehouse: "s3://cli-warehouse",
+		Token:     "cli-token",
+		CatalogProps: map[string]string{
+			"warehouse": "s3://property-warehouse",
+			"token":     "property-token",
+		},
+	})
+	defer cat.Close()
+
+	assert.Equal(t, "s3://cli-warehouse", warehouse)
+	assert.Equal(t, "Bearer cli-token", authorization)
 }
 
 func TestCLIRejectsCatalogPropertiesForNonRESTCatalog(t *testing.T) {

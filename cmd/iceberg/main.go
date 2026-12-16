@@ -39,6 +39,8 @@ import (
 	"github.com/apache/iceberg-go/catalog/hive"
 	"github.com/apache/iceberg-go/catalog/rest"
 
+	// Register the Google auth manager so rest.auth.type=google resolves from
+	// the CLI. golang.org/x/oauth2/google is already linked via io/gocloud/gcs.
 	_ "github.com/apache/iceberg-go/catalog/rest/googleauth"
 
 	// Register the AWS SigV4 signer backend so the --sigv4 / signing-region /
@@ -1002,7 +1004,7 @@ func mergeConf(fileConf *config.CatalogConfig, args *Args, explicitFlags map[str
 		args.SQLDialect = fileConf.SQLDialect
 	}
 
-	if fileConf.Properties != nil && len(*fileConf.Properties) > 0 {
+	if !explicitFlags["catalog"] && fileConf.Properties != nil && len(*fileConf.Properties) > 0 {
 		if args.CatalogProps == nil {
 			args.CatalogProps = make(map[string]string, len(*fileConf.Properties))
 		}
