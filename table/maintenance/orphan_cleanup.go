@@ -558,7 +558,7 @@ func isWindowsDeviceNamespace(norm string) bool {
 
 func isAbsoluteLocalPathForOS(p string, isWindows bool) bool {
 	if !isWindows {
-		return strings.HasPrefix(p, "/")
+		return strings.HasPrefix(p, "/") && !strings.Contains(p, "\\")
 	}
 	norm := strings.ReplaceAll(p, "\\", "/")
 	if isWindowsDeviceNamespace(norm) {
@@ -605,7 +605,7 @@ func tableRequiresURLRef(tableLocation string) bool {
 }
 
 func isReconcilablePath(tableRequiresURL bool, p string) bool {
-	if tableRequiresURL && !strings.HasPrefix(strings.ToLower(p), "file:") {
+	if tableRequiresURL && !strings.HasPrefix(strings.ToLower(p), "file://") {
 		if fileuri.HasWindowsDrivePrefix(p) {
 			return false
 		}
@@ -1537,7 +1537,7 @@ func splitURLPath(path string) (urlPathParts, bool) {
 	rawAuthority := remainder[:authorityEnd]
 
 	parsedPrefix, err := url.Parse(path[:schemeEnd+3+authorityEnd])
-	if err != nil || parsedPrefix.Scheme == "" {
+	if err != nil || parsedPrefix.Scheme == "" || !strings.EqualFold(parsedPrefix.Scheme, path[:schemeEnd]) {
 		return urlPathParts{}, false
 	}
 

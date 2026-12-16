@@ -914,6 +914,9 @@ func TestExecuteOrphanCleanupReconcileEdgeCases(t *testing.T) {
 		require.False(t, isReconcilablePath(true, "/data/orphan.parquet"))
 		require.False(t, isReconcilablePath(true, "data/orphan.parquet"))
 		require.False(t, isReconcilablePath(true, "C://warehouse/table/data/orphan.parquet"))
+		require.False(t, isReconcilablePath(true, "file:/data/live.parquet"))
+		require.False(t, isReconcilablePath(true, "file:data://host/live.parquet"))
+		require.False(t, isReconcilablePath(true, "s3:rel://bucket/live.parquet"))
 		require.False(t, isReconcilablePath(true, "file://server/"))
 		require.False(t, isReconcilablePath(true, "file://./C:/warehouse/data/live.parquet"))
 		require.True(t, isReconcilablePath(true, "s3://bucket/warehouse/table/data/orphan.parquet"))
@@ -928,6 +931,8 @@ func TestExecuteOrphanCleanupReconcileEdgeCases(t *testing.T) {
 		}{
 			{path: `\warehouse\table\data\live.parquet`, wantUnix: false, wantWindows: false},
 			{path: "/warehouse/table/data/live.parquet", wantUnix: true, wantWindows: false},
+			{path: `/warehouse/table/foo\bar/../data/live.parquet`, wantUnix: false, wantWindows: false},
+			{path: "file:///warehouse/table/foo%5Cbar/../data/live.parquet", wantUnix: false, wantWindows: false},
 			{path: "file:///warehouse/table/data/live.parquet", wantUnix: true, wantWindows: false},
 			{path: "file:////tmp/table/data/live.parquet", wantUnix: true, wantWindows: true},
 			{path: `C:\warehouse\table\data\live.parquet`, wantUnix: false, wantWindows: true},
