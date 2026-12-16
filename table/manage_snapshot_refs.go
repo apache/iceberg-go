@@ -35,7 +35,8 @@ import (
 // metadata. A concurrent change to either ID fails Commit. This also stops
 // the normal retry of a co-staged append if a pinned ref moves. When the
 // source names a snapshot staged in this transaction, the commit branch is
-// pinned too, so retry cannot change the source snapshot's ancestry. No catalog's
+// pinned too, so retry cannot change the source snapshot's ancestry. If that
+// commit branch is newly forked from main, main is pinned as well. No catalog's
 // snapshot-ID requirement detects retention-only changes, and REST catalogs
 // also cannot detect a ref type change with the same snapshot ID.
 // Fast-forward needs the full ancestor chain. With a REST catalog configured
@@ -61,7 +62,8 @@ func (t *Transaction) FastForwardBranch(target, source string) error {
 // Both ref heads are pinned to their base snapshot IDs, so concurrent head
 // moves fail the commit and prevent the normal retry of a co-staged append.
 // A source snapshot staged in this transaction also pins the commit branch,
-// preventing retry from rebuilding that snapshot on a different lineage.
+// preventing retry from rebuilding that snapshot on a different lineage. If
+// that commit branch is newly forked from main, main is pinned as well.
 // No catalog's snapshot-ID requirement detects retention-only changes, and
 // REST catalogs also cannot detect ref type changes with the same snapshot ID.
 func (t *Transaction) ReplaceBranchFromRef(target, source string) error {
@@ -176,6 +178,7 @@ func lookupExistingRef(meta *MetadataBuilder, name string, refType RefType) (Sna
 // Commit pins the target's snapshot ID, preventing the normal retry of a
 // co-staged append when the branch moves. A snapshot staged in this transaction
 // also pins the commit branch, preventing a retry from changing its ancestry.
+// If that commit branch is newly forked from main, main is pinned as well.
 // No catalog's snapshot-ID requirement detects retention-only changes, and REST
 // catalogs also miss ref type changes with the same ID. A REST catalog using
 // snapshot-loading-mode=refs may omit a requested historical snapshot; reload
@@ -271,9 +274,9 @@ func (t *Transaction) assertBaseRefTypeSnapshotID(name string, expected RefType)
 // when removed by RemoveTag or renamed away earlier in this transaction), so a
 // concurrent creation fails Commit and prevents retry of co-staged appends
 // when the pinned ref changes. A snapshot staged in this transaction also pins
-// the commit branch (and main when the commit branch is newly forked from
-// main), preventing retry from rebuilding that snapshot on a different
-// lineage. A REST catalog using snapshot-loading-mode=refs may omit a
+// the commit branch, preventing retry from rebuilding that snapshot on a
+// different lineage. If that commit branch is newly forked from main, main is
+// pinned as well. A REST catalog using snapshot-loading-mode=refs may omit a
 // requested historical snapshot; reload with snapshot-loading-mode=all.
 func (t *Transaction) CreateTag(name string, snapshotID int64, opts ...TagOption) error {
 	return t.withLockedMeta(func(meta *MetadataBuilder) error {
@@ -319,12 +322,12 @@ func (t *Transaction) CreateTag(name string, snapshotID int64, opts ...TagOption
 // conversion to a branch with the same snapshot ID. No catalog's snapshot-ID
 // requirement detects retention-only changes, and REST catalogs also miss ref
 // type changes with the same ID. A snapshot staged in this transaction also
-// pins the commit branch (and main when newly forked from main), preventing
-// retry from changing its ancestry. When the target snapshot ID and
-// max-ref-age-ms already match, no update is staged, but the pin still fences
-// co-staged metadata updates. A REST catalog using snapshot-loading-mode=refs
-// may omit a requested historical snapshot; reload with
-// snapshot-loading-mode=all.
+// pins the commit branch, preventing retry from changing its ancestry. If that
+// commit branch is newly forked from main, main is pinned as well. When the
+// target snapshot ID and max-ref-age-ms already match, no update is staged,
+// but the pin still fences co-staged metadata updates. A REST catalog using
+// snapshot-loading-mode=refs may omit a requested historical snapshot; reload
+// with snapshot-loading-mode=all.
 func (t *Transaction) ReplaceTag(name string, snapshotID int64, opts ...TagOption) error {
 	return t.withLockedMeta(func(meta *MetadataBuilder) error {
 		cfg, err := applyTagOptions(opts)

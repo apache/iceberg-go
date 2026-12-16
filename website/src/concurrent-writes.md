@@ -116,6 +116,7 @@ attempt that commits it, not staging time.
 Promoting from a ref pins both the source and target. If the source points to
 a snapshot staged in the same transaction, promotion also pins the commit
 branch, preventing retry from rebuilding that source on a different history.
+If that commit branch is newly forked from main, main is pinned as well.
 If a pinned ref moves, the commit fails instead of rebasing a co-staged append.
 `ExpireSnapshots` does not pin refs. Retries replan it as described in
 [Snapshot expiration](#snapshot-expiration).
@@ -199,5 +200,6 @@ the ref.
 
 A retry fails with `ErrTransactionUnusable` if GC is disabled after refresh, a
 staged change no longer applies, or replanning changes whether a non-main
-commit branch is removed. `ErrTransactionUnusable` and `ErrCommitFailed` list
+commit branch or a ref checked or modified by a later non-expiration operation
+is removed. `ErrTransactionUnusable` and `ErrCommitFailed` list
 these cases and which of them a new transaction can retry.
