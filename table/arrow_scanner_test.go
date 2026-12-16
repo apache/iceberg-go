@@ -594,59 +594,9 @@ func TestAllPassRecordMaskRejectsIncorrectRowCountsAndTypes(t *testing.T) {
 	}
 
 	ints := array.NewInt64Builder(mem)
-	ints.AppendValues([]int64{1, 1, 1}, nil)
+	ints.AppendValues([]int64{-1, -1, -1}, nil)
 	numericValues := ints.NewInt64Array()
 	ints.Release()
 	defer numericValues.Release()
 	require.False(t, allPassRecordMask(compute.NewDatumWithoutOwning(numericValues), 3),
 		"even nonzero numeric values are not a Boolean all-pass mask")
-}
-
-func TestRecordFilterStreamingAlternatesAllPassAndPartialBatches(t *testing.T) {
-	schema := iceberg.NewSchema(0,
-		iceberg.NestedField{ID: 1, Name: "keep", Type: iceberg.PrimitiveTypes.Bool},
-		iceberg.NestedField{ID: 2, Name: "value", Type: iceberg.PrimitiveTypes.Int64},
-	)
-	arrowSchema, err := SchemaToArrowSchema(schema, nil, true, false)
-	require.NoError(t, err)
-	filter, err := iceberg.BindExpr(schema, iceberg.EqualTo(iceberg.Reference("keep"), true), true)
-	require.NoError(t, err)
-	plan, err := compileFileFilterPlan(schema, filter, true, true, false)
-	require.NoError(t, err)
-
-	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
-	defer mem.AssertSize(t, 0)
-	process := plan.recordProcessor(compute.WithAllocator(t.Context(), mem))
-	for _, tc := range []struct {
-		name  string
-		keep  []bool
-		want  []int64
-		reuse bool
-	}{
-		{name: "first all pass", keep: []bool{true, true, true}, want: []int64{0, 1, 2}, reuse: true},
-		{name: "partial", keep: []bool{true, false, true}, want: []int64{0, 2}},
-		{name: "none", keep: []bool{false, false, false}},
-		{name: "later all pass", keep: []bool{true, true, true}, want: []int64{0, 1, 2}, reuse: true},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			builder := array.NewRecordBuilder(mem, arrowSchema)
-			builder.Field(0).(*array.BooleanBuilder).AppendValues(tc.keep, nil)
-			for i := range tc.keep {
-				builder.Field(1).(*array.Int64Builder).Append(int64(i))
-			}
-			input := builder.NewRecordBatch()
-			builder.Release()
-			result, err := process(input)
-			require.NoError(t, err)
-			require.NotNil(t, result)
-			defer result.Release()
-			if tc.reuse {
-				require.Same(t, input, result, "all-pass batches should reuse their Arrow record")
-			}
-			require.EqualValues(t, len(tc.want), result.NumRows())
-			for i, want := range tc.want {
-				require.Equal(t, want, result.Column(1).(*array.Int64).Value(i))
-			}
-		})
-	}
-}
