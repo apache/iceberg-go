@@ -367,8 +367,18 @@ func equalityDeleteKeyValidationSchema() *iceberg.Schema {
 	)
 }
 
+func equalityDeleteValidationFieldID(t *testing.T, schema *iceberg.Schema, name string) int {
+	t.Helper()
+
+	field, ok := schema.FindFieldByName(name)
+	require.Truef(t, ok, "field %q should exist", name)
+
+	return field.ID
+}
+
 func TestWriteEqualityDeleteFilesValidatesEqualityKeyShape(t *testing.T) {
 	tbl := newEqDeleteTestTableWithSchema(t, "2", equalityDeleteKeyValidationSchema())
+	schema := tbl.Schema()
 	records := func(yield func(arrow.RecordBatch, error) bool) {}
 
 	for _, tt := range []struct {
@@ -376,11 +386,11 @@ func TestWriteEqualityDeleteFilesValidatesEqualityKeyShape(t *testing.T) {
 		fieldIDs []int
 		want     string
 	}{
-		{name: "struct", fieldIDs: []int{2}, want: "must be primitive"},
-		{name: "list element", fieldIDs: []int{5}, want: "cannot be nested in items"},
-		{name: "map key", fieldIDs: []int{7}, want: "cannot be nested in lookup"},
-		{name: "map value", fieldIDs: []int{8}, want: "cannot be nested in lookup"},
-		{name: "duplicate IDs", fieldIDs: []int{1, 1}, want: "duplicate equality field ID 1"},
+		{name: "struct", fieldIDs: []int{equalityDeleteValidationFieldID(t, schema, "struct_key")}, want: "must be primitive"},
+		{name: "list element", fieldIDs: []int{equalityDeleteValidationFieldID(t, schema, "items.element")}, want: "cannot be nested in items"},
+		{name: "map key", fieldIDs: []int{equalityDeleteValidationFieldID(t, schema, "lookup.key")}, want: "cannot be nested in lookup"},
+		{name: "map value", fieldIDs: []int{equalityDeleteValidationFieldID(t, schema, "lookup.value")}, want: "cannot be nested in lookup"},
+		{name: "duplicate IDs", fieldIDs: []int{equalityDeleteValidationFieldID(t, schema, "id"), equalityDeleteValidationFieldID(t, schema, "id")}, want: "duplicate equality field ID"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			_, err := tbl.NewTransaction().WriteEqualityDeletes(t.Context(), tt.fieldIDs, records)
@@ -389,7 +399,8 @@ func TestWriteEqualityDeleteFilesValidatesEqualityKeyShape(t *testing.T) {
 		})
 	}
 
-	_, err := tbl.NewTransaction().WriteEqualityDeletes(t.Context(), []int{10}, records)
+	optionalKeyID := equalityDeleteValidationFieldID(t, schema, "optional_record.key")
+	_, err := tbl.NewTransaction().WriteEqualityDeletes(t.Context(), []int{optionalKeyID}, records)
 	require.NoError(t, err, "optional keys under optional structs are valid")
 }
 

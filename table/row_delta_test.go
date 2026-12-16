@@ -312,17 +312,18 @@ func TestRowDeltaRejectsEqDeleteWithFloatAndDoubleFieldIDs(t *testing.T) {
 
 func TestRowDeltaValidatesEqualityKeyShape(t *testing.T) {
 	tbl := newRowDeltaEqualityKeyValidationTable(t)
+	schema := tbl.Schema()
 
 	for _, tt := range []struct {
 		name     string
 		fieldIDs []int
 		want     string
 	}{
-		{name: "struct", fieldIDs: []int{2}, want: "must be primitive"},
-		{name: "list element", fieldIDs: []int{5}, want: "cannot be nested in items"},
-		{name: "map key", fieldIDs: []int{7}, want: "cannot be nested in lookup"},
-		{name: "map value", fieldIDs: []int{8}, want: "cannot be nested in lookup"},
-		{name: "duplicate IDs", fieldIDs: []int{1, 1}, want: "duplicate equality field ID 1"},
+		{name: "struct", fieldIDs: []int{equalityDeleteValidationFieldID(t, schema, "struct_key")}, want: "must be primitive"},
+		{name: "list element", fieldIDs: []int{equalityDeleteValidationFieldID(t, schema, "items.element")}, want: "cannot be nested in items"},
+		{name: "map key", fieldIDs: []int{equalityDeleteValidationFieldID(t, schema, "lookup.key")}, want: "cannot be nested in lookup"},
+		{name: "map value", fieldIDs: []int{equalityDeleteValidationFieldID(t, schema, "lookup.value")}, want: "cannot be nested in lookup"},
+		{name: "duplicate IDs", fieldIDs: []int{equalityDeleteValidationFieldID(t, schema, "id"), equalityDeleteValidationFieldID(t, schema, "id")}, want: "duplicate equality field ID"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			rd := tbl.NewTransaction().NewRowDelta(nil)
@@ -335,7 +336,8 @@ func TestRowDeltaValidatesEqualityKeyShape(t *testing.T) {
 	}
 
 	rd := tbl.NewTransaction().NewRowDelta(nil)
-	rd.AddDeletes(buildEqDeleteFile(t, tbl.Location()+"/data/optional-key.parquet", []int{10}))
+	optionalKeyID := equalityDeleteValidationFieldID(t, schema, "optional_record.key")
+	rd.AddDeletes(buildEqDeleteFile(t, tbl.Location()+"/data/optional-key.parquet", []int{optionalKeyID}))
 	require.NoError(t, rd.Commit(t.Context()), "optional keys under optional structs are valid")
 }
 

@@ -788,12 +788,13 @@ func TestRewriteDeleteFilesRejectsDroppedListElementEqualityField(t *testing.T) 
 		iceberg.NestedField{ID: 2, Name: "items", Type: iceberg.NewListType(3, iceberg.PrimitiveTypes.String, false), Required: false},
 	)
 	tbl := newReplaceFilesTestTableWithSchema(t, schema, 2)
+	elementID := equalityDeleteValidationFieldID(t, tbl.Schema(), "items.element")
 
 	tx := tbl.NewTransaction()
 	require.NoError(t, tx.UpdateSchema(true, false).DeleteColumn([]string{"items"}).Commit())
 	tbl, err := tx.Commit(t.Context())
 	require.NoError(t, err)
-	_, currentHasElement := tbl.Schema().FindFieldByID(3)
+	_, currentHasElement := tbl.Schema().FindFieldByID(elementID)
 	require.False(t, currentHasElement)
 
 	oldDeleteBuilder, err := iceberg.NewDataFileBuilder(
@@ -801,13 +802,13 @@ func TestRewriteDeleteFilesRejectsDroppedListElementEqualityField(t *testing.T) 
 		tbl.Location()+"/data/old-list-equality-delete.parquet", iceberg.ParquetFile,
 		nil, nil, nil, 1, 128)
 	require.NoError(t, err)
-	oldDelete := oldDeleteBuilder.EqualityFieldIDs([]int{3}).Build()
+	oldDelete := oldDeleteBuilder.EqualityFieldIDs([]int{elementID}).Build()
 	newDeleteBuilder, err := iceberg.NewDataFileBuilder(
 		*iceberg.UnpartitionedSpec, iceberg.EntryContentEqDeletes,
 		tbl.Location()+"/data/new-list-equality-delete.parquet", iceberg.ParquetFile,
 		nil, nil, nil, 1, 128)
 	require.NoError(t, err)
-	newDelete := newDeleteBuilder.EqualityFieldIDs([]int{3}).Build()
+	newDelete := newDeleteBuilder.EqualityFieldIDs([]int{elementID}).Build()
 
 	err = stageDeleteFileRewrite(t.Context(), tbl.NewTransaction(),
 		[]iceberg.DataFile{oldDelete},
