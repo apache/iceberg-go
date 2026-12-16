@@ -1054,7 +1054,7 @@ func (t Table) withMetadata(meta Metadata, loc string) *Table {
 		t.fsF,
 		t.cat,
 		withReporterState(t.reporter, t.reporterSet),
-		WithScanPlanningIOProperties(t.scanPlanningIOProps),
+		WithScanPlanningIOPropertiesFrom(&t),
 		WithScanPlanningDirective(t.scanPlanningDirective, t.hasScanPlanningDirective),
 		WithLabels(t.labels),
 		WithSavedConfig(t.savedConfig),
@@ -1669,6 +1669,21 @@ func WithScanPlanningIOProperties(props iceberg.Properties) Option {
 	if props == nil {
 		return noopTableOption
 	}
+
+	return func(t *Table) {
+		t.scanPlanningIOProps = maps.Clone(props)
+	}
+}
+
+// WithScanPlanningIOPropertiesFrom copies src's scan-planning FileIO/catalog
+// properties verbatim, including their absence, when rebuilding a table without
+// reloading metadata. A nil source leaves the properties unchanged.
+func WithScanPlanningIOPropertiesFrom(src *Table) Option {
+	if src == nil {
+		return noopTableOption
+	}
+
+	props := src.scanPlanningIOProps
 
 	return func(t *Table) {
 		t.scanPlanningIOProps = maps.Clone(props)
