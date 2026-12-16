@@ -600,3 +600,4 @@ func TestAllPassRecordMaskRejectsIncorrectRowCountsAndTypes(t *testing.T) {
 	defer numericValues.Release()
 	require.False(t, allPassRecordMask(compute.NewDatumWithoutOwning(numericValues), 3),
 		"even nonzero numeric values are not a Boolean all-pass mask")
+}
