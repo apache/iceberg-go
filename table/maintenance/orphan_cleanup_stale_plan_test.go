@@ -18,11 +18,16 @@
 package maintenance
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
 	stdfs "io/fs"
+	"iter"
+	"os"
+	"path/filepath"
+	"runtime"
 	"sync"
 	"testing"
 
@@ -421,13 +426,14 @@ func TestOrphanCleanupRequiresCatalogForDeletion(t *testing.T) {
 }
 
 type orphanCleanupTestCatalog struct {
-	metadata   table.Metadata
-	location   string
-	fsF        table.FSysF
-	nextFile   int
-	loadCalls  int
-	beforeLoad func() error
-	refsOnly   bool
+	metadata    table.Metadata
+	location    string
+	fsF         table.FSysF
+	savedConfig iceberg.Properties
+	nextFile    int
+	loadCalls   int
+	beforeLoad  func() error
+	refsOnly    bool
 }
 
 func (c *orphanCleanupTestCatalog) LoadTable(_ context.Context, ident table.Identifier) (*table.Table, error) {
@@ -440,7 +446,11 @@ func (c *orphanCleanupTestCatalog) LoadTable(_ context.Context, ident table.Iden
 		}
 	}
 
-	return table.New(ident, c.metadata, c.location, c.fsF, c, table.WithSnapshotHistoryLimitedToRefs(c.refsOnly)), nil
+	return table.New(
+		ident, c.metadata, c.location, c.fsF, c,
+		table.WithSnapshotHistoryLimitedToRefs(c.refsOnly),
+		table.WithSavedConfig(c.savedConfig),
+	), nil
 }
 
 func (c *orphanCleanupTestCatalog) CommitTable(
@@ -722,25 +732,16 @@ func TestExecuteOrphanCleanupReconcileEdgeCases(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, []string{data2}, plan.Files())
 
-		// Commit data2 to produce a second manifest list, then rewrite metadata so snap1's ID points to it.
+		// Commit data2 to produce a second manifest list, then point snap1's ID at it.
 		committed := commitTestDataFile(t, ctx, tbl, data2, int64(len("d2")))
 		snap2 := committed.CurrentSnapshot()
 		require.NotNil(t, snap2)
-		rawMeta, err := json.Marshal(committed.Metadata())
-		require.NoError(t, err)
-		var metaObj map[string]any
-		require.NoError(t, json.Unmarshal(rawMeta, &metaObj))
-		snaps := metaObj["snapshots"].([]any)
-		rewritten := snaps[1].(map[string]any)
-		rewritten["snapshot-id"] = snap1.SnapshotID
-		metaObj["snapshots"] = []any{rewritten}
-		metaObj["current-snapshot-id"] = snap1.SnapshotID
-		delete(metaObj, "refs")
-		rewrittenBytes, err := json.Marshal(metaObj)
-		require.NoError(t, err)
-		parsed, err := table.ParseMetadataBytes(rewrittenBytes)
-		require.NoError(t, err)
-		catalog.metadata = parsed
+		rewritten := *snap2
+		rewritten.SnapshotID = snap1.SnapshotID
+		catalog.metadata = snapshotOverrideMetadata{
+			Metadata: committed.Metadata(),
+			snaps:    []table.Snapshot{rewritten},
+		}
 
 		trackingFS.resetOpens()
 		result, err := ExecuteOrphanCleanup(ctx, tbl, plan, WithReconcileConcurrentCommits())
@@ -774,14 +775,147 @@ func TestExecuteOrphanCleanupReconcileEdgeCases(t *testing.T) {
 		requireFilesExist(t, ctx, fs, dataPath)
 	})
 
+	t.Run("concurrent delete file preserved during reconciliation", func(t *testing.T) {
+		fs := iceio.NewMemFS()
+		const location = "mem://reconcile/concurrent-delete-file"
+		const deletePath = location + "/data/pos-delete.parquet"
+		const orphanPath = location + "/data/orphan.parquet"
+
+		tbl, _ := newOrphanCleanupTestTable(t, fs, "concurrent_delete", location)
+		require.NoError(t, fs.WriteFile(ctx, deletePath, []byte("delete")))
+		require.NoError(t, fs.WriteFile(ctx, orphanPath, []byte("orphan")))
+
+		plan, err := PlanOrphanFiles(ctx, tbl, WithCleanupLocation(location+"/data"), WithCleanupFilesOlderThan(0))
+		require.NoError(t, err)
+		require.ElementsMatch(t, []string{deletePath, orphanPath}, plan.Files())
+
+		delBuilder, err := iceberg.NewDataFileBuilder(
+			*iceberg.UnpartitionedSpec, iceberg.EntryContentPosDeletes, deletePath, iceberg.ParquetFile,
+			nil, nil, nil, 1, int64(len("delete")),
+		)
+		require.NoError(t, err)
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.NewRowDelta(nil).AddDeletes(delBuilder.Build()).Commit(ctx))
+		_, err = tx.Commit(ctx)
+		require.NoError(t, err)
+
+		result, err := ExecuteOrphanCleanup(ctx, tbl, plan, WithReconcileConcurrentCommits())
+		require.NoError(t, err)
+		require.Equal(t, []string{orphanPath}, result.DeletedFiles)
+		requireFilesExist(t, ctx, fs, deletePath)
+		_, err = fs.Open(ctx, orphanPath)
+		require.ErrorIs(t, err, stdfs.ErrNotExist)
+	})
+
+	t.Run("dry run ignores WithReconcileConcurrentCommits and skips refresh", func(t *testing.T) {
+		fs := iceio.NewMemFS()
+		const location = "mem://reconcile/dry-run"
+		const orphanPath = location + "/data/orphan.parquet"
+
+		tbl, catalog := newOrphanCleanupTestTable(t, fs, "dry_run", location)
+		require.NoError(t, fs.WriteFile(ctx, orphanPath, []byte("orphan")))
+
+		plan, err := PlanOrphanFiles(ctx, tbl, WithCleanupLocation(location+"/data"), WithCleanupFilesOlderThan(0))
+		require.NoError(t, err)
+		commitTestDataFile(t, ctx, tbl, location+"/data/other.parquet", 4)
+		catalog.loadCalls = 0
+
+		res, err := ExecuteOrphanCleanup(ctx, tbl, plan, WithCleanupDryRun(true), WithReconcileConcurrentCommits())
+		require.NoError(t, err)
+		require.Empty(t, res.DeletedFiles)
+		require.Equal(t, []OrphanFile{{Path: orphanPath, SizeBytes: int64(len("orphan"))}}, res.OrphanFiles)
+		require.Zero(t, catalog.loadCalls)
+
+		res, err = DeleteOrphanFiles(ctx, tbl, WithCleanupLocation(location+"/data"), WithCleanupFilesOlderThan(0), WithCleanupDryRun(true), WithReconcileConcurrentCommits())
+		require.NoError(t, err)
+		require.Empty(t, res.DeletedFiles)
+		require.Equal(t, []OrphanFile{{Path: orphanPath, SizeBytes: int64(len("orphan"))}}, res.OrphanFiles)
+		require.Zero(t, catalog.loadCalls)
+		requireFilesExist(t, ctx, fs, orphanPath)
+	})
+
+	t.Run("local file://// POSIX alias preserved during reconciliation", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX double-slash file URI aliases apply only on non-Windows hosts")
+		}
+		dir := t.TempDir()
+		dataDir := filepath.Join(dir, "data")
+		require.NoError(t, os.MkdirAll(dataDir, 0o755))
+		livePath := filepath.Join(dataDir, "live.parquet")
+		orphanPath := filepath.Join(dataDir, "orphan.parquet")
+		require.NoError(t, os.WriteFile(livePath, []byte("live"), 0o600))
+		require.NoError(t, os.WriteFile(orphanPath, []byte("orphan"), 0o600))
+
+		tbl, _ := newOrphanCleanupTestTable(t, iceio.LocalFS{}, "local_posix_alias", dir)
+		plan, err := PlanOrphanFiles(ctx, tbl, WithCleanupLocation(dataDir), WithCleanupFilesOlderThan(0))
+		require.NoError(t, err)
+		require.ElementsMatch(t, []string{livePath, orphanPath}, plan.Files())
+
+		commitTestDataFile(t, ctx, tbl, "file:///"+livePath, int64(len("live")))
+		result, err := ExecuteOrphanCleanup(ctx, tbl, plan, WithReconcileConcurrentCommits())
+		require.NoError(t, err)
+		require.Equal(t, []string{orphanPath}, result.DeletedFiles)
+		require.FileExists(t, livePath)
+		require.NoFileExists(t, orphanPath)
+	})
+
+	t.Run("rotated vended credentials in SavedConfig still reconcile", func(t *testing.T) {
+		fs := iceio.NewMemFS()
+		const location = "mem://reconcile/vended-creds"
+		const dataPath = location + "/data/live.parquet"
+		const orphanPath = location + "/data/orphan.parquet"
+
+		baseTbl, catalog := newOrphanCleanupTestTable(t, fs, "vended_creds", location)
+		catalog.savedConfig = iceberg.Properties{
+			iceio.S3EndpointURL:              "https://storage.example",
+			iceio.S3AccessKeyID:              "key-1",
+			iceio.S3SecretAccessKey:          "secret-1",
+			iceio.S3SessionToken:             "session-1",
+			"s3.session-token-expires-at-ms": "1000",
+			"expiration-time":                "1000",
+			"adls.sas-token-expires-at-ms.acct.dfs.core.windows.net": "1000",
+		}
+		tbl := table.New(baseTbl.Identifier(), baseTbl.Metadata(), baseTbl.MetadataLocation(), catalog.fsF, catalog,
+			table.WithSavedConfig(catalog.savedConfig))
+		require.NoError(t, fs.WriteFile(ctx, dataPath, []byte("data")))
+		require.NoError(t, fs.WriteFile(ctx, orphanPath, []byte("orphan")))
+
+		plan, err := PlanOrphanFiles(ctx, tbl, WithCleanupLocation(location+"/data"), WithCleanupFilesOlderThan(0))
+		require.NoError(t, err)
+		require.ElementsMatch(t, []string{dataPath, orphanPath}, plan.Files())
+
+		commitTestDataFile(t, ctx, tbl, dataPath, int64(len("data")))
+		catalog.savedConfig = iceberg.Properties{
+			iceio.S3EndpointURL:              "https://storage.example",
+			iceio.S3AccessKeyID:              "key-2",
+			iceio.S3SecretAccessKey:          "secret-2",
+			iceio.S3SessionToken:             "session-2",
+			"s3.session-token-expires-at-ms": "2000",
+			"expiration-time":                "2000",
+			"adls.sas-token-expires-at-ms.acct.dfs.core.windows.net": "2000",
+		}
+
+		result, err := ExecuteOrphanCleanup(ctx, tbl, plan, WithReconcileConcurrentCommits())
+		require.NoError(t, err)
+		require.Equal(t, []string{orphanPath}, result.DeletedFiles)
+		requireFilesExist(t, ctx, fs, dataPath)
+		_, err = fs.Open(ctx, orphanPath)
+		require.ErrorIs(t, err, stdfs.ErrNotExist)
+	})
+
 	t.Run("isReconcilablePath and platform-aware absolute path checks", func(t *testing.T) {
 		require.True(t, tableRequiresURLRef("s3://bucket/warehouse/table"))
 		require.False(t, tableRequiresURLRef("file:///C:/Warehouse/Table"))
 		require.False(t, tableRequiresURLRef("file:/warehouse/table"))
 		require.False(t, tableRequiresURLRef("/warehouse/table"))
+		require.False(t, tableRequiresURLRef("C://warehouse/table"))
+		require.False(t, tableRequiresURLRef(`C:\warehouse\table`))
 
 		require.False(t, isReconcilablePath(true, "/data/orphan.parquet"))
 		require.False(t, isReconcilablePath(true, "data/orphan.parquet"))
+		require.False(t, isReconcilablePath(true, "C://warehouse/table/data/orphan.parquet"))
+		require.False(t, isReconcilablePath(true, "file://server/"))
+		require.False(t, isReconcilablePath(true, "file://./C:/warehouse/data/live.parquet"))
 		require.True(t, isReconcilablePath(true, "s3://bucket/warehouse/table/data/orphan.parquet"))
 		require.False(t, isReconcilablePath(false, "data/orphan.parquet"))
 		require.False(t, isReconcilablePath(false, "file:data/live.parquet"))
@@ -795,9 +929,19 @@ func TestExecuteOrphanCleanupReconcileEdgeCases(t *testing.T) {
 			{path: `\warehouse\table\data\live.parquet`, wantUnix: false, wantWindows: false},
 			{path: "/warehouse/table/data/live.parquet", wantUnix: true, wantWindows: false},
 			{path: "file:///warehouse/table/data/live.parquet", wantUnix: true, wantWindows: false},
+			{path: "file:////tmp/table/data/live.parquet", wantUnix: true, wantWindows: true},
 			{path: `C:\warehouse\table\data\live.parquet`, wantUnix: false, wantWindows: true},
+			{path: "C://warehouse/table/data/live.parquet", wantUnix: false, wantWindows: true},
 			{path: `\\server\share\data\live.parquet`, wantUnix: false, wantWindows: true},
 			{path: `\\server\`, wantUnix: false, wantWindows: false},
+			{path: `\\?\C:\warehouse\table\data\live.parquet`, wantUnix: false, wantWindows: false},
+			{path: `\\.\C:\warehouse\table\data\live.parquet`, wantUnix: false, wantWindows: false},
+			{path: `\\?\UNC\server\share\data\live.parquet`, wantUnix: false, wantWindows: false},
+			{path: "//?/C:/warehouse/table/data/live.parquet", wantUnix: true, wantWindows: false},
+			{path: "//./C:/warehouse/table/data/live.parquet", wantUnix: true, wantWindows: false},
+			{path: "file://./C:/warehouse/data/live.parquet", wantUnix: false, wantWindows: false},
+			{path: "file:////./C:/warehouse/data/live.parquet", wantUnix: true, wantWindows: false},
+			{path: "file:////%3F/C:/warehouse/data/live.parquet", wantUnix: true, wantWindows: false},
 			{path: "C:relative.parquet", wantUnix: false, wantWindows: false},
 			{path: "file:///C:/warehouse/data/live.parquet", wantUnix: true, wantWindows: true},
 			{path: "file://C:/warehouse/data/live.parquet", wantUnix: true, wantWindows: true},
@@ -811,6 +955,13 @@ func TestExecuteOrphanCleanupReconcileEdgeCases(t *testing.T) {
 			require.Equal(t, tc.wantUnix, isAbsoluteOrphanPathForOS(tc.path, false), "unix: %s", tc.path)
 			require.Equal(t, tc.wantWindows, isAbsoluteOrphanPathForOS(tc.path, true), "windows: %s", tc.path)
 		}
+
+		// Ordinary non-reconciling matching retains case-insensitive normalization for device paths.
+		refs := map[string]bool{`\\?\C:\Table\Data\File.parquet`: true}
+		cfg := &orphanCleanupConfig{}
+		isOrphan, err := isFileOrphan(`\\?\C:\Table\Data\file.parquet`, refs, newReferencedFileIndex(refs, cfg), cfg)
+		require.NoError(t, err)
+		require.False(t, isOrphan)
 	})
 
 	t.Run("concurrent snapshot expiration fails reconciliation", func(t *testing.T) {
@@ -859,112 +1010,132 @@ func TestExecuteOrphanCleanupReconcileEdgeCases(t *testing.T) {
 		}
 	})
 
-	t.Run("unreadable reconciliation metadata wrapped with ErrStaleOrphanCleanupPlan", func(t *testing.T) {
-		for _, removeManifestList := range []bool{true, false} {
-			name := "missing manifest"
-			if removeManifestList {
-				name = "missing manifest list"
-			}
-			t.Run(name, func(t *testing.T) {
-				fs := iceio.NewMemFS()
-				const location = "mem://reconcile/unreadable-meta"
+	t.Run("reconciliation read failures and cancellation", func(t *testing.T) {
+		for _, tc := range []struct {
+			name        string
+			setupFault  func(t *testing.T, rawFS *iceio.MemFS, trackingFS *openTrackingFS, tbl *table.Table, catalog *orphanCleanupTestCatalog, cancel context.CancelFunc)
+			wantErrs    []error
+			wantNotErrs []error
+		}{
+			{
+				name: "missing manifest list wraps ErrStaleOrphanCleanupPlan",
+				setupFault: func(t *testing.T, rawFS *iceio.MemFS, _ *openTrackingFS, tbl *table.Table, _ *orphanCleanupTestCatalog, _ context.CancelFunc) {
+					committed := commitTestDataFile(t, ctx, tbl, tbl.Metadata().Location()+"/data/live.parquet", 4)
+					require.NoError(t, rawFS.Remove(ctx, committed.CurrentSnapshot().ManifestList))
+				},
+				wantErrs: []error{ErrStaleOrphanCleanupPlan, stdfs.ErrNotExist},
+			},
+			{
+				name: "missing manifest wraps ErrStaleOrphanCleanupPlan",
+				setupFault: func(t *testing.T, rawFS *iceio.MemFS, _ *openTrackingFS, tbl *table.Table, _ *orphanCleanupTestCatalog, _ context.CancelFunc) {
+					committed := commitTestDataFile(t, ctx, tbl, tbl.Metadata().Location()+"/data/live.parquet", 4)
+					manifests, err := committed.CurrentSnapshot().Manifests(ctx, rawFS)
+					require.NoError(t, err)
+					require.Len(t, manifests, 1)
+					require.NoError(t, rawFS.Remove(ctx, manifests[0].FilePath()))
+				},
+				wantErrs: []error{ErrStaleOrphanCleanupPlan, stdfs.ErrNotExist},
+			},
+			{
+				name: "canceled context is not wrapped in ErrStaleOrphanCleanupPlan",
+				setupFault: func(t *testing.T, _ *iceio.MemFS, trackingFS *openTrackingFS, tbl *table.Table, _ *orphanCleanupTestCatalog, cancel context.CancelFunc) {
+					committed := commitTestDataFile(t, ctx, tbl, tbl.Metadata().Location()+"/data/live.parquet", 4)
+					listPath := committed.CurrentSnapshot().ManifestList
+					trackingFS.onOpen = func(name string) {
+						if name == listPath {
+							cancel()
+						}
+					}
+				},
+				wantErrs:    []error{context.Canceled},
+				wantNotErrs: []error{ErrStaleOrphanCleanupPlan},
+			},
+			{
+				name: "missing manifest while context cancels still wraps ErrStaleOrphanCleanupPlan",
+				setupFault: func(t *testing.T, rawFS *iceio.MemFS, trackingFS *openTrackingFS, tbl *table.Table, _ *orphanCleanupTestCatalog, cancel context.CancelFunc) {
+					committed := commitTestDataFile(t, ctx, tbl, tbl.Metadata().Location()+"/data/live.parquet", 4)
+					listPath := committed.CurrentSnapshot().ManifestList
+					require.NoError(t, rawFS.Remove(ctx, listPath))
+					trackingFS.onOpen = func(name string) {
+						if name == listPath {
+							cancel()
+						}
+					}
+				},
+				wantErrs: []error{ErrStaleOrphanCleanupPlan, stdfs.ErrNotExist},
+			},
+			{
+				name: "canceled context on empty manifest in pass 2",
+				setupFault: func(t *testing.T, rawFS *iceio.MemFS, trackingFS *openTrackingFS, tbl *table.Table, catalog *orphanCleanupTestCatalog, cancel context.CancelFunc) {
+					snapID := int64(77)
+					seqNum := int64(1)
+					loc := tbl.Metadata().Location()
+					emptyManifestPath := loc + "/metadata/deleted-only-manifest.avro"
+					listPath := loc + "/metadata/snap-77.avro"
+
+					df, err := iceberg.NewDataFileBuilder(
+						*iceberg.UnpartitionedSpec, iceberg.EntryContentData, loc+"/data/deleted.parquet",
+						iceberg.ParquetFile, nil, nil, nil, 1, 4,
+					)
+					require.NoError(t, err)
+					deletedEntry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusDELETED, &snapID, df.Build()).
+						DataSequenceNumber(seqNum).Build()
+
+					var mBuf bytes.Buffer
+					_, err = iceberg.WriteManifest(emptyManifestPath, &mBuf, 2, *iceberg.UnpartitionedSpec, tbl.Schema(), snapID, []iceberg.ManifestEntry{deletedEntry})
+					require.NoError(t, err)
+					require.NoError(t, rawFS.WriteFile(ctx, emptyManifestPath, mBuf.Bytes()))
+
+					mf := iceberg.NewManifestBuilder(2, emptyManifestPath, int64(mBuf.Len()), 0, snapID).
+						SequenceNumber(seqNum, seqNum).DeletedFiles(1).DeletedRows(1).Build()
+					var lBuf bytes.Buffer
+					require.NoError(t, iceberg.WriteManifestList(2, &lBuf, snapID, nil, &seqNum, 0, []iceberg.ManifestFile{mf}))
+					require.NoError(t, rawFS.WriteFile(ctx, listPath, lBuf.Bytes()))
+
+					catalog.metadata = snapshotOverrideMetadata{
+						Metadata: tbl.Metadata(),
+						snaps:    []table.Snapshot{{SnapshotID: snapID, TimestampMs: 1, ManifestList: listPath}},
+					}
+					catalog.location = loc + "/metadata/v2.metadata.json"
+					trackingFS.onOpen = func(name string) {
+						if name == emptyManifestPath {
+							cancel()
+						}
+					}
+				},
+				wantErrs:    []error{context.Canceled},
+				wantNotErrs: []error{ErrStaleOrphanCleanupPlan},
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				rawFS := iceio.NewMemFS()
+				trackingFS := newOpenTrackingFS(rawFS)
+				const location = "mem://reconcile/read-fault"
 				const dataPath = location + "/data/live.parquet"
 				const orphanPath = location + "/data/orphan.parquet"
 
-				tbl, _ := newOrphanCleanupTestTable(t, fs, "unreadable_meta", location)
-				require.NoError(t, fs.WriteFile(ctx, dataPath, []byte("data")))
-				require.NoError(t, fs.WriteFile(ctx, orphanPath, []byte("orphan")))
+				tbl, catalog := newOrphanCleanupTestTable(t, trackingFS, "read_fault", location)
+				require.NoError(t, rawFS.WriteFile(ctx, dataPath, []byte("data")))
+				require.NoError(t, rawFS.WriteFile(ctx, orphanPath, []byte("orphan")))
 
 				plan, err := PlanOrphanFiles(ctx, tbl, WithCleanupLocation(location+"/data"), WithCleanupFilesOlderThan(0))
 				require.NoError(t, err)
 				require.ElementsMatch(t, []string{dataPath, orphanPath}, plan.Files())
 
-				committed := commitTestDataFile(t, ctx, tbl, dataPath, int64(len("data")))
-				newSnap := committed.CurrentSnapshot()
-				require.NotNil(t, newSnap)
+				execCtx, cancel := context.WithCancel(ctx)
+				defer cancel()
+				tc.setupFault(t, rawFS, trackingFS, tbl, catalog, cancel)
 
-				if removeManifestList {
-					require.NoError(t, fs.Remove(ctx, newSnap.ManifestList))
-				} else {
-					manifests, err := newSnap.Manifests(ctx, fs)
-					require.NoError(t, err)
-					require.Len(t, manifests, 1)
-					require.NoError(t, fs.Remove(ctx, manifests[0].FilePath()))
+				_, err = ExecuteOrphanCleanup(execCtx, tbl, plan, WithReconcileConcurrentCommits())
+				for _, want := range tc.wantErrs {
+					require.ErrorIs(t, err, want)
 				}
-
-				_, err = ExecuteOrphanCleanup(ctx, tbl, plan, WithReconcileConcurrentCommits())
-				require.ErrorIs(t, err, ErrStaleOrphanCleanupPlan)
-				require.ErrorIs(t, err, stdfs.ErrNotExist)
-				requireFilesExist(t, ctx, fs, dataPath, orphanPath)
+				for _, unwanted := range tc.wantNotErrs {
+					require.NotErrorIs(t, err, unwanted)
+				}
+				requireFilesExist(t, ctx, rawFS, dataPath, orphanPath)
 			})
 		}
-	})
-
-	t.Run("canceled context during reconciliation is not wrapped in ErrStaleOrphanCleanupPlan", func(t *testing.T) {
-		rawFS := iceio.NewMemFS()
-		trackingFS := newOpenTrackingFS(rawFS)
-		const location = "mem://reconcile/canceled-ctx"
-		const dataPath = location + "/data/live.parquet"
-		const orphanPath = location + "/data/orphan.parquet"
-
-		tbl, _ := newOrphanCleanupTestTable(t, trackingFS, "canceled_ctx", location)
-		require.NoError(t, rawFS.WriteFile(ctx, dataPath, []byte("data")))
-		require.NoError(t, rawFS.WriteFile(ctx, orphanPath, []byte("orphan")))
-
-		plan, err := PlanOrphanFiles(ctx, tbl, WithCleanupLocation(location+"/data"), WithCleanupFilesOlderThan(0))
-		require.NoError(t, err)
-		require.ElementsMatch(t, []string{dataPath, orphanPath}, plan.Files())
-
-		committed := commitTestDataFile(t, ctx, tbl, dataPath, int64(len("data")))
-		newSnap := committed.CurrentSnapshot()
-		require.NotNil(t, newSnap)
-
-		execCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		trackingFS.onOpen = func(name string) {
-			if name == newSnap.ManifestList {
-				cancel()
-			}
-		}
-
-		_, err = ExecuteOrphanCleanup(execCtx, tbl, plan, WithReconcileConcurrentCommits())
-		require.ErrorIs(t, err, context.Canceled)
-		require.NotErrorIs(t, err, ErrStaleOrphanCleanupPlan)
-		requireFilesExist(t, ctx, rawFS, dataPath, orphanPath)
-	})
-
-	t.Run("missing manifest while context cancels still wraps ErrStaleOrphanCleanupPlan", func(t *testing.T) {
-		rawFS := iceio.NewMemFS()
-		trackingFS := newOpenTrackingFS(rawFS)
-		const location = "mem://reconcile/canceled-missing-manifest"
-		const dataPath = location + "/data/live.parquet"
-		const orphanPath = location + "/data/orphan.parquet"
-
-		tbl, _ := newOrphanCleanupTestTable(t, trackingFS, "canceled_missing_manifest", location)
-		require.NoError(t, rawFS.WriteFile(ctx, dataPath, []byte("data")))
-		require.NoError(t, rawFS.WriteFile(ctx, orphanPath, []byte("orphan")))
-
-		plan, err := PlanOrphanFiles(ctx, tbl, WithCleanupLocation(location+"/data"), WithCleanupFilesOlderThan(0))
-		require.NoError(t, err)
-		require.ElementsMatch(t, []string{dataPath, orphanPath}, plan.Files())
-
-		committed := commitTestDataFile(t, ctx, tbl, dataPath, int64(len("data")))
-		newSnap := committed.CurrentSnapshot()
-		require.NotNil(t, newSnap)
-		require.NoError(t, rawFS.Remove(ctx, newSnap.ManifestList))
-
-		execCtx, cancel := context.WithCancel(ctx)
-		defer cancel()
-		trackingFS.onOpen = func(name string) {
-			if name == newSnap.ManifestList {
-				cancel()
-			}
-		}
-
-		_, err = ExecuteOrphanCleanup(execCtx, tbl, plan, WithReconcileConcurrentCommits())
-		require.ErrorIs(t, err, ErrStaleOrphanCleanupPlan)
-		require.ErrorIs(t, err, stdfs.ErrNotExist)
-		requireFilesExist(t, ctx, rawFS, dataPath, orphanPath)
 	})
 
 	t.Run("snapshot without manifest list or manifests rejected in planning and reconciliation", func(t *testing.T) {
@@ -977,7 +1148,7 @@ func TestExecuteOrphanCleanupReconcileEdgeCases(t *testing.T) {
 		plan, err := PlanOrphanFiles(ctx, tbl, WithCleanupFilesOlderThan(0))
 		require.NoError(t, err)
 
-		badMeta := missingManifestSnapshotMetadata{
+		badMeta := snapshotOverrideMetadata{
 			Metadata: tbl.Metadata(),
 			snaps:    []table.Snapshot{{SnapshotID: 42, TimestampMs: 1}},
 		}
@@ -1000,17 +1171,27 @@ func TestExecuteOrphanCleanupReconcileEdgeCases(t *testing.T) {
 	})
 }
 
-type missingManifestSnapshotMetadata struct {
+type snapshotOverrideMetadata struct {
 	table.Metadata
 	snaps []table.Snapshot
 }
 
-func (m missingManifestSnapshotMetadata) Snapshots() []table.Snapshot {
+func (m snapshotOverrideMetadata) Snapshots() []table.Snapshot {
 	return m.snaps
 }
 
-func (m missingManifestSnapshotMetadata) CurrentSnapshot() *table.Snapshot {
-	return &m.snaps[0]
+type previousFilesOverrideMetadata struct {
+	table.Metadata
+	prev table.MetadataLogEntry
+}
+
+func (m previousFilesOverrideMetadata) PreviousFiles() iter.Seq[table.MetadataLogEntry] {
+	return func(yield func(table.MetadataLogEntry) bool) {
+		if !yield(m.prev) {
+			return
+		}
+		m.Metadata.PreviousFiles()(yield)
+	}
 }
 
 func TestReconcileConcurrentCommitsEnforcesSafetyGuards(t *testing.T) {
@@ -1022,15 +1203,17 @@ func TestReconcileConcurrentCommitsEnforcesSafetyGuards(t *testing.T) {
 		wantErrText string
 	}{
 		{
-			name: "table UUID changed",
-			mutate: func(t *testing.T, fs *iceio.MemFS, tbl *table.Table, _ *orphanCleanupTestCatalog, _ *OrphanCleanupPlan) *table.Table {
-				secondTbl, secondCat := newOrphanCleanupTestTable(t, fs, "uuid_change_2", tbl.Metadata().Location())
-				secondCat.location = tbl.Metadata().Location() + "/metadata/v2.metadata.json"
+			name: "table replaced in catalog with new UUID",
+			mutate: func(t *testing.T, fs *iceio.MemFS, tbl *table.Table, catalog *orphanCleanupTestCatalog, _ *OrphanCleanupPlan) *table.Table {
+				replacedTbl, _ := newOrphanCleanupTestTable(t, fs, "guard", tbl.Metadata().Location())
+				require.NotEqual(t, tbl.Metadata().TableUUID(), replacedTbl.Metadata().TableUUID())
+				catalog.metadata = replacedTbl.Metadata()
+				catalog.location = tbl.Metadata().Location() + "/metadata/v2.metadata.json"
 
-				return secondTbl
+				return tbl
 			},
-			wantErrIs:   ErrStaleOrphanCleanupPlan,
-			wantErrText: "table UUID changed",
+			wantErrIs:   table.ErrInvalidMetadata,
+			wantErrText: "UUID changed during refresh",
 		},
 		{
 			name: "v1 table without UUID",
@@ -1066,6 +1249,69 @@ func TestReconcileConcurrentCommitsEnforcesSafetyGuards(t *testing.T) {
 			wantErrText: "table location changed",
 		},
 		{
+			name: "table properties changed concurrently rejected before FS(ctx)",
+			mutate: func(t *testing.T, _ *iceio.MemFS, tbl *table.Table, catalog *orphanCleanupTestCatalog, _ *OrphanCleanupPlan) *table.Table {
+				_, _, err := catalog.CommitTable(ctx, tbl.Identifier(), nil, []table.Update{
+					table.NewSetPropertiesUpdate(iceberg.Properties{iceio.S3EndpointURL: "https://other.example"}),
+				})
+				require.NoError(t, err)
+				catalog.fsF = func(context.Context) (iceio.IO, error) {
+					return nil, errors.New("FS must not be called")
+				}
+
+				return tbl
+			},
+			wantErrIs:   ErrStaleOrphanCleanupPlan,
+			wantErrText: "storage routing configuration changed",
+		},
+		{
+			name: "REST SavedConfig s3.endpoint override changed rejected before FS(ctx)",
+			mutate: func(t *testing.T, _ *iceio.MemFS, tbl *table.Table, catalog *orphanCleanupTestCatalog, plan *OrphanCleanupPlan) *table.Table {
+				initialCfg := iceberg.Properties{iceio.S3EndpointURL: "https://endpoint-a.example"}
+				catalog.savedConfig = initialCfg
+				cfgTbl := table.New(tbl.Identifier(), tbl.Metadata(), tbl.MetadataLocation(), catalog.fsF, catalog,
+					table.WithSavedConfig(initialCfg))
+				cfgPlan, err := PlanOrphanFiles(ctx, cfgTbl, WithCleanupFilesOlderThan(0))
+				require.NoError(t, err)
+				*plan = cfgPlan
+
+				catalog.savedConfig = iceberg.Properties{iceio.S3EndpointURL: "https://endpoint-b.example"}
+				catalog.fsF = func(context.Context) (iceio.IO, error) {
+					return nil, errors.New("FS must not be called")
+				}
+
+				return cfgTbl
+			},
+			wantErrIs:   ErrStaleOrphanCleanupPlan,
+			wantErrText: "storage routing configuration changed",
+		},
+		{
+			name: "ADLS connection-string BlobEndpoint changed rejected before FS(ctx)",
+			mutate: func(t *testing.T, _ *iceio.MemFS, tbl *table.Table, catalog *orphanCleanupTestCatalog, plan *OrphanCleanupPlan) *table.Table {
+				const connKey = iceio.ADLSConnectionStringPrefix + "acct"
+				initialCfg := iceberg.Properties{
+					connKey: "BlobEndpoint=https://acct-a.blob.core.windows.net;SharedAccessSignature=sv=2024&sig=aaa",
+				}
+				catalog.savedConfig = initialCfg
+				cfgTbl := table.New(tbl.Identifier(), tbl.Metadata(), tbl.MetadataLocation(), catalog.fsF, catalog,
+					table.WithSavedConfig(initialCfg))
+				cfgPlan, err := PlanOrphanFiles(ctx, cfgTbl, WithCleanupFilesOlderThan(0))
+				require.NoError(t, err)
+				*plan = cfgPlan
+
+				catalog.savedConfig = iceberg.Properties{
+					connKey: "BlobEndpoint=https://acct-b.blob.core.windows.net;SharedAccessSignature=sv=2024&sig=aaa",
+				}
+				catalog.fsF = func(context.Context) (iceio.IO, error) {
+					return nil, errors.New("FS must not be called")
+				}
+
+				return cfgTbl
+			},
+			wantErrIs:   ErrStaleOrphanCleanupPlan,
+			wantErrText: "storage routing configuration changed",
+		},
+		{
 			name: "empty refreshed metadata location",
 			mutate: func(t *testing.T, _ *iceio.MemFS, tbl *table.Table, catalog *orphanCleanupTestCatalog, _ *OrphanCleanupPlan) *table.Table {
 				catalog.location = ""
@@ -1074,18 +1320,6 @@ func TestReconcileConcurrentCommitsEnforcesSafetyGuards(t *testing.T) {
 			},
 			wantErrIs:   ErrStaleOrphanCleanupPlan,
 			wantErrText: "refreshed table has no metadata location",
-		},
-		{
-			name: "relative candidate path against URI table location",
-			mutate: func(t *testing.T, _ *iceio.MemFS, tbl *table.Table, catalog *orphanCleanupTestCatalog, plan *OrphanCleanupPlan) *table.Table {
-				plan.orphanFileLocations = []string{"data/orphan.parquet"}
-				plan.orphanFiles = []OrphanFile{{Path: "data/orphan.parquet", SizeBytes: 6}}
-				catalog.location = tbl.Metadata().Location() + "/metadata/v2.metadata.json"
-
-				return tbl
-			},
-			wantErrIs:   ErrStaleOrphanCleanupPlan,
-			wantErrText: "cannot reconcile candidate path",
 		},
 		{
 			name: "leading-slash non-URI candidate against remote URI table location",
@@ -1119,12 +1353,36 @@ func TestReconcileConcurrentCommitsEnforcesSafetyGuards(t *testing.T) {
 			wantErrText: "cannot reconcile candidate path",
 		},
 		{
-			name: "reverse relative referenced path against URI candidate",
+			name: "reverse relative referenced path selects deterministic smallest path",
 			mutate: func(t *testing.T, _ *iceio.MemFS, tbl *table.Table, catalog *orphanCleanupTestCatalog, _ *OrphanCleanupPlan) *table.Table {
 				_, _, err := catalog.CommitTable(ctx, tbl.Identifier(), nil, []table.Update{
 					table.NewSetStatisticsUpdate(table.StatisticsFile{
 						SnapshotID:            1,
-						StatisticsPath:        "metadata/stats.puffin",
+						StatisticsPath:        "z/stats.puffin",
+						FileSizeInBytes:       6,
+						FileFooterSizeInBytes: 1,
+					}),
+					table.NewSetStatisticsUpdate(table.StatisticsFile{
+						SnapshotID:            2,
+						StatisticsPath:        "a/stats.puffin",
+						FileSizeInBytes:       6,
+						FileFooterSizeInBytes: 1,
+					}),
+				})
+				require.NoError(t, err)
+
+				return tbl
+			},
+			wantErrIs:   ErrStaleOrphanCleanupPlan,
+			wantErrText: `cannot reconcile relative referenced path "a/stats.puffin" against table location`,
+		},
+		{
+			name: "Windows device namespace reference rejected",
+			mutate: func(t *testing.T, _ *iceio.MemFS, tbl *table.Table, catalog *orphanCleanupTestCatalog, _ *OrphanCleanupPlan) *table.Table {
+				_, _, err := catalog.CommitTable(ctx, tbl.Identifier(), nil, []table.Update{
+					table.NewSetStatisticsUpdate(table.StatisticsFile{
+						SnapshotID:            1,
+						StatisticsPath:        "file://./C:/warehouse/table/metadata/stats.puffin",
 						FileSizeInBytes:       6,
 						FileFooterSizeInBytes: 1,
 					}),
@@ -1138,7 +1396,7 @@ func TestReconcileConcurrentCommitsEnforcesSafetyGuards(t *testing.T) {
 		},
 		{
 			name: "relative reference in known snapshot rejected before FS(ctx)",
-			mutate: func(t *testing.T, fs *iceio.MemFS, tbl *table.Table, catalog *orphanCleanupTestCatalog, plan *OrphanCleanupPlan) *table.Table {
+			mutate: func(t *testing.T, _ *iceio.MemFS, tbl *table.Table, catalog *orphanCleanupTestCatalog, plan *OrphanCleanupPlan) *table.Table {
 				// Commit a snapshot with a relative data file path before planning.
 				tblWithRel := commitTestDataFile(t, ctx, tbl, "data/existing-rel.parquet", 4)
 				relPlan, err := PlanOrphanFiles(ctx, tblWithRel, WithCleanupFilesOlderThan(0))
@@ -1147,7 +1405,12 @@ func TestReconcileConcurrentCommitsEnforcesSafetyGuards(t *testing.T) {
 
 				// Unrelated concurrent commit advances metadata location.
 				_, _, err = catalog.CommitTable(ctx, tbl.Identifier(), nil, []table.Update{
-					table.NewSetPropertiesUpdate(iceberg.Properties{"comment": "concurrent"}),
+					table.NewSetStatisticsUpdate(table.StatisticsFile{
+						SnapshotID:            1,
+						StatisticsPath:        tbl.Metadata().Location() + "/metadata/stats.puffin",
+						FileSizeInBytes:       6,
+						FileFooterSizeInBytes: 1,
+					}),
 				})
 				require.NoError(t, err)
 				catalog.fsF = func(context.Context) (iceio.IO, error) {
@@ -1157,7 +1420,39 @@ func TestReconcileConcurrentCommitsEnforcesSafetyGuards(t *testing.T) {
 				return tblWithRel
 			},
 			wantErrIs:   ErrStaleOrphanCleanupPlan,
-			wantErrText: "cannot reconcile relative referenced path",
+			wantErrText: `cannot reconcile relative referenced path "data/existing-rel.parquet" against table location`,
+		},
+		{
+			name: "empty previous-file entry alongside relative ref still rejects reconciliation",
+			mutate: func(t *testing.T, _ *iceio.MemFS, tbl *table.Table, catalog *orphanCleanupTestCatalog, plan *OrphanCleanupPlan) *table.Table {
+				tblWithRel := commitTestDataFile(t, ctx, tbl, "data/existing-rel.parquet", 4)
+				metaWithEmptyPrev := previousFilesOverrideMetadata{
+					Metadata: tblWithRel.Metadata(),
+					prev:     table.MetadataLogEntry{MetadataFile: ""},
+				}
+				tblWithEmptyPrev := table.New(tbl.Identifier(), metaWithEmptyPrev, catalog.location, catalog.fsF, catalog)
+				relPlan, err := PlanOrphanFiles(ctx, tblWithEmptyPrev, WithCleanupFilesOlderThan(0))
+				require.NoError(t, err)
+				require.True(t, relPlan.hasNonReconcilableRef)
+				*plan = relPlan
+
+				_, _, err = catalog.CommitTable(ctx, tbl.Identifier(), nil, []table.Update{
+					table.NewSetStatisticsUpdate(table.StatisticsFile{
+						SnapshotID:            1,
+						StatisticsPath:        tbl.Metadata().Location() + "/metadata/stats.puffin",
+						FileSizeInBytes:       6,
+						FileFooterSizeInBytes: 1,
+					}),
+				})
+				require.NoError(t, err)
+				catalog.fsF = func(context.Context) (iceio.IO, error) {
+					return nil, errors.New("FS must not be called")
+				}
+
+				return tblWithEmptyPrev
+			},
+			wantErrIs:   ErrStaleOrphanCleanupPlan,
+			wantErrText: `cannot reconcile relative referenced path "" against table location`,
 		},
 		{
 			name: "gc.enabled flipped to false concurrently",

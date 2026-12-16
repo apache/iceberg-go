@@ -30,6 +30,7 @@ import (
 	"time"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/internal/adlsauth"
 	"github.com/apache/iceberg-go/internal/remotesigning"
 	iceio "github.com/apache/iceberg-go/io"
@@ -138,6 +139,8 @@ type vendedCredentialRefresher struct {
 	// plan credentials must be selected against every file path opened later.
 	credentials []StorageCredential
 
+	cachedFP [32]byte
+
 	fetchCreds func(ctx context.Context, ident []string) (iceberg.Properties, error)
 
 	nowFunc func() time.Time // for testing
@@ -152,13 +155,19 @@ func (v *vendedCredentialRefresher) now() time.Time {
 }
 
 func (v *vendedCredentialRefresher) loadFS(ctx context.Context) (iceio.IO, error) {
+	loaded, _, err := v.loadFSWithRoutingFingerprint(ctx)
+
+	return loaded, err
+}
+
+func (v *vendedCredentialRefresher) loadFSWithRoutingFingerprint(ctx context.Context) (iceio.IO, [32]byte, error) {
 	if err := v.mu.Acquire(ctx, 1); err != nil {
-		return nil, err
+		return nil, [32]byte{}, err
 	}
 	defer v.mu.Release(1)
 
 	if v.cachedIO != nil && !v.needsRenewal() {
-		return v.cachedIO, nil
+		return v.cachedIO, v.cachedFP, nil
 	}
 
 	var config iceberg.Properties
@@ -173,17 +182,17 @@ func (v *vendedCredentialRefresher) loadFS(ctx context.Context) (iceio.IO, error
 		if v.fetchCreds == nil && len(v.credentials) == 0 {
 			expiresAt, ok := parseCredentialExpiry(config)
 			if ok && v.now().After(expiresAt) {
-				return nil, v.expiredError(expiresAt)
+				return nil, [32]byte{}, v.expiredError(expiresAt)
 			}
 		}
 	case v.fetchCreds == nil:
 		// Expired with no endpoint to renew from (plan-scoped creds). Fail loudly
 		// rather than hand back an IO whose reads 403.
-		return nil, v.expiredError(v.expiresAt)
+		return nil, [32]byte{}, v.expiredError(v.expiresAt)
 	default:
 		freshCreds, err := v.fetchCreds(ctx, v.identifier)
 		if err != nil {
-			return nil, fmt.Errorf("refresh vended credentials for %s: %w", v.location, err)
+			return nil, [32]byte{}, fmt.Errorf("refresh vended credentials for %s: %w", v.location, err)
 		}
 
 		config = maps.Clone(v.props)
@@ -206,6 +215,7 @@ func (v *vendedCredentialRefresher) loadFS(ctx context.Context) (iceio.IO, error
 
 	var (
 		newIO     iceio.IO
+		newFP     [32]byte
 		expiresAt time.Time
 		issuedAt  = v.issuedAt
 	)
@@ -223,22 +233,24 @@ func (v *vendedCredentialRefresher) loadFS(ctx context.Context) (iceio.IO, error
 			ioCancel()
 
 			if v.cachedIO == nil {
-				return nil, err
+				return nil, [32]byte{}, err
 			}
 
-			return nil, fmt.Errorf("load filesystem with refreshed credentials for %s: %w", v.location, err)
+			return nil, [32]byte{}, fmt.Errorf("load filesystem with refreshed credentials for %s: %w", v.location, err)
 		}
 
 		newIO = loaded
+		newFP = internal.StorageRoutingFingerprint(config)
 		expiresAt = v.expiresAtFrom(config, vended)
 		issuedAt = v.now()
 	}
 
 	v.replaceIO(newIO, ioCancel)
+	v.cachedFP = newFP
 	v.expiresAt = expiresAt
 	v.issuedAt = issuedAt
 
-	return v.cachedIO, nil
+	return v.cachedIO, v.cachedFP, nil
 }
 
 // replaceIO installs io as the cached IO. The superseded IO is left open:

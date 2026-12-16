@@ -2952,12 +2952,7 @@ func (t *Transaction) StagedTable() (*StagedTable, error) {
 			updatedMeta.Location(),
 			tbl.fsF,
 			tbl.cat,
-			withReporterState(tbl.reporter, tbl.reporterSet),
-			WithScanPlanningIOProperties(tbl.scanPlanningIOProps),
-			WithScanPlanningDirective(tbl.scanPlanningDirective, tbl.hasScanPlanningDirective),
-			WithLabels(tbl.labels),
-			WithSavedConfig(tbl.savedConfig),
-			WithSnapshotHistoryLimitedToRefsFrom(tbl),
+			tbl.derivedTableOptions()...,
 		),
 	}, nil
 }
