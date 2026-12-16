@@ -54,7 +54,7 @@ type PartitionStatsCmd struct {
 type ComputeStatsCmd struct {
 	TableID    string   `arg:"positional,required" help:"full path to a table"`
 	SnapshotID *int64   `arg:"--snapshot-id" help:"snapshot to analyze (defaults to current)"`
-	Columns    []string `arg:"--column,separate" help:"top-level column to analyze; repeatable (defaults to all primitive columns except geospatial and unknown types)"`
+	Columns    []string `arg:"--column,separate" help:"top-level column to analyze; repeatable (defaults to all primitive columns except geospatial and unknown types); replaces any statistics already registered for the snapshot"`
 }
 
 type ExpireSnapshotsCmd struct {

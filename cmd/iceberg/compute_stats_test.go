@@ -23,6 +23,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -445,4 +446,71 @@ func TestJSONOutputComputeStatsResult(t *testing.T) {
 			{"field_id": 2, "column": "y", "ndv": 3}
 		]
 	}`, buf.String())
+}
+
+// WriteStatistics treats 0 as the current snapshot, so a non-positive
+// --snapshot-id must be rejected before anything is committed.
+func TestRunComputeStatsRejectsNonPositiveSnapshotID(t *testing.T) {
+	for _, id := range []int64{0, -1} {
+		t.Run(strconv.FormatInt(id, 10), func(t *testing.T) {
+			cat := newComputeStatsCatalog(t)
+			appendComputeStatsRows(t, cat, 1, 10)
+			cat.commits = 0
+
+			var out computeStatsOutput
+			exitCode := runComputeStatsCmd(t, &out, cat, &ComputeStatsCmd{TableID: "db.events", SnapshotID: &id})
+
+			assert.Equal(t, 1, exitCode)
+			require.ErrorIs(t, out.lastErr, iceberg.ErrInvalidArgument)
+			assert.ErrorContains(t, out.lastErr, "--snapshot-id must be positive")
+			assert.Empty(t, out.results)
+			assert.Empty(t, statsSnapshotIDs(cat))
+			assert.Zero(t, cat.commits)
+		})
+	}
+}
+
+// A narrower --column run replaces the snapshot's statistics file rather than
+// merging into it, as the --column help text says.
+func TestRunComputeStatsReplacesPreviousStatistics(t *testing.T) {
+	cat := newComputeStatsCatalog(t)
+	appendComputeStatsRows(t, cat, 1, 100)
+
+	var full, narrow computeStatsOutput
+	require.Zero(t, runComputeStatsCmd(t, &full, cat, &ComputeStatsCmd{TableID: "db.events"}))
+	require.Zero(t, runComputeStatsCmd(t, &narrow, cat, &ComputeStatsCmd{
+		TableID: "db.events",
+		Columns: []string{"category"},
+	}))
+
+	require.Len(t, narrow.results, 1)
+	assert.Equal(t, map[string]int64{"category": 3}, ndvByColumn(narrow.results[0]))
+	assert.NotEqual(t, full.results[0].StatisticsPath, narrow.results[0].StatisticsPath)
+
+	var files []table.StatisticsFile
+	for sf := range cat.meta.Statistics() {
+		files = append(files, sf)
+	}
+	require.Len(t, files, 1)
+	assert.Equal(t, narrow.results[0].StatisticsPath, files[0].StatisticsPath)
+	require.Len(t, files[0].BlobMetadata, 1)
+	assert.Equal(t, []int32{2}, files[0].BlobMetadata[0].Fields)
+}
+
+// The ParseInt cause is kept so syntax and range failures stay distinguishable.
+func TestBuildComputeStatsResultKeepsNDVParseCause(t *testing.T) {
+	tests := []struct {
+		ndv  string
+		want error
+	}{
+		{ndv: "many", want: strconv.ErrSyntax},
+		{ndv: "99999999999999999999", want: strconv.ErrRange},
+	}
+	for _, tt := range tests {
+		t.Run(tt.ndv, func(t *testing.T) {
+			blob := fmt.Sprintf(`{"type": "apache-datasketches-theta-v1", "snapshot-id": 2000, "sequence-number": 2, "fields": [1], "properties": {"ndv": %q}}`, tt.ndv)
+			_, err := buildComputeStatsResult(computeStatsTestTable(t, blob), 2000)
+			require.ErrorIs(t, err, tt.want)
+		})
+	}
 }

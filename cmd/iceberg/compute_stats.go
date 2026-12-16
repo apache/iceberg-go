@@ -24,6 +24,7 @@ import (
 	"os"
 	"strconv"
 
+	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/table"
 	"github.com/pterm/pterm"
@@ -45,6 +46,14 @@ type ComputeStatsResult struct {
 }
 
 func runComputeStats(ctx context.Context, output Output, cat catalog.Catalog, cmd *ComputeStatsCmd) {
+	// WriteStatistics treats snapshot ID 0 as the current snapshot, so an
+	// explicit 0 would commit statistics for a snapshot the user did not name.
+	if cmd.SnapshotID != nil && *cmd.SnapshotID <= 0 {
+		output.Error(fmt.Errorf("%w: --snapshot-id must be positive, got %d",
+			iceberg.ErrInvalidArgument, *cmd.SnapshotID))
+		osExit(1)
+	}
+
 	tbl := loadTable(ctx, output, cat, cmd.TableID)
 
 	// Resolve the snapshot before committing. A commit retry rebases onto the
@@ -101,7 +110,7 @@ func buildComputeStatsResult(tbl *table.Table, snapshotID int64) (ComputeStatsRe
 			fieldID := bm.Fields[0]
 			ndv, err := strconv.ParseInt(bm.Properties["ndv"], 10, 64)
 			if err != nil {
-				return result, fmt.Errorf("statistics blob for field %d has invalid ndv %q", fieldID, bm.Properties["ndv"])
+				return result, fmt.Errorf("statistics blob for field %d has invalid ndv %q: %w", fieldID, bm.Properties["ndv"], err)
 			}
 			column, ok := schema.FindColumnName(int(fieldID))
 			if !ok {
