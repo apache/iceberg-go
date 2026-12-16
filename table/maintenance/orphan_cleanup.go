@@ -194,9 +194,9 @@ func WithEqualAuthorities(authorities map[string]string) OrphanCleanupOption {
 // against metadata, statistics, and snapshots committed after planning instead
 // of returning ErrStaleOrphanCleanupPlan. It applies to DeleteOrphanFiles and
 // ExecuteOrphanCleanup and has no effect on PlanOrphanFiles or dry runs. When
-// enabled and the refreshed table's metadata location advances with the same
-// non-zero TableUUID, same table location and properties, gc.enabled=true, and
-// complete snapshot history, cleanup inspects only newly committed metadata,
+// enabled and the refreshed table's metadata changes with the same non-zero
+// TableUUID, same table location and properties, gc.enabled=true, and complete
+// snapshot history, cleanup inspects only newly committed metadata,
 // statistics, and snapshots and deletes only the remaining unreferenced orphans.
 func WithReconcileConcurrentCommits() OrphanCleanupOption {
 	return func(cfg *orphanCleanupConfig) {
@@ -294,7 +294,7 @@ type OrphanCleanupPlan struct {
 	totalSizeBytes        int64
 	cutoff                time.Time
 	tableUUID             uuid.UUID
-	metadataWithoutUUID   table.Metadata
+	plannedMetadata       table.Metadata
 	metadataLocation      string
 	tableLocation         string
 	storageRouting        storageRoutingIdentity
@@ -490,11 +490,20 @@ func executeOrphanCleanupPlan(ctx context.Context, tbl *table.Table, plan Orphan
 			ErrStaleOrphanCleanupPlan, plan.tableUUID, currentUUID)
 	}
 
-	metadataChanged := refreshed.MetadataLocation() != plan.metadataLocation
+	locationChanged := refreshed.MetadataLocation() != plan.metadataLocation
+	metadataChanged := locationChanged || plan.plannedMetadata == nil || !plan.plannedMetadata.Equals(refreshed.Metadata())
 	if metadataChanged {
 		if !cfg.reconcileConcurrentCommits {
-			return OrphanCleanupResult{}, fmt.Errorf("%w: metadata location changed from %q to %q",
-				ErrStaleOrphanCleanupPlan, plan.metadataLocation, refreshed.MetadataLocation())
+			if locationChanged {
+				return OrphanCleanupResult{}, fmt.Errorf("%w: metadata location changed from %q to %q",
+					ErrStaleOrphanCleanupPlan, plan.metadataLocation, refreshed.MetadataLocation())
+			}
+			if plan.tableUUID == (uuid.UUID{}) {
+				return OrphanCleanupResult{}, fmt.Errorf("%w: table metadata changed without a UUID", ErrStaleOrphanCleanupPlan)
+			}
+
+			return OrphanCleanupResult{}, fmt.Errorf("%w: table metadata changed at %q",
+				ErrStaleOrphanCleanupPlan, plan.metadataLocation)
 		}
 		if plan.tableUUID == (uuid.UUID{}) {
 			return OrphanCleanupResult{}, fmt.Errorf("%w: cannot reconcile concurrent commits for table without a UUID", ErrStaleOrphanCleanupPlan)
@@ -518,11 +527,6 @@ func executeOrphanCleanupPlan(ctx context.Context, tbl *table.Table, plan Orphan
 				)
 			}
 		}
-	} else if plan.tableUUID == (uuid.UUID{}) &&
-		(plan.metadataWithoutUUID == nil || !plan.metadataWithoutUUID.Equals(refreshed.Metadata())) {
-		// Format v1 metadata may have no UUID. The metadata location alone
-		// cannot confirm that a legacy catalog still points to the same state.
-		return OrphanCleanupResult{}, fmt.Errorf("%w: table metadata changed without a UUID", ErrStaleOrphanCleanupPlan)
 	}
 
 	if plan.storageRouting != initialStorageRoutingIdentity(refreshed) {
@@ -766,9 +770,7 @@ func planOrphanFiles(ctx context.Context, tbl *table.Table, cfg *orphanCleanupCo
 	}
 	plan.cutoff = cutoff
 	plan.tableUUID = tbl.Metadata().TableUUID()
-	if plan.tableUUID == (uuid.UUID{}) {
-		plan.metadataWithoutUUID = tbl.Metadata()
-	}
+	plan.plannedMetadata = tbl.Metadata()
 	plan.metadataLocation = tbl.MetadataLocation()
 	plan.tableLocation = tbl.Metadata().Location()
 	plan.storageRouting = storageRouting

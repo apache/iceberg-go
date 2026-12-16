@@ -3325,7 +3325,13 @@ func (m *metadataV1) Equals(other Metadata) bool {
 		return true
 	}
 
-	return m.Schema.Equals(rhs.Schema) && slices.EqualFunc(m.Partition, rhs.Partition, func(a, b iceberg.PartitionField) bool {
+	if m == nil || rhs == nil {
+		return false
+	}
+
+	schemaEqual := m.Schema == rhs.Schema || (m.Schema != nil && m.Schema.Equals(rhs.Schema))
+
+	return schemaEqual && slices.EqualFunc(m.Partition, rhs.Partition, func(a, b iceberg.PartitionField) bool {
 		return a.Equals(b)
 	}) && m.commonMetadata.Equals(&rhs.commonMetadata)
 }
@@ -3472,6 +3478,10 @@ func (m *metadataV2) Equals(other Metadata) bool {
 		return true
 	}
 
+	if m == nil || rhs == nil {
+		return false
+	}
+
 	return m.LastSeqNum == rhs.LastSeqNum &&
 		m.commonMetadata.Equals(&rhs.commonMetadata)
 }
@@ -3587,6 +3597,10 @@ func (m *metadataV3) Equals(other Metadata) bool {
 
 	if m == rhs {
 		return true
+	}
+
+	if m == nil || rhs == nil {
+		return false
 	}
 
 	return m.LastSeqNum == rhs.LastSeqNum &&

@@ -1499,3 +1499,103 @@ func TestReconcileConcurrentCommitsEnforcesSafetyGuards(t *testing.T) {
 		})
 	}
 }
+
+func TestExecuteOrphanCleanupDetectsMetadataChangeAtSameLocation(t *testing.T) {
+	ctx := t.Context()
+	fs := iceio.NewMemFS()
+	const location = "mem://stale-plan/same-location"
+	const newlyLivePath = location + "/data/newly-live.parquet"
+	const orphanPath = location + "/data/orphan.parquet"
+
+	tbl, catalog := newOrphanCleanupTestTable(t, fs, "same_location", location)
+	require.NotEqual(t, uuid.UUID{}, tbl.Metadata().TableUUID())
+	require.NoError(t, fs.WriteFile(ctx, newlyLivePath, []byte("data")))
+	require.NoError(t, fs.WriteFile(ctx, orphanPath, []byte("orphan")))
+
+	plan, err := PlanOrphanFiles(ctx, tbl,
+		WithCleanupLocation(location+"/data"),
+		WithCleanupFilesOlderThan(0),
+	)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{newlyLivePath, orphanPath}, plan.Files())
+
+	commitTestDataFile(t, ctx, tbl, newlyLivePath, int64(len("data")))
+	catalog.location = tbl.MetadataLocation()
+
+	_, err = ExecuteOrphanCleanup(ctx, tbl, plan)
+	require.ErrorIs(t, err, ErrStaleOrphanCleanupPlan)
+	require.ErrorContains(t, err, "table metadata changed at")
+	requireFilesExist(t, ctx, fs, newlyLivePath, orphanPath)
+
+	result, err := ExecuteOrphanCleanup(ctx, tbl, plan, WithReconcileConcurrentCommits())
+	require.NoError(t, err)
+	require.Equal(t, []string{orphanPath}, result.DeletedFiles)
+	require.Equal(t, []OrphanFile{{Path: orphanPath, SizeBytes: int64(len("orphan"))}}, result.OrphanFiles)
+	require.Equal(t, int64(len("orphan")), result.TotalSizeBytes)
+
+	_, err = fs.Open(ctx, orphanPath)
+	require.ErrorIs(t, err, stdfs.ErrNotExist)
+	requireFilesExist(t, ctx, fs, newlyLivePath)
+}
+
+func TestExecuteOrphanCleanupV1WithoutSingularSchema(t *testing.T) {
+	ctx := t.Context()
+	fs := iceio.NewMemFS()
+	const location = "mem://stale-plan/v1-no-singular-schema"
+	const metadataLocation = location + "/metadata/v1.metadata.json"
+	const orphanPath = location + "/data/orphan.parquet"
+
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+	)
+	metaWithSchema, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, location,
+		iceberg.Properties{table.PropertyFormatVersion: "1"})
+	require.NoError(t, err)
+
+	withSingularSchemaJSON, err := json.Marshal(metaWithSchema)
+	require.NoError(t, err)
+
+	var object map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(withSingularSchemaJSON, &object))
+	require.Contains(t, object, "schemas")
+	require.Contains(t, object, "current-schema-id")
+	require.Contains(t, object, "schema")
+	delete(object, "schema")
+
+	withoutSingularSchemaJSON, err := json.Marshal(object)
+	require.NoError(t, err)
+
+	plannedMeta, err := table.ParseMetadataBytes(withoutSingularSchemaJSON)
+	require.NoError(t, err)
+
+	fsF := testFSF(fs)
+	catalog := &orphanCleanupTestCatalog{metadata: plannedMeta, location: metadataLocation, fsF: fsF}
+	tbl := table.New(table.Identifier{"db", "v1_no_schema"}, plannedMeta, metadataLocation, fsF, catalog)
+	require.NoError(t, fs.WriteFile(ctx, orphanPath, []byte("orphan")))
+
+	plan, err := PlanOrphanFiles(ctx, tbl, WithCleanupFilesOlderThan(0))
+	require.NoError(t, err)
+	require.Equal(t, []string{orphanPath}, plan.Files())
+
+	var deleted []string
+	deleteFile := WithCleanupDeleteFunc(func(_ context.Context, path string) error {
+		deleted = append(deleted, path)
+
+		return nil
+	})
+
+	refreshedSame, err := table.ParseMetadataBytes(withoutSingularSchemaJSON)
+	require.NoError(t, err)
+	catalog.metadata = refreshedSame
+	_, err = ExecuteOrphanCleanup(ctx, tbl, plan, deleteFile)
+	require.NoError(t, err)
+	require.Equal(t, []string{orphanPath}, deleted)
+
+	refreshedWithSchema, err := table.ParseMetadataBytes(withSingularSchemaJSON)
+	require.NoError(t, err)
+	catalog.metadata = refreshedWithSchema
+	_, err = ExecuteOrphanCleanup(ctx, tbl, plan, deleteFile)
+	require.ErrorIs(t, err, ErrStaleOrphanCleanupPlan)
+	require.ErrorContains(t, err, "table metadata changed at")
+	require.Equal(t, []string{orphanPath}, deleted)
+}
