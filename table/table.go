@@ -61,13 +61,13 @@ import (
 // changes whether a non-main commit branch or a ref checked or modified by a
 // later non-expiration operation is removed.
 //
-// These failures do not: a commit branch that became a tag, a replaced table,
-// a diverged base snapshot, files to rewrite that a concurrent commit removed,
-// disabled GC for snapshot expiry, or a staged update that cannot apply after
-// refresh without a conflict reported by the metadata builder.
-// An ErrCommitFailed retry loop stops on these failures. ErrDataFilesMissing,
-// returned on any attempt when a delete references data files that are
-// missing, does not match either.
+// These failures do not: an unpinned commit branch that became a tag, a ref
+// type change at the same snapshot ID, a replaced table, a diverged base
+// snapshot, files to rewrite that a concurrent commit removed, disabled GC for
+// snapshot expiry, or a staged update that cannot apply after refresh without
+// a conflict reported by the metadata builder. An ErrCommitFailed retry loop
+// stops on these failures. ErrDataFilesMissing, returned on any attempt when a
+// delete references data files that are missing, does not match either.
 var ErrCommitFailed = errors.New("commit failed, refresh and try again")
 
 // ErrCommitRejected means the catalog rejected a commit without writing

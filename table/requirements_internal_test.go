@@ -80,4 +80,10 @@ func TestAssertTagRefSnapshotID(t *testing.T) {
 		err := assertRefTypeSnapshotID("test", new(int64(3051729675574597004)), TagRef).Validate(meta)
 		require.NoError(t, err)
 	})
+
+	t.Run("mismatched snapshot id precedes type mismatch", func(t *testing.T) {
+		err := assertRefTypeSnapshotID(MainBranch, new(int64(999)), TagRef).Validate(meta)
+		require.ErrorIs(t, err, ErrCommitFailed)
+		assert.ErrorContains(t, err, "has changed")
+	})
 }

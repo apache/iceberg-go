@@ -327,6 +327,10 @@ func (a *assertRefSnapshotID) Validate(meta Metadata) error {
 	}
 
 	if r != nil {
+		if a.SnapshotID != nil && r.SnapshotID != *a.SnapshotID {
+			return requirementFailed("requirement failed: %s %q has changed: expected id %d, found %d", r.Type, a.Ref, *a.SnapshotID, r.SnapshotID)
+		}
+
 		if a.expectedType != "" && r.Type != a.expectedType {
 			if a.expectedType == BranchRef {
 				return fmt.Errorf("requirement failed: ref %q is a %s; tags cannot be transaction targets", a.Ref, r.Type)
@@ -337,10 +341,6 @@ func (a *assertRefSnapshotID) Validate(meta Metadata) error {
 
 		if a.SnapshotID == nil {
 			return requirementFailed("requirement failed: %s %q was created concurrently", r.Type, a.Ref)
-		}
-
-		if r.SnapshotID != *a.SnapshotID {
-			return requirementFailed("requirement failed: %s %q has changed: expected id %d, found %d", r.Type, a.Ref, *a.SnapshotID, r.SnapshotID)
 		}
 	} else if a.SnapshotID != nil {
 		return requirementFailed("requirement failed: branch or tag %q is missing, expected %d", a.Ref, *a.SnapshotID)

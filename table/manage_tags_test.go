@@ -402,19 +402,53 @@ func TestTagConcurrencyConflicts(t *testing.T) {
 		}
 	})
 
-	t.Run("rename branch absent destination created as tag fails with ErrCommitFailed", func(t *testing.T) {
-		current := buildPeerMeta(t, base, func(b *MetadataBuilder) error { return b.SetSnapshotRef("review", 300, TagRef) })
-		cat := &localRejectCatalog{headTrackingCatalog: headTrackingCatalog{metadata: current}}
-		tbl := New(Identifier{"db", "rename-dest-tag"}, base, "metadata.json", func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, cat)
-		tx := tbl.NewTransaction()
-		require.NoError(t, tx.RenameBranch("qa", "review"))
-		_, err := tx.Commit(t.Context())
-		require.ErrorIs(t, err, ErrCommitFailed)
-		require.ErrorIs(t, err, ErrTransactionUnusable)
-		require.NotErrorIs(t, err, ErrCommitRejected)
-		assert.ErrorContains(t, err, "was created concurrently")
-		assert.NotContains(t, err.Error(), "tags cannot be transaction targets")
-		assert.Equal(t, int32(1), cat.attempts.Load())
+	t.Run("local catalog ref conflicts return ErrCommitFailed", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			peer    func(*MetadataBuilder) error
+			stage   func(*Transaction) error
+			wantMsg string
+		}{
+			{
+				"rename branch absent destination created as tag",
+				func(b *MetadataBuilder) error { return b.SetSnapshotRef("review", 300, TagRef) },
+				func(tx *Transaction) error { return tx.RenameBranch("qa", "review") },
+				"was created concurrently",
+			},
+			{
+				"replace tag swapped to branch at different snapshot",
+				func(b *MetadataBuilder) error { return b.SetSnapshotRef("release", 100, BranchRef) },
+				func(tx *Transaction) error { return tx.ReplaceTag("release", 200) },
+				"has changed",
+			},
+			{
+				"remove tag swapped to branch at different snapshot",
+				func(b *MetadataBuilder) error { return b.SetSnapshotRef("release", 100, BranchRef) },
+				func(tx *Transaction) error { return tx.RemoveTag("release") },
+				"has changed",
+			},
+			{
+				"rename branch swapped to tag at different snapshot",
+				func(b *MetadataBuilder) error { return b.SetSnapshotRef("qa", 200, TagRef) },
+				func(tx *Transaction) error { return tx.RenameBranch("qa", "review") },
+				"has changed",
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				current := buildPeerMeta(t, base, tc.peer)
+				cat := &localRejectCatalog{headTrackingCatalog: headTrackingCatalog{metadata: current}}
+				tbl := New(Identifier{"db", "local-conflict"}, base, "metadata.json", func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, cat)
+				tx := tbl.NewTransaction()
+				require.NoError(t, tc.stage(tx))
+				_, err := tx.Commit(t.Context())
+				require.ErrorIs(t, err, ErrCommitFailed)
+				require.ErrorIs(t, err, ErrTransactionUnusable)
+				require.NotErrorIs(t, err, ErrCommitRejected)
+				assert.ErrorContains(t, err, tc.wantMsg)
+				assert.NotContains(t, err.Error(), "tags cannot be transaction targets")
+				assert.Equal(t, int32(1), cat.attempts.Load())
+			})
+		}
 	})
 }
 
