@@ -43,9 +43,9 @@ import (
 // snapshot. The data files carry lineage for reinserted rows and leave it
 // unassigned for fresh inserts.
 //
-// Reinsert preserves a supplied _last_updated_sequence_number for unchanged
-// rows. A missing or null value inherits the new snapshot's sequence number
-// for modified rows. Insert always uses the new snapshot's sequence number.
+// Reinsert treats rows as modified and assigns the new snapshot's sequence
+// number. Use ReinsertUnchanged for rows that move to a new file without being
+// modified. Insert also assigns the new snapshot's sequence number.
 //
 // Memory model: Reinsert and Insert retain each batch and accumulate them in
 // memory until [PositionDeltaWriter.Close] flushes everything to Parquet in a
@@ -57,7 +57,8 @@ import (
 // Usage:
 //
 //	w, err := table.NewPositionDeltaWriter(tbl)
-//	w.Reinsert(survivorBatch)  // include _row_id and the original sequence for unchanged rows
+//	w.Reinsert(updatedBatch)          // preserves _row_id; assigns the new sequence
+//	w.ReinsertUnchanged(survivorBatch) // preserves _row_id and the original sequence
 //	w.Insert(freshBatch)       // batch without _row_id (writer appends nulls)
 //	dataFiles, err := w.Close(ctx)
 type PositionDeltaWriter struct {
@@ -71,6 +72,8 @@ type PositionDeltaWriter struct {
 
 	// reinsertBatches hold records with explicit _row_id values (preserving lineage).
 	reinsertBatches []arrow.RecordBatch
+	// unchangedBatches hold rows whose row ID and update sequence are preserved.
+	unchangedBatches []arrow.RecordBatch
 	// insertBatches hold fresh records without lineage.
 	insertBatches []arrow.RecordBatch
 
@@ -102,16 +105,28 @@ func NewPositionDeltaWriter(tbl *Table, opts ...WriteRecordOption) (*PositionDel
 	}, nil
 }
 
-// Reinsert adds survivor rows that preserve their original _row_id. The batch
-// MUST contain a _row_id column (field name "_row_id") with non-null int64
-// values representing the preserved row identities. Include
-// _last_updated_sequence_number for unchanged rows. Null or missing sequence
-// values mark modified rows and inherit the new snapshot's sequence number.
+// Reinsert adds rows that preserve their original _row_id and are treated as
+// modified. The batch MUST contain a _row_id column (field name "_row_id")
+// with non-null int64 values. Any _last_updated_sequence_number column in the
+// batch is ignored, so the new snapshot's sequence number is assigned. Use
+// [PositionDeltaWriter.ReinsertUnchanged] for rows moved without modification.
 //
 // Per the Iceberg spec, only position-delete rewrites and CoW can preserve
 // lineage. Equality deletes cannot preserve lineage because the engine writes
 // without reading old identity.
 func (w *PositionDeltaWriter) Reinsert(batch arrow.RecordBatch) error {
+	return w.reinsert(batch, false)
+}
+
+// ReinsertUnchanged adds rows moved to a new data file without modification.
+// The batch MUST contain non-null int64 _row_id and
+// _last_updated_sequence_number columns. Both values are preserved, as
+// required by the Iceberg spec's Row lineage assignment rules.
+func (w *PositionDeltaWriter) ReinsertUnchanged(batch arrow.RecordBatch) error {
+	return w.reinsert(batch, true)
+}
+
+func (w *PositionDeltaWriter) reinsert(batch arrow.RecordBatch, unchanged bool) error {
 	if w.closed {
 		return fmt.Errorf("%w: writer is already closed", ErrInvalidOperation)
 	}
@@ -130,12 +145,28 @@ func (w *PositionDeltaWriter) Reinsert(batch arrow.RecordBatch) error {
 		return fmt.Errorf("%w: Reinsert batch %s column must not contain null values",
 			iceberg.ErrInvalidArgument, iceberg.RowIDColumnName)
 	}
-	if _, _, err := lineageColumnIndex(batch.Schema(), iceberg.LastUpdatedSequenceNumberColumnName); err != nil {
+
+	seqIndex, seqFound, err := lineageColumnIndex(batch.Schema(), iceberg.LastUpdatedSequenceNumberColumnName)
+	if err != nil {
 		return err
+	}
+	if unchanged {
+		if !seqFound {
+			return fmt.Errorf("%w: ReinsertUnchanged batch must contain %s column",
+				iceberg.ErrInvalidArgument, iceberg.LastUpdatedSequenceNumberColumnName)
+		}
+		if batch.Column(seqIndex).NullN() > 0 {
+			return fmt.Errorf("%w: ReinsertUnchanged batch %s column must not contain null values",
+				iceberg.ErrInvalidArgument, iceberg.LastUpdatedSequenceNumberColumnName)
+		}
 	}
 
 	batch.Retain()
-	w.reinsertBatches = append(w.reinsertBatches, batch)
+	if unchanged {
+		w.unchangedBatches = append(w.unchangedBatches, batch)
+	} else {
+		w.reinsertBatches = append(w.reinsertBatches, batch)
+	}
 
 	return nil
 }
@@ -189,12 +220,15 @@ func (w *PositionDeltaWriter) Close(ctx context.Context) ([]iceberg.DataFile, er
 		for _, b := range w.reinsertBatches {
 			b.Release()
 		}
+		for _, b := range w.unchangedBatches {
+			b.Release()
+		}
 		for _, b := range w.insertBatches {
 			b.Release()
 		}
 	}()
 
-	if len(w.reinsertBatches) == 0 && len(w.insertBatches) == 0 {
+	if len(w.reinsertBatches) == 0 && len(w.unchangedBatches) == 0 && len(w.insertBatches) == 0 {
 		return nil, nil
 	}
 
@@ -225,26 +259,66 @@ func (w *PositionDeltaWriter) Close(ctx context.Context) ([]iceberg.DataFile, er
 	return result, nil
 }
 
-// buildUnifiedIterator adds nulls for lineage columns absent from each batch.
+// buildUnifiedIterator assigns the new update sequence to modified reinserted
+// rows, preserves lineage for unchanged rows, and adds null lineage to inserts.
 // WriteRecords owns the yielded references, including when it stops early.
 func (w *PositionDeltaWriter) buildUnifiedIterator() iter.Seq2[arrow.RecordBatch, error] {
 	return func(yield func(arrow.RecordBatch, error) bool) {
 		alloc := memory.NewGoAllocator()
 
-		for _, batches := range [][]arrow.RecordBatch{w.reinsertBatches, w.insertBatches} {
-			for _, batch := range batches {
-				enriched, err := appendNullLineageColumns(alloc, batch)
-				if err != nil {
-					yield(nil, err)
+		for _, batch := range w.reinsertBatches {
+			enriched, err := nullLastUpdatedSequenceNumber(alloc, batch)
+			if err != nil {
+				yield(nil, err)
 
-					return
-				}
-				if !yield(enriched, nil) {
-					return
-				}
+				return
+			}
+			if !yield(enriched, nil) {
+				return
+			}
+		}
+
+		for _, batch := range w.unchangedBatches {
+			batch.Retain()
+			if !yield(batch, nil) {
+				return
+			}
+		}
+
+		for _, batch := range w.insertBatches {
+			enriched, err := appendNullLineageColumns(alloc, batch)
+			if err != nil {
+				yield(nil, err)
+
+				return
+			}
+			if !yield(enriched, nil) {
+				return
 			}
 		}
 	}
+}
+
+// nullLastUpdatedSequenceNumber replaces a batch's update sequence with nulls.
+func nullLastUpdatedSequenceNumber(alloc memory.Allocator, batch arrow.RecordBatch) (arrow.RecordBatch, error) {
+	seqIndex, found, err := lineageColumnIndex(batch.Schema(), iceberg.LastUpdatedSequenceNumberColumnName)
+	if err != nil {
+		return nil, err
+	}
+	if !found {
+		return appendNullLineageColumns(alloc, batch)
+	}
+
+	bldr := array.NewInt64Builder(alloc)
+	defer bldr.Release()
+	bldr.AppendNulls(int(batch.NumRows()))
+	nullCol := bldr.NewArray()
+	defer nullCol.Release()
+
+	cols := slices.Clone(batch.Columns())
+	cols[seqIndex] = nullCol
+
+	return array.NewRecordBatch(batch.Schema(), cols, batch.NumRows()), nil
 }
 
 // appendNullLineageColumns returns a retained batch with both lineage columns.

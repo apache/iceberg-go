@@ -26,7 +26,9 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
+	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
+	"github.com/apache/iceberg-go/table/dv"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -59,7 +61,8 @@ func TestPositionDeltaWriter_ReinsertPreservesRowID(t *testing.T) {
 
 	// Create a PositionDeltaWriter and stage:
 	//   - Reinsert(id=1, _row_id=0) — survivor with updated value.
-	//   - Reinsert(id=2, _row_id=1) — unchanged survivor.
+	//   - Reinsert(id=2, _row_id=1) — unchanged value, passed through Reinsert
+	//     to focus this test on row ID preservation.
 	//   - Insert(id=99) — fresh row, gets synthesized _row_id at read time.
 	w, err := table.NewPositionDeltaWriter(tbl)
 	require.NoError(t, err)
@@ -157,26 +160,14 @@ func TestPositionDeltaWriter_PreservesUpdateSequences(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, files, 1)
 
-	schema := arrow.NewSchema([]arrow.Field{
-		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
-		{Name: "data", Type: arrow.BinaryTypes.String, Nullable: true},
-		{Name: iceberg.RowIDColumnName, Type: arrow.PrimitiveTypes.Int64, Nullable: true},
-		{Name: iceberg.LastUpdatedSequenceNumberColumnName, Type: arrow.PrimitiveTypes.Int64, Nullable: true},
-	}, nil)
-	builder := array.NewRecordBuilder(mem, schema)
-	defer builder.Release()
-	builder.Field(0).(*array.Int64Builder).AppendValues([]int64{1, 2}, nil)
-	builder.Field(1).(*array.StringBuilder).AppendValues([]string{"updated", "b"}, nil)
-	builder.Field(2).(*array.Int64Builder).AppendValues([]int64{0, 1}, nil)
-	seq := builder.Field(3).(*array.Int64Builder)
-	seq.AppendNull()
-	seq.Append(originalSeq)
-	reinsert := builder.NewRecordBatch()
-	defer reinsert.Release()
-
 	writer, err := table.NewPositionDeltaWriter(tbl)
 	require.NoError(t, err)
-	require.NoError(t, writer.Reinsert(reinsert))
+	updated := buildReinsertBatchWithSequence(mem, []int64{1}, []string{"updated"}, []int64{0}, []int64{originalSeq})
+	defer updated.Release()
+	unchanged := buildReinsertBatchWithSequence(mem, []int64{2}, []string{"b"}, []int64{1}, []int64{originalSeq})
+	defer unchanged.Release()
+	require.NoError(t, writer.Reinsert(updated))
+	require.NoError(t, writer.ReinsertUnchanged(unchanged))
 	insert := buildInsertBatch(mem, []int64{3}, []string{"new"})
 	defer insert.Release()
 	require.NoError(t, writer.Insert(insert))
@@ -196,6 +187,99 @@ func TestPositionDeltaWriter_PreservesUpdateSequences(t *testing.T) {
 	require.Greater(t, newSeq, originalSeq)
 	require.Equal(t, map[int64]int64{1: newSeq, 2: originalSeq, 3: newSeq},
 		readLineageColumnByID(t, ctx, tbl, iceberg.LastUpdatedSequenceNumberColumnName))
+}
+
+func TestPositionDeltaWriter_E2ESequenceSemantics(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		moveUnchangedRow bool
+	}{
+		{name: "modified row uses new sequence"},
+		{name: "unchanged moved row keeps sequence", moveUnchangedRow: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			mem := memory.DefaultAllocator
+			tbl := newV3RowLineageTestTable(t)
+			dataSchema := arrow.NewSchema([]arrow.Field{
+				{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+				{Name: "data", Type: arrow.BinaryTypes.String, Nullable: true},
+			}, nil)
+			initial, err := array.TableFromJSON(mem, dataSchema, []string{
+				`[{"id":1,"data":"before"},{"id":2,"data":"untouched"}]`,
+			})
+			require.NoError(t, err)
+			defer initial.Release()
+			tbl, err = tbl.Append(ctx, array.NewTableReader(initial, -1), nil)
+			require.NoError(t, err)
+			oldSeq := tbl.CurrentSnapshot().SequenceNumber
+
+			files, err := planFilesAll(ctx, tbl)
+			require.NoError(t, err)
+			require.Len(t, files, 1)
+			rowIDs := readRowIDsByID(t, ctx, tbl)
+			sequences := readLineageColumnByID(t, ctx, tbl, iceberg.LastUpdatedSequenceNumberColumnName)
+
+			writer, err := table.NewPositionDeltaWriter(tbl)
+			require.NoError(t, err)
+			updated := buildReinsertBatchWithSequence(mem, []int64{1}, []string{"after"},
+				[]int64{rowIDs[1]}, []int64{sequences[1]})
+			defer updated.Release()
+			// The scan sequence is intentionally supplied; Reinsert treats the row as modified.
+			require.NoError(t, writer.Reinsert(updated))
+
+			positions := []int64{0}
+			if tc.moveUnchangedRow {
+				unchanged := buildReinsertBatchWithSequence(mem, []int64{2}, []string{"untouched"},
+					[]int64{rowIDs[2]}, []int64{sequences[2]})
+				defer unchanged.Release()
+				require.NoError(t, writer.ReinsertUnchanged(unchanged))
+				positions = append(positions, 1)
+			}
+
+			dataFiles, err := writer.Close(ctx)
+			require.NoError(t, err)
+			require.NotEmpty(t, dataFiles)
+
+			deletes := dv.NewDVWriter(iceio.LocalFS{}, func(specID int32) *iceberg.PartitionSpec {
+				return tbl.Metadata().PartitionSpecByID(int(specID))
+			})
+			require.NoError(t, deletes.Add(files[0].FilePath(), positions,
+				int32(files[0].SpecID()), files[0].Partition()))
+			deleteFiles, err := deletes.Flush(ctx, tbl.Location()+"/data/position-delta-"+tc.name+".puffin")
+			require.NoError(t, err)
+			require.Len(t, deleteFiles, 1)
+
+			tx := tbl.NewTransaction()
+			require.NoError(t, tx.NewRowDelta(nil).AddRows(dataFiles...).AddDeletes(deleteFiles...).Commit(ctx))
+			tbl, err = tx.Commit(ctx)
+			require.NoError(t, err)
+			newSeq := tbl.CurrentSnapshot().SequenceNumber
+			require.Greater(t, newSeq, oldSeq)
+			require.Equal(t, map[int64]int64{1: newSeq, 2: oldSeq},
+				readLineageColumnByID(t, ctx, tbl, iceberg.LastUpdatedSequenceNumberColumnName))
+			require.Equal(t, map[int64]int64{1: rowIDs[1], 2: rowIDs[2]}, readRowIDsByID(t, ctx, tbl))
+			require.Equal(t, map[int64]string{1: "after", 2: "untouched"}, readPositionDeltaDataByID(t, ctx, tbl))
+		})
+	}
+}
+
+func readPositionDeltaDataByID(t *testing.T, ctx context.Context, tbl *table.Table) map[int64]string {
+	t.Helper()
+	_, records, err := tbl.Scan().ToArrowRecords(ctx)
+	require.NoError(t, err)
+	dataByID := make(map[int64]string)
+	for rec, err := range records {
+		require.NoError(t, err)
+		ids := rec.Column(rec.Schema().FieldIndices("id")[0]).(*array.Int64)
+		data := rec.Column(rec.Schema().FieldIndices("data")[0]).(*array.String)
+		for i := range int(rec.NumRows()) {
+			dataByID[ids.Value(i)] = data.Value(i)
+		}
+		rec.Release()
+	}
+
+	return dataByID
 }
 
 // buildReinsertBatch creates an Arrow record batch with id, data, and _row_id
@@ -229,6 +313,25 @@ func buildReinsertBatch(mem memory.Allocator, ids []int64, data []string, rowIDs
 	defer rowIDArr.Release()
 
 	return array.NewRecordBatch(schema, []arrow.Array{idArr, dataArr, rowIDArr}, int64(len(ids)))
+}
+
+func buildReinsertBatchWithSequence(mem memory.Allocator, ids []int64, data []string, rowIDs, sequences []int64) arrow.RecordBatch {
+	schema := arrow.NewSchema([]arrow.Field{
+		{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+		{Name: "data", Type: arrow.BinaryTypes.String, Nullable: true},
+		{Name: iceberg.RowIDColumnName, Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+		{Name: iceberg.LastUpdatedSequenceNumberColumnName, Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+	}, nil)
+	builder := array.NewRecordBuilder(mem, schema)
+	defer builder.Release()
+	builder.Field(0).(*array.Int64Builder).AppendValues(ids, nil)
+	for _, value := range data {
+		builder.Field(1).(*array.StringBuilder).Append(value)
+	}
+	builder.Field(2).(*array.Int64Builder).AppendValues(rowIDs, nil)
+	builder.Field(3).(*array.Int64Builder).AppendValues(sequences, nil)
+
+	return builder.NewRecordBatch()
 }
 
 // buildInsertBatch creates an Arrow record batch with id and data columns.
@@ -438,6 +541,45 @@ func TestPositionDeltaWriter_ValidatesUpdateSequenceColumns(t *testing.T) {
 			}
 			require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
 			require.ErrorContains(t, err, tc.wantError)
+		})
+	}
+}
+
+func TestPositionDeltaWriter_ReinsertUnchangedRequiresSequence(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		includeSeq  bool
+		wantErrText string
+	}{
+		{name: "missing sequence", wantErrText: "must contain " + iceberg.LastUpdatedSequenceNumberColumnName},
+		{name: "null sequence", includeSeq: true, wantErrText: "must not contain null values"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fields := []arrow.Field{
+				{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+				{Name: iceberg.RowIDColumnName, Type: arrow.PrimitiveTypes.Int64, Nullable: false},
+			}
+			if tc.includeSeq {
+				fields = append(fields, arrow.Field{
+					Name: iceberg.LastUpdatedSequenceNumberColumnName,
+					Type: arrow.PrimitiveTypes.Int64, Nullable: true,
+				})
+			}
+			builder := array.NewRecordBuilder(memory.DefaultAllocator, arrow.NewSchema(fields, nil))
+			defer builder.Release()
+			builder.Field(0).(*array.Int64Builder).Append(1)
+			builder.Field(1).(*array.Int64Builder).Append(1)
+			if tc.includeSeq {
+				builder.Field(2).(*array.Int64Builder).AppendNull()
+			}
+			batch := builder.NewRecordBatch()
+			defer batch.Release()
+
+			writer, err := table.NewPositionDeltaWriter(newV3RowLineageTestTable(t))
+			require.NoError(t, err)
+			err = writer.ReinsertUnchanged(batch)
+			require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+			require.ErrorContains(t, err, tc.wantErrText)
 		})
 	}
 }
