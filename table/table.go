@@ -1676,8 +1676,8 @@ func WithScanPlanningIOProperties(props iceberg.Properties) Option {
 }
 
 // WithScanPlanningIOPropertiesFrom copies src's scan-planning FileIO/catalog
-// properties when rebuilding a table without reloading metadata. A nil source
-// leaves the properties unchanged.
+// properties verbatim, including their absence, when rebuilding a table without
+// reloading metadata. A nil source leaves the properties unchanged.
 func WithScanPlanningIOPropertiesFrom(src *Table) Option {
 	if src == nil {
 		return noopTableOption

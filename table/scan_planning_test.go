@@ -893,6 +893,45 @@ func TestWithScanPlanningIOPropertiesFrom(t *testing.T) {
 		require.NoError(t, err)
 		assert.Equal(t, iceberg.Properties{"s3.region": "us-west-2"}, planner.receivedRequest.FileIOProperties)
 	})
+
+	t.Run("commit preserves scanPlanningIOProps", func(t *testing.T) {
+		t.Parallel()
+
+		metadata, err := createTestMetadata(nil, nil)
+		require.NoError(t, err)
+		props := iceberg.Properties{"s3.region": "us-west-2", IOManifestCacheEnabledKey: "true"}
+		cat := &committingLabelCatalog{metadata: metadata}
+		tbl := New(Identifier{"db", "tbl"}, metadata, "mem://db/tbl/metadata/v1.metadata.json",
+			func(context.Context) (icebergio.IO, error) { return icebergio.NewMemFS(), nil }, cat,
+			WithScanPlanningIOProperties(props))
+
+		txn := tbl.NewTransaction()
+		require.NoError(t, txn.SetProperties(iceberg.Properties{"k": "v"}))
+		committed, err := txn.Commit(t.Context())
+		require.NoError(t, err)
+
+		assert.Equal(t, props, committed.scanPlanningIOProps)
+		committed.scanPlanningIOProps["s3.region"] = "eu-west-1"
+		assert.Equal(t, props, tbl.scanPlanningIOProps)
+	})
+
+	t.Run("staged table preserves scanPlanningIOProps", func(t *testing.T) {
+		t.Parallel()
+
+		metadata, err := createTestMetadata(nil, nil)
+		require.NoError(t, err)
+		props := iceberg.Properties{"s3.region": "us-west-2", IOManifestCacheEnabledKey: "true"}
+		tbl := New(Identifier{"db", "tbl"}, metadata, "mem://db/tbl/metadata/v1.metadata.json",
+			func(context.Context) (icebergio.IO, error) { return icebergio.NewMemFS(), nil }, nil,
+			WithScanPlanningIOProperties(props))
+
+		staged, err := tbl.NewTransaction().StagedTable()
+		require.NoError(t, err)
+
+		assert.Equal(t, props, staged.scanPlanningIOProps)
+		staged.scanPlanningIOProps["s3.region"] = "eu-west-1"
+		assert.Equal(t, props, tbl.scanPlanningIOProps)
+	})
 }
 
 func TestScanEnforcesPlanningDirective(t *testing.T) {
