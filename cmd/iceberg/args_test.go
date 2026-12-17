@@ -810,6 +810,7 @@ func TestInitCatalogDedicatedFlagsOverrideProperties(t *testing.T) {
 		case "/v1/oauth/tokens":
 			if err := r.ParseForm(); err != nil {
 				http.Error(w, err.Error(), http.StatusBadRequest)
+
 				return
 			}
 			scope = r.PostForm.Get("scope")
