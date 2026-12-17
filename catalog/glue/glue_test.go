@@ -3526,3 +3526,182 @@ func TestGlueCommitTableUsesCatalogAwsConfig(t *testing.T) {
 	assertRecordedConfig(t, awsCfg, recorded)
 	mockGlueSvc.AssertExpectations(t)
 }
+
+type openRecordingFS struct {
+	*iceio.MemFS
+	factoryConfigs []*aws.Config
+	openConfigs    []*aws.Config
+}
+
+func (f *openRecordingFS) Open(ctx context.Context, name string) (iceio.File, error) {
+	f.openConfigs = append(f.openConfigs, awsconfig.FromContext(ctx))
+
+	return f.MemFS.Open(ctx, name)
+}
+
+func TestGlueTableFSUsesCatalogAwsConfig(t *testing.T) {
+	const scheme = "gluetablefsaws"
+	const tableLoc = scheme + "://bucket/test_table"
+	const metadataLoc = tableLoc + "/metadata/00000-00000000-0000-0000-0000-000000000000.metadata.json"
+
+	newRecordingRegistry := func(t *testing.T) (*iceio.Registry, *openRecordingFS) {
+		t.Helper()
+		recFS := &openRecordingFS{MemFS: iceio.NewMemFS()}
+		writeGluePurgeTableMetadata(t, recFS.MemFS, tableLoc, metadataLoc, nil)
+		reg := &iceio.Registry{}
+		require.NoError(t, reg.Register(scheme, func(ctx context.Context, _ *url.URL, _ map[string]string) (iceio.IO, error) {
+			recFS.factoryConfigs = append(recFS.factoryConfigs, awsconfig.FromContext(ctx))
+
+			return recFS, nil
+		}))
+
+		return reg, recFS
+	}
+
+	t.Run("load_fs_refresh_commit_and_register_preserve_catalog_aws_config", func(t *testing.T) {
+		reg, recFS := newRecordingRegistry(t)
+		cat, err := NewCatalog(
+			WithAWSConfig(aws.Config{Region: "cred-regression"}),
+			WithIORegistry(reg),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, cat.Close()) })
+
+		glueTbl := gluePurgeTable(metadataLoc)
+		glueTbl.VersionId = aws.String("1")
+		mockGlueSvc := &mockGlueClient{}
+		mockGlueSvc.On("GetTable", mock.Anything, mock.Anything, mock.Anything).
+			Return(&glue.GetTableOutput{Table: &glueTbl}, nil)
+		mockGlueSvc.On("CreateTable", mock.Anything, mock.Anything, mock.Anything).
+			Return(&glue.CreateTableOutput{}, nil).Once()
+		mockGlueSvc.On("UpdateTable", mock.Anything, mock.Anything, mock.Anything).
+			Run(func(args mock.Arguments) {
+				in := args.Get(1).(*glue.UpdateTableInput)
+				glueTbl.Parameters = in.TableInput.Parameters
+				glueTbl.VersionId = aws.String("2")
+			}).Return(&glue.UpdateTableOutput{}, nil).Once()
+		cat.glueSvc = mockGlueSvc
+
+		tbl, err := cat.LoadTable(t.Context(), TableIdentifier("test_database", "test_table"))
+		require.NoError(t, err)
+		require.Len(t, recFS.factoryConfigs, 1)
+
+		// Subsequent table.FS calls with a bare context must still see the catalog AWS config.
+		_, err = tbl.FS(t.Context())
+		require.NoError(t, err)
+		require.Len(t, recFS.factoryConfigs, 2)
+
+		// Catalog AWS config also takes precedence over an unrelated caller context config.
+		callerCtx := awsconfig.NewContext(t.Context(), &aws.Config{Region: "caller-other"})
+		_, err = tbl.FS(callerCtx)
+		require.NoError(t, err)
+		require.Len(t, recFS.factoryConfigs, 3)
+
+		require.NoError(t, tbl.Refresh(t.Context()))
+		require.Len(t, recFS.factoryConfigs, 4)
+		_, err = tbl.FS(t.Context())
+		require.NoError(t, err)
+		require.Len(t, recFS.factoryConfigs, 5)
+
+		txn := tbl.NewTransaction()
+		require.NoError(t, txn.SetProperties(iceberg.Properties{"k": "v"}))
+		committed, err := txn.Commit(t.Context())
+		require.NoError(t, err)
+		beforeCommittedFS := len(recFS.factoryConfigs)
+		_, err = committed.FS(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, beforeCommittedFS+1, len(recFS.factoryConfigs))
+
+		registered, err := cat.RegisterTable(t.Context(), TableIdentifier("test_database", "test_table"), metadataLoc)
+		require.NoError(t, err)
+		beforeRegisteredFS := len(recFS.factoryConfigs)
+		_, err = registered.FS(t.Context())
+		require.NoError(t, err)
+		require.Equal(t, beforeRegisteredFS+1, len(recFS.factoryConfigs))
+
+		assertRecordedConfig(t, cat.awsCfg, &recFS.factoryConfigs)
+		assertRecordedConfig(t, cat.awsCfg, &recFS.openConfigs)
+		mockGlueSvc.AssertExpectations(t)
+	})
+
+	t.Run("purge_table_uses_catalog_aws_config", func(t *testing.T) {
+		reg, recFS := newRecordingRegistry(t)
+		cat, err := NewCatalog(
+			WithAWSConfig(aws.Config{Region: "cred-regression"}),
+			WithIORegistry(reg),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, cat.Close()) })
+
+		glueTbl := gluePurgeTable(metadataLoc)
+		mockGlueSvc := &mockGlueClient{}
+		mockGlueSvc.On("GetTable", mock.Anything, mock.Anything, mock.Anything).
+			Return(&glue.GetTableOutput{Table: &glueTbl}, nil)
+		mockGlueSvc.On("DeleteTable", mock.Anything, mock.Anything, mock.Anything).
+			Return(&glue.DeleteTableOutput{}, nil).Once()
+		cat.glueSvc = mockGlueSvc
+
+		require.NoError(t, cat.PurgeTable(t.Context(), TableIdentifier("test_database", "test_table")))
+		// LoadTable (initial metadata read) + maintenance.PurgeFiles (tbl.FS).
+		require.GreaterOrEqual(t, len(recFS.factoryConfigs), 2)
+		assertRecordedConfig(t, cat.awsCfg, &recFS.factoryConfigs)
+		assertRecordedConfig(t, cat.awsCfg, &recFS.openConfigs)
+		_, openErr := recFS.MemFS.Open(t.Context(), metadataLoc)
+		require.Error(t, openErr)
+		mockGlueSvc.AssertExpectations(t)
+	})
+
+	t.Run("without_catalog_aws_config_preserves_caller_context", func(t *testing.T) {
+		reg, recFS := newRecordingRegistry(t)
+		callerCfg := &aws.Config{Region: "caller-supplied"}
+		callerCtx := awsconfig.NewContext(t.Context(), callerCfg)
+
+		cat, err := NewCatalog(
+			WithAWSProperties(AWSProperties{"warehouse": scheme + "://bucket"}),
+			WithIORegistry(reg),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, cat.Close()) })
+		require.Nil(t, cat.awsCfg)
+
+		glueTbl := gluePurgeTable(metadataLoc)
+		glueTbl.VersionId = aws.String("1")
+		mockGlueSvc := &mockGlueClient{}
+		mockGlueSvc.On("GetDatabase", mock.Anything, mock.Anything, mock.Anything).
+			Return(federatedDatabaseOutput(""), nil).Once()
+		mockGlueSvc.On("GetTable", mock.Anything, mock.Anything, mock.Anything).
+			Return(&glue.GetTableOutput{Table: &glueTbl}, nil)
+		mockGlueSvc.On("CreateTable", mock.Anything, mock.Anything, mock.Anything).
+			Run(func(args mock.Arguments) {
+				in := args.Get(1).(*glue.CreateTableInput)
+				glueTbl.Parameters = in.TableInput.Parameters
+			}).Return(&glue.CreateTableOutput{}, nil).Twice()
+		mockGlueSvc.On("UpdateTable", mock.Anything, mock.Anything, mock.Anything).
+			Run(func(args mock.Arguments) {
+				in := args.Get(1).(*glue.UpdateTableInput)
+				glueTbl.Parameters = in.TableInput.Parameters
+				glueTbl.VersionId = aws.String("2")
+			}).Return(&glue.UpdateTableOutput{}, nil).Once()
+		cat.glueSvc = mockGlueSvc
+
+		created, err := cat.CreateTable(callerCtx, TableIdentifier("test_database", "test_table"), s3TablesTestSchema())
+		require.NoError(t, err)
+		_, err = created.FS(callerCtx)
+		require.NoError(t, err)
+
+		_, _, err = cat.CommitTable(callerCtx, TableIdentifier("test_database", "test_table"), nil, []table.Update{
+			table.NewSetPropertiesUpdate(iceberg.Properties{"k": "v"}),
+		})
+		require.NoError(t, err)
+
+		registered, err := cat.RegisterTable(callerCtx, TableIdentifier("test_database", "test_table"), metadataLoc)
+		require.NoError(t, err)
+		_, err = registered.FS(callerCtx)
+		require.NoError(t, err)
+
+		require.GreaterOrEqual(t, len(recFS.factoryConfigs), 6)
+		assertRecordedConfig(t, callerCfg, &recFS.factoryConfigs)
+		assertRecordedConfig(t, callerCfg, &recFS.openConfigs)
+		mockGlueSvc.AssertExpectations(t)
+	})
+}
