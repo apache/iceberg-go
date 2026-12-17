@@ -827,6 +827,113 @@ func TestWithScanPlanningDirectiveFrom(t *testing.T) {
 	})
 }
 
+func TestWithScanPlanningIOPropertiesFrom(t *testing.T) {
+	t.Parallel()
+
+	for _, tc := range []struct {
+		name string
+		opts []Option
+		want iceberg.Properties
+	}{
+		{name: "absent", want: nil},
+		{name: "empty", opts: []Option{WithScanPlanningIOProperties(iceberg.Properties{})}, want: iceberg.Properties{}},
+		{
+			name: "populated",
+			opts: []Option{WithScanPlanningIOProperties(iceberg.Properties{"k": "v", IOManifestCacheEnabledKey: "true"})},
+			want: iceberg.Properties{"k": "v", IOManifestCacheEnabledKey: "true"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			src := New(Identifier{"db", "tbl"}, nil, "", nil, nil, tc.opts...)
+			opt := WithScanPlanningIOPropertiesFrom(src)
+			// Simulate src.Refresh replacing scanPlanningIOProps after option creation.
+			src.scanPlanningIOProps = iceberg.Properties{"refreshed": "after-opt"}
+
+			dst1 := New(Identifier{"db", "tbl"}, nil, "", nil, nil,
+				WithScanPlanningIOProperties(iceberg.Properties{"prior": "value"}), opt)
+			dst2 := New(Identifier{"db", "tbl"}, nil, "", nil, nil, opt)
+
+			assert.Equal(t, tc.want, dst1.scanPlanningIOProps)
+			assert.Equal(t, tc.want, dst2.scanPlanningIOProps)
+			assert.Empty(t, dst1.SavedConfig())
+			if dst1.scanPlanningIOProps != nil {
+				dst1.scanPlanningIOProps["k"] = "changed"
+				assert.Equal(t, tc.want, dst2.scanPlanningIOProps, "reusing option must clone properties per table")
+			}
+		})
+	}
+
+	t.Run("nil source", func(t *testing.T) {
+		t.Parallel()
+
+		var dst *Table
+		require.NotPanics(t, func() {
+			dst = New(Identifier{"db", "tbl"}, nil, "", nil, nil,
+				WithScanPlanningIOProperties(iceberg.Properties{"prior": "value"}),
+				WithScanPlanningIOPropertiesFrom(nil))
+		})
+		assert.Equal(t, iceberg.Properties{"prior": "value"}, dst.scanPlanningIOProps)
+	})
+
+	t.Run("preserves remote scan planning FileIOProperties", func(t *testing.T) {
+		t.Parallel()
+
+		metadata, err := createTestMetadata(nil, nil)
+		require.NoError(t, err)
+		planner := &fakeScanPlanner{supports: true, result: ScanPlanningResult{Tasks: []FileScanTask{{}}}}
+		src := New(Identifier{"db", "tbl"}, metadata, "s3://bucket/db/tbl/metadata/v1.json", nil, nil,
+			WithScanPlanningIOProperties(iceberg.Properties{"s3.region": "us-west-2"}))
+		rebuilt := New(src.Identifier(), src.Metadata(), src.MetadataLocation(),
+			nil, nil, WithScanPlanningIOPropertiesFrom(src))
+		rebuilt.planner = planner
+
+		_, err = rebuilt.Scan(WithScanPlanningMode(ScanPlanningRemote)).PlanFiles(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, iceberg.Properties{"s3.region": "us-west-2"}, planner.receivedRequest.FileIOProperties)
+	})
+
+	t.Run("commit preserves scanPlanningIOProps", func(t *testing.T) {
+		t.Parallel()
+
+		metadata, err := createTestMetadata(nil, nil)
+		require.NoError(t, err)
+		props := iceberg.Properties{"s3.region": "us-west-2", IOManifestCacheEnabledKey: "true"}
+		cat := &committingLabelCatalog{metadata: metadata}
+		tbl := New(Identifier{"db", "tbl"}, metadata, "mem://db/tbl/metadata/v1.metadata.json",
+			func(context.Context) (icebergio.IO, error) { return icebergio.NewMemFS(), nil }, cat,
+			WithScanPlanningIOProperties(props))
+
+		txn := tbl.NewTransaction()
+		require.NoError(t, txn.SetProperties(iceberg.Properties{"k": "v"}))
+		committed, err := txn.Commit(t.Context())
+		require.NoError(t, err)
+
+		assert.Equal(t, props, committed.scanPlanningIOProps)
+		committed.scanPlanningIOProps["s3.region"] = "eu-west-1"
+		assert.Equal(t, props, tbl.scanPlanningIOProps)
+	})
+
+	t.Run("staged table preserves scanPlanningIOProps", func(t *testing.T) {
+		t.Parallel()
+
+		metadata, err := createTestMetadata(nil, nil)
+		require.NoError(t, err)
+		props := iceberg.Properties{"s3.region": "us-west-2", IOManifestCacheEnabledKey: "true"}
+		tbl := New(Identifier{"db", "tbl"}, metadata, "mem://db/tbl/metadata/v1.metadata.json",
+			func(context.Context) (icebergio.IO, error) { return icebergio.NewMemFS(), nil }, nil,
+			WithScanPlanningIOProperties(props))
+
+		staged, err := tbl.NewTransaction().StagedTable()
+		require.NoError(t, err)
+
+		assert.Equal(t, props, staged.scanPlanningIOProps)
+		staged.scanPlanningIOProps["s3.region"] = "eu-west-1"
+		assert.Equal(t, props, tbl.scanPlanningIOProps)
+	})
+}
+
 func TestScanEnforcesPlanningDirective(t *testing.T) {
 	t.Parallel()
 

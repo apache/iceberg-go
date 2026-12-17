@@ -2953,7 +2953,7 @@ func (t *Transaction) StagedTable() (*StagedTable, error) {
 			tbl.fsF,
 			tbl.cat,
 			withReporterState(tbl.reporter, tbl.reporterSet),
-			WithScanPlanningIOProperties(tbl.scanPlanningIOProps),
+			WithScanPlanningIOPropertiesFrom(tbl),
 			WithScanPlanningDirective(tbl.scanPlanningDirective, tbl.hasScanPlanningDirective),
 			WithLabels(tbl.labels),
 			WithSavedConfig(tbl.savedConfig),
