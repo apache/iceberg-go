@@ -17,7 +17,12 @@
 
 package schemes
 
-import "slices"
+import (
+	"net/url"
+	"path/filepath"
+	"slices"
+	"strings"
+)
 
 // S3 covers oss because Alibaba OSS is reached through its S3-compatible API and the AWS SDK.
 // Unlike Java, which has a dedicated OSSFileIO.
@@ -41,4 +46,43 @@ func BackendFor(scheme string) string {
 	default:
 		return ""
 	}
+}
+
+// ParseLocation parses path into a URL when it carries a valid URI scheme and
+// is not a native volume path; otherwise it returns a scheme-less URL carrying
+// the original path unchanged so literal percent escapes, question marks, and
+// fragments are preserved.
+func ParseLocation(path string) (*url.URL, error) {
+	colon := strings.IndexByte(path, ':')
+	separator := strings.IndexAny(path, `/\`)
+	hasURIScheme := colon >= 0 &&
+		(separator < 0 || colon < separator) &&
+		isValidURIScheme(path[:colon])
+	// A relative name such as `partition:2026/x` is ambiguous because its
+	// prefix is a valid URI scheme. Prefix it with `./` to select a local path.
+	// On Windows, a drive prefix is also valid URI scheme text. Keep volume
+	// paths on the native-path branch.
+	if filepath.VolumeName(path) == "" && hasURIScheme {
+		return url.Parse(path)
+	}
+
+	return &url.URL{Path: path}, nil
+}
+
+func isValidURIScheme(scheme string) bool {
+	if len(scheme) == 0 || !isASCIILetter(scheme[0]) {
+		return false
+	}
+	for i := 1; i < len(scheme); i++ {
+		c := scheme[i]
+		if !isASCIILetter(c) && (c < '0' || c > '9') && c != '+' && c != '-' && c != '.' {
+			return false
+		}
+	}
+
+	return true
+}
+
+func isASCIILetter(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
 }

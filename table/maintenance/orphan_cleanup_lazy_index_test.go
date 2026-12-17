@@ -28,7 +28,7 @@ func TestFindOrphanFilesLazyIndex(t *testing.T) {
 		name       string
 		options    []OrphanCleanupOption
 		references map[string]bool
-		scanned    []scannedFile
+		scanned    []OrphanFile
 		want       []OrphanFile
 		wantError  string
 	}{
@@ -38,9 +38,9 @@ func TestFindOrphanFilesLazyIndex(t *testing.T) {
 				"s3://bucket/table/a.parquet": false,
 				"s3://bucket/table/b.parquet": true,
 			},
-			scanned: []scannedFile{
-				{path: "s3://bucket/table/a.parquet", size: 10},
-				{path: "s3://bucket/table/b.parquet", size: 20},
+			scanned: []OrphanFile{
+				{Path: "s3://bucket/table/a.parquet", SizeBytes: 10},
+				{Path: "s3://bucket/table/b.parquet", SizeBytes: 20},
 			},
 		},
 		{
@@ -52,10 +52,10 @@ func TestFindOrphanFilesLazyIndex(t *testing.T) {
 				"s3://bucket/table/a.parquet": true,
 				"s3://bucket/table/b.parquet": true,
 			},
-			scanned: []scannedFile{
-				{path: "s3://bucket/table/a.parquet", size: 10},
-				{path: "s3a://bucket/table/b.parquet", size: 20},
-				{path: "s3://bucket/table/c.parquet", size: 30},
+			scanned: []OrphanFile{
+				{Path: "s3://bucket/table/a.parquet", SizeBytes: 10},
+				{Path: "s3a://bucket/table/b.parquet", SizeBytes: 20},
+				{Path: "s3://bucket/table/c.parquet", SizeBytes: 30},
 			},
 			want: []OrphanFile{{Path: "s3://bucket/table/c.parquet", SizeBytes: 30}},
 		},
@@ -67,7 +67,7 @@ func TestFindOrphanFilesLazyIndex(t *testing.T) {
 			references: map[string]bool{
 				"s3://bucket/table/a.parquet": true,
 			},
-			scanned: []scannedFile{{path: "s3://other/table/a.parquet", size: 50}},
+			scanned: []OrphanFile{{Path: "s3://other/table/a.parquet", SizeBytes: 50}},
 		},
 		{
 			name: "prefix mismatch deleted",
@@ -77,7 +77,7 @@ func TestFindOrphanFilesLazyIndex(t *testing.T) {
 			references: map[string]bool{
 				"s3://bucket/table/a.parquet": true,
 			},
-			scanned: []scannedFile{{path: "s3://other/table/a.parquet", size: 50}},
+			scanned: []OrphanFile{{Path: "s3://other/table/a.parquet", SizeBytes: 50}},
 			want:    []OrphanFile{{Path: "s3://other/table/a.parquet", SizeBytes: 50}},
 		},
 		{
@@ -85,7 +85,7 @@ func TestFindOrphanFilesLazyIndex(t *testing.T) {
 			references: map[string]bool{
 				"s3://bucket/table/a.parquet": true,
 			},
-			scanned:   []scannedFile{{path: "s3://other/table/a.parquet", size: 50}},
+			scanned:   []OrphanFile{{Path: "s3://other/table/a.parquet", SizeBytes: 50}},
 			wantError: "prefix mismatch detected",
 		},
 		{
@@ -93,18 +93,18 @@ func TestFindOrphanFilesLazyIndex(t *testing.T) {
 			references: map[string]bool{
 				"file:///tmp/iceberg/table/a.parquet": true,
 			},
-			scanned: []scannedFile{{path: "/tmp/iceberg/table/a.parquet", size: 5}},
+			scanned: []OrphanFile{{Path: "/tmp/iceberg/table/a.parquet", SizeBytes: 5}},
 		},
 		{
 			name: "Windows drive case alias",
 			references: map[string]bool{
 				"C:\\Warehouse\\Iceberg\\A.parquet": true,
 			},
-			scanned: []scannedFile{{path: "c:/warehouse/iceberg/a.parquet", size: 5}},
+			scanned: []OrphanFile{{Path: "c:/warehouse/iceberg/a.parquet", SizeBytes: 5}},
 		},
 		{
 			name:    "no references",
-			scanned: []scannedFile{{path: "s3://bucket/table/new.parquet", size: 75}},
+			scanned: []OrphanFile{{Path: "s3://bucket/table/new.parquet", SizeBytes: 75}},
 			want:    []OrphanFile{{Path: "s3://bucket/table/new.parquet", SizeBytes: 75}},
 		},
 	}

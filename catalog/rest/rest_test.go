@@ -26,6 +26,8 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -2460,6 +2462,338 @@ func TestOrphanCleanupRefreshKeepsRESTFullSnapshotHistory(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, []string{orphan}, result.DeletedFiles)
 	require.Equal(t, 3, loads, "the initial load and both cleanup refreshes request full history")
+}
+
+func TestOrphanCleanupRejectsRESTStorageCredentialRoutingChange(t *testing.T) {
+	const scheme = "orphan-cleanup-vended-routing-test"
+	const location = scheme + "://warehouse/table"
+	const orphan = location + "/data/orphan.parquet"
+
+	metadata, err := table.NewMetadata(tableSchemaSimple, iceberg.UnpartitionedSpec,
+		table.UnsortedSortOrder, location, nil)
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	fs := iceio.NewMemFS()
+	require.NoError(t, fs.WriteFile(ctx, orphan, []byte("orphan")))
+	fsCalls := 0
+	registry := &iceio.Registry{}
+	require.NoError(t, registry.Register(scheme, func(context.Context, *url.URL, map[string]string) (iceio.IO, error) {
+		fsCalls++
+
+		return fs, nil
+	}))
+
+	endpoint := "https://endpoint-a.example"
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/config", func(w http.ResponseWriter, _ *http.Request) {
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"endpoints": rest.AllEndpointStrings,
+		}))
+	})
+	mux.HandleFunc("GET /v1/namespaces/db/tables/tbl", func(w http.ResponseWriter, _ *http.Request) {
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"metadata-location": location + "/metadata/v1.metadata.json",
+			"metadata":          metadata,
+			"storage-credentials": []map[string]any{
+				{
+					"prefix": location,
+					"config": iceberg.Properties{
+						iceio.S3EndpointURL:     endpoint,
+						iceio.S3AccessKeyID:     "key-1",
+						iceio.S3SecretAccessKey: "secret-1",
+						iceio.S3SessionToken:    "token-1",
+						"expiration-time":       "4102444800000",
+					},
+				},
+			},
+		}))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	cat, err := rest.NewCatalog(ctx, "rest", srv.URL, rest.WithIORegistry(registry))
+	require.NoError(t, err)
+	tbl, err := cat.LoadTable(ctx, catalog.ToIdentifier("db", "tbl"))
+	require.NoError(t, err)
+
+	_, hasFP := tbl.StorageRoutingFingerprint()
+	require.True(t, hasFP)
+
+	plan, err := maintenance.PlanOrphanFiles(ctx, tbl, maintenance.WithCleanupFilesOlderThan(0))
+	require.NoError(t, err)
+	require.Equal(t, []string{orphan}, plan.Files())
+	require.Equal(t, 1, fsCalls)
+
+	endpoint = "https://endpoint-b.example"
+	_, err = maintenance.ExecuteOrphanCleanup(ctx, tbl, plan, maintenance.WithReconcileConcurrentCommits())
+	require.ErrorIs(t, err, maintenance.ErrStaleOrphanCleanupPlan)
+	require.ErrorContains(t, err, "storage routing configuration changed")
+	require.Equal(t, 1, fsCalls, "must reject before opening refreshed FileIO")
+
+	f, err := fs.Open(ctx, orphan)
+	require.NoError(t, err, "orphan file must remain intact")
+	require.NoError(t, f.Close())
+}
+
+type cachedHandleCatalog struct {
+	table.CatalogIO
+	refreshed *table.Table
+}
+
+func (c *cachedHandleCatalog) LoadTable(context.Context, table.Identifier) (*table.Table, error) {
+	return c.refreshed, nil
+}
+
+func TestOrphanCleanupRejectsAutomaticCredentialRenewalRoutingChange(t *testing.T) {
+	const (
+		scheme    = "orphan-cleanup-auto-renew-routing-test"
+		location  = scheme + "://warehouse/table"
+		orphan    = location + "/data/orphan.parquet"
+		endpointA = "https://endpoint-a.example"
+		endpointB = "https://endpoint-b.example"
+	)
+
+	metadata, err := table.NewMetadata(tableSchemaSimple, iceberg.UnpartitionedSpec,
+		table.UnsortedSortOrder, location, nil)
+	require.NoError(t, err)
+
+	setup := func(t *testing.T, renewedProps iceberg.Properties) (context.Context, *rest.Catalog, *iceio.MemFS, *iceio.MemFS) {
+		t.Helper()
+		ctx := t.Context()
+		fsA := iceio.NewMemFS()
+		fsB := iceio.NewMemFS()
+		require.NoError(t, fsA.WriteFile(ctx, orphan, []byte("orphan-a")))
+		require.NoError(t, fsB.WriteFile(ctx, orphan, []byte("orphan-b")))
+
+		registry := &iceio.Registry{}
+		require.NoError(t, registry.Register(scheme, func(_ context.Context, _ *url.URL, props map[string]string) (iceio.IO, error) {
+			if props[iceio.S3EndpointURL] == endpointB {
+				return fsB, nil
+			}
+
+			return fsA, nil
+		}))
+
+		mux := http.NewServeMux()
+		mux.HandleFunc("GET /v1/config", func(w http.ResponseWriter, _ *http.Request) {
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+				"endpoints": rest.AllEndpointStrings,
+			}))
+		})
+		mux.HandleFunc("GET /v1/namespaces/db/tables/tbl", func(w http.ResponseWriter, _ *http.Request) {
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+				"metadata-location": location + "/metadata/v1.metadata.json",
+				"metadata":          metadata,
+				"storage-credentials": []map[string]any{
+					{
+						"prefix": location,
+						"config": iceberg.Properties{
+							iceio.S3EndpointURL:              endpointA,
+							iceio.S3AccessKeyID:              "key-a",
+							iceio.S3SecretAccessKey:          "secret-a",
+							iceio.S3SessionToken:             "token-a",
+							"s3.session-token-expires-at-ms": "1",
+						},
+					},
+				},
+			}))
+		})
+		mux.HandleFunc("GET /v1/namespaces/db/tables/tbl/credentials", func(w http.ResponseWriter, _ *http.Request) {
+			assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+				"storage-credentials": []map[string]any{
+					{
+						"prefix": location,
+						"config": renewedProps,
+					},
+				},
+			}))
+		})
+		srv := httptest.NewServer(mux)
+		t.Cleanup(srv.Close)
+
+		cat, err := rest.NewCatalog(ctx, "rest", srv.URL, rest.WithIORegistry(registry))
+		require.NoError(t, err)
+
+		return ctx, cat, fsA, fsB
+	}
+
+	requireOrphanIntact := func(t *testing.T, ctx context.Context, fs *iceio.MemFS) {
+		t.Helper()
+		f, err := fs.Open(ctx, orphan)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+	}
+
+	t.Run("renewal during PlanOrphanFiles switches endpoint before refresh returns old endpoint", func(t *testing.T) {
+		ctx, cat, fsA, fsB := setup(t, iceberg.Properties{
+			iceio.S3EndpointURL:              endpointB,
+			iceio.S3AccessKeyID:              "key-b",
+			iceio.S3SecretAccessKey:          "secret-b",
+			iceio.S3SessionToken:             "token-b",
+			"s3.session-token-expires-at-ms": "4102444800000",
+		})
+		tbl, err := cat.LoadTable(ctx, catalog.ToIdentifier("db", "tbl"))
+		require.NoError(t, err)
+
+		_, err = tbl.FS(ctx)
+		require.NoError(t, err)
+
+		plan, err := maintenance.PlanOrphanFiles(ctx, tbl, maintenance.WithCleanupFilesOlderThan(0))
+		require.NoError(t, err)
+		require.Equal(t, []string{orphan}, plan.Files())
+
+		_, err = maintenance.ExecuteOrphanCleanup(ctx, tbl, plan, maintenance.WithReconcileConcurrentCommits())
+		require.ErrorIs(t, err, maintenance.ErrStaleOrphanCleanupPlan)
+		require.ErrorContains(t, err, "storage routing configuration changed")
+		requireOrphanIntact(t, ctx, fsA)
+		requireOrphanIntact(t, ctx, fsB)
+	})
+
+	for _, tc := range []struct {
+		name         string
+		renewedProps iceberg.Properties
+	}{
+		{
+			name: "renewal during ExecuteOrphanCleanup switches endpoint",
+			renewedProps: iceberg.Properties{
+				iceio.S3EndpointURL:              endpointB,
+				iceio.S3AccessKeyID:              "key-b",
+				iceio.S3SecretAccessKey:          "secret-b",
+				iceio.S3SessionToken:             "token-b",
+				"s3.session-token-expires-at-ms": "4102444800000",
+			},
+		},
+		{
+			name: "renewal during ExecuteOrphanCleanup switches to remote signing",
+			renewedProps: iceberg.Properties{
+				iceio.S3EndpointURL:              endpointA,
+				iceio.S3RemoteSigningEnabled:     "true",
+				"signer.endpoint":                "v1/sign",
+				"s3.session-token-expires-at-ms": "4102444800000",
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx, cat, fsA, fsB := setup(t, tc.renewedProps)
+			planTbl, err := cat.LoadTable(ctx, catalog.ToIdentifier("db", "tbl"))
+			require.NoError(t, err)
+
+			plan, err := maintenance.PlanOrphanFiles(ctx, planTbl, maintenance.WithCleanupFilesOlderThan(0))
+			require.NoError(t, err)
+			require.Equal(t, []string{orphan}, plan.Files())
+
+			primedRefreshed, err := cat.LoadTable(ctx, catalog.ToIdentifier("db", "tbl"))
+			require.NoError(t, err)
+			_, err = primedRefreshed.FS(ctx)
+			require.NoError(t, err)
+
+			fp, hasFP := planTbl.StorageRoutingFingerprint()
+			require.True(t, hasFP)
+			execTbl := table.New(
+				planTbl.Identifier(),
+				planTbl.Metadata(),
+				planTbl.MetadataLocation(),
+				planTbl.FS,
+				&cachedHandleCatalog{CatalogIO: cat, refreshed: primedRefreshed},
+				table.WithSavedConfig(planTbl.SavedConfig()),
+				table.WithStorageRouting(fp, nil),
+			)
+
+			_, err = maintenance.ExecuteOrphanCleanup(ctx, execTbl, plan, maintenance.WithReconcileConcurrentCommits())
+			require.ErrorIs(t, err, maintenance.ErrStaleOrphanCleanupPlan)
+			require.ErrorContains(t, err, "storage routing configuration changed")
+			requireOrphanIntact(t, ctx, fsA)
+			requireOrphanIntact(t, ctx, fsB)
+		})
+	}
+
+	t.Run("normal credential rotation without routing change succeeds", func(t *testing.T) {
+		ctx, cat, fsA, _ := setup(t, iceberg.Properties{
+			iceio.S3EndpointURL:              endpointA,
+			iceio.S3AccessKeyID:              "key-b",
+			iceio.S3SecretAccessKey:          "secret-b",
+			iceio.S3SessionToken:             "token-b",
+			"s3.session-token-expires-at-ms": "4102444800000",
+			"expiration-time":                "4102444800000",
+		})
+		tbl, err := cat.LoadTable(ctx, catalog.ToIdentifier("db", "tbl"))
+		require.NoError(t, err)
+
+		_, err = tbl.FS(ctx)
+		require.NoError(t, err)
+
+		plan, err := maintenance.PlanOrphanFiles(ctx, tbl, maintenance.WithCleanupFilesOlderThan(0))
+		require.NoError(t, err)
+		require.Equal(t, []string{orphan}, plan.Files())
+
+		res, err := maintenance.ExecuteOrphanCleanup(ctx, tbl, plan, maintenance.WithReconcileConcurrentCommits())
+		require.NoError(t, err)
+		require.Equal(t, []string{orphan}, res.DeletedFiles)
+		_, err = fsA.Open(ctx, orphan)
+		require.Error(t, err)
+	})
+}
+
+func TestOrphanCleanupRejectsMetadataLocationBackendChangeOnRESTRefresh(t *testing.T) {
+	ctx := t.Context()
+	tableDir := t.TempDir()
+	orphan := filepath.Join(tableDir, "data", "orphan.parquet")
+	require.NoError(t, os.MkdirAll(filepath.Dir(orphan), 0o755))
+	require.NoError(t, os.WriteFile(orphan, []byte("local-orphan"), 0o644))
+
+	metadata, err := table.NewMetadata(tableSchemaSimple, iceberg.UnpartitionedSpec,
+		table.UnsortedSortOrder, tableDir, nil)
+	require.NoError(t, err)
+
+	otherFS := iceio.NewMemFS()
+	require.NoError(t, otherFS.WriteFile(ctx, orphan, []byte("other-store-file")))
+
+	registry := iceio.NewRegistry()
+	var s3Calls int
+	registry.Unregister("s3")
+	require.NoError(t, registry.Register("s3", func(_ context.Context, _ *url.URL, _ map[string]string) (iceio.IO, error) {
+		s3Calls++
+
+		return otherFS, nil
+	}))
+
+	metaLoc := filepath.Join(tableDir, "metadata", "v1.metadata.json")
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/config", func(w http.ResponseWriter, _ *http.Request) {
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"endpoints": rest.AllEndpointStrings,
+		}))
+	})
+	mux.HandleFunc("GET /v1/namespaces/db/tables/tbl", func(w http.ResponseWriter, _ *http.Request) {
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"metadata-location": metaLoc,
+			"metadata":          metadata,
+		}))
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	cat, err := rest.NewCatalog(ctx, "rest", srv.URL, rest.WithIORegistry(registry))
+	require.NoError(t, err)
+	tbl, err := cat.LoadTable(ctx, catalog.ToIdentifier("db", "tbl"))
+	require.NoError(t, err)
+
+	plan, err := maintenance.PlanOrphanFiles(ctx, tbl, maintenance.WithCleanupFilesOlderThan(0))
+	require.NoError(t, err)
+	require.Equal(t, []string{orphan}, plan.Files())
+
+	metaLoc = "s3://other-store/tbl/metadata/v2.metadata.json"
+	_, err = maintenance.ExecuteOrphanCleanup(ctx, tbl, plan, maintenance.WithReconcileConcurrentCommits())
+	require.ErrorIs(t, err, maintenance.ErrStaleOrphanCleanupPlan)
+	require.ErrorContains(t, err, "storage routing configuration changed")
+	require.Zero(t, s3Calls, "must reject before opening refreshed FileIO")
+
+	_, err = os.Stat(orphan)
+	require.NoError(t, err, "local orphan file must remain intact")
+	f, err := otherFS.Open(ctx, orphan)
+	require.NoError(t, err, "other-store file must remain intact")
+	require.NoError(t, f.Close())
 }
 
 func (r *RestCatalogSuite) TestRenameTable409() {
