@@ -59,6 +59,30 @@ func (r *stagedReplay) hasExpirationRecords() bool {
 	return r != nil && len(r.records) > 0
 }
 
+// missingBaseRefTarget reports whether any staged set-snapshot-ref update
+// points to an existing (non-staged) snapshot absent from meta, such as when a
+// refs-only REST refresh omits a snapshot after a peer moved its ref.
+func (r *stagedReplay) missingBaseRefTarget(meta Metadata) bool {
+	if r == nil || meta == nil {
+		return false
+	}
+	for _, u := range r.updates {
+		ref, ok := u.(*setSnapshotRefUpdate)
+		if !ok || meta.SnapshotByID(ref.SnapshotID) != nil {
+			continue
+		}
+		if !slices.ContainsFunc(r.updates, func(other Update) bool {
+			add, ok := other.(*addSnapshotUpdate)
+
+			return ok && add.Snapshot != nil && add.Snapshot.SnapshotID == ref.SnapshotID
+		}) {
+			return true
+		}
+	}
+
+	return false
+}
+
 // On error, replay returns partial updates and replaced lists for cleanup.
 // The partial updates include a rebuilt snapshot that failed to apply.
 func (r *stagedReplay) replay(ctx context.Context, fresh Metadata, fs io.WriteFileIO, attempt int, force bool) ([]Update, []string, error) {
@@ -89,7 +113,7 @@ func (r *stagedReplay) replay(ctx context.Context, fresh Metadata, fs io.WriteFi
 		if len(records) > 0 && records[0].pos == i {
 			rec := records[0]
 			records = records[1:]
-			updates, walked, err := r.replan(b, rec)
+			updates, walked, err := r.replan(b, rec, records)
 			if err != nil {
 				return out, orphaned, err
 			}

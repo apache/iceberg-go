@@ -73,7 +73,7 @@ func loadExpirationHistory(ctx context.Context, base *Table, staged *MetadataBui
 	return base, meta, nil
 }
 
-func (r *stagedReplay) replan(b *MetadataBuilder, rec expirationRecord) ([]Update, []string, error) {
+func (r *stagedReplay) replan(b *MetadataBuilder, rec expirationRecord, remaining []expirationRecord) ([]Update, []string, error) {
 	updates, walked, err := planExpiration(b, rec.cfg, rec.nowMs)
 	if err != nil {
 		return nil, nil, err
@@ -85,18 +85,57 @@ func (r *stagedReplay) replan(b *MetadataBuilder, rec expirationRecord) ([]Updat
 		}
 	}
 
-	// Later updates depend on whether the staged plan removed the branch.
-	if removes := removesRef(updates, r.branch); removes != rec.removedBranch {
-		replanned, staged := "removes", "kept"
-		if !removes {
-			replanned, staged = "keeps", "removed"
-		}
+	// Later updates depend on whether the staged plan removed the commit branch
+	// or any ref mutated or checked after this expiration.
+	origRemoved := removedRefs(r.updates[rec.pos : rec.pos+rec.count])
+	replannedRemoved := removedRefs(updates)
+	for _, ref := range r.laterDependentRefs(rec, remaining) {
+		removes := slices.Contains(replannedRemoved, ref)
+		if removes != slices.Contains(origRemoved, ref) {
+			replanned, staged := "removes", "kept"
+			if !removes {
+				replanned, staged = "keeps", "removed"
+			}
+			kind := "ref"
+			if ref == r.branch {
+				kind = "commit branch"
+			}
 
-		return nil, nil, fmt.Errorf("%w: %w: replanned snapshot expiration %s commit branch %q, which the staged plan %s",
-			ErrTransactionUnusable, ErrCommitFailed, replanned, r.branch, staged)
+			return nil, nil, fmt.Errorf("%w: %w: replanned snapshot expiration %s %s %q, which the staged plan %s",
+				ErrTransactionUnusable, ErrCommitFailed, replanned, kind, ref, staged)
+		}
 	}
 
 	return updates, walked, nil
+}
+
+func (r *stagedReplay) laterDependentRefs(rec expirationRecord, remaining []expirationRecord) []string {
+	refs := []string{r.branch}
+	add := func(name string) {
+		if name != "" && !slices.Contains(refs, name) {
+			refs = append(refs, name)
+		}
+	}
+	for i := rec.pos + rec.count; i < len(r.updates); {
+		if len(remaining) > 0 && remaining[0].pos == i {
+			i += remaining[0].count
+			remaining = remaining[1:]
+
+			continue
+		}
+		switch u := r.updates[i].(type) {
+		case *setSnapshotRefUpdate:
+			add(u.RefName)
+		case *removeSnapshotRefUpdate:
+			add(u.RefName)
+		}
+		i++
+	}
+	for _, name := range rec.laterCheckedRefs {
+		add(name)
+	}
+
+	return refs
 }
 
 func (r *stagedReplay) requirements(base Metadata, reqs []Requirement) []Requirement {

@@ -4165,3 +4165,116 @@ func TestAddSchemaRejectsDuplicateFieldIDs(t *testing.T) {
 	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
 	assert.ErrorContains(t, err, "multiple fields for id 0: a and b")
 }
+
+func TestSetSnapshotRefMainSnapshotLogMonotonic(t *testing.T) {
+	newBaseWithSnapshots := func(t *testing.T) Metadata {
+		t.Helper()
+		b := freshMetadataBuilder(t, 2)
+		s1 := freshBuilderSnapshot(1, nil, 1, 1000)
+		s2 := freshBuilderSnapshot(2, new(int64(1)), 2, 2000)
+		s3 := freshBuilderSnapshot(3, new(int64(2)), 3, 3000)
+		require.NoError(t, b.AddSnapshot(&s1))
+		require.NoError(t, b.AddSnapshot(&s2))
+		require.NoError(t, b.AddSnapshot(&s3))
+		meta, err := b.Build()
+		require.NoError(t, err)
+
+		return meta
+	}
+
+	for _, tc := range []struct {
+		name               string
+		secondSnap         int64
+		secondIsFutureSnap bool
+	}{
+		{"two moves to existing snapshots after future staged non-main snapshot", 2, false},
+		{"move to existing snapshot then to future staged snapshot", 4, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base := newBaseWithSnapshots(t)
+			b, err := MetadataBuilderFromBase(base, "")
+			require.NoError(t, err)
+
+			beforeTS := time.Now().UnixMilli()
+			futureTS := beforeTS + 30_000
+			staged := freshBuilderSnapshot(4, new(int64(1)), 4, futureTS)
+			require.NoError(t, b.AddSnapshot(&staged))
+			require.NoError(t, b.SetSnapshotRef("staging", staged.SnapshotID, BranchRef))
+			require.NoError(t, b.SetSnapshotRef(MainBranch, 1, BranchRef))
+			require.NoError(t, b.SetSnapshotRef(MainBranch, tc.secondSnap, BranchRef))
+
+			meta, err := b.Build()
+			require.NoError(t, err)
+
+			logs := slices.Collect(meta.SnapshotLogs())
+			require.Len(t, logs, 2)
+			assert.GreaterOrEqual(t, logs[0].TimestampMs, beforeTS)
+			assert.Less(t, logs[0].TimestampMs, futureTS)
+			assert.Greater(t, logs[1].TimestampMs, logs[0].TimestampMs)
+			if tc.secondIsFutureSnap {
+				assert.Equal(t, futureTS, logs[1].TimestampMs)
+			} else {
+				assert.Less(t, logs[1].TimestampMs, futureTS)
+			}
+			assert.Equal(t, futureTS, meta.LastUpdatedMillis())
+
+			got, ok := SnapshotLogEntryAsOf(meta.SnapshotLogs(), logs[1].TimestampMs, true)
+			require.True(t, ok)
+			assert.Equal(t, tc.secondSnap, got.SnapshotID)
+		})
+	}
+
+	t.Run("subsequent non-main snapshot at earlier timestamp does not roll back lastUpdatedMS", func(t *testing.T) {
+		base := newBaseWithSnapshots(t)
+		b, err := MetadataBuilderFromBase(base, "")
+		require.NoError(t, err)
+
+		futureTS := time.Now().Add(30 * time.Second).UnixMilli()
+		stagedA := freshBuilderSnapshot(4, new(int64(1)), 4, futureTS)
+		require.NoError(t, b.AddSnapshot(&stagedA))
+		require.NoError(t, b.SetSnapshotRef("staging-a", stagedA.SnapshotID, BranchRef))
+		require.NoError(t, b.SetSnapshotRef(MainBranch, 1, BranchRef))
+		require.NoError(t, b.SetSnapshotRef(MainBranch, 2, BranchRef))
+
+		stagedC := freshBuilderSnapshot(5, new(int64(2)), 5, futureTS-10_000)
+		require.NoError(t, b.AddSnapshot(&stagedC))
+		require.NoError(t, b.SetSnapshotRef("staging-c", stagedC.SnapshotID, BranchRef))
+
+		meta, err := b.Build()
+		require.NoError(t, err)
+
+		logs := slices.Collect(meta.SnapshotLogs())
+		require.Len(t, logs, 2)
+		assert.Equal(t, futureTS, meta.LastUpdatedMillis())
+		got, ok := SnapshotLogEntryAsOf(meta.SnapshotLogs(), logs[1].TimestampMs, true)
+		require.True(t, ok)
+		assert.Equal(t, int64(2), got.SnapshotID)
+	})
+
+	t.Run("out-of-order base snapshot log advances past max prior timestamp", func(t *testing.T) {
+		base := newBaseWithSnapshots(t)
+		futureTS := time.Now().Add(30 * time.Second).UnixMilli()
+		v2 := base.(*metadataV2)
+		v2.SnapshotLog = []SnapshotLogEntry{
+			{SnapshotID: 1, TimestampMs: futureTS + 10},
+			{SnapshotID: 2, TimestampMs: futureTS},
+		}
+		v2.LastUpdatedMS = futureTS
+
+		b, err := MetadataBuilderFromBase(v2, "")
+		require.NoError(t, err)
+		require.NoError(t, b.SetSnapshotRef(MainBranch, 3, BranchRef))
+
+		meta, err := b.Build()
+		require.NoError(t, err)
+
+		logs := slices.Collect(meta.SnapshotLogs())
+		require.Len(t, logs, 3)
+		assert.GreaterOrEqual(t, logs[2].TimestampMs, futureTS+11)
+		assert.Equal(t, logs[2].TimestampMs, meta.LastUpdatedMillis())
+
+		got, ok := SnapshotLogEntryAsOf(meta.SnapshotLogs(), logs[2].TimestampMs, true)
+		require.True(t, ok)
+		assert.Equal(t, int64(3), got.SnapshotID)
+	})
+}

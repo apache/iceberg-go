@@ -58,15 +58,16 @@ import (
 //
 // After refresh, these failures match ErrCommitFailed: a stale requirement,
 // a validator conflict, a deleted commit branch, or a replanned expiry that
-// changes whether a non-main commit branch is removed.
+// changes whether a non-main commit branch or a ref checked or modified by a
+// later non-expiration operation is removed.
 //
-// These failures do not: a commit branch that became a tag, a replaced table,
-// a diverged base snapshot, files to rewrite that a concurrent commit removed,
-// disabled GC for snapshot expiry, or a staged update that cannot apply after
-// refresh without a conflict reported by the metadata builder.
-// An ErrCommitFailed retry loop stops on these failures. ErrDataFilesMissing,
-// returned on any attempt when a delete references data files that are
-// missing, does not match either.
+// These failures do not: an unpinned commit branch that became a tag, a ref
+// type change at the same snapshot ID, a replaced table, a diverged base
+// snapshot, files to rewrite that a concurrent commit removed, disabled GC for
+// snapshot expiry, or a staged update that cannot apply after refresh without
+// a conflict reported by the metadata builder. An ErrCommitFailed retry loop
+// stops on these failures. ErrDataFilesMissing, returned on any attempt when a
+// delete references data files that are missing, does not match either.
 var ErrCommitFailed = errors.New("commit failed, refresh and try again")
 
 // ErrCommitRejected means the catalog rejected a commit without writing
@@ -94,8 +95,9 @@ var ErrCommitRejected = errors.New("commit rejected")
 // concurrent commit removed, a commit branch that became a tag or was
 // deleted, a replaced table, or a staged update that cannot apply after
 // refresh. With snapshot expiry, they also include disabled GC and replanning
-// that changes whether a commit branch other than main is removed. Only the
-// commit branch's head assertion is rebased. A staged update that cannot
+// that changes whether a non-main commit branch or a ref checked or modified
+// by a later non-expiration operation is removed. Only the commit branch's head
+// assertion is rebased. A staged update that cannot
 // apply keeps the builder's error as its cause. Transaction.Commit also
 // returns it, on any attempt, when a delete references data files that are
 // missing (ErrDataFilesMissing), or when a RowDelta, AddDataFiles or
@@ -845,12 +847,22 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 			// just because a peer advanced the head with a
 			// non-conflicting commit.
 			load := t.cat.LoadTable
-			if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok && co.replay.hasExpirationRecords() {
+			usedFullHistory := false
+			if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok && (t.snapshotHistoryFull || co.replay.hasExpirationRecords()) {
 				load = loader.LoadTableWithFullSnapshotHistory
+				usedFullHistory = true
 			}
 			fresh, refreshErr := load(retryCtx, slices.Clone(t.identifier))
 			if refreshErr != nil {
 				return nil, fmt.Errorf("refresh table for retry: %w", refreshErr)
+			}
+			if !usedFullHistory && fresh.snapshotHistoryRefsOnly && co.replay.missingBaseRefTarget(fresh.metadata) {
+				if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok {
+					fresh, refreshErr = loader.LoadTableWithFullSnapshotHistory(retryCtx, slices.Clone(t.identifier))
+					if refreshErr != nil {
+						return nil, fmt.Errorf("refresh table with full snapshot history for retry: %w", refreshErr)
+					}
+				}
 			}
 			if t.metadata != nil && fresh.metadata != nil {
 				if err := validateTableUUID(t.identifier, t.metadata.TableUUID(), fresh.metadata.TableUUID()); err != nil {
@@ -1083,8 +1095,8 @@ func (t Table) withMetadata(meta Metadata, loc string) *Table {
 //
 // Assertions on refs in pinned guard the commit (an explicit
 // Transaction.AssertRefSnapshotID, a rollback, CherryPickSnapshot, or a
-// branch fast-forward/replacement) and are never rewritten: a ref that has
-// changed must fail the commit, not be replayed against the new head.
+// branch/tag mutation) and are never rewritten: a ref that has changed must
+// fail the commit, not be replayed against the new head.
 func rewriteRefSnapshotRequirements(reqs []Requirement, branch string, fresh Metadata, pinned map[string]struct{}) []Requirement {
 	if branch == "" || fresh == nil {
 		return reqs
@@ -1099,7 +1111,7 @@ func rewriteRefSnapshotRequirements(reqs []Requirement, branch string, fresh Met
 		if a, ok := r.(*assertRefSnapshotID); ok && a.Ref == branch {
 			if _, isPinned := pinned[a.Ref]; !isPinned {
 				newID := head.SnapshotID
-				if a.requireBranch {
+				if a.expectedType == BranchRef {
 					out[i] = assertBranchRefSnapshotID(branch, &newID)
 				} else {
 					out[i] = AssertRefSnapshotID(branch, &newID)
@@ -1179,7 +1191,7 @@ func committedFiles(ctx context.Context, fs icebergio.IO, updates []Update) (map
 
 func validateBranchRequirement(reqs []Requirement, branch string, meta Metadata) error {
 	for _, req := range reqs {
-		if ref, ok := req.(*assertRefSnapshotID); ok && ref.requireBranch && ref.Ref == branch {
+		if ref, ok := req.(*assertRefSnapshotID); ok && ref.expectedType == BranchRef && ref.Ref == branch {
 			return ref.Validate(meta)
 		}
 	}
