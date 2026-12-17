@@ -43,16 +43,14 @@ func checkUnique(seen map[int]string, fields []iceberg.NestedField) error {
 
 		var children []iceberg.NestedField
 		switch t := f.Type.(type) {
-		case *iceberg.StructType:
-			if t != nil {
-				children = t.Fields()
-			}
-		case *iceberg.ListType:
-			if t != nil {
+		case iceberg.StructType:
+			children = t.Fields()
+		case iceberg.ListType:
+			if t != (iceberg.ListType{}) {
 				children = []iceberg.NestedField{t.ElementField()}
 			}
-		case *iceberg.MapType:
-			if t != nil {
+		case iceberg.MapType:
+			if t != (iceberg.MapType{}) {
 				children = []iceberg.NestedField{t.KeyField(), t.ValueField()}
 			}
 		}

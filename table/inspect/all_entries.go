@@ -36,6 +36,6 @@ func (i inspector) allEntries(ctx context.Context) (array.RecordReader, error) {
 }
 
 // AllEntriesSchema returns the schema of the all_entries metadata table.
-func AllEntriesSchema(partitionType *iceberg.StructType) *iceberg.Schema {
+func AllEntriesSchema(partitionType iceberg.StructType) *iceberg.Schema {
 	return EntriesSchema(partitionType)
 }

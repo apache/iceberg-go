@@ -22,7 +22,6 @@ import (
 	"testing"
 
 	iceberg "github.com/apache/iceberg-go"
-	"github.com/apache/iceberg-go/internal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -143,8 +142,8 @@ func TestNewSchemaNormalizesNestedByteDefaultsWithoutModifyingCaller(t *testing.
 	assert.Equal(t, "03", top.WriteDefault)
 
 	assert.Equal(t, []byte{1, 2}, inner.Field(0).InitialDefault)
-	assert.Same(t, list, mapType.ValueType())
-	assert.Same(t, inner, list.Element())
+	assert.Equal(t, iceberg.Type(list), mapType.ValueType())
+	assert.Equal(t, iceberg.Type(inner), list.Element())
 	assert.Equal(t, []byte{3}, fields[1].WriteDefault)
 }
 
@@ -254,23 +253,6 @@ func TestNewSchemaNormalizesStringTemporalDefaults(t *testing.T) {
 	require.True(t, ok)
 	assert.Equal(t, "2017-11-16T22:31:08.123456+00:00", nestedField.InitialDefault)
 	assert.Equal(t, "2017-11-16T23:31:08.123456+01:00", inner.Field(0).InitialDefault)
-
-	// Already-canonical string temporal defaults must not trigger defensive copies
-	// of nested container types during normalizeDefaults (checked via FieldsRef,
-	// since Schema.Field always returns a defensive clone).
-	canonicalInner := iceberg.NewStructType(
-		iceberg.NestedField{
-			ID: 2, Name: "d", Type: iceberg.PrimitiveTypes.Date,
-			InitialDefault: "2017-11-16", WriteDefault: "2017-11-16",
-		},
-		iceberg.NestedField{
-			ID: 3, Name: "ts", Type: iceberg.PrimitiveTypes.TimestampTz,
-			InitialDefault: "2017-11-16T22:31:08.123456+00:00",
-			WriteDefault:   "2017-11-16T22:31:08.123456+00:00",
-		},
-	)
-	canonicalSchema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "s", Type: canonicalInner})
-	assert.Same(t, canonicalInner, canonicalSchema.FieldsRef(internal.SchemaRef{})[0].Type)
 }
 
 // Per issue 2839 and Iceberg Java's DateTimeUtil (which uses ISO_LOCAL_DATE and

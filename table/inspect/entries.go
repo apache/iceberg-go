@@ -42,7 +42,7 @@ func (i inspector) inspectEntries(
 	ctx context.Context,
 	name string,
 	allSnapshots bool,
-	schemaFn func(*iceberg.StructType) *iceberg.Schema,
+	schemaFn func(iceberg.StructType) *iceberg.Schema,
 ) (array.RecordReader, error) {
 	partitionType, err := tblutils.UnifiedPartitionType(i.tbl.Metadata().PartitionSpecs(), i.tbl.Schema())
 	if err != nil {
@@ -68,7 +68,7 @@ func (i inspector) inspectEntries(
 }
 
 func newInspectEntryAppender(
-	partitionType *iceberg.StructType,
+	partitionType iceberg.StructType,
 ) func(*array.RecordBuilder, iceberg.ManifestEntry) error {
 	var current *array.RecordBuilder
 	var contentFileBuilder inspectContentFileBuilder
@@ -95,7 +95,7 @@ func newInspectEntryAppender(
 }
 
 // EntriesSchema returns the schema of the entries metadata table.
-func EntriesSchema(partitionType *iceberg.StructType) *iceberg.Schema {
+func EntriesSchema(partitionType iceberg.StructType) *iceberg.Schema {
 	return iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 0, Name: "status", Type: iceberg.PrimitiveTypes.Int32, Required: true},
 		iceberg.NestedField{ID: 1, Name: "snapshot_id", Type: iceberg.PrimitiveTypes.Int64, Required: false},
@@ -105,7 +105,7 @@ func EntriesSchema(partitionType *iceberg.StructType) *iceberg.Schema {
 	)
 }
 
-func appendContentFile(builder *array.StructBuilder, partitionType *iceberg.StructType, file iceberg.DataFile) error {
+func appendContentFile(builder *array.StructBuilder, partitionType iceberg.StructType, file iceberg.DataFile) error {
 	contentFileBuilder, err := newInspectContentFileStructBuilder(builder, partitionType)
 	if err != nil {
 		return err
@@ -116,7 +116,7 @@ func appendContentFile(builder *array.StructBuilder, partitionType *iceberg.Stru
 	return contentFileBuilder.append(file)
 }
 
-func inspectContentFileType(partitionType *iceberg.StructType) *iceberg.StructType {
+func inspectContentFileType(partitionType iceberg.StructType) iceberg.StructType {
 	return iceberg.NewStructType(inspectContentFileFields(partitionType)...)
 }
 
