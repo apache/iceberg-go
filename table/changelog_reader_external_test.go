@@ -225,6 +225,68 @@ func TestIncrementalChangelogReadReleasesCheckedAllocatorForDeletes(t *testing.T
 	}
 }
 
+func TestIncrementalChangelogReadParallelPreservesTaskOrder(t *testing.T) {
+	ctx := t.Context()
+	tbl := changelogOverwriteTable(t, ctx)
+
+	tasks, err := tbl.NewIncrementalChangelogScan().PlanFiles(ctx)
+	require.NoError(t, err)
+	require.Len(t, tasks, 3)
+
+	_, sequential, err := tbl.NewIncrementalChangelogScan().Read(ctx, tasks)
+	require.NoError(t, err)
+
+	_, parallel, err := tbl.NewIncrementalChangelogScan(table.WithMaxConcurrency(3)).Read(ctx, tasks)
+	require.NoError(t, err)
+
+	require.Equal(t, collectChangelogRows(t, sequential), collectChangelogRows(t, parallel))
+}
+
+func TestIncrementalChangelogReadParallelHonorsLimit(t *testing.T) {
+	ctx := t.Context()
+	tbl := changelogOverwriteTable(t, ctx)
+
+	_, records, err := tbl.NewIncrementalChangelogScan(
+		table.WithSelectedFields("id"),
+		table.WithLimit(1),
+		table.WithMaxConcurrency(3),
+	).ToArrowRecords(ctx)
+	require.NoError(t, err)
+
+	require.Equal(t, []changelogRow{
+		{id: 1, op: string(table.ChangelogOpInsert), ordinal: 0},
+	}, clearChangelogSnapshot(collectChangelogRows(t, records)))
+}
+
+func TestIncrementalChangelogReadParallelReleasesCheckedAllocator(t *testing.T) {
+	var batches []arrow.RecordBatch
+
+	ctx := t.Context()
+	tbl := changelogOverwriteTable(t, ctx)
+	tasks, err := tbl.NewIncrementalChangelogScan().PlanFiles(ctx)
+	require.NoError(t, err)
+
+	for _, stopEarly := range []bool{false, true} {
+		mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+		readCtx := compute.WithAllocator(ctx, mem)
+
+		_, records, err := tbl.NewIncrementalChangelogScan(table.WithMaxConcurrency(3)).Read(readCtx, tasks)
+		require.NoError(t, err)
+		for rec, err := range records {
+			require.NoError(t, err)
+			batches = append(batches, rec)
+			if stopEarly {
+				break
+			}
+		}
+		for _, rec := range batches {
+			rec.Release()
+		}
+		batches = batches[:0]
+		mem.AssertSize(t, 0)
+	}
+}
+
 func TestIncrementalChangelogReadExpiredParentEmitsOnlyInRangeDelete(t *testing.T) {
 	ctx := t.Context()
 	for _, version := range []int{2, 3} {
