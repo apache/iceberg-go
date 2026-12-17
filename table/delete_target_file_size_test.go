@@ -30,7 +30,6 @@ import (
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
-	tblutils "github.com/apache/iceberg-go/table/internal"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -199,9 +198,7 @@ func TestPositionDeleteTargetFileSize(t *testing.T) {
 				dataFiles = 2
 			}
 			tbl := appendDeleteTargetData(t, newDeleteTargetTestTable(t, partitioned, props), dataFiles)
-			// Small scan batches give the position-delete writer several batches to roll.
-			ctx := tblutils.WithTableProperties(t.Context(), props)
-			tbl, err := tbl.Delete(ctx, iceberg.LessThan(iceberg.Reference("id"), int64(4)), nil)
+			tbl, err := tbl.Delete(t.Context(), iceberg.LessThan(iceberg.Reference("id"), int64(4)), nil)
 			require.NoError(t, err)
 			assert.Equal(t, "4", tbl.CurrentSnapshot().Summary.Properties["added-position-delete-files"])
 			tasks, err := tbl.Scan().PlanFiles(t.Context())
@@ -216,6 +213,58 @@ func TestPositionDeleteTargetFileSize(t *testing.T) {
 			}
 			assert.Len(t, files, 4)
 			assertDeleteTargetSurvivors(t, tbl)
+		})
+	}
+}
+
+// Only Parquet can be written.
+// Before the fix, an append on a table whose write.format.default names another
+// format failed with a nil pointer error, and unpartitioned deletes panicked.
+// EqualError also pins that no recover wrapper relabels the error as a file writing failure.
+func TestWritePathsRejectUnsupportedFormat(t *testing.T) {
+	const wantErr = "not implemented: write.format.default=orc, only Parquet files can be written"
+
+	for _, partitioned := range []bool{false, true} {
+		t.Run(fmt.Sprintf("partitioned=%t", partitioned), func(t *testing.T) {
+			assertRejected := func(op string, err error) {
+				t.Helper()
+				require.ErrorIs(t, err, iceberg.ErrNotImplemented, op)
+				assert.EqualError(t, err, wantErr, op)
+			}
+
+			dataFiles := 1
+			if partitioned {
+				dataFiles = 2
+			}
+			props := iceberg.Properties{table.WriteDeleteModeKey: table.WriteModeMergeOnRead}
+			tbl := appendDeleteTargetData(t, newDeleteTargetTestTable(t, partitioned, props), dataFiles)
+			tx := tbl.NewTransaction()
+			require.NoError(t, tx.SetProperties(iceberg.Properties{table.WriteFormatDefaultKey: "orc"}))
+			tbl, err := tx.Commit(t.Context())
+			require.NoError(t, err)
+
+			sc, err := table.SchemaToArrowSchema(tbl.Schema(), nil, true, false)
+			require.NoError(t, err)
+			data, err := array.TableFromJSON(memory.DefaultAllocator, sc, []string{`[{"id": 8, "data": "a"}]`})
+			require.NoError(t, err)
+			defer data.Release()
+			rdr := array.NewTableReader(data, -1)
+			defer rdr.Release()
+			assertRejected("append", tbl.NewTransaction().Append(t.Context(), rdr, nil))
+
+			_, err = tbl.Delete(t.Context(), iceberg.LessThan(iceberg.Reference("id"), int64(4)), nil)
+			assertRejected("merge-on-read delete", err)
+
+			deleteSchema := iceberg.NewSchema(0, tbl.Schema().Field(0))
+			if partitioned {
+				deleteSchema = tbl.Schema()
+			}
+			arrowSchema, err := table.SchemaToArrowSchema(deleteSchema, nil, true, false)
+			require.NoError(t, err)
+			records, release := deleteTargetRecords(t, arrowSchema, 4)
+			defer release()
+			_, err = tbl.NewTransaction().WriteEqualityDeletes(t.Context(), []int{1}, records)
+			assertRejected("equality deletes", err)
 		})
 	}
 }

@@ -62,3 +62,24 @@ func TestNestedTypeConstructorsMatchLiterals(t *testing.T) {
 		})
 	}
 }
+
+// Already-canonical string temporal defaults must not make NewSchema rebuild
+// the nested types on the path to them: the schema keeps the caller's struct.
+func TestNewSchemaKeepsCanonicalTemporalDefaultTypes(t *testing.T) {
+	inner := NewStructType(
+		NestedField{
+			ID: 2, Name: "d", Type: PrimitiveTypes.Date,
+			InitialDefault: "2017-11-16", WriteDefault: "2017-11-16",
+		},
+		NestedField{
+			ID: 3, Name: "ts", Type: PrimitiveTypes.TimestampTz,
+			InitialDefault: "2017-11-16T22:31:08.123456+00:00",
+			WriteDefault:   "2017-11-16T22:31:08.123456+00:00",
+		},
+	)
+	schema := NewSchema(0, NestedField{ID: 1, Name: "s", Type: inner})
+
+	got, ok := schema.fields[0].Type.(StructType)
+	require.True(t, ok)
+	assert.Same(t, inner.p, got.p)
+}

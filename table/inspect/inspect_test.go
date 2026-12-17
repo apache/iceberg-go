@@ -129,7 +129,7 @@ func inspectTableWithManifestList(t *testing.T, spec iceberg.PartitionSpec, vers
 	return inspectTableWithManifestListAndSchemas(t, simpleSchema(), nil, spec, version, manifests)
 }
 
-func inspectTableWithManifestListAndSchemas(t *testing.T, initialSchema, currentSchema *iceberg.Schema,
+func inspectTableWithManifestListAndSchemas(t testing.TB, initialSchema, currentSchema *iceberg.Schema,
 	spec iceberg.PartitionSpec, version int, manifests []iceberg.ManifestFile,
 ) *table.Table {
 	t.Helper()
@@ -146,6 +146,16 @@ func inspectTableWithManifestListAndSchemas(t *testing.T, initialSchema, current
 		require.NoError(t, err)
 		require.NoError(t, builder.AddSchema(currentSchema))
 		require.NoError(t, builder.SetCurrentSchemaID(currentSchema.ID))
+		// A spec whose source column the current schema drops can only
+		// remain as an older spec.
+		for _, field := range spec.Fields() {
+			if _, ok := currentSchema.FindFieldByID(field.SourceIDs[0]); !ok {
+				require.NoError(t, builder.AddPartitionSpec(iceberg.UnpartitionedSpec, false))
+				require.NoError(t, builder.SetDefaultSpecID(-1))
+
+				break
+			}
+		}
 		base, err = builder.Build()
 		require.NoError(t, err)
 	}
@@ -514,8 +524,8 @@ func snapshotsTestTable() *table.Table {
 					Properties: iceberg.Properties{"added-records": "10", "total-records": "10"},
 				},
 			},
-			// s2 intentionally carries no summary and no manifest-list path.
-			{SnapshotID: s2, ParentSnapshotID: new(s1), TimestampMs: 1200},
+			// s2 has legacy embedded manifests, no summary, and no manifest-list path.
+			{SnapshotID: s2, ParentSnapshotID: new(s1), TimestampMs: 1200, ManifestLocations: []string{}},
 		},
 		CurrentSnapshotID:  &current,
 		SortOrderList:      []table.SortOrder{table.UnsortedSortOrder},
@@ -1073,8 +1083,9 @@ func TestInspectDeleteFilesEmpty(t *testing.T) {
 }
 
 type inspectManifestSpec struct {
-	content iceberg.ManifestContent
-	entries []iceberg.ManifestEntry
+	content      iceberg.ManifestContent
+	entries      []iceberg.ManifestEntry
+	listedLength *int64 // Override the size recorded in the manifest list.
 }
 
 func inspectFilesTableWithManifests(t *testing.T, spec iceberg.PartitionSpec, manifests ...inspectManifestSpec) *table.Table {
@@ -1102,7 +1113,11 @@ func inspectFilesTableWithManifests(t *testing.T, spec iceberg.PartitionSpec, ma
 			}
 		}
 		require.NoError(t, writer.Close())
-		manifest, err := writer.ToManifestFile(manifestPath, int64(manifestBuf.Len()),
+		length := int64(manifestBuf.Len())
+		if manifestSpec.listedLength != nil {
+			length = *manifestSpec.listedLength
+		}
+		manifest, err := writer.ToManifestFile(manifestPath, length,
 			iceberg.WithManifestFileContent(manifestSpec.content))
 		require.NoError(t, err)
 		require.NoError(t, memIO.WriteFile(context.Background(), manifestPath, manifestBuf.Bytes()))

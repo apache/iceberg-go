@@ -219,7 +219,7 @@ func TestLimitDataManifestsAboveDeletes(t *testing.T) {
 }
 
 // rowLimitDeleteFixture is a v2 table whose snapshot lists the given data and
-// position-delete manifests, written to a tracking IO so tests can see which
+// delete manifests, written to a tracking IO so tests can see which
 // manifests planning opens.
 type rowLimitDeleteFixture struct {
 	fs               *trackingCallsIO
@@ -236,7 +236,7 @@ type fixtureDataManifest struct {
 type fixtureDeleteManifest struct {
 	name       string
 	seq        int64
-	targetData string
+	targetData string // position delete for this data file; empty for an equality delete on id
 }
 
 func newRowLimitDeleteFixture(
@@ -273,11 +273,20 @@ func newRowLimitDeleteFixture(
 		lastSeq = max(lastSeq, m.seq)
 	}
 	for _, m := range deleteManifests {
-		df, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentPosDeletes,
+		content := iceberg.EntryContentPosDeletes
+		if m.targetData == "" {
+			content = iceberg.EntryContentEqDeletes
+		}
+		df, err := iceberg.NewDataFileBuilder(spec, content,
 			tableLocation+"/data/"+m.name+".parquet", iceberg.ParquetFile,
 			nil, nil, nil, 1, 512)
 		require.NoError(t, err)
-		deleteFile := df.ReferencedDataFile(tableLocation + "/data/" + m.targetData + ".parquet").Build()
+		if m.targetData == "" {
+			df = df.EqualityFieldIDs([]int{1})
+		} else {
+			df = df.ReferencedDataFile(tableLocation + "/data/" + m.targetData + ".parquet")
+		}
+		deleteFile := df.Build()
 		entry := iceberg.NewManifestEntryBuilder(iceberg.EntryStatusADDED, nil, deleteFile).
 			DataSequenceNumber(m.seq).
 			Build()
@@ -357,7 +366,7 @@ func (f *rowLimitDeleteFixture) planWithLimit(t *testing.T, limit int64) []FileS
 func taskDeleteCounts(tasks []FileScanTask) map[string]int {
 	counts := make(map[string]int, len(tasks))
 	for _, task := range tasks {
-		counts[task.File.FilePath()] = len(task.DeleteFiles)
+		counts[task.File.FilePath()] = len(task.DeleteFiles) + len(task.EqualityDeleteFiles) + len(task.DeletionVectorFiles)
 	}
 
 	return counts
@@ -422,4 +431,42 @@ func TestPlanFilesLocalRowLimitKeepsSameCommitPositionDeletes(t *testing.T) {
 	counts := taskDeleteCounts(tasks)
 	assert.Equal(t, 1, counts["mem://row-limit-deletes/data/data-2.parquet"])
 	assert.Equal(t, 1, f.fs.openCount[f.manifestPath("delete-2")])
+}
+
+func TestPlanFilesLocalRowLimitEqualityDeletes(t *testing.T) {
+	data := func(name string) string { return "mem://row-limit-deletes/data/" + name + ".parquet" }
+
+	t.Run("older equality delete is skipped", func(t *testing.T) {
+		// An equality delete at sequence number 2 cannot apply to data
+		// appended at 3, so the limited plan reads neither it nor data-1.
+		f := newRowLimitDeleteFixture(t,
+			[]fixtureDataManifest{
+				{name: "data-3", seq: 3, rows: 16},
+				{name: "data-1", seq: 1, rows: 16},
+			},
+			[]fixtureDeleteManifest{{name: "eq-delete-2", seq: 2}},
+		)
+
+		tasks := f.planWithLimit(t, 10)
+		assert.Equal(t, map[string]int{data("data-3"): 0}, taskDeleteCounts(tasks))
+		assert.Zero(t, f.fs.openCount[f.manifestPath("eq-delete-2")])
+		assert.Zero(t, f.fs.openCount[f.manifestPath("data-1")])
+	})
+
+	t.Run("same-commit equality delete keeps the full plan", func(t *testing.T) {
+		// Committed with data-2, as an upsert writer does: it applies only to
+		// the older data-1, but the strict comparison keeps it on the full
+		// path, which attaches it to data-1 and not to data-2.
+		f := newRowLimitDeleteFixture(t,
+			[]fixtureDataManifest{
+				{name: "data-2", seq: 2, rows: 16},
+				{name: "data-1", seq: 1, rows: 16},
+			},
+			[]fixtureDeleteManifest{{name: "eq-delete-2", seq: 2}},
+		)
+
+		tasks := f.planWithLimit(t, 10)
+		assert.Equal(t, map[string]int{data("data-2"): 0, data("data-1"): 1}, taskDeleteCounts(tasks))
+		assert.Equal(t, 1, f.fs.openCount[f.manifestPath("eq-delete-2")])
+	})
 }

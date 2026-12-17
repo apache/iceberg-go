@@ -47,7 +47,9 @@ jobs:
       max-parallel: 15
       fail-fast: false
       matrix:
-        go: [ '1.26.8', '1.27.1' ]
+        # api-compat.yml and the coverage job below reuse the ubuntu-latest cache
+        # of the newer version; move their pins with it.
+        go: [ '1.26.12', '1.27.5' ]
         os:
           - 'ubuntu-latest'
           - 'macos-latest'
@@ -92,15 +94,15 @@ jobs:
     - name: Run tests with race detector 
       run: make test-race
     - name: Run Arrow ownership assertions
-      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.1'
+      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.5'
       run: make test-assert
     - name: Vet (including integration-tagged files)
-      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.1'
+      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.5'
       run: make vet
     # Bump the ref to adopt new iceberg-verification fixtures.
     - name: Check out iceberg-verification
       id: verification-checkout
-      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.1'
+      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.5'
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: apache/iceberg-verification
@@ -108,7 +110,7 @@ jobs:
         path: .iceberg-verification
         persist-credentials: false
     - name: Read iceberg-verification reference tables
-      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.1'
+      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.5'
       env:
         ICEBERG_VERIFICATION_DIR: ${{ github.workspace }}/.iceberg-verification
       run: |
@@ -152,7 +154,7 @@ jobs:
     - name: Install Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: '1.27.1'
+        go-version: '1.27.5'
         cache: false
     - name: Restore Go module and build cache
       uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -177,6 +179,58 @@ jobs:
           ${{ github.workspace }}/.gocache/mod
           ${{ github.workspace }}/.gocache/build
         key: go-cross-s390x-${{ hashFiles('go.sum') }}
+
+  # Coverage without -race: with -race Go only allows atomic coverage counters,
+  # which made the race tests over ten times slower. The job is informational:
+  # it is not part of go-ci-required and does not run in the merge queue.
+  coverage:
+    name: coverage
+    if: github.event_name != 'merge_group'
+    runs-on: ubuntu-latest
+    env:
+      GOMODCACHE: ${{ github.workspace }}/.gocache/mod
+      GOCACHE: ${{ github.workspace }}/.gocache/build
+    steps:
+    - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        persist-credentials: false
+    - name: Install Go
+      uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+      with:
+        go-version: '1.27.5'
+        cache: false
+    # Reuse main's ubuntu-latest / 1.27.5 cache, mostly for the module
+    # downloads (its build cache comes from -race builds); this job never saves
+    # one.
+    - name: Restore Go module and build cache
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ${{ github.workspace }}/.gocache/mod
+          ${{ github.workspace }}/.gocache/build
+        key: go-ubuntu-latest-go1.27.5-${{ hashFiles('go.sum') }}
+        restore-keys: |
+          go-ubuntu-latest-go1.27.5-
+    - name: Run tests with coverage
+      run: go test -shuffle=on -coverprofile=coverage.out ./...
+    # Unit tests only: each package is credited by its own tests, packages
+    # without tests count as 0%, and integration-tagged tests are not run.
+    - name: Report coverage
+      if: ${{ !cancelled() && hashFiles('coverage.out') != '' }}
+      run: |
+        {
+          echo '### Unit test coverage'
+          echo
+          echo "Statements covered by each package's own unit tests (integration tests excluded): $(go tool cover -func=coverage.out | tail -n 1 | awk '{print $NF}')"
+        } >> "$GITHUB_STEP_SUMMARY"
+    - name: Upload coverage profile
+      if: ${{ !cancelled() && hashFiles('coverage.out') != '' }}
+      uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      with:
+        name: coverage
+        path: coverage.out
+        retention-days: 14
+        overwrite: true
 
   go-ci-required:
     if: ${{ always() }}

@@ -1521,8 +1521,8 @@ func WithMaxConcurrency(n int) ScanOption {
 	}
 }
 
-// WithOptions sets scan options. Parquet page limits in opts override table
-// properties for this scan without changing saved metadata.
+// WithOptions sets scan options. Parquet reader properties in opts override
+// table properties for this scan without changing saved metadata.
 func WithOptions(opts iceberg.Properties) ScanOption {
 	if opts == nil {
 		return noopOption
@@ -1598,6 +1598,15 @@ func WithArrowBatchSize(n int) ScanOption {
 func WithDictionaryColumns(names ...string) ScanOption {
 	return func(scan *Scan) {
 		scan.dictionaryColumns = slices.Clone(names)
+	}
+}
+
+// WithArrowBufferReuse lets [Scan.ReadTasks] and [Scan.ToArrowRecords] reuse
+// released buffers when using Arrow's Go allocator. Each read can cache up to
+// 8 MiB until iteration ends. Callers can retain record batches after iteration.
+func WithArrowBufferReuse() ScanOption {
+	return func(scan *Scan) {
+		scan.reuseArrowBuffers = true
 	}
 }
 

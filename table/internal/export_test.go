@@ -46,7 +46,7 @@ func WrapStatsForType(stats metadata.TypedStatistics, typ iceberg.PrimitiveType)
 	return wrapStatsForType(stats, typ)
 }
 
-// NormalizeTimestampMillisArray exposes normalizeTimestampMillisArray for testing and benchmarks.
+// NormalizeTimestampMillisArray exposes normalizeParquetTimestampArray for testing and benchmarks.
 func NormalizeTimestampMillisArray(alloc memory.Allocator, arr arrow.Array) (arrow.Array, error) {
-	return normalizeTimestampMillisArray(alloc, arr)
+	return normalizeParquetTimestampArray(alloc, arr)
 }

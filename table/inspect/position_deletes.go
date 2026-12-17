@@ -60,10 +60,11 @@ func (i inspector) positionDeletes(ctx context.Context) (array.RecordReader, err
 	if err := tblutils.ValidateNameMappingProperty(props, table.DefaultNameMappingKey, nameMapping, table.ErrInvalidMetadata); err != nil {
 		return nil, err
 	}
-	if err := tblutils.ValidateParquetReadProperties(props); err != nil {
+	parquetCfg, err := tblutils.ParseParquetReadConfig(props)
+	if err != nil {
 		return nil, err
 	}
-	ctx = tblutils.WithTableProperties(ctx, props)
+	ctx = tblutils.WithParquetReadConfig(ctx, parquetCfg)
 
 	partitionType, partitionIDs, err := positionDeletesPartitionType(i.tbl.Metadata())
 	if err != nil {

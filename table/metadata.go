@@ -934,6 +934,21 @@ func (b *MetadataBuilder) AddPartitionSpec(spec *iceberg.PartitionSpec, initial 
 	return nil
 }
 
+// validateSnapshotManifestList prevents new snapshots from committing without a
+// manifest source. New v2/v3 snapshots require a manifest list, while v1 may
+// use an embedded manifests array (including an explicitly empty array).
+func validateSnapshotManifestList(formatVersion int, snapshotID int64, manifestList string, hasEmbeddedManifests bool) error {
+	if (formatVersion == 2 || formatVersion == 3) && manifestList == "" {
+		return fmt.Errorf("%w: snapshot %d: manifest-list is required for format version %d",
+			ErrInvalidMetadata, snapshotID, formatVersion)
+	}
+	if manifestList == "" && !hasEmbeddedManifests {
+		return fmt.Errorf("%w: snapshot %d requires manifest-list or manifests", ErrInvalidMetadata, snapshotID)
+	}
+
+	return nil
+}
+
 func (b *MetadataBuilder) AddSnapshot(snapshot *Snapshot) error {
 	return b.addSnapshotInternal(snapshot, nil)
 }
@@ -960,6 +975,10 @@ func (b *MetadataBuilder) AddSnapshotUpdate(u *addSnapshotUpdate) error {
 func (b *MetadataBuilder) addSnapshotInternal(snapshot *Snapshot, preserveUpdate *addSnapshotUpdate) error {
 	if snapshot == nil {
 		return nil
+	}
+
+	if err := validateSnapshotManifestList(b.formatVersion, snapshot.SnapshotID, snapshot.ManifestList, snapshot.ManifestLocations != nil); err != nil {
+		return err
 	}
 
 	lastSeqNum := b.currentLastSequenceNumber()
@@ -1168,6 +1187,13 @@ func (b *MetadataBuilder) AddSortOrder(sortOrder *SortOrder) error {
 
 		return nil
 	}
+
+	for idx, field := range sortOrder.fields {
+		if err := validateSortTransformSources(field); err != nil {
+			return fmt.Errorf("sort field at index %d: %w", idx, err)
+		}
+	}
+
 	sortOrder.orderID = newOrderID
 
 	sortOrders := b.sortOrderList
@@ -1818,6 +1844,16 @@ func (b *MetadataBuilder) Build() (Metadata, error) {
 
 	if err := common.validate(); err != nil {
 		return nil, err
+	}
+
+	// Builds that keep the base's current schema and default spec are not
+	// checked. Tables written before this check may already fail it, and they
+	// must stay writable so that their default spec can be fixed.
+	if b.base == nil || b.base.CurrentSchema().ID != b.currentSchemaID ||
+		b.base.DefaultPartitionSpec() != b.defaultSpecID {
+		if err := common.checkDefaultSpecSources(); err != nil {
+			return nil, err
+		}
 	}
 
 	switch b.formatVersion {
@@ -3043,6 +3079,37 @@ func (c *commonMetadata) checkPartitionSpecs() error {
 
 	return fmt.Errorf("%w: default-spec-id %d can't be found",
 		ErrInvalidMetadata, c.DefaultSpecID)
+}
+
+// checkDefaultSpecSources returns an error when a field of the default
+// partition spec has a source column that the current schema does not have,
+// as Java does when it builds metadata. Void fields are skipped, because v1
+// keeps a removed partition field as void with its old source ID. Older specs
+// are not checked, because they may still use dropped columns.
+func (c *commonMetadata) checkDefaultSpecSources() error {
+	schema := c.CurrentSchema()
+	for _, spec := range c.Specs {
+		if spec.ID() != c.DefaultSpecID {
+			continue
+		}
+
+		for _, field := range spec.Fields() {
+			if _, isVoid := field.Transform.(iceberg.VoidTransform); isVoid {
+				continue
+			}
+
+			for _, sourceID := range field.SourceIDs {
+				if _, ok := schema.FindFieldByID(sourceID); !ok {
+					return fmt.Errorf("%w: default partition spec %d is not compatible with current schema: cannot find source column for partition field: %s",
+						ErrInvalidMetadata, spec.ID(), &field)
+				}
+			}
+		}
+
+		return nil
+	}
+
+	return nil
 }
 
 func (c *commonMetadata) checkSortOrders() error {

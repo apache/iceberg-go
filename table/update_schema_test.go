@@ -20,7 +20,9 @@ package table
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -28,6 +30,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
+	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/stretchr/testify/assert"
@@ -1188,6 +1191,28 @@ func TestAddColumnUnderDeletedParent(t *testing.T) {
 		{"add then delete", func(u *UpdateSchema) *UpdateSchema {
 			return u.AddColumn([]string{"address", "country"}, iceberg.PrimitiveTypes.String, "", false, nil).DeleteColumn([]string{"address"})
 		}, "field that has additions cannot be deleted: address"},
+		{"add and move then delete grandparent", func(u *UpdateSchema) *UpdateSchema {
+			return u.AddColumn([]string{"address", "geo", "lon"}, iceberg.PrimitiveTypes.Float64, "", false, nil).
+				MoveFirst([]string{"address", "geo", "lon"}).
+				DeleteColumn([]string{"address"})
+		}, "field that has additions cannot be deleted: address"},
+		{"add then delete grandparent", func(u *UpdateSchema) *UpdateSchema {
+			return u.AddColumn([]string{"address", "geo", "lon"}, iceberg.PrimitiveTypes.Float64, "", false, nil).
+				DeleteColumn([]string{"address"})
+		}, "field that has additions cannot be deleted: address"},
+		{"add in list then delete list", func(u *UpdateSchema) *UpdateSchema {
+			return u.AddColumn([]string{"points", "y"}, iceberg.PrimitiveTypes.Int32, "", false, nil).
+				DeleteColumn([]string{"points"})
+		}, "field that has additions cannot be deleted: points"},
+		{"add in map value then delete map", func(u *UpdateSchema) *UpdateSchema {
+			return u.AddColumn([]string{"props", "size"}, iceberg.PrimitiveTypes.Int32, "", false, nil).
+				DeleteColumn([]string{"props"})
+		}, "field that has additions cannot be deleted: props"},
+		{"add then delete grandparent then move", func(u *UpdateSchema) *UpdateSchema {
+			return u.AddColumn([]string{"address", "geo", "lon"}, iceberg.PrimitiveTypes.Float64, "", false, nil).
+				DeleteColumn([]string{"address"}).
+				MoveFirst([]string{"address", "geo", "lon"})
+		}, "field that has additions cannot be deleted: address"},
 	}
 
 	for _, tt := range tests {
@@ -1197,6 +1222,17 @@ func TestAddColumnUnderDeletedParent(t *testing.T) {
 			require.ErrorContains(t, err, tt.wantErr)
 		})
 	}
+
+	t.Run("move existing column then delete parent", func(t *testing.T) {
+		txn := New([]string{"t"}, meta, "", nil, nil).NewTransaction()
+		s, err := NewUpdateSchema(txn, true, false).
+			MoveFirst([]string{"address", "geo"}).
+			DeleteColumn([]string{"address"}).
+			Apply()
+		require.NoError(t, err)
+		_, ok := s.FindFieldByName("address")
+		assert.False(t, ok)
+	})
 
 	t.Run("sibling deleted", func(t *testing.T) {
 		txn := New([]string{"t"}, meta, "", nil, nil).NewTransaction()
@@ -1482,6 +1518,161 @@ func TestMoveColumn(t *testing.T) {
 		_, err := NewUpdateSchema(txn, true, true).MoveFirst([]string{"non_existent"}).Apply()
 		assert.Error(t, err)
 		assert.Contains(t, err.Error(), "field not found")
+	})
+
+	t.Run("move added nested column", func(t *testing.T) {
+		addressFieldNames := func(t *testing.T, sc *iceberg.Schema) []string {
+			t.Helper()
+			address, ok := sc.FindFieldByName("address")
+			require.True(t, ok)
+			fields := address.Type.(iceberg.StructType).Fields()
+			names := make([]string, len(fields))
+			for i, f := range fields {
+				names[i] = f.Name
+			}
+
+			return names
+		}
+
+		tests := []struct {
+			name   string
+			update func(*UpdateSchema) *UpdateSchema
+			want   []string
+		}{
+			{
+				name: "first",
+				update: func(u *UpdateSchema) *UpdateSchema {
+					return u.AddColumn([]string{"address", "country"}, iceberg.PrimitiveTypes.String, "", false, nil).
+						MoveFirst([]string{"address", "country"})
+				},
+				want: []string{"country", "city", "zip"},
+			},
+			{
+				name: "before existing sibling",
+				update: func(u *UpdateSchema) *UpdateSchema {
+					return u.AddColumn([]string{"address", "country"}, iceberg.PrimitiveTypes.String, "", false, nil).
+						MoveBefore([]string{"address", "country"}, []string{"address", "zip"})
+				},
+				want: []string{"city", "country", "zip"},
+			},
+			{
+				name: "after another added column",
+				update: func(u *UpdateSchema) *UpdateSchema {
+					return u.AddColumn([]string{"address", "country"}, iceberg.PrimitiveTypes.String, "", false, nil).
+						AddColumn([]string{"address", "state"}, iceberg.PrimitiveTypes.String, "", false, nil).
+						MoveAfter([]string{"address", "country"}, []string{"address", "state"})
+				},
+				want: []string{"city", "zip", "state", "country"},
+			},
+			{
+				name: "union by name",
+				update: func(u *UpdateSchema) *UpdateSchema {
+					return u.UnionByNameWith(iceberg.NewSchema(0,
+						iceberg.NestedField{ID: 1, Name: "address", Type: iceberg.NewStructType(
+							iceberg.NestedField{ID: 2, Name: "country", Type: iceberg.PrimitiveTypes.String},
+						)},
+					)).MoveFirst([]string{"address", "country"})
+				},
+				want: []string{"country", "city", "zip"},
+			},
+			{
+				name: "existing column after added column",
+				update: func(u *UpdateSchema) *UpdateSchema {
+					return u.AddColumn([]string{"address", "country"}, iceberg.PrimitiveTypes.String, "", false, nil).
+						MoveAfter([]string{"address", "city"}, []string{"address", "country"})
+				},
+				want: []string{"zip", "country", "city"},
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				tbl := New([]string{"id"}, testMetadata, "", nil, nil)
+				newSchema, err := tt.update(NewUpdateSchema(tbl.NewTransaction(), true, true)).Apply()
+				require.NoError(t, err)
+				assert.Equal(t, tt.want, addressFieldNames(t, newSchema))
+			})
+		}
+	})
+
+	t.Run("move added column in nested types", func(t *testing.T) {
+		nested := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "outer", Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 2, Name: "inner", Type: iceberg.NewStructType(
+					iceberg.NestedField{ID: 3, Name: "a", Type: iceberg.PrimitiveTypes.String},
+				)},
+			)},
+			iceberg.NestedField{ID: 4, Name: "points", Type: iceberg.NewListType(5, iceberg.NewStructType(
+				iceberg.NestedField{ID: 6, Name: "x", Type: iceberg.PrimitiveTypes.String},
+			), false)},
+			iceberg.NestedField{ID: 7, Name: "attrs", Type: iceberg.NewMapType(8, iceberg.PrimitiveTypes.String, 9, iceberg.NewStructType(
+				iceberg.NestedField{ID: 10, Name: "k", Type: iceberg.PrimitiveTypes.String},
+			), false)},
+		)
+		meta, err := NewMetadata(nested, nil, UnsortedSortOrder, "", nil)
+		require.NoError(t, err)
+
+		tests := []struct {
+			name   string
+			update func(*UpdateSchema) *UpdateSchema
+			parent string
+			want   []string
+		}{
+			{
+				name: "list",
+				update: func(u *UpdateSchema) *UpdateSchema {
+					return u.AddColumn([]string{"points", "element", "y"}, iceberg.PrimitiveTypes.String, "", false, nil).
+						MoveFirst([]string{"points", "element", "y"})
+				},
+				parent: "points.element",
+				want:   []string{"y", "x"},
+			},
+			{
+				name: "map",
+				update: func(u *UpdateSchema) *UpdateSchema {
+					return u.AddColumn([]string{"attrs", "value", "v"}, iceberg.PrimitiveTypes.String, "", false, nil).
+						MoveFirst([]string{"attrs", "value", "v"})
+				},
+				parent: "attrs.value",
+				want:   []string{"v", "k"},
+			},
+			{
+				name: "union by name on a list",
+				update: func(u *UpdateSchema) *UpdateSchema {
+					return u.UnionByNameWith(iceberg.NewSchema(0,
+						iceberg.NestedField{ID: 1, Name: "points", Type: iceberg.NewListType(2, iceberg.NewStructType(
+							iceberg.NestedField{ID: 3, Name: "y", Type: iceberg.PrimitiveTypes.String},
+						), false)},
+					)).MoveFirst([]string{"points", "element", "y"})
+				},
+				parent: "points.element",
+				want:   []string{"y", "x"},
+			},
+		}
+
+		for _, tt := range tests {
+			t.Run(tt.name, func(t *testing.T) {
+				tbl := New([]string{"id"}, meta, "", nil, nil)
+				newSchema, err := tt.update(NewUpdateSchema(tbl.NewTransaction(), true, true)).Apply()
+				require.NoError(t, err)
+				parent, ok := newSchema.FindFieldByName(tt.parent)
+				require.True(t, ok)
+				var names []string
+				for _, f := range parent.Type.(iceberg.StructType).Fields() {
+					names = append(names, f.Name)
+				}
+				assert.Equal(t, tt.want, names)
+			})
+		}
+	})
+
+	t.Run("move added nested column beside top-level column fails", func(t *testing.T) {
+		tbl := New([]string{"id"}, testMetadata, "", nil, nil)
+		_, err := NewUpdateSchema(tbl.NewTransaction(), true, true).
+			AddColumn([]string{"address", "country"}, iceberg.PrimitiveTypes.String, "", false, nil).
+			MoveAfter([]string{"address", "country"}, []string{"id"}).
+			Apply()
+		require.ErrorContains(t, err, "relative to field is not a child of the parent: id")
 	})
 }
 
@@ -1789,6 +1980,110 @@ func TestSetIdentifierField(t *testing.T) {
 		require.Error(t, err)
 		require.ErrorContains(t, err, "cannot delete identifier field name")
 	})
+}
+
+func TestDeleteDefaultPartitionSourceColumn(t *testing.T) {
+	ageSpec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{3}, FieldID: 1000, Name: "age", Transform: iceberg.IdentityTransform{},
+	})
+	newTxn := func(t *testing.T, formatVersion string) *Transaction {
+		meta, err := NewMetadata(originalSchema, &ageSpec, UnsortedSortOrder, "",
+			iceberg.Properties{PropertyFormatVersion: formatVersion})
+		require.NoError(t, err)
+
+		return New([]string{"id"}, meta, "", nil, nil).NewTransaction()
+	}
+
+	t.Run("source of default spec", func(t *testing.T) {
+		txn := newTxn(t, "2")
+		require.NoError(t, txn.UpdateSchema(true, false).DeleteColumn([]string{"age"}).Commit())
+
+		_, err := txn.StagedTable()
+		require.ErrorIs(t, err, ErrInvalidMetadata)
+		assert.ErrorContains(t, err, "cannot find source column for partition field: 1000: age: identity(3)")
+	})
+
+	t.Run("source of historical spec only", func(t *testing.T) {
+		txn := newTxn(t, "2")
+		require.NoError(t, txn.UpdateSpec(true).RemoveField("age").Commit())
+		require.NoError(t, txn.UpdateSchema(true, false).DeleteColumn([]string{"age"}).Commit())
+
+		staged, err := txn.StagedTable()
+		require.NoError(t, err)
+		_, ok := staged.Schema().FindFieldByName("age")
+		assert.False(t, ok)
+	})
+
+	t.Run("source of v1 void field", func(t *testing.T) {
+		txn := newTxn(t, "1")
+		require.NoError(t, txn.UpdateSpec(true).RemoveField("age").Commit())
+		require.NoError(t, txn.UpdateSchema(true, false).DeleteColumn([]string{"age"}).Commit())
+
+		staged, err := txn.StagedTable()
+		require.NoError(t, err)
+		spec := staged.Spec()
+		field := spec.Field(0)
+		assert.Equal(t, iceberg.VoidTransform{}, field.Transform)
+		assert.Equal(t, 3, field.FirstSourceID())
+
+		// The spec can still change after the source column is gone.
+		txn = staged.NewTransaction()
+		require.NoError(t, txn.UpdateSpec(true).AddIdentity("name").Commit())
+		_, err = txn.StagedTable()
+		require.NoError(t, err)
+	})
+
+	for _, formatVersion := range []string{"1", "2"} {
+		t.Run("table written before the check v"+formatVersion, func(t *testing.T) {
+			meta, err := NewMetadata(originalSchema, &ageSpec, UnsortedSortOrder, "mem://default/table",
+				iceberg.Properties{PropertyFormatVersion: formatVersion})
+			require.NoError(t, err)
+
+			// Older versions accepted the drop and wrote a current schema without
+			// age, while the default spec still used it.
+			fields := slices.DeleteFunc(originalSchema.Fields(), func(f iceberg.NestedField) bool { return f.ID == 3 })
+			data, err := json.Marshal(meta)
+			require.NoError(t, err)
+			var raw map[string]any
+			require.NoError(t, json.Unmarshal(data, &raw))
+			raw["schemas"] = append(raw["schemas"].([]any), iceberg.NewSchema(2, fields...))
+			raw["current-schema-id"] = 2
+			data, err = json.Marshal(raw)
+			require.NoError(t, err)
+			meta, err = ParseMetadataBytes(data)
+			require.NoError(t, err)
+			tbl := New([]string{"id"}, meta, "", nil, nil)
+
+			_, err = tbl.NewTransaction().Scan()
+			require.NoError(t, err)
+
+			txn := tbl.NewTransaction()
+			require.NoError(t, txn.SetProperties(iceberg.Properties{"key": "value"}))
+			_, err = txn.StagedTable()
+			require.NoError(t, err)
+
+			txn = tbl.NewTransaction()
+			require.NoError(t, txn.UpdateSpec(true).RemoveField("age").Commit())
+			staged, err := txn.StagedTable()
+			require.NoError(t, err)
+			if formatVersion == "1" {
+				// v1 keeps the removed field as void with its old source ID.
+				spec := staged.Spec()
+				field := spec.Field(0)
+				assert.Equal(t, iceberg.VoidTransform{}, field.Transform)
+				assert.Equal(t, 3, field.FirstSourceID())
+			} else {
+				assert.True(t, staged.Spec().IsUnpartitioned())
+			}
+
+			// After the repair, the schema can change again.
+			txn = staged.NewTransaction()
+			require.NoError(t, txn.UpdateSchema(true, false).
+				AddColumn([]string{"extra"}, iceberg.PrimitiveTypes.Int32, "", false, nil).Commit())
+			_, err = txn.StagedTable()
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestDeleteIdentifierColumn(t *testing.T) {
@@ -3041,6 +3336,98 @@ func TestUnionByNameKeepsUnchangedBinaryWriteDefault(t *testing.T) {
 	assert.Equal(t, current.AsStruct(), applied.AsStruct())
 }
 
+// Per issue 2839, equivalent temporal defaults written with different offsets
+// or fractional precision must compare equal after normalization, so
+// UnionByNameWith and UpdateColumn report no schema change when nothing changed.
+func TestUnionByNameKeepsUnchangedTemporalWriteDefault(t *testing.T) {
+	var current iceberg.Schema
+	require.NoError(t, json.Unmarshal([]byte(`{"type":"struct","schema-id":1,"fields":[`+
+		`{"id":1,"name":"ts_tz","type":"timestamptz","required":false,"initial-default":"2017-11-16T23:31:08.123456+01:00","write-default":"2017-11-16T23:31:08.123456+01:00"},`+
+		`{"id":2,"name":"ts_tz_ns","type":"timestamptz_ns","required":false,"initial-default":"2017-11-16T22:31:08.1Z","write-default":"2017-11-16T22:31:08.1Z"},`+
+		`{"id":3,"name":"ts","type":"timestamp","required":false,"write-default":"2017-11-16T22:31:08"},`+
+		`{"id":4,"name":"tm","type":"time","required":false,"write-default":"22:31:08.1"}]}`), &current))
+
+	incoming := iceberg.NewSchema(1,
+		iceberg.NestedField{
+			ID: 1, Name: "ts_tz", Type: iceberg.PrimitiveTypes.TimestampTz,
+			InitialDefault: iceberg.Timestamp(1510871468123456),
+			WriteDefault:   "2017-11-16T22:31:08.123456Z",
+		},
+		iceberg.NestedField{
+			ID: 2, Name: "ts_tz_ns", Type: iceberg.PrimitiveTypes.TimestampTzNs,
+			InitialDefault: iceberg.TimestampNano(1510871468100000000),
+			WriteDefault:   iceberg.TimestampNano(1510871468100000000),
+		},
+		iceberg.NestedField{
+			ID: 3, Name: "ts", Type: iceberg.PrimitiveTypes.Timestamp,
+			WriteDefault: "2017-11-16T22:31:08.000000",
+		},
+		iceberg.NestedField{
+			ID: 4, Name: "tm", Type: iceberg.PrimitiveTypes.Time,
+			WriteDefault: "22:31:08.100000",
+		},
+	)
+
+	meta, err := NewMetadata(&current, iceberg.UnpartitionedSpec, UnsortedSortOrder, "",
+		iceberg.Properties{PropertyFormatVersion: "3"})
+	require.NoError(t, err)
+	tbl := New([]string{"tbl"}, meta, "", nil, nil)
+
+	upd := NewUpdateSchema(tbl.NewTransaction(), true, false).UnionByNameWith(incoming)
+	updates, _, err := upd.BuildUpdates()
+	require.NoError(t, err)
+	assert.Empty(t, updates, "equivalent temporal defaults must not produce a schema update")
+
+	applied, err := upd.Apply()
+	require.NoError(t, err)
+	assert.Equal(t, current.AsStruct(), applied.AsStruct())
+
+	// UpdateColumn with the same instant in a different offset spelling is also a no-op.
+	colUpd := NewUpdateSchema(tbl.NewTransaction(), true, false).UpdateColumn([]string{"ts_tz"}, ColumnUpdate{
+		WriteDefault: iceberg.Optional[iceberg.Literal]{
+			Valid: true,
+			Val:   iceberg.StringLiteral("2017-11-16T22:31:08.123456Z"),
+		},
+	})
+	updates, _, err = colUpd.BuildUpdates()
+	require.NoError(t, err)
+	assert.Empty(t, updates, "UpdateColumn to equivalent offset spelling must not produce a schema update")
+}
+
+// Per issue 2839 and Iceberg Java's DateTimeUtil (which writes years after 9999
+// as "+10000-01-01"), a table whose historical schema carries a Java-formatted
+// extended-year temporal string default must keep serializing cleanly when
+// metadata is committed, even after that column is dropped.
+func TestMetadataPreservesJavaExtendedYearTemporalDefaultAfterDrop(t *testing.T) {
+	var initial iceberg.Schema
+	require.NoError(t, json.Unmarshal([]byte(`{"type":"struct","schema-id":0,"fields":[`+
+		`{"id":1,"name":"id","type":"int","required":true},`+
+		`{"id":2,"name":"far_future","type":"date","required":false,"initial-default":"+10000-01-01","write-default":"+10000-01-01"}]}`), &initial))
+
+	meta, err := NewMetadata(&initial, iceberg.UnpartitionedSpec, UnsortedSortOrder, "s3://bucket/tbl",
+		iceberg.Properties{PropertyFormatVersion: "3"})
+	require.NoError(t, err)
+	txn := New([]string{"tbl"}, meta, "", nil, nil).NewTransaction()
+
+	require.NoError(t, txn.UpdateSchema(true, false).DeleteColumn([]string{"far_future"}).Commit())
+
+	built, err := txn.meta.Build()
+	require.NoError(t, err)
+
+	raw, err := json.Marshal(built)
+	require.NoError(t, err)
+
+	reloaded, err := ParseMetadataBytes(raw)
+	require.NoError(t, err)
+	require.Len(t, reloaded.Schemas(), 2)
+	historicalField, ok := reloaded.Schemas()[0].FindFieldByID(2)
+	require.True(t, ok)
+	assert.Equal(t, "+10000-01-01", historicalField.InitialDefault)
+	assert.Equal(t, "+10000-01-01", historicalField.WriteDefault)
+	_, ok = reloaded.CurrentSchema().FindFieldByID(2)
+	assert.False(t, ok)
+}
+
 func TestUnionByNameRejectsInvalidAddedColumnDefault(t *testing.T) {
 	current := iceberg.NewSchema(1,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
@@ -3783,6 +4170,231 @@ func TestAddColumnDecimalDefaultSurvivesMetadataRoundTrip(t *testing.T) {
 	prices := result.Column(result.Schema().FieldIndices("price")[0]).Data().Chunk(0).(*array.Decimal128)
 	require.False(t, prices.IsNull(0))
 	assert.Equal(t, "14.20", prices.Value(0).ToString(2))
+}
+
+func TestUpdateSchemaAddColumnRequiredNonPrimitive(t *testing.T) {
+	newV3Table := func(t *testing.T) *Table {
+		t.Helper()
+		meta, err := NewMetadata(originalSchema, nil, UnsortedSortOrder, "", iceberg.Properties{
+			PropertyFormatVersion: "3",
+		})
+		require.NoError(t, err)
+
+		return New([]string{"id"}, meta, "", nil, nil)
+	}
+
+	requiredCases := []struct {
+		name      string
+		path      []string
+		fieldType iceberg.Type
+	}{
+		{
+			name:      "top-level required list",
+			path:      []string{"labels"},
+			fieldType: iceberg.NewListType(0, iceberg.PrimitiveTypes.String, false),
+		},
+		{
+			name:      "top-level required map",
+			path:      []string{"attrs"},
+			fieldType: iceberg.NewMapType(0, iceberg.PrimitiveTypes.String, 0, iceberg.PrimitiveTypes.String, false),
+		},
+		{
+			name: "top-level required struct",
+			path: []string{"profile"},
+			fieldType: iceberg.NewStructType(
+				iceberg.NestedField{Name: "bio", Type: iceberg.PrimitiveTypes.String, Required: false},
+			),
+		},
+		{
+			name: "nested required struct",
+			path: []string{"address", "meta"},
+			fieldType: iceberg.NewStructType(
+				iceberg.NestedField{Name: "code", Type: iceberg.PrimitiveTypes.String, Required: false},
+			),
+		},
+		{
+			name:      "nested required list",
+			path:      []string{"address", "aliases"},
+			fieldType: iceberg.NewListType(0, iceberg.PrimitiveTypes.String, false),
+		},
+		{
+			name:      "top-level required variant",
+			path:      []string{"payload"},
+			fieldType: iceberg.VariantType{},
+		},
+		{
+			name:      "top-level required primitive control",
+			path:      []string{"score"},
+			fieldType: iceberg.PrimitiveTypes.Int64,
+		},
+	}
+
+	for _, tc := range requiredCases {
+		t.Run("rejects "+tc.name+" without allowIncompatibleChanges", func(t *testing.T) {
+			tbl := newV3Table(t)
+			wantErr := "required field " + strings.Join(tc.path, ".") + " has no default value"
+
+			_, err := NewUpdateSchema(tbl.NewTransaction(), true, false).
+				AddColumn(tc.path, tc.fieldType, "", true, nil).
+				Apply()
+			require.Error(t, err)
+			assert.ErrorContains(t, err, wantErr)
+
+			err = NewUpdateSchema(tbl.NewTransaction(), true, false).
+				AddColumn(tc.path, tc.fieldType, "", true, nil).
+				Commit()
+			require.Error(t, err)
+			assert.ErrorContains(t, err, wantErr)
+		})
+
+		t.Run("allows "+tc.name+" with allowIncompatibleChanges", func(t *testing.T) {
+			tbl := newV3Table(t)
+			txn := tbl.NewTransaction()
+
+			applied, err := NewUpdateSchema(txn, true, true).
+				AddColumn(tc.path, tc.fieldType, "", true, nil).
+				Apply()
+			require.NoError(t, err)
+
+			fullName := strings.Join(tc.path, ".")
+			field, ok := applied.FindFieldByName(fullName)
+			require.True(t, ok)
+			assert.True(t, field.Required)
+
+			require.NoError(t, NewUpdateSchema(txn, true, true).
+				AddColumn(tc.path, tc.fieldType, "", true, nil).
+				Commit())
+
+			committedField, ok := txn.meta.CurrentSchema().FindFieldByName(fullName)
+			require.True(t, ok)
+			assert.True(t, committedField.Required)
+		})
+	}
+
+	t.Run("allows optional struct with required child field without allowIncompatibleChanges", func(t *testing.T) {
+		tbl := newV3Table(t)
+		txn := tbl.NewTransaction()
+
+		err := NewUpdateSchema(txn, true, false).
+			AddColumn([]string{"profile"}, iceberg.NewStructType(
+				iceberg.NestedField{Name: "uid", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+			), "", false, nil).
+			Commit()
+		require.NoError(t, err)
+
+		profile, ok := txn.meta.CurrentSchema().FindFieldByName("profile")
+		require.True(t, ok)
+		assert.False(t, profile.Required)
+
+		uid, ok := txn.meta.CurrentSchema().FindFieldByName("profile.uid")
+		require.True(t, ok)
+		assert.True(t, uid.Required)
+	})
+}
+
+func TestUpdateSchemaAddColumnVariant(t *testing.T) {
+	newV3Table := func(t *testing.T, props iceberg.Properties) *Table {
+		t.Helper()
+		p := iceberg.Properties{PropertyFormatVersion: "3"}
+		maps.Copy(p, props)
+		meta, err := NewMetadata(originalSchema, nil, UnsortedSortOrder, "s3://bucket/table", p)
+		require.NoError(t, err)
+
+		return New([]string{"id"}, meta, "", nil, nil)
+	}
+
+	t.Run("adds optional top-level and nested variant columns in v3", func(t *testing.T) {
+		nameMappingJSON, err := json.Marshal(originalSchema.NameMapping())
+		require.NoError(t, err)
+
+		tbl := newV3Table(t, iceberg.Properties{
+			DefaultNameMappingKey: string(nameMappingJSON),
+		})
+		txn := tbl.NewTransaction()
+
+		err = NewUpdateSchema(txn, true, false).
+			AddColumn([]string{"payload"}, iceberg.VariantType{}, "top-level variant", false, nil).
+			AddColumn([]string{"address", "extra"}, iceberg.VariantType{}, "nested variant", false, nil).
+			Commit()
+		require.NoError(t, err)
+
+		meta, err := txn.meta.Build()
+		require.NoError(t, err)
+
+		payload, ok := meta.CurrentSchema().FindFieldByName("payload")
+		require.True(t, ok)
+		assert.Equal(t, 12, payload.ID)
+		assert.Equal(t, iceberg.VariantType{}, payload.Type)
+		assert.False(t, payload.Required)
+		assert.Equal(t, "top-level variant", payload.Doc)
+
+		extra, ok := meta.CurrentSchema().FindFieldByName("address.extra")
+		require.True(t, ok)
+		assert.Equal(t, 13, extra.ID)
+		assert.Equal(t, iceberg.VariantType{}, extra.Type)
+		assert.False(t, extra.Required)
+		assert.Equal(t, "nested variant", extra.Doc)
+
+		nm := meta.NameMapping()
+		require.NotNil(t, nm)
+		var foundPayload bool
+		for _, mf := range nm {
+			if mf.ID() == payload.ID {
+				foundPayload = true
+				assert.Equal(t, []string{"payload"}, mf.Names)
+			}
+		}
+		assert.True(t, foundPayload)
+
+		raw, err := json.Marshal(meta)
+		require.NoError(t, err)
+		roundTripped, err := ParseMetadataBytes(raw)
+		require.NoError(t, err)
+
+		rtPayload, ok := roundTripped.CurrentSchema().FindFieldByName("payload")
+		require.True(t, ok)
+		assert.Equal(t, iceberg.VariantType{}, rtPayload.Type)
+
+		rtExtra, ok := roundTripped.CurrentSchema().FindFieldByName("address.extra")
+		require.True(t, ok)
+		assert.Equal(t, iceberg.VariantType{}, rtExtra.Type)
+	})
+
+	t.Run("rejects non-null default for variant column", func(t *testing.T) {
+		var vb variant.Builder
+		require.NoError(t, vb.Append("hello"))
+		val, err := vb.Build()
+		require.NoError(t, err)
+
+		for _, tc := range []struct {
+			name string
+			lit  iceberg.Literal
+		}{
+			{"variant literal", iceberg.VariantLiteral(val)},
+			{"string literal", iceberg.StringLiteral("hello")},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				tbl := newV3Table(t, nil)
+				_, err := NewUpdateSchema(tbl.NewTransaction(), true, true).
+					AddColumn([]string{"payload"}, iceberg.VariantType{}, "", false, tc.lit).
+					Apply()
+				require.Error(t, err)
+				assert.ErrorContains(t, err, "default values are not supported for variant")
+			})
+		}
+	})
+
+	t.Run("rejects variant column on v2 table at commit", func(t *testing.T) {
+		tbl := New([]string{"id"}, testMetadata, "", nil, nil)
+		txn := tbl.NewTransaction()
+
+		err := NewUpdateSchema(txn, true, false).
+			AddColumn([]string{"payload"}, iceberg.VariantType{}, "", false, nil).
+			Commit()
+		require.Error(t, err)
+		assert.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+		assert.ErrorContains(t, err, "is not supported until v3")
+	})
 }
 
 // Date and timestamp defaults added by AddColumn must survive the metadata

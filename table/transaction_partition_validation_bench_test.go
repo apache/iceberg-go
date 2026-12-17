@@ -46,7 +46,7 @@ func BenchmarkPartitionValidationPlans(b *testing.B) {
 					b.ResetTimer()
 					for range b.N {
 						if content.kind == "data" {
-							files, err := txn.validateDataFilesToAdd(dataFiles, "BenchmarkPartitionValidationPlans", false)
+							files, err := txn.validateDataFilesToAdd(dataFiles, "BenchmarkPartitionValidationPlans")
 							if err != nil {
 								b.Fatal(err)
 							}
