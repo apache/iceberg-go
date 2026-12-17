@@ -188,8 +188,9 @@ func (t *Transaction) WriteEqualityDeletes(ctx context.Context, equalityFieldIDs
 // CDC events that must commit deletes and appends in one snapshot, use the
 // lower-level RowDelta flow (AddRows + AddDeletes) directly.
 //
-// When records yields no rows, no delete files are produced and this is a
-// no-op that returns nil rather than staging an empty snapshot.
+// When validation succeeds and records yields no rows, no delete files are
+// produced and this is a no-op that returns nil rather than staging an empty
+// snapshot. An unsupported delete file format fails even with no rows.
 //
 // Usage:
 //

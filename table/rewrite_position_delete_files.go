@@ -268,7 +268,9 @@ func (t *Transaction) RewritePositionDeleteFiles(
 	if props == nil {
 		props = make(iceberg.Properties)
 	}
-	props[WriteFormatDefaultKey] = string(iceberg.ParquetFile)
+	// The rewrite always writes Parquet position deletes, whatever the
+	// table's write format properties say.
+	props[WriteDeleteFormatDefaultKey] = string(iceberg.ParquetFile)
 	writer, err := newPositionDeleteWriter(meta.loc, wfs, meta, props)
 	if err != nil {
 		return nil, err

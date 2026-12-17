@@ -185,19 +185,27 @@ func withEqualityFieldIDs(ids []int) dataFileWriterOption {
 	}
 }
 
-// writeFileFormat returns the file format that write.format.default selects.
+// writeFileFormat returns the file format for files of the given content:
+// delete files read write.delete.format.default, falling back to
+// write.format.default, which data files always use.
 // Only Parquet files can be written.
-func writeFileFormat(props iceberg.Properties) (iceberg.FileFormat, tblutils.FileFormat, error) {
-	value := props.Get(WriteFormatDefaultKey, WriteFormatDefaultDefault)
+func writeFileFormat(props iceberg.Properties, content iceberg.ManifestEntryContent) (iceberg.FileFormat, tblutils.FileFormat, error) {
+	key := WriteFormatDefaultKey
+	value := props.Get(key, WriteFormatDefaultDefault)
+	if content != iceberg.EntryContentData {
+		if deleteFormat, ok := props[WriteDeleteFormatDefaultKey]; ok {
+			key, value = WriteDeleteFormatDefaultKey, deleteFormat
+		}
+	}
 	fileFormat, err := iceberg.FileFormatFromString(value)
 	if err != nil {
-		return "", nil, err
+		return "", nil, fmt.Errorf("%w: %s=%s", err, key, value)
 	}
 
 	format := tblutils.GetFileFormat(fileFormat)
 	if format == nil {
 		return "", nil, fmt.Errorf("%w: %s=%s, only Parquet files can be written",
-			iceberg.ErrNotImplemented, WriteFormatDefaultKey, value)
+			iceberg.ErrNotImplemented, key, value)
 	}
 
 	return fileFormat, format, nil
@@ -209,22 +217,27 @@ func newDataFileWriter(rootLocation string, fs io.WriteFileIO, meta *MetadataBui
 		return nil, err
 	}
 
-	fileFormat, format, err := writeFileFormat(props)
-	if err != nil {
-		return nil, err
-	}
 	w := defaultDataFileWriter{
 		loc:            locProvider,
 		fs:             fs,
 		fileSchema:     meta.CurrentSchema(),
 		propertySchema: meta.CurrentSchema(),
-		fileFormat:     fileFormat,
-		format:         format,
 		content:        iceberg.EntryContentData,
 		props:          props,
 	}
 	for _, apply := range opts {
 		apply(&w)
+	}
+
+	// The content may come from an option, so the format must be picked after
+	// the options are applied.
+	fileFormat, format, err := writeFileFormat(props, w.content)
+	if err != nil {
+		return nil, err
+	}
+	w.fileFormat = fileFormat
+	if w.format == nil {
+		w.format = format
 	}
 
 	w.invariants, err = buildDataWriterInvariants(dataWriterInvariantParams{
