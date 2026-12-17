@@ -105,10 +105,11 @@ func isFloatingPointType(typ iceberg.Type) bool {
 //	rd.AddDeletes(deleteFiles...)
 //	err = rd.Commit(ctx)
 func (t *Transaction) WriteEqualityDeletes(ctx context.Context, equalityFieldIDs []int, records iter.Seq2[arrow.RecordBatch, error]) ([]iceberg.DataFile, error) {
-	meta, err := t.txnMeta()
+	_, planning, err := t.planningTransaction()
 	if err != nil {
 		return nil, err
 	}
+	meta := planning.meta
 
 	if meta.formatVersion < 2 {
 		return nil, fmt.Errorf("equality deletes require table format version >= 2, got v%d",
@@ -120,7 +121,7 @@ func (t *Transaction) WriteEqualityDeletes(ctx context.Context, equalityFieldIDs
 		return nil, err
 	}
 
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := planning.tbl.fsF(ctx)
 	if err != nil {
 		return nil, err
 	}

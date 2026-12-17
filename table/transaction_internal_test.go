@@ -27,6 +27,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
@@ -2582,6 +2584,49 @@ func TestTransactionScanConcurrentWithExpireSnapshots(t *testing.T) {
 		for range n {
 			_, err := txn.Scan()
 			assert.NoError(t, err)
+		}
+	})
+	close(start)
+	wg.Wait()
+}
+
+// Why: ExpireSnapshots swaps t.tbl and t.meta under the transaction lock, and
+// the write paths read them (and stage on the transaction) without it.
+// Condition: Append, SetLocation and ExpireSnapshots run concurrently on one
+// transaction.
+// Assertion: all succeed and no race is reported.
+func TestTransactionWritePathsConcurrentWithExpireSnapshots(t *testing.T) {
+	txn, _ := createTestTransactionWithMemIO(t, *iceberg.UnpartitionedSpec)
+
+	arrowSchema, err := SchemaToArrowSchema(simpleSchema(), nil, false, false)
+	require.NoError(t, err)
+	data, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema,
+		[]string{`[{"id":1}]`})
+	require.NoError(t, err)
+	defer data.Release()
+
+	const n = 500
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		<-start
+		for range n {
+			assert.NoError(t, txn.ExpireSnapshots(t.Context()))
+		}
+	})
+	wg.Go(func() {
+		<-start
+		for range 20 {
+			rdr := array.NewTableReader(data, -1)
+			err := txn.Append(t.Context(), rdr, nil)
+			rdr.Release()
+			assert.NoError(t, err)
+		}
+	})
+	wg.Go(func() {
+		<-start
+		for range n {
+			assert.NoError(t, txn.SetLocation("mem://default/table-location"))
 		}
 	})
 	close(start)
