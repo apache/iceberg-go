@@ -1732,14 +1732,14 @@ type arrowScanInvariants struct {
 // collectLeafIDs recursively collects leaf field IDs from a type
 func collectLeafIDs(typ iceberg.Type, fieldID int, idset set[int]) {
 	switch t := typ.(type) {
-	case *iceberg.MapType:
+	case iceberg.MapType:
 		// For maps, collect leaf IDs from both key and value
 		collectLeafIDs(t.KeyType(), t.KeyID(), idset)
 		collectLeafIDs(t.ValueType(), t.ValueID(), idset)
-	case *iceberg.ListType:
+	case iceberg.ListType:
 		// For lists, collect leaf IDs from the element
 		collectLeafIDs(t.Element(), t.ElementID(), idset)
-	case *iceberg.StructType:
+	case iceberg.StructType:
 		// For structs, collect leaf IDs from all fields
 		for _, field := range t.Fields() {
 			collectLeafIDs(field.Type, field.ID, idset)
@@ -2106,7 +2106,7 @@ func (as *arrowScan) projectEqualityDeleteFields(
 
 	for _, projectedField := range missingFields {
 		projectedIDs[projectedField.ID] = struct{}{}
-		if _, isStruct := projectedField.Type.(*iceberg.StructType); !isStruct {
+		if _, isStruct := projectedField.Type.(iceberg.StructType); !isStruct {
 			continue
 		}
 
@@ -2187,7 +2187,7 @@ func positionDeleteFallbackNumericField(fields []iceberg.NestedField) (iceberg.N
 		switch typ := field.Type.(type) {
 		case iceberg.BooleanType, iceberg.Int32Type, iceberg.Int64Type, iceberg.Float32Type, iceberg.Float64Type:
 			return field, true
-		case *iceberg.StructType:
+		case iceberg.StructType:
 			if nested, found := positionDeleteFallbackNumericField(typ.Fields()); found {
 				return nested, true
 			}

@@ -96,7 +96,7 @@ func (i inspector) allDeleteFiles(ctx context.Context) (array.RecordReader, erro
 		})
 }
 
-type inspectFilesSchema func(*iceberg.StructType) *iceberg.Schema
+type inspectFilesSchema func(iceberg.StructType) *iceberg.Schema
 
 func (i inspector) inspectFiles(
 	ctx context.Context,

@@ -980,7 +980,7 @@ func TestApplyChanges(t *testing.T) {
 			{ID: 7, Name: "tags", Type: iceberg.NewListType(8, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
 			{ID: 9, Name: "properties", Type: iceberg.NewMapType(10, iceberg.PrimitiveTypes.String, 11, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
 			{ID: 12, Name: "gender", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-		}, st.(*iceberg.StructType).Fields())
+		}, st.(iceberg.StructType).Fields())
 	})
 
 	t.Run("test apply changes on add field that delete in same time", func(t *testing.T) {
@@ -1009,7 +1009,7 @@ func TestApplyChanges(t *testing.T) {
 			{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true, Doc: ""},
 			{ID: 3, Name: "age", Type: iceberg.PrimitiveTypes.Int32, Required: false, Doc: ""},
 			{ID: 4, Name: "name", Type: iceberg.PrimitiveTypes.UUID, Required: false, Doc: ""},
-		}, st.(*iceberg.StructType).Fields())
+		}, st.(iceberg.StructType).Fields())
 	})
 
 	t.Run("test move with missing target fails", func(t *testing.T) {
@@ -1056,7 +1056,7 @@ func TestDeleteColumn(t *testing.T) {
 		addressField, ok := newSchema.FindFieldByName("address")
 		assert.True(t, ok)
 
-		structType, ok := addressField.Type.(*iceberg.StructType)
+		structType, ok := addressField.Type.(iceberg.StructType)
 		assert.True(t, ok)
 		assert.Len(t, structType.Fields(), 1)
 		assert.Equal(t, "zip", structType.Fields()[0].Name)
@@ -1420,7 +1420,7 @@ func TestRenameColumn(t *testing.T) {
 		addressField, ok := newSchema.FindFieldByName("address")
 		assert.True(t, ok)
 
-		structType, ok := addressField.Type.(*iceberg.StructType)
+		structType, ok := addressField.Type.(iceberg.StructType)
 		assert.True(t, ok)
 
 		fieldNames := make([]string, len(structType.Fields()))
@@ -1525,7 +1525,7 @@ func TestMoveColumn(t *testing.T) {
 			t.Helper()
 			address, ok := sc.FindFieldByName("address")
 			require.True(t, ok)
-			fields := address.Type.(*iceberg.StructType).Fields()
+			fields := address.Type.(iceberg.StructType).Fields()
 			names := make([]string, len(fields))
 			for i, f := range fields {
 				names[i] = f.Name
@@ -1658,7 +1658,7 @@ func TestMoveColumn(t *testing.T) {
 				parent, ok := newSchema.FindFieldByName(tt.parent)
 				require.True(t, ok)
 				var names []string
-				for _, f := range parent.Type.(*iceberg.StructType).Fields() {
+				for _, f := range parent.Type.(iceberg.StructType).Fields() {
 					names = append(names, f.Name)
 				}
 				assert.Equal(t, tt.want, names)
@@ -2444,7 +2444,7 @@ func TestApplyChangesListElementOptionalityUpdates(t *testing.T) {
 
 		tags, ok := newSchema.FindFieldByName("tags")
 		require.True(t, ok, "tags field must be present in the applied schema")
-		listType, ok := tags.Type.(*iceberg.ListType)
+		listType, ok := tags.Type.(iceberg.ListType)
 		require.True(t, ok, "tags must remain a ListType after apply")
 		assert.False(t, listType.ElementRequired(),
 			"list element optionality update must be reflected in the applied schema")
@@ -2463,7 +2463,7 @@ func TestApplyChangesListElementOptionalityUpdates(t *testing.T) {
 
 		tags, ok := newSchema.FindFieldByName("tags")
 		require.True(t, ok, "tags field must be present in the applied schema")
-		listType, ok := tags.Type.(*iceberg.ListType)
+		listType, ok := tags.Type.(iceberg.ListType)
 		require.True(t, ok, "tags must remain a ListType after apply")
 		assert.True(t, listType.ElementRequired(),
 			"list element optionality update must be reflected in the applied schema")
@@ -2496,7 +2496,7 @@ func TestApplyChangesListElementOptionalityUpdates(t *testing.T) {
 
 		tags, ok := newSchema.FindFieldByName("tags")
 		require.True(t, ok, "tags field must be present in the applied schema")
-		listType, ok := tags.Type.(*iceberg.ListType)
+		listType, ok := tags.Type.(iceberg.ListType)
 		require.True(t, ok, "tags must remain a ListType after apply")
 		assert.True(t, iceberg.PrimitiveTypes.Int64.Equals(listType.Element()),
 			"type promotion must still be applied alongside optionality change")
@@ -2517,7 +2517,7 @@ func TestApplyChangesListElementOptionalityUpdates(t *testing.T) {
 
 		tags, ok := newSchema.FindFieldByName("tags")
 		require.True(t, ok, "tags field must be present in the applied schema")
-		listType, ok := tags.Type.(*iceberg.ListType)
+		listType, ok := tags.Type.(iceberg.ListType)
 		require.True(t, ok, "tags must remain a ListType after apply")
 		assert.True(t, listType.ElementRequired(),
 			"ElementRequired must be preserved from the original schema when no Required update is registered")
@@ -2536,7 +2536,7 @@ func TestApplyChangesListElementOptionalityUpdates(t *testing.T) {
 
 		tags, ok := newSchema.FindFieldByName("tags")
 		require.True(t, ok, "tags field must be present in the applied schema")
-		listType, ok := tags.Type.(*iceberg.ListType)
+		listType, ok := tags.Type.(iceberg.ListType)
 		require.True(t, ok, "tags must remain a ListType after apply")
 		assert.True(t, listType.ElementRequired(),
 			"ElementRequired must be preserved when the registered update leaves Required unset")
@@ -2564,7 +2564,7 @@ func TestApplyChangesMapValueOptionalityUpdates(t *testing.T) {
 
 		props, ok := newSchema.FindFieldByName("properties")
 		require.True(t, ok, "properties field must be present in the applied schema")
-		mapType, ok := props.Type.(*iceberg.MapType)
+		mapType, ok := props.Type.(iceberg.MapType)
 		require.True(t, ok, "properties must remain a MapType after apply")
 		assert.False(t, mapType.ValueRequired(),
 			"map value optionality update must be reflected in the applied schema")
@@ -2583,7 +2583,7 @@ func TestApplyChangesMapValueOptionalityUpdates(t *testing.T) {
 
 		props, ok := newSchema.FindFieldByName("properties")
 		require.True(t, ok, "properties field must be present in the applied schema")
-		mapType, ok := props.Type.(*iceberg.MapType)
+		mapType, ok := props.Type.(iceberg.MapType)
 		require.True(t, ok, "properties must remain a MapType after apply")
 		assert.True(t, mapType.ValueRequired(),
 			"map value optionality update must be reflected in the applied schema")
@@ -2616,7 +2616,7 @@ func TestApplyChangesMapValueOptionalityUpdates(t *testing.T) {
 
 		props, ok := newSchema.FindFieldByName("properties")
 		require.True(t, ok, "properties field must be present in the applied schema")
-		mapType, ok := props.Type.(*iceberg.MapType)
+		mapType, ok := props.Type.(iceberg.MapType)
 		require.True(t, ok, "properties must remain a MapType after apply")
 		assert.True(t, iceberg.PrimitiveTypes.Int64.Equals(mapType.ValueType()),
 			"type promotion must still be applied alongside optionality change")
@@ -2637,7 +2637,7 @@ func TestApplyChangesMapValueOptionalityUpdates(t *testing.T) {
 
 		props, ok := newSchema.FindFieldByName("properties")
 		require.True(t, ok, "properties field must be present in the applied schema")
-		mapType, ok := props.Type.(*iceberg.MapType)
+		mapType, ok := props.Type.(iceberg.MapType)
 		require.True(t, ok, "properties must remain a MapType after apply")
 		assert.True(t, mapType.ValueRequired(),
 			"ValueRequired must be preserved from the original schema when no Required update is registered")
@@ -2656,7 +2656,7 @@ func TestApplyChangesMapValueOptionalityUpdates(t *testing.T) {
 
 		props, ok := newSchema.FindFieldByName("properties")
 		require.True(t, ok, "properties field must be present in the applied schema")
-		mapType, ok := props.Type.(*iceberg.MapType)
+		mapType, ok := props.Type.(iceberg.MapType)
 		require.True(t, ok, "properties must remain a MapType after apply")
 		assert.True(t, mapType.ValueRequired(),
 			"ValueRequired must be preserved when the registered update leaves Required unset")
@@ -3664,7 +3664,7 @@ func TestUnionByNameAddedComplexColumnDefault(t *testing.T) {
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
 	)
 
-	structType := func() *iceberg.StructType {
+	structType := func() iceberg.StructType {
 		return iceberg.NewStructType(
 			iceberg.NestedField{ID: 3, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false, InitialDefault: "00000"},
 		)

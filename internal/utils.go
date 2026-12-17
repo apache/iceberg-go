@@ -76,10 +76,6 @@ func DecodeDefaultBytes(value string, fixedLen int) ([]byte, error) {
 	return nil, fmt.Errorf("invalid hex or legacy base64 value: hex: %v; base64: %v", hexErr, base64Err)
 }
 
-// SchemaRef marks schema access that may return references to internal state.
-// It is restricted to packages within this module by Go's internal package rules.
-type SchemaRef struct{}
-
 // PartitionSpecRef marks partition-spec access that may return references to
 // internal state. It is restricted to packages within this module by Go's
 // internal package rules.
