@@ -717,6 +717,7 @@ func TestMergeConfAWSProfile(t *testing.T) {
 
 func TestMergeConfCatalogProperties(t *testing.T) {
 	fileCfg := &config.CatalogConfig{
+		CatalogType: "rest",
 		Properties: &config.CatalogProperties{
 			"rest.auth.type":             "google",
 			"header.x-goog-user-project": "file-project",
@@ -732,10 +733,19 @@ func TestMergeConfCatalogProperties(t *testing.T) {
 		}, a.CatalogProps)
 	})
 
-	t.Run("file properties skipped when catalog flag explicit", func(t *testing.T) {
-		var a Args
+	t.Run("file properties skipped when catalog flag changes type", func(t *testing.T) {
+		a := Args{Catalog: "hadoop"}
 		mergeConf(fileCfg, &a, map[string]bool{"catalog": true})
 		assert.Nil(t, a.CatalogProps)
+	})
+
+	t.Run("file properties kept when catalog flag repeats file type", func(t *testing.T) {
+		a := Args{Catalog: "rest"}
+		mergeConf(fileCfg, &a, map[string]bool{"catalog": true})
+		assert.Equal(t, map[string]string{
+			"rest.auth.type":             "google",
+			"header.x-goog-user-project": "file-project",
+		}, a.CatalogProps)
 	})
 }
 
@@ -774,7 +784,7 @@ func TestInitCatalogRESTCatalogProperties(t *testing.T) {
 		googProject = r.Header.Get("X-Goog-User-Project")
 		accept = r.Header.Get("Accept")
 		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"defaults":{},"overrides":{}}`))
+		_, _ = w.Write([]byte(`{"defaults":{},"overrides":{}}`))
 	}))
 	defer srv.Close()
 
@@ -793,30 +803,46 @@ func TestInitCatalogRESTCatalogProperties(t *testing.T) {
 }
 
 func TestInitCatalogDedicatedFlagsOverrideProperties(t *testing.T) {
-	var warehouse, authorization string
+	var warehouse, authorization, scope string
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		warehouse = r.URL.Query().Get("warehouse")
-		authorization = r.Header.Get("Authorization")
-		w.Header().Set("Content-Type", "application/json")
-		w.Write([]byte(`{"defaults":{},"overrides":{}}`))
+		switch r.URL.Path {
+		case "/v1/oauth/tokens":
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			scope = r.PostForm.Get("scope")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"session-token","token_type":"Bearer","expires_in":3600}`))
+		case "/v1/config":
+			warehouse = r.URL.Query().Get("warehouse")
+			authorization = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"defaults":{},"overrides":{}}`))
+		default:
+			http.NotFound(w, r)
+		}
 	}))
 	defer srv.Close()
 
 	cat := initCatalog(context.Background(), Args{
-		Catalog:   "rest",
-		URI:       srv.URL,
-		Warehouse: "s3://cli-warehouse",
-		Token:     "cli-token",
+		Catalog:    "rest",
+		URI:        srv.URL,
+		Warehouse:  "s3://cli-warehouse",
+		Credential: "client:secret",
+		Scope:      "cli-scope",
 		CatalogProps: map[string]string{
-			"warehouse": "s3://property-warehouse",
-			"token":     "property-token",
+			"warehouse":  "s3://property-warehouse",
+			"credential": "client:wrong-secret",
+			"scope":      "property-scope",
 		},
 	})
 	defer cat.Close()
 
 	assert.Equal(t, "s3://cli-warehouse", warehouse)
-	assert.Equal(t, "Bearer cli-token", authorization)
+	assert.Equal(t, "Bearer session-token", authorization)
+	assert.Equal(t, "cli-scope", scope)
 }
 
 func TestCLIRejectsCatalogPropertiesForNonRESTCatalog(t *testing.T) {

@@ -1004,7 +1004,8 @@ func mergeConf(fileConf *config.CatalogConfig, args *Args, explicitFlags map[str
 		args.SQLDialect = fileConf.SQLDialect
 	}
 
-	if !explicitFlags["catalog"] && fileConf.Properties != nil && len(*fileConf.Properties) > 0 {
+	if fileConf.Properties != nil && len(*fileConf.Properties) > 0 &&
+		(!explicitFlags["catalog"] || strings.EqualFold(args.Catalog, fileConf.CatalogType)) {
 		if args.CatalogProps == nil {
 			args.CatalogProps = make(map[string]string, len(*fileConf.Properties))
 		}
