@@ -335,3 +335,80 @@ func TestRewritePositionDeleteFilesStagesOnTargetBranch(t *testing.T) {
 	require.ElementsMatch(t, []int64{1, 2}, idsOnRef(t, updated, table.MainBranch))
 	require.ElementsMatch(t, []int64{2}, idsOnRef(t, updated, "feature"))
 }
+
+// TestRewritePositionDeleteFilesForcesParquetOutput pins that the rewrite
+// writes Parquet position deletes whatever the table's write format
+// properties say: the action forces the format of its own writer, so tables
+// configured with delete=orc or data=orc still rewrite successfully and keep
+// the same surviving rows.
+func TestRewritePositionDeleteFilesForcesParquetOutput(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		props iceberg.Properties
+	}{
+		{"delete-format-orc", iceberg.Properties{table.WriteDeleteFormatDefaultKey: "orc"}},
+		{"data-format-orc", iceberg.Properties{table.WriteFormatDefaultKey: "orc"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			tbl, _ := newConcurrentRewriteTestTable(t)
+			schema, err := table.SchemaToArrowSchema(tbl.Schema(), nil, false, false)
+			require.NoError(t, err)
+			a, b := tbl.Location()+"/data/a.parquet", tbl.Location()+"/data/b.parquet"
+			writeParquetFile(t, a, schema, `[{"id":1,"data":"a"},{"id":2,"data":"b"}]`)
+			writeParquetFile(t, b, schema, `[{"id":3,"data":"c"},{"id":4,"data":"d"}]`)
+
+			tx := tbl.NewTransaction()
+			require.NoError(t, tx.AddDataFilesByPath(ctx, []string{a, b}, nil, false))
+			tbl, err = tx.Commit(ctx)
+			require.NoError(t, err)
+
+			// Two delete files, each removing one row, meet the default
+			// minimum of two input files.
+			var deletes []iceberg.DataFile
+			for i, target := range []struct {
+				path string
+				pos  int
+			}{{a, 0}, {b, 1}} {
+				path := fmt.Sprintf("%s/data/delete-%d.parquet", tbl.Location(), i)
+				writeParquetFile(t, path, table.PositionalDeleteArrowSchema,
+					fmt.Sprintf(`[{"file_path":%q,"pos":%d}]`, target.path, target.pos))
+				builder, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec,
+					iceberg.EntryContentPosDeletes, path, iceberg.ParquetFile, nil, nil, nil, 1, 128)
+				require.NoError(t, err)
+				deletes = append(deletes, builder.Build())
+			}
+			tx = tbl.NewTransaction()
+			require.NoError(t, tx.NewRowDelta(nil).AddDeletes(deletes...).Commit(ctx))
+			tbl, err = tx.Commit(ctx)
+			require.NoError(t, err)
+			require.ElementsMatch(t, []int64{2, 3}, scanIDs(t, tbl))
+
+			// The write format properties decide what new writes produce;
+			// committed delete files stay as they are.
+			tx = tbl.NewTransaction()
+			require.NoError(t, tx.SetProperties(tc.props))
+			tbl, err = tx.Commit(ctx)
+			require.NoError(t, err)
+
+			result, err := tbl.RewritePositionDeleteFiles(ctx, table.PositionDeleteRewriteOptions{})
+			require.NoError(t, err)
+			updated := result.Table
+			require.Equal(t, 2, result.RemovedDeleteFiles)
+			require.Equal(t, 1, result.AddedDeleteFiles)
+			require.ElementsMatch(t, []int64{2, 3}, scanIDs(t, updated))
+
+			tasks, err := updated.Scan().PlanFiles(ctx)
+			require.NoError(t, err)
+			var replacement iceberg.DataFile
+			for _, task := range tasks {
+				if task.File.FilePath() == a {
+					require.Len(t, task.DeleteFiles, 1)
+					replacement = task.DeleteFiles[0]
+				}
+			}
+			require.NotNil(t, replacement)
+			require.Equal(t, iceberg.ParquetFile, replacement.FileFormat())
+		})
+	}
+}
