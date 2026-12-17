@@ -2841,7 +2841,7 @@ func identityPartitionConstants(meta Metadata, file iceberg.DataFile) map[int]an
 	}
 	var partition map[int]any
 	var constants map[int]any
-	for _, field := range spec.FieldsRef(iceinternal.PartitionSpecRef{}) {
+	for _, field := range spec.Fields() {
 		switch field.Transform.(type) {
 		case iceberg.IdentityTransform, *iceberg.IdentityTransform:
 		default:
