@@ -18,6 +18,7 @@
 package main
 
 import (
+	"context"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -27,6 +28,7 @@ import (
 	"testing"
 
 	"github.com/alexflint/go-arg"
+	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/config"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -262,6 +264,20 @@ func TestArgsParsing(t *testing.T) {
 			args: []string{"--catalog", "glue", "--aws-profile", "my-profile", "list"},
 			check: func(t *testing.T, a Args) {
 				assert.Equal(t, "my-profile", a.AWSProfile)
+			},
+		},
+		{
+			name: "repeatable catalog property flag",
+			args: []string{
+				"--catalog-property", "header.Accept=a,b",
+				"--catalog-property", "rest.auth.type=google",
+				"list",
+			},
+			check: func(t *testing.T, a Args) {
+				assert.Equal(t, []string{
+					"header.Accept=a,b",
+					"rest.auth.type=google",
+				}, a.CatalogProperty)
 			},
 		},
 		{
@@ -696,5 +712,177 @@ func TestMergeConfAWSProfile(t *testing.T) {
 		a := Args{AWSProfile: "cli-profile"}
 		mergeConf(fileCfg, &a, map[string]bool{"aws-profile": true})
 		assert.Equal(t, "cli-profile", a.AWSProfile)
+	})
+}
+
+func TestMergeConfCatalogProperties(t *testing.T) {
+	fileCfg := &config.CatalogConfig{
+		CatalogType: "rest",
+		Properties: &config.CatalogProperties{
+			"rest.auth.type":             "google",
+			"header.x-goog-user-project": "file-project",
+		},
+	}
+
+	t.Run("file properties applied when catalog flag absent", func(t *testing.T) {
+		var a Args
+		mergeConf(fileCfg, &a, map[string]bool{})
+		assert.Equal(t, map[string]string{
+			"rest.auth.type":             "google",
+			"header.x-goog-user-project": "file-project",
+		}, a.CatalogProps)
+	})
+
+	t.Run("file properties skipped when catalog flag changes type", func(t *testing.T) {
+		a := Args{Catalog: "hadoop"}
+		mergeConf(fileCfg, &a, map[string]bool{"catalog": true})
+		assert.Nil(t, a.CatalogProps)
+	})
+
+	t.Run("file properties kept when catalog flag repeats file type", func(t *testing.T) {
+		a := Args{Catalog: "rest"}
+		mergeConf(fileCfg, &a, map[string]bool{"catalog": true})
+		assert.Equal(t, map[string]string{
+			"rest.auth.type":             "google",
+			"header.x-goog-user-project": "file-project",
+		}, a.CatalogProps)
+	})
+}
+
+func TestCatalogProperties(t *testing.T) {
+	props, err := catalogProperties(Args{
+		CatalogProps: map[string]string{
+			"rest.auth.type":             "basic",
+			"header.x-goog-user-project": "file-project",
+		},
+		CatalogProperty: []string{
+			"rest.auth.type=google",
+			"header.Accept=a,b",
+			"header.x-extra=value",
+		},
+	})
+	require.NoError(t, err)
+
+	assert.Equal(t, iceberg.Properties{
+		"rest.auth.type":             "google",
+		"header.x-goog-user-project": "file-project",
+		"header.Accept":              "a,b",
+		"header.x-extra":             "value",
+	}, props)
+
+	_, err = catalogProperties(Args{CatalogProperty: []string{"missing-equals"}})
+	require.ErrorContains(t, err, "expected key=value")
+
+	_, err = catalogProperties(Args{CatalogProperty: []string{"=value"}})
+	require.ErrorContains(t, err, "key cannot be empty")
+}
+
+func TestInitCatalogRESTCatalogProperties(t *testing.T) {
+	var googProject, accept string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		googProject = r.Header.Get("X-Goog-User-Project")
+		accept = r.Header.Get("Accept")
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"defaults":{},"overrides":{}}`))
+	}))
+	defer srv.Close()
+
+	cat := initCatalog(context.Background(), Args{
+		Catalog:      "rest",
+		URI:          srv.URL,
+		CatalogProps: map[string]string{"header.x-goog-user-project": "my-project"},
+		CatalogProperty: []string{
+			"header.Accept=a,b",
+		},
+	})
+	defer cat.Close()
+
+	assert.Equal(t, "my-project", googProject)
+	assert.Equal(t, "a,b", accept)
+}
+
+func TestInitCatalogDedicatedFlagsOverrideProperties(t *testing.T) {
+	var warehouse, authorization, scope string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/oauth/tokens":
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+
+				return
+			}
+			scope = r.PostForm.Get("scope")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"session-token","token_type":"Bearer","expires_in":3600}`))
+		case "/v1/config":
+			warehouse = r.URL.Query().Get("warehouse")
+			authorization = r.Header.Get("Authorization")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"defaults":{},"overrides":{}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cat := initCatalog(context.Background(), Args{
+		Catalog:    "rest",
+		URI:        srv.URL,
+		Warehouse:  "s3://cli-warehouse",
+		Credential: "client:secret",
+		Scope:      "cli-scope",
+		CatalogProps: map[string]string{
+			"warehouse":  "s3://property-warehouse",
+			"credential": "client:wrong-secret",
+			"scope":      "property-scope",
+		},
+	})
+	defer cat.Close()
+
+	assert.Equal(t, "s3://cli-warehouse", warehouse)
+	assert.Equal(t, "Bearer session-token", authorization)
+	assert.Equal(t, "cli-scope", scope)
+}
+
+func TestCLIRejectsCatalogPropertiesForNonRESTCatalog(t *testing.T) {
+	if testing.Short() {
+		t.Skip("spawns a subprocess")
+	}
+
+	t.Run("flag", func(t *testing.T) {
+		cmd := exec.Command(os.Args[0],
+			"list", "--catalog", "hadoop",
+			"--warehouse", t.TempDir(),
+			"--catalog-property", "rest.auth.type=google")
+		cmd.Env = append(os.Environ(), icebergCLISubprocessEnv+"=1")
+		out, err := cmd.CombinedOutput()
+
+		var exitErr *exec.ExitError
+		require.ErrorAs(t, err, &exitErr, "output: %s", out)
+		assert.Equal(t, 1, exitErr.ExitCode())
+		assert.Contains(t, string(out), "only supported for REST catalogs")
+	})
+
+	t.Run("config file", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "config.yaml")
+		cfg := `catalog:
+  default:
+    type: hadoop
+    warehouse: file:///tmp/warehouse
+    properties:
+      rest.auth.type: google
+`
+		require.NoError(t, os.WriteFile(path, []byte(cfg), 0o600))
+
+		cmd := exec.Command(os.Args[0], "list", "--config", path)
+		cmd.Env = append(os.Environ(), icebergCLISubprocessEnv+"=1")
+		out, err := cmd.CombinedOutput()
+
+		var exitErr *exec.ExitError
+		require.ErrorAs(t, err, &exitErr, "output: %s", out)
+		assert.Equal(t, 1, exitErr.ExitCode())
+		assert.Contains(t, string(out), "only supported for REST catalogs")
 	})
 }

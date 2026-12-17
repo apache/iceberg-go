@@ -915,6 +915,7 @@ func toProps(o *options) iceberg.Properties {
 
 	setIf(keyOauthToken, o.oauthToken)
 	setIf(keyOauthCredential, o.credential)
+	setIf(keyScope, o.scope)
 	setIf(keyWarehouseLocation, o.warehouseLocation)
 	setIf(keyMetadataLocation, o.metadataLocation)
 	if o.enableSigv4 || o.authTypeSigV4 {
