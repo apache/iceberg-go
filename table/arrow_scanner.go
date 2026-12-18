@@ -1982,15 +1982,15 @@ func readBatchMatchesFileFields(actual []arrow.Field, expected []iceberg.NestedF
 
 func readBatchMatchesFileType(actual arrow.DataType, expected iceberg.Type) bool {
 	switch expected := expected.(type) {
-	case *iceberg.StructType:
+	case iceberg.StructType:
 		st, ok := actual.(*arrow.StructType)
 
 		return ok && readBatchMatchesFileFields(st.Fields(), expected.Fields())
-	case *iceberg.ListType:
+	case iceberg.ListType:
 		list, ok := actual.(arrow.ListLikeType)
 
 		return ok && readBatchMatchesFileType(list.Elem(), expected.Element())
-	case *iceberg.MapType:
+	case iceberg.MapType:
 		m, ok := actual.(*arrow.MapType)
 
 		return ok && readBatchMatchesFileType(m.KeyType(), expected.KeyType()) &&
