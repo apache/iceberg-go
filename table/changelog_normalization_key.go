@@ -126,6 +126,18 @@ func encodeChangelogValue(ctx context.Context, key *bytes.Buffer, column arrow.A
 			bits = 0x7ff8000000000000
 		}
 		bufPutUint64(key, bits)
+	case *array.Decimal32:
+		if err := check(5); err != nil {
+			return err
+		}
+		key.WriteByte(1)
+		bufPutUint32(key, uint32(col.Value(row)))
+	case *array.Decimal64:
+		if err := check(9); err != nil {
+			return err
+		}
+		key.WriteByte(1)
+		bufPutUint64(key, uint64(col.Value(row)))
 	case *array.Decimal128:
 		if err := check(17); err != nil {
 			return err

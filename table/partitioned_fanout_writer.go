@@ -492,6 +492,10 @@ func sameAdjacentPartitionSource(column arrow.Array, row int) bool {
 		return bytes.Equal(values.Value(row), values.Value(row-1))
 	case *array.FixedSizeBinary:
 		return bytes.Equal(values.Value(row), values.Value(row-1))
+	case *array.Decimal32:
+		return values.Value(row) == values.Value(row-1)
+	case *array.Decimal64:
+		return values.Value(row) == values.Value(row-1)
 	case *array.Decimal128:
 		return values.Value(row) == values.Value(row-1)
 	case *array.Float32:

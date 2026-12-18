@@ -33,6 +33,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/compute"
+	"github.com/apache/arrow-go/v18/arrow/decimal"
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
@@ -395,6 +396,10 @@ func newValueComparator(dt arrow.DataType) (valueComparator, error) {
 		return accessorValues[[]byte, *array.BinaryView](bytes.Compare), nil
 	case arrow.FIXED_SIZE_BINARY:
 		return accessorValues[[]byte, *array.FixedSizeBinary](bytes.Compare), nil
+	case arrow.DECIMAL32:
+		return orderedValues[decimal.Decimal32, *array.Decimal32](), nil
+	case arrow.DECIMAL64:
+		return orderedValues[decimal.Decimal64, *array.Decimal64](), nil
 	case arrow.DECIMAL128:
 		return fixedWidthValues[decimal128.Num, *array.Decimal128](compareDecimal128), nil
 	case arrow.EXTENSION:
