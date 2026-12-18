@@ -18,6 +18,7 @@
 package table_test
 
 import (
+	"bytes"
 	"context"
 	"path/filepath"
 	"slices"
@@ -838,17 +839,52 @@ func TestCompactionRejectsStaleSourceRowLineage(t *testing.T) {
 
 			var wantIDs, wantSeqs map[int64]int64
 			replaceSource := func() *table.Table {
+				if tc.changedSequenceOnly {
+					// Publish a peer manifest that keeps the file's row IDs while
+					// changing its data sequence number.
+					parent := tbl.CurrentSnapshot()
+					snapshotID := parent.SnapshotID ^ 1
+					sequence := tbl.Metadata().LastSequenceNumber() + 1
+					firstRowID := tbl.Metadata().NextRowID()
+					manifestPath := tbl.Location() + "/metadata/sequence-change.avro"
+					listPath := tbl.Location() + "/metadata/sequence-change-list.avro"
+					var manifestBytes, listBytes bytes.Buffer
+					entry := iceberg.NewManifestEntry(iceberg.EntryStatusEXISTING, &parent.SnapshotID, &sequence, nil, source)
+					manifest, nextID, err := iceberg.WriteManifestV3(manifestPath, &manifestBytes, firstRowID,
+						*iceberg.UnpartitionedSpec, tbl.Schema(), snapshotID, []iceberg.ManifestEntry{entry})
+					require.NoError(t, err)
+					require.NoError(t, iceberg.WriteManifestList(3, &listBytes, snapshotID, &parent.SnapshotID,
+						&sequence, firstRowID, []iceberg.ManifestFile{manifest}))
+					fs, err := tbl.FS(ctx)
+					require.NoError(t, err)
+					wfs := fs.(iceio.WriteFileIO)
+					require.NoError(t, wfs.WriteFile(ctx, manifestPath, manifestBytes.Bytes()))
+					require.NoError(t, wfs.WriteFile(ctx, listPath, listBytes.Bytes()))
+					addedRows := nextID - firstRowID
+					snapshot := &table.Snapshot{
+						SnapshotID: snapshotID, ParentSnapshotID: &parent.SnapshotID, SequenceNumber: sequence,
+						TimestampMs: tbl.Metadata().LastUpdatedMillis() + 1, ManifestList: listPath,
+						Summary: &table.Summary{Operation: table.OpReplace}, FirstRowID: &firstRowID, AddedRows: &addedRows,
+					}
+					_, _, err = cat.CommitTable(ctx, tbl.Identifier(), nil, []table.Update{
+						table.NewAddSnapshotUpdate(snapshot),
+						table.NewSetSnapshotRefUpdate(table.MainBranch, snapshotID, table.BranchRef, 0, 0, 0),
+					})
+					require.NoError(t, err)
+					readded := loadCurrent(t, cat)
+					wantIDs = readRowIDsByID(t, ctx, readded)
+					wantSeqs = readLineageColumnByID(t, ctx, readded, iceberg.LastUpdatedSequenceNumberColumnName)
+
+					return readded
+				}
+
 				remove := tbl.NewTransaction()
 				require.NoError(t, remove.NewRewrite(nil).DeleteFile(source).Commit(ctx))
 				removed, err := remove.Commit(ctx)
 				require.NoError(t, err)
 
 				readd := removed.NewTransaction()
-				if tc.changedSequenceOnly {
-					require.NoError(t, readd.AddDataFiles(ctx, []iceberg.DataFile{source}, nil))
-				} else {
-					require.NoError(t, readd.AddDataFilesByPath(ctx, []string{source.FilePath()}, nil, false))
-				}
+				require.NoError(t, readd.AddDataFilesByPath(ctx, []string{source.FilePath()}, nil, false))
 				readded, err := readd.Commit(ctx)
 				require.NoError(t, err)
 				wantIDs = readRowIDsByID(t, ctx, readded)

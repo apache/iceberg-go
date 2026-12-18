@@ -166,6 +166,81 @@ func TestAddDataFiles_ConcurrentDuplicateRejected(t *testing.T) {
 	require.Equal(t, []int64{0, 1, 2}, idsInTable(t, loadCurrent(t, cat)))
 }
 
+type importedDataFileWithRowID struct {
+	iceberg.DataFile
+	rowID int64
+}
+
+func (f importedDataFileWithRowID) FirstRowID() *int64 { return &f.rowID }
+
+func TestAddDataFilesV3ConcurrentRowIDs(t *testing.T) {
+	for _, merge := range []bool{false, true} {
+		for _, supplied := range []bool{false, true} {
+			t.Run("merge="+strconv.FormatBool(merge)+"/supplied="+strconv.FormatBool(supplied), func(t *testing.T) {
+				ctx := t.Context()
+				tbl, cat, imported := newAddFilesConflictTable(t, 3, "4")
+				if merge {
+					tx := tbl.NewTransaction()
+					require.NoError(t, tx.SetProperties(iceberg.Properties{
+						table.ManifestMergeEnabledKey:  "true",
+						table.ManifestMinMergeCountKey: "2",
+					}))
+					var err error
+					tbl, err = tx.Commit(ctx)
+					require.NoError(t, err)
+				}
+
+				arrowSc, err := table.SchemaToArrowSchema(tbl.Schema(), nil, false, false)
+				require.NoError(t, err)
+				other := tbl.Location() + "/data/other.parquet"
+				writeParquetFile(t, other, arrowSc, `[{"id": 3, "data": "d"}, {"id": 4, "data": "e"}]`)
+
+				first := importedDataFileWithRowID{DataFile: newImportedDataFile(t, imported)}
+				second := newImportedDataFile(t, other)
+				if supplied {
+					second = importedDataFileWithRowID{DataFile: second}
+				}
+
+				// Both transactions plan from the same snapshot and row ID range.
+				txB := tbl.NewTransaction()
+				require.NoError(t, txB.AddDataFiles(ctx, []iceberg.DataFile{second}, nil))
+				txA := tbl.NewTransaction()
+				require.NoError(t, txA.AddDataFiles(ctx, []iceberg.DataFile{first}, nil))
+				_, err = txA.Commit(ctx)
+				require.NoError(t, err)
+				_, err = txB.Commit(ctx)
+				require.NoError(t, err)
+
+				current := loadCurrent(t, cat)
+				ids := rowIDByID(t, current)
+				require.Len(t, ids, 5)
+				require.Equal(t, int64(0), ids[0])
+				require.Equal(t, int64(1), ids[1])
+				require.Equal(t, int64(2), ids[2])
+				require.GreaterOrEqual(t, ids[3], int64(3))
+				require.Equal(t, ids[3]+1, ids[4])
+				require.Greater(t, current.Metadata().NextRowID(), ids[4])
+				require.Equal(t, int64(0), *first.FirstRowID())
+				if supplied {
+					require.Equal(t, int64(0), *second.FirstRowID())
+				} else {
+					require.Nil(t, second.FirstRowID())
+				}
+
+				fs, err := current.FS(ctx)
+				require.NoError(t, err)
+				manifests, err := current.CurrentSnapshot().Manifests(ctx, fs)
+				require.NoError(t, err)
+				if merge {
+					require.Len(t, manifests, 1)
+				} else {
+					require.Greater(t, len(manifests), 1)
+				}
+			})
+		}
+	}
+}
+
 // TestAddDataFilesByPath_ConcurrentDistinctFilesCommit is the control: a
 // concurrent commit that added a different file must not trip the duplicate
 // check, so the replayed commit lands with both files.

@@ -32,7 +32,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/apache/iceberg-go"
-	iceberginternal "github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	tblutils "github.com/apache/iceberg-go/table/internal"
@@ -155,8 +154,7 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		fileSchema = sanitized
 	}
 
-	fileFormat, err := iceberg.FileFormatFromString(
-		iceberg.Properties(meta.props).Get(WriteFormatDefaultKey, WriteFormatDefaultDefault))
+	fileFormat, format, err := writeFileFormat(meta.props)
 	if err != nil {
 		return nil, err
 	}
@@ -170,7 +168,7 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		tableProps:       meta.props,
 		fileSchema:       fileSchema,
 		propertySchema:   meta.CurrentSchema(),
-		format:           tblutils.GetFileFormat(fileFormat),
+		format:           format,
 		nextCount:        nextCount,
 		stopCount:        stopCount,
 		recordBufferSize: args.recordBatchBufferSize,
@@ -197,7 +195,7 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		if err != nil {
 			return nil, err
 		}
-		if allTopLevelSortSources(*sortOrder, f.fileSchema.FieldsRef(iceberginternal.SchemaRef{})) {
+		if allTopLevelSortSources(*sortOrder, f.fileSchema.Fields()) {
 			f.sortKeys, err = resolveSortKeys(*sortOrder, f.fileSchema)
 		} else {
 			f.nestedSortKeys, err = newNestedSortKeys(*sortOrder, f.fileSchema, f.arrowSchema)

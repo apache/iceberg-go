@@ -166,11 +166,11 @@ func decodedSchemaOf(sc *iceberg.Schema) (decodedSchema, error) {
 				"required": f.Required, "type": decodedSchemaTypeOf(f.Type), "doc": doc,
 			})
 			switch typ := f.Type.(type) {
-			case *iceberg.StructType:
+			case iceberg.StructType:
 				walk(f.ID, typ.Fields())
-			case *iceberg.ListType:
+			case iceberg.ListType:
 				walk(f.ID, []iceberg.NestedField{typ.ElementField()})
-			case *iceberg.MapType:
+			case iceberg.MapType:
 				walk(f.ID, []iceberg.NestedField{typ.KeyField(), typ.ValueField()})
 			}
 		}
@@ -195,11 +195,11 @@ func decodedSchemaTypeOf(typ iceberg.Type) any {
 		return map[string]any{"type": "decimal", "precision": typ.Precision(), "scale": typ.Scale()}
 	case iceberg.FixedType:
 		return map[string]any{"type": "fixed", "length": typ.Len()}
-	case *iceberg.StructType:
+	case iceberg.StructType:
 		return "struct"
-	case *iceberg.ListType:
+	case iceberg.ListType:
 		return "list"
-	case *iceberg.MapType:
+	case iceberg.MapType:
 		return "map"
 	default:
 		return typ.Type()

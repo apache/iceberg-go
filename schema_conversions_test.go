@@ -30,9 +30,9 @@ import (
 	"github.com/twmb/avro"
 )
 
-func partitionTypeToAvroSchemaNonNullable(t *StructType) (*avro.Schema, error) {
-	fields := make([]avro.SchemaField, len(t.fields))
-	for i, f := range t.fields {
+func partitionTypeToAvroSchemaNonNullable(t StructType) (*avro.Schema, error) {
+	fields := make([]avro.SchemaField, len(t.fieldList()))
+	for i, f := range t.fieldList() {
 		var node avro.SchemaNode
 		switch typ := f.Type.(type) {
 		case Int32Type:
@@ -88,24 +88,22 @@ func partitionTypeToAvroSchemaNonNullable(t *StructType) (*avro.Schema, error) {
 }
 
 func TestPartitionTypeToAvroSchemaNullableAndNonNullable(t *testing.T) {
-	partitionType := &StructType{
-		fields: []NestedField{
-			{ID: 1, Name: "int32_col", Type: Int32Type{}, Required: false},
-			{ID: 2, Name: "int64_col", Type: Int64Type{}, Required: false},
-			{ID: 3, Name: "float32_col", Type: Float32Type{}, Required: false},
-			{ID: 4, Name: "float64_col", Type: Float64Type{}, Required: false},
-			{ID: 5, Name: "string_col", Type: StringType{}, Required: false},
-			{ID: 6, Name: "date_col", Type: DateType{}, Required: false},
-			{ID: 7, Name: "time_col", Type: TimeType{}, Required: false},
-			{ID: 8, Name: "timestamp_col", Type: TimestampType{}, Required: false},
-			{ID: 9, Name: "timestamptz_col", Type: TimestampTzType{}, Required: false},
-			{ID: 10, Name: "uuid_col", Type: UUIDType{}, Required: false},
-			{ID: 11, Name: "bool_col", Type: BooleanType{}, Required: false},
-			{ID: 12, Name: "binary_col", Type: BinaryType{}, Required: false},
-			{ID: 13, Name: "fixed_col", Type: FixedType{len: 16}, Required: false},
-			{ID: 14, Name: "decimal_col", Type: DecimalType{precision: 10, scale: 2}, Required: false},
-		},
-	}
+	partitionType := newStructType([]NestedField{
+		{ID: 1, Name: "int32_col", Type: Int32Type{}, Required: false},
+		{ID: 2, Name: "int64_col", Type: Int64Type{}, Required: false},
+		{ID: 3, Name: "float32_col", Type: Float32Type{}, Required: false},
+		{ID: 4, Name: "float64_col", Type: Float64Type{}, Required: false},
+		{ID: 5, Name: "string_col", Type: StringType{}, Required: false},
+		{ID: 6, Name: "date_col", Type: DateType{}, Required: false},
+		{ID: 7, Name: "time_col", Type: TimeType{}, Required: false},
+		{ID: 8, Name: "timestamp_col", Type: TimestampType{}, Required: false},
+		{ID: 9, Name: "timestamptz_col", Type: TimestampTzType{}, Required: false},
+		{ID: 10, Name: "uuid_col", Type: UUIDType{}, Required: false},
+		{ID: 11, Name: "bool_col", Type: BooleanType{}, Required: false},
+		{ID: 12, Name: "binary_col", Type: BinaryType{}, Required: false},
+		{ID: 13, Name: "fixed_col", Type: FixedType{len: 16}, Required: false},
+		{ID: 14, Name: "decimal_col", Type: DecimalType{precision: 10, scale: 2}, Required: false},
+	})
 
 	partitionData := map[string]any{
 		"int32_col":       nil,
@@ -165,9 +163,9 @@ func TestPartitionTypeToAvroSchemaNullableAndNonNullable(t *testing.T) {
 }
 
 func TestPartitionTypeToAvroSchemaUnknownType(t *testing.T) {
-	partitionType := &StructType{fields: []NestedField{
+	partitionType := newStructType([]NestedField{
 		{ID: 1, Name: "dropped", Type: UnknownType{}, Required: false},
-	}}
+	})
 
 	schema, err := partitionTypeToAvroSchema(partitionType)
 	require.NoError(t, err)
@@ -188,28 +186,28 @@ func TestPartitionTypeToAvroSchemaUnknownType(t *testing.T) {
 func TestPartitionTypeToAvroSchemaDuplicateNamedTypes(t *testing.T) {
 	cases := []struct {
 		name string
-		ptyp *StructType
+		ptyp StructType
 	}{
 		{
 			"two uuid fields",
-			&StructType{fields: []NestedField{
+			newStructType([]NestedField{
 				{ID: 1, Name: "a", Type: UUIDType{}, Required: false},
 				{ID: 2, Name: "b", Type: UUIDType{}, Required: false},
-			}},
+			}),
 		},
 		{
 			"two fixed fields same size",
-			&StructType{fields: []NestedField{
+			newStructType([]NestedField{
 				{ID: 1, Name: "a", Type: FixedType{len: 8}, Required: false},
 				{ID: 2, Name: "b", Type: FixedType{len: 8}, Required: false},
-			}},
+			}),
 		},
 		{
 			"two decimal fields same precision/scale",
-			&StructType{fields: []NestedField{
+			newStructType([]NestedField{
 				{ID: 1, Name: "a", Type: DecimalType{precision: 10, scale: 2}, Required: false},
 				{ID: 2, Name: "b", Type: DecimalType{precision: 10, scale: 2}, Required: false},
-			}},
+			}),
 		},
 	}
 	for _, tc := range cases {
@@ -237,7 +235,7 @@ func TestDayTransformPartitionAvroDateEncoding(t *testing.T) {
 
 	// PartitionType now returns DateType for day-transform fields.
 	partitionType := spec.PartitionType(schema)
-	require.Equal(t, PrimitiveTypes.Date, partitionType.fields[0].Type,
+	require.Equal(t, PrimitiveTypes.Date, partitionType.fieldList()[0].Type,
 		"PartitionType must map DayTransform result to DateType")
 
 	avroSchema, err := partitionTypeToAvroSchema(partitionType)
@@ -304,9 +302,9 @@ func TestNanosecondPartitionAvroSchema(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			partitionType := &StructType{fields: []NestedField{
+			partitionType := newStructType([]NestedField{
 				{ID: 1000, Name: "ts_ns", Type: tc.typ, Required: false},
-			}}
+			})
 
 			avroSchema, err := partitionTypeToAvroSchema(partitionType)
 			require.NoError(t, err)

@@ -27,10 +27,12 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/io"
+	"golang.org/x/sync/errgroup"
 )
 
 // These are the various update actions defined in the iceberg spec
@@ -675,11 +677,45 @@ func (u *removeSnapshotsUpdate) PostCommit(ctx context.Context, preTable *Table,
 	return deleteExpiredFiles(ctx, preTable, postTable, u)
 }
 
+const expireFilesConcurrency = 8
+
+func runBounded(ctx context.Context, limit, n int, fn func(context.Context, int) error) error {
+	if n == 0 {
+		return ctx.Err()
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(min(limit, n))
+	for i := range n {
+		if gctx.Err() != nil {
+			break
+		}
+		g.Go(func() error {
+			if err := gctx.Err(); err != nil {
+				return err
+			}
+
+			return fn(gctx, i)
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return err
+	}
+
+	return ctx.Err()
+}
+
 // Removals can share files. Collect all candidates before deleting any files.
 func deleteExpiredFiles(ctx context.Context, preTable, postTable *Table, removals ...*removeSnapshotsUpdate) error {
 	cleansUp := func(u *removeSnapshotsUpdate) bool { return u.postCommit }
 	if !slices.ContainsFunc(removals, cleansUp) || postTable == nil || !IsGCEnabled(postTable.Properties()) {
 		return nil
+	}
+	if err := ctx.Err(); err != nil {
+		return err
 	}
 
 	prefs, err := preTable.FS(ctx)
@@ -687,92 +723,163 @@ func deleteExpiredFiles(ctx context.Context, preTable, postTable *Table, removal
 		return err
 	}
 
-	filesToDelete := make(map[string]struct{})
+	metadataFilesToDelete := make(map[string]struct{})
+	candidateFilesToProtect := make(map[string]struct{})
 
 	var expired []*Snapshot
 	for _, u := range removals {
 		if !u.postCommit {
 			continue
 		}
-		snaps, err := u.expiredSnapshots(preTable, postTable, filesToDelete)
+		snaps, err := u.expiredSnapshots(preTable, postTable, metadataFilesToDelete, candidateFilesToProtect)
 		if err != nil {
 			return err
 		}
 		expired = append(expired, snaps...)
 	}
+	if len(expired) == 0 {
+		return nil
+	}
 
-	// Preload retained manifest lists once so the live-data-file pass below can walk them without re-fetching.
+	// Pass 1: Load retained and expired manifest lists concurrently,
+	// deduplicating incrementally to keep memory O(unique manifests).
 	retainedSnapshots := postTable.Metadata().Snapshots()
 	retainedManifests := make(map[string]struct{})
 	retainedSnapshotManifests := make([]iceberg.ManifestFile, 0, len(retainedSnapshots))
-	for _, snap := range retainedSnapshots {
-		mans, err := snap.Manifests(ctx, prefs)
-		if err != nil {
-			return err
-		}
-		for _, man := range mans {
-			manPath := man.FilePath()
-			if _, ok := retainedManifests[manPath]; !ok {
-				retainedManifests[manPath] = struct{}{}
-				retainedSnapshotManifests = append(retainedSnapshotManifests, man)
+	expiredManifests := make(map[string]iceberg.ManifestFile)
+
+	var mu sync.Mutex
+	totalSnapshots := len(retainedSnapshots) + len(expired)
+	err = runBounded(ctx, expireFilesConcurrency, totalSnapshots, func(gctx context.Context, idx int) error {
+		if idx < len(retainedSnapshots) {
+			mans, err := retainedSnapshots[idx].Manifests(gctx, prefs)
+			if err != nil {
+				return err
 			}
+			mu.Lock()
+			for _, man := range mans {
+				manPath := man.FilePath()
+				if _, ok := retainedManifests[manPath]; !ok {
+					retainedManifests[manPath] = struct{}{}
+					retainedSnapshotManifests = append(retainedSnapshotManifests, man)
+				}
+			}
+			mu.Unlock()
+
+			return nil
 		}
-	}
 
-	// Open each orphaned manifest at most once: skip manifests that
-	// retained snapshots still reference, and dedupe across expired
-	// snapshots that share manifests by reference.
-	visitedManifests := make(map[string]struct{})
-
-	for _, snap := range expired {
-		mans, err := snap.Manifests(ctx, prefs)
+		mans, err := expired[idx-len(retainedSnapshots)].Manifests(gctx, prefs)
 		if err != nil {
 			return err
 		}
-
+		mu.Lock()
 		for _, man := range mans {
 			manPath := man.FilePath()
-
 			if _, ok := retainedManifests[manPath]; ok {
 				continue
 			}
-			if _, ok := visitedManifests[manPath]; ok {
-				continue
-			}
-			visitedManifests[manPath] = struct{}{}
-
-			filesToDelete[manPath] = struct{}{}
-
-			for entry, err := range man.Entries(ctx, prefs, false) {
-				if err != nil {
-					return err
-				}
-				filesToDelete[entry.DataFile().FilePath()] = struct{}{}
+			if _, ok := expiredManifests[manPath]; !ok {
+				expiredManifests[manPath] = man
 			}
 		}
+		mu.Unlock()
+
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 
-	// Keep files still referenced (non-DELETED) by retained manifests,
-	// including data files carried forward as EXISTING by manifest merges.
-	if len(filesToDelete) > 0 {
-		for _, man := range retainedSnapshotManifests {
-			for entry, err := range man.Entries(ctx, prefs, false) {
-				if err != nil {
-					return err
-				}
-				if entry.Status() != iceberg.EntryStatusDELETED {
-					delete(filesToDelete, entry.DataFile().FilePath())
-				}
-			}
+	expiredOnlyManifests := make([]iceberg.ManifestFile, 0, len(expiredManifests))
+	for manPath, man := range expiredManifests {
+		if _, ok := retainedManifests[manPath]; ok {
+			continue
 		}
+		metadataFilesToDelete[manPath] = struct{}{}
+		expiredOnlyManifests = append(expiredOnlyManifests, man)
+	}
+
+	// Pass 2: Read entries from expired-only manifests concurrently to collect
+	// candidate data/delete file paths.
+	err = runBounded(ctx, expireFilesConcurrency, len(expiredOnlyManifests), func(gctx context.Context, i int) error {
+		var paths []string
+		for entry, err := range iceberg.EntriesWithProjection(gctx, prefs, expiredOnlyManifests[i], false, iceberg.ManifestEntryProjection{}) {
+			if err != nil {
+				return err
+			}
+			if err := gctx.Err(); err != nil {
+				return err
+			}
+			paths = append(paths, entry.DataFile().FilePath())
+		}
+		if len(paths) > 0 {
+			mu.Lock()
+			for _, p := range paths {
+				candidateFilesToProtect[p] = struct{}{}
+			}
+			mu.Unlock()
+		}
+
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 
 	for sf := range postTable.Metadata().Statistics() {
-		delete(filesToDelete, sf.StatisticsPath)
+		delete(metadataFilesToDelete, sf.StatisticsPath)
+		delete(candidateFilesToProtect, sf.StatisticsPath)
 	}
 
 	for psf := range postTable.Metadata().PartitionStatistics() {
-		delete(filesToDelete, psf.StatisticsPath)
+		delete(metadataFilesToDelete, psf.StatisticsPath)
+		delete(candidateFilesToProtect, psf.StatisticsPath)
+	}
+
+	// Pass 3: Keep data/delete/DV files still referenced (non-DELETED) by
+	// retained manifests, including files carried forward as EXISTING by
+	// manifest merges or stored in Puffin statistics files. Scan every retained
+	// manifest unconditionally because external writers may report zero counts
+	// on manifests with live entries. Skip when expiration only drops metadata.
+	if len(candidateFilesToProtect) > 0 && len(retainedSnapshotManifests) > 0 {
+		keep := make(map[string]struct{})
+		err = runBounded(ctx, expireFilesConcurrency, len(retainedSnapshotManifests), func(gctx context.Context, i int) error {
+			var matched []string
+			for entry, err := range iceberg.EntriesWithProjection(gctx, prefs, retainedSnapshotManifests[i], true, iceberg.ManifestEntryProjection{}) {
+				if err != nil {
+					return err
+				}
+				if err := gctx.Err(); err != nil {
+					return err
+				}
+				path := entry.DataFile().FilePath()
+				if _, candidate := candidateFilesToProtect[path]; candidate {
+					matched = append(matched, path)
+				}
+			}
+			if len(matched) > 0 {
+				mu.Lock()
+				for _, path := range matched {
+					keep[path] = struct{}{}
+				}
+				mu.Unlock()
+			}
+
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+
+		for path := range keep {
+			delete(candidateFilesToProtect, path)
+		}
+	}
+
+	filesToDelete := metadataFilesToDelete
+	for path := range candidateFilesToProtect {
+		filesToDelete[path] = struct{}{}
 	}
 
 	if len(filesToDelete) == 0 {
@@ -780,12 +887,18 @@ func deleteExpiredFiles(ctx context.Context, preTable, postTable *Table, removal
 	}
 
 	paths := slices.Collect(maps.Keys(filesToDelete))
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 
 	// Try bulk delete first; on failure fall through to per-file delete.
 	if bulk, ok := prefs.(io.BulkRemovableIO); ok {
 		deleted, err := bulk.DeleteFiles(ctx, paths)
 		if err == nil {
 			return nil
+		}
+		if ctx.Err() != nil {
+			return err
 		}
 
 		// Remove successfully deleted files so the fallback loop
@@ -800,11 +913,17 @@ func deleteExpiredFiles(ctx context.Context, preTable, postTable *Table, removal
 
 			return ok
 		})
+		if len(paths) == 0 {
+			return err
+		}
 	}
 
 	var res error
 
 	for _, f := range paths {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return errors.Join(res, ctxErr)
+		}
 		if err := prefs.Remove(ctx, f); err != nil {
 			res = errors.Join(res, err)
 		}
@@ -813,9 +932,9 @@ func deleteExpiredFiles(ctx context.Context, preTable, postTable *Table, removal
 	return res
 }
 
-// expiredSnapshots also adds the expired snapshots' manifest lists and
-// statistics paths to files.
-func (u *removeSnapshotsUpdate) expiredSnapshots(preTable, postTable *Table, files map[string]struct{}) ([]*Snapshot, error) {
+// expiredSnapshots also adds expired manifest lists to metadataFiles and
+// expired statistics paths to candidateFiles (which may also hold live v3 DVs).
+func (u *removeSnapshotsUpdate) expiredSnapshots(preTable, postTable *Table, metadataFiles, candidateFiles map[string]struct{}) ([]*Snapshot, error) {
 	planned := u.expired
 	if planned == nil {
 		pre := preTable.Metadata()
@@ -834,10 +953,10 @@ func (u *removeSnapshotsUpdate) expiredSnapshots(preTable, postTable *Table, fil
 		// V1 snapshots may embed manifests and have no manifest list.
 		// Never pass an empty path to the FileIO removal callback.
 		if snap.ManifestList != "" {
-			files[snap.ManifestList] = struct{}{}
+			metadataFiles[snap.ManifestList] = struct{}{}
 		}
 		for _, path := range snap.statisticsPaths {
-			files[path] = struct{}{}
+			candidateFiles[path] = struct{}{}
 		}
 		snaps = append(snaps, &snap.Snapshot)
 	}

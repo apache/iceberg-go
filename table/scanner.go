@@ -32,6 +32,8 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/compute"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
 	iceberginternal "github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/internal/scanmetrics"
@@ -133,7 +135,7 @@ type partitionRecord = tblutils.PartitionRecord
 // binary values. It is only valid for the current evaluator call.
 type borrowedPartitionRecord struct {
 	partition     map[int]any
-	partitionType *iceberg.StructType
+	partitionType iceberg.StructType
 }
 
 func (p borrowedPartitionRecord) Size() int {
@@ -356,7 +358,7 @@ func flattenClassifiedManifestEntries(results []classifiedManifestEntries) *mani
 
 // GetPartitionRecord converts a DataFile's partition map into a positional
 // record ordered by the fields of the given partition struct type.
-func GetPartitionRecord(dataFile iceberg.DataFile, partitionType *iceberg.StructType) iceberg.StructLike {
+func GetPartitionRecord(dataFile iceberg.DataFile, partitionType iceberg.StructType) iceberg.StructLike {
 	return tblutils.NewPartitionRecord(dataFilePartition(dataFile), partitionType)
 }
 
@@ -570,7 +572,8 @@ type Scan struct {
 	// property. Set via WithArrowBatchSize; kept as a dedicated field
 	// (like limit and concurrency) so WithOptions replacing the options
 	// map cannot silently drop it.
-	arrowBatchSize int
+	arrowBatchSize    int
+	reuseArrowBuffers bool
 
 	// dictionaryColumns holds the names given to WithDictionaryColumns,
 	// resolved to field IDs only when the scan reads.
@@ -998,42 +1001,6 @@ func minSequenceNum(manifests []iceberg.ManifestFile) int64 {
 	}
 
 	return n
-}
-
-// matchEqualityDeletesToData returns the equality delete files that apply to
-// the given data entry. An equality delete applies when:
-//   - it has a strictly greater sequence number than the data file
-//   - it shares the same partition (for partitioned tables)
-//
-// The "strictly greater" rule ensures that data files committed in the same
-// snapshot as the equality deletes are not affected — this is how RowDelta
-// atomically adds new rows alongside deletes for old rows.
-func matchEqualityDeletesToData(dataEntry iceberg.ManifestEntry, eqDeleteEntries []iceberg.ManifestEntry) []iceberg.DataFile {
-	dataSeqNum := dataEntry.DataSequenceNumber()
-	dataPartition := dataEntry.DataFile().Partition()
-
-	out := make([]iceberg.DataFile, 0)
-	for _, del := range eqDeleteEntries {
-		// Equality deletes only apply to data files with a strictly lower
-		// sequence number.
-		if del.DataSequenceNumber() <= dataSeqNum {
-			continue
-		}
-
-		// For partitioned tables, equality deletes must share the same
-		// partition as the data file. Unpartitioned deletes (nil/empty
-		// partition) apply globally.
-		delPartition := del.DataFile().Partition()
-		if len(delPartition) > 0 && len(dataPartition) > 0 {
-			if !partitionsMatch(dataPartition, delPartition) {
-				continue
-			}
-		}
-
-		out = append(out, del.DataFile())
-	}
-
-	return out
 }
 
 func partitionsMatch(a, b map[int]any) bool {
@@ -2346,7 +2313,25 @@ func bindReadTasksResiduals(
 // therefore still hold its whole decoded contents while it waits. The bound for
 // a compaction pipeline is stated on [WithCompactionArrowBatchSize].
 func (scan *Scan) ReadTasks(ctx context.Context, tasks []FileScanTask) (*arrow.Schema, iter.Seq2[arrow.RecordBatch, error], error) {
-	return scan.readFileTasks(ctx, tasks, nil)
+	if !scan.reuseArrowBuffers {
+		return scan.readFileTasks(ctx, tasks, nil)
+	}
+	backing, canPool := compute.GetAllocator(ctx).(*memory.GoAllocator)
+	if !canPool {
+		return scan.readFileTasks(ctx, tasks, nil)
+	}
+	pool := &arrowBufferPool{backing: backing}
+	schema, records, err := scan.readFileTasks(compute.WithAllocator(ctx, pool), tasks, nil)
+	if err != nil {
+		pool.close()
+
+		return nil, nil, err
+	}
+
+	return schema, func(yield func(arrow.RecordBatch, error) bool) {
+		defer pool.close()
+		records(yield)
+	}, nil
 }
 
 // readFileTasks reads tasks. addedDeletes, when non-nil, is paired with the

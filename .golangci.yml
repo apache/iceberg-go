@@ -19,6 +19,7 @@ version: "2"
 linters:
   default: none
   enable:
+    - depguard
     - errcheck
     - govet
     - intrange
@@ -31,6 +32,15 @@ linters:
     - staticcheck
     - unused
   settings:
+    depguard:
+      rules:
+        uuid:
+          files:
+            - $all
+            - "!**/internal/uuid/**"
+          deny:
+            - pkg: github.com/google/uuid
+              desc: use github.com/apache/iceberg-go/internal/uuid
     errcheck:
       exclude-functions:
         - (github.com/pterm/pterm.TablePrinter).Render

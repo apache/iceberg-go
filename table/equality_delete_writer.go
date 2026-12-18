@@ -114,7 +114,7 @@ func validateEqualityKeyFields(schemas []*iceberg.Schema, fieldIDs []int) error 
 			if !ok {
 				return fmt.Errorf("%w: equality field ID %d has unknown parent %d", iceberg.ErrInvalidSchema, id, parentID)
 			}
-			if _, ok := parent.Type.(*iceberg.StructType); !ok {
+			if _, ok := parent.Type.(iceberg.StructType); !ok {
 				return fmt.Errorf("%w: equality field ID %d (%s) cannot be nested in %s", iceberg.ErrInvalidSchema, id, field.Name, parent.Name)
 			}
 		}

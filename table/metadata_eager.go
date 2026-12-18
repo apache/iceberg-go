@@ -370,7 +370,9 @@ func readEagerSnapshot(c *metadataJSONCursor) (Snapshot, bool) {
 		}
 		seen |= field
 		if c.take('}') {
-			return snapshot, seen&required == required
+			// Embedded manifests are handled by the general decoder. Decline
+			// snapshots without a manifest list so it can validate the source.
+			return snapshot, seen&required == required && snapshot.ManifestList != ""
 		}
 		if !c.take(',') {
 			return snapshot, false

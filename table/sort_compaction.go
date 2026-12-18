@@ -36,7 +36,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
-	iceberginternal "github.com/apache/iceberg-go/internal"
 )
 
 // sortStrategy writes a compaction group's rows sorted by order. Groups
@@ -143,7 +142,7 @@ type rowComparator []sortKeyColumn
 // sources are found by id in schema and then matched by name in sc, level
 // by level.
 func newRowComparator(order SortOrder, schema *iceberg.Schema, sc *arrow.Schema) (rowComparator, error) {
-	fields := schema.FieldsRef(iceberginternal.SchemaRef{})
+	fields := schema.Fields()
 	keys := make(rowComparator, 0, order.Len())
 	for _, field := range order.fields {
 		schemaPath, err := sortFieldPath(schema, fields, field.FirstSourceID(), order.OrderID())
@@ -836,7 +835,7 @@ func presortedPartitions(meta Metadata, spec iceberg.PartitionSpec, order SortOr
 			return nil, false
 		}
 
-		values := task.File.Partition()
+		values := dataFilePartition(task.File)
 		key := make(partitionRecord, 0, spec.NumFields())
 		for _, field := range spec.Fields() {
 			key = append(key, values[field.FieldID])

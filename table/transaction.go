@@ -1315,15 +1315,7 @@ func (p *partitionValidationPlan) validate(df iceberg.DataFile) error {
 
 // validateDataFilesToAdd performs metadata-only validation for caller-provided
 // DataFiles and returns a set of paths that passed validation.
-//
-// requireFirstRowID gates the v3 first_row_id check: callers handing in
-// externally-written parquet files (e.g. [Transaction.AddDataFiles]) must set
-// first_row_id explicitly because the library cannot fabricate row IDs for
-// files it did not write. Library-internal rewrite paths (compaction via
-// [withRewriteSemantics]) pass false because the manifest-list writer assigns
-// first_row_id via inheritance at write time and the output files carry
-// explicit _row_id columns that win on read regardless.
-func (t *Transaction) validateDataFilesToAdd(dataFiles []iceberg.DataFile, operation string, requireFirstRowID bool) (map[string]struct{}, error) {
+func (t *Transaction) validateDataFilesToAdd(dataFiles []iceberg.DataFile, operation string) (map[string]struct{}, error) {
 	meta, err := t.txnMeta()
 	if err != nil {
 		return nil, err
@@ -1393,12 +1385,6 @@ func (t *Transaction) validateDataFilesToAdd(dataFiles []iceberg.DataFile, opera
 			return nil, fmt.Errorf("data file %s has invalid partition data for %s: %w", path, operation, err)
 		}
 
-		_, firstRowID, _, _, _ := iceberginternal.BorrowedDataFilePointers(df)
-		if requireFirstRowID && meta.formatVersion >= 3 && firstRowID == nil {
-			return nil, fmt.Errorf(
-				"data file %s is missing first_row_id which is required for v3 tables for %s: use DataFileBuilder.FirstRowID() to set it explicitly",
-				path, operation)
-		}
 	}
 
 	return setToAdd, nil
@@ -1602,12 +1588,12 @@ func validateAddedDeletionVectorTargets(
 		}
 		dataFile := dataState.file
 
-		partitionKey, err := canonicalPartitionKey(dataFile.SpecID(), dataFile.Partition())
+		partitionKey, err := canonicalPartitionKey(dataFile.SpecID(), dataFilePartition(dataFile))
 		if err != nil {
 			return fmt.Errorf("building partition key for deletion vector target %s (spec %d): %w",
 				ref, dataFile.SpecID(), err)
 		}
-		dvPartitionKey, err := canonicalPartitionKey(addition.file.SpecID(), addition.file.Partition())
+		dvPartitionKey, err := canonicalPartitionKey(addition.file.SpecID(), dataFilePartition(addition.file))
 		if err != nil {
 			return fmt.Errorf("building partition key for deletion vector %s (spec %d): %w",
 				addition.file.FilePath(), addition.file.SpecID(), err)
@@ -1644,7 +1630,7 @@ func validateAddedDeletionVectorTargets(
 				continue
 			}
 
-			deletePartitionKey, err := canonicalPartitionKey(deleteFile.SpecID(), deleteFile.Partition())
+			deletePartitionKey, err := canonicalPartitionKey(deleteFile.SpecID(), dataFilePartition(deleteFile))
 			if err != nil {
 				return fmt.Errorf("building partition key for surviving position-delete file %s (spec %d): %w",
 					deleteFile.FilePath(), deleteFile.SpecID(), err)
@@ -1797,6 +1783,8 @@ func (t *Transaction) ensureNameMapping() error {
 //
 // Callers are responsible for ensuring each DataFile is valid and consistent with the table.
 // Supplying incorrect DataFile metadata can produce an invalid snapshot and break reads.
+// For v3 tables, new files inherit their first row IDs at commit time.
+// Any FirstRowID supplied on an added file is ignored.
 func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.DataFile, snapshotProps iceberg.Properties, opts ...WriteOption) error {
 	if _, err := t.txnMeta(); err != nil {
 		return err
@@ -1810,7 +1798,7 @@ func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.Data
 		o(&cfg)
 	}
 
-	setToAdd, err := t.validateDataFilesToAdd(dataFiles, "AddDataFiles", true)
+	setToAdd, err := t.validateDataFilesToAdd(dataFiles, "AddDataFiles")
 	if err != nil {
 		return err
 	}
@@ -1920,7 +1908,7 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 		o(&cfg)
 	}
 
-	setToAdd, err := planning.validateDataFilesToAdd(filesToAdd, "ReplaceDataFiles", !cfg.rewriteSemantics)
+	setToAdd, err := planning.validateDataFilesToAdd(filesToAdd, "ReplaceDataFiles")
 	if err != nil {
 		return err
 	}
@@ -2118,7 +2106,7 @@ func (t *Transaction) replaceFiles(
 			ErrInvalidOperation)
 	}
 
-	setToAdd, err := planning.validateDataFilesToAdd(dataFilesToAdd, "ReplaceFiles", !cfg.rewriteSemantics)
+	setToAdd, err := planning.validateDataFilesToAdd(dataFilesToAdd, "ReplaceFiles")
 	if err != nil {
 		return err
 	}

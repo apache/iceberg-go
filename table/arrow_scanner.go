@@ -1732,14 +1732,14 @@ type arrowScanInvariants struct {
 // collectLeafIDs recursively collects leaf field IDs from a type
 func collectLeafIDs(typ iceberg.Type, fieldID int, idset set[int]) {
 	switch t := typ.(type) {
-	case *iceberg.MapType:
+	case iceberg.MapType:
 		// For maps, collect leaf IDs from both key and value
 		collectLeafIDs(t.KeyType(), t.KeyID(), idset)
 		collectLeafIDs(t.ValueType(), t.ValueID(), idset)
-	case *iceberg.ListType:
+	case iceberg.ListType:
 		// For lists, collect leaf IDs from the element
 		collectLeafIDs(t.Element(), t.ElementID(), idset)
-	case *iceberg.StructType:
+	case iceberg.StructType:
 		// For structs, collect leaf IDs from all fields
 		for _, field := range t.Fields() {
 			collectLeafIDs(field.Type, field.ID, idset)
@@ -2106,7 +2106,7 @@ func (as *arrowScan) projectEqualityDeleteFields(
 
 	for _, projectedField := range missingFields {
 		projectedIDs[projectedField.ID] = struct{}{}
-		if _, isStruct := projectedField.Type.(*iceberg.StructType); !isStruct {
+		if _, isStruct := projectedField.Type.(iceberg.StructType); !isStruct {
 			continue
 		}
 
@@ -2187,7 +2187,7 @@ func positionDeleteFallbackNumericField(fields []iceberg.NestedField) (iceberg.N
 		switch typ := field.Type.(type) {
 		case iceberg.BooleanType, iceberg.Int32Type, iceberg.Int64Type, iceberg.Float32Type, iceberg.Float64Type:
 			return field, true
-		case *iceberg.StructType:
+		case iceberg.StructType:
 			if nested, found := positionDeleteFallbackNumericField(typ.Fields()); found {
 				return nested, true
 			}
@@ -2839,7 +2839,7 @@ func identityPartitionConstants(meta Metadata, file iceberg.DataFile) map[int]an
 	if spec == nil {
 		return nil
 	}
-	partition := file.Partition()
+	var partition map[int]any
 	var constants map[int]any
 	for _, field := range spec.FieldsRef(iceinternal.PartitionSpecRef{}) {
 		switch field.Transform.(type) {
@@ -2850,9 +2850,18 @@ func identityPartitionConstants(meta Metadata, file iceberg.DataFile) map[int]an
 		if len(field.SourceIDs) != 1 {
 			continue
 		}
+		if partition == nil {
+			partition = dataFilePartition(file)
+			if len(partition) == 0 {
+				return nil
+			}
+		}
 		value, ok := partition[field.FieldID]
 		if !ok {
 			continue
+		}
+		if b, isBytes := value.([]byte); isBytes {
+			value = slices.Clone(b)
 		}
 		// Partition() returns decimals as DecimalLiteral; the projection's
 		// default path takes the Decimal it wraps.
