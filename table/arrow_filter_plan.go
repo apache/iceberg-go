@@ -49,6 +49,9 @@ type compiledFileFilterPlan struct {
 	// extracts are variant sub-path terms materialized as synthetic derived
 	// columns for the record filter; applied per-batch by extractResidualFilter.
 	extracts []iceberg.VariantExtractColumn
+	// extractIndex is the column index where the record filter expects the first extract column.
+	// It is the number of columns in the file schema.
+	extractIndex int
 }
 
 func (p *compiledFileFilterPlan) recordProcessor(ctx context.Context) recProcessFn {
@@ -322,7 +325,7 @@ func compileFileFilterPlan(
 		}
 	}
 
-	plan := &compiledFileFilterPlan{extracts: extracts}
+	plan := &compiledFileFilterPlan{extracts: extracts, extractIndex: fileSchema.NumFields()}
 	if includePruning {
 		// Variant extract terms have no row-group statistics. The spec prunes them
 		// at the file level via variant bounds (format/spec.md "Bounds for Variant"),

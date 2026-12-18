@@ -2222,7 +2222,7 @@ func (as *arrowScan) recordProcessorWithExtracts(ctx context.Context, plan *comp
 		return base
 	}
 
-	return as.extractResidualFilter(ctx, plan.extracts, base)
+	return extractResidualFilter(ctx, plan.extracts, plan.extractIndex, base)
 }
 
 func (as *arrowScan) getRecordFilterFromPlan(ctx context.Context, plan *compiledFileFilterPlan) (recProcessFn, bool, error) {

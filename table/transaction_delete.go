@@ -1170,12 +1170,26 @@ func prepareProjectedBatchFilter(filter iceberg.BooleanExpression, schema, proje
 	if err != nil {
 		return nil, fmt.Errorf("failed to bind filter: %w", err)
 	}
-	projected, err := iceberg.TranslateColumnNames(bound, projection)
+	projected, extracts, err := iceberg.TranslateColumnNamesForScan(bound, projection)
+	if err != nil {
+		return nil, err
+	}
+	if len(extracts) == 0 {
+		return prepareBatchFilter(projected, projection, caseSensitive)
+	}
+
+	// A variant extract term reads a value inside a variant column. As in the scan's record filter,
+	// each such term becomes a derived column that is added to the batch only while the filter runs.
+	filterFn, err := prepareBatchFilter(projected, augmentSchemaWithExtracts(projection, extracts), caseSensitive)
 	if err != nil {
 		return nil, err
 	}
 
-	return prepareBatchFilter(projected, projection, caseSensitive)
+	return func(ctx context.Context, rec arrow.RecordBatch) (arrow.RecordBatch, error) {
+		return extractResidualFilter(ctx, extracts, projection.NumFields(), func(rec arrow.RecordBatch) (arrow.RecordBatch, error) {
+			return filterFn(ctx, rec)
+		})(rec)
+	}, nil
 }
 
 // preservesRowLineage reports whether a rewrite of df keeps the row lineage of its rows.
