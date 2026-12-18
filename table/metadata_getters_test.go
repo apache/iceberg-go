@@ -108,7 +108,11 @@ func TestMetadataGettersReturnDefensiveCopies(t *testing.T) {
 	nestedFields[0].WriteDefault.(iceberg.FixedLiteral)[0] = 99
 
 	// Partition fields are only reachable through cloning accessors, so the
-	// remaining way to alter a returned spec is to replace it whole.
+	// remaining way to alter a returned spec is to replace it whole. That
+	// catches a getter returning shared storage, but not one returning a
+	// shallow copy: the deep clone in the spec getters is not covered here.
+	// PartitionSpec returns a value, so replacing its result cannot reach the
+	// metadata. Revisit this if a spec accessor ever exposes field storage.
 	partitionSpecs := metadata.PartitionSpecs()
 	partitionSpecs[0] = iceberg.NewPartitionSpecID(99)
 
