@@ -19,18 +19,13 @@ package table_test
 
 import (
 	"context"
-	"path/filepath"
 	"testing"
 
 	"github.com/apache/iceberg-go"
-	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 	"github.com/stretchr/testify/require"
 )
 
-// A copy-on-write delete that writes the kept rows of a file into a new file
-// commits an overwrite snapshot, as Java's BaseOverwriteFiles does. A delete
-// that only drops whole files keeps the delete operation.
 func TestCopyOnWriteDeleteSnapshotOperation(t *testing.T) {
 	tests := []struct {
 		name          string
@@ -40,34 +35,18 @@ func TestCopyOnWriteDeleteSnapshotOperation(t *testing.T) {
 	}{
 		{"v1 rewrite", "1", iceberg.EqualTo(iceberg.Reference("id"), int64(2)), table.OpOverwrite},
 		{"v2 rewrite", "2", iceberg.EqualTo(iceberg.Reference("id"), int64(2)), table.OpOverwrite},
+		{"v3 rewrite", "3", iceberg.EqualTo(iceberg.Reference("id"), int64(2)), table.OpOverwrite},
 		{"v1 whole file", "1", iceberg.GreaterThanEqual(iceberg.Reference("id"), int64(1)), table.OpDelete},
 		{"v2 whole file", "2", iceberg.GreaterThanEqual(iceberg.Reference("id"), int64(1)), table.OpDelete},
+		{"v3 whole file", "3", iceberg.GreaterThanEqual(iceberg.Reference("id"), int64(1)), table.OpDelete},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ctx := context.Background()
-			location := filepath.ToSlash(t.TempDir())
-			schema := iceberg.NewSchema(0,
-				iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
-				iceberg.NestedField{ID: 2, Name: "data", Type: iceberg.PrimitiveTypes.String, Required: false},
-			)
-			meta, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, location,
-				iceberg.Properties{
-					table.PropertyFormatVersion: tt.formatVersion,
-					table.WriteDeleteModeKey:    table.WriteModeCopyOnWrite,
-				})
-			require.NoError(t, err)
+			tbl := appendTenRows(t, newCoWConflictTestTable(t, tt.formatVersion, table.IsolationSerializable))
 
-			metaLoc := location + "/metadata/v1.metadata.json"
-			fsF := func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
-			cat := &concurrentTestCatalog{metadata: meta, location: metaLoc, fsF: fsF}
-			tbl := table.New(table.Identifier{"db", "cow_delete_operation"}, meta, metaLoc, fsF, cat)
-			tbl = appendTenRows(t, tbl)
-
-			txn := tbl.NewTransaction()
-			require.NoError(t, txn.Delete(ctx, tt.filter, nil))
-			tbl, err = txn.Commit(ctx)
+			txn := stageCopyOnWrite(t, tbl.NewTransaction(), "delete", tt.filter)
+			tbl, err := txn.Commit(context.Background())
 			require.NoError(t, err)
 
 			snap := tbl.CurrentSnapshot()
