@@ -532,7 +532,8 @@ func ArrowSchemaToIcebergWithOptions(sc *arrow.Schema, opts ArrowToIcebergOption
 // that is being read. A file that has a field ID at any depth is resolved by
 // ID only: its fields without an ID, its lists without an element ID and its
 // maps without a key or value ID are absent, and the name mapping is not used.
-// The name mapping applies to a file with no field IDs.
+// For a file with no field IDs, the name mapping is used and unmapped fields
+// (including their children) are absent.
 //
 // ArrowSchemaToIcebergWithOptions keeps rejecting such a schema, because
 // dropping a field is only correct for a file that is read, not for data that
@@ -541,6 +542,9 @@ func dataFileSchemaToIceberg(sc *arrow.Schema, opts ArrowToIcebergOptions) (*ice
 	if tblutils.HasAnyFieldID(sc) {
 		sc = tblutils.DropFieldsWithoutIDs(sc)
 		opts.NameMapping = nil
+	} else if opts.NameMapping != nil {
+		// An explicitly empty mapping also resolves no ID-less columns.
+		sc = tblutils.DropUnmappedFields(sc, opts.NameMapping)
 	}
 
 	return ArrowSchemaToIcebergWithOptions(sc, opts)
@@ -1393,6 +1397,12 @@ func (a *arrowProjectionVisitor) Struct(st iceberg.StructType, structArr arrow.A
 			fieldArrs[i] = arr
 			fields[i] = a.constructField(field, arr.DataType())
 		}
+	}
+
+	if len(fieldArrs) == 0 {
+		// A struct without any mapped physical children has no value to project.
+		// Treat it as null so nested defaults behave the same on pruned and full reads.
+		return array.MakeArrayOfNull(compute.GetAllocator(a.ctx), arrow.StructOf(), structArr.Len())
 	}
 
 	var nullBitmap *memory.Buffer
