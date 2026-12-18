@@ -224,8 +224,8 @@ func TestScanAndDeleteNestedInitialDefaultWithUnmappedColumns(t *testing.T) {
 			}
 			rows := `[{"external_top":2,"id":1,"payload":{"known":"kept","external_nested":"ignored"}},{"external_top":1,"id":2,"payload":null}]`
 			if tc.onlyUnmappedChildren {
-				// The mapped parent is present, but none of its physical children
-				// resolve. Its null bitmap must survive the physical projection.
+				// The mapped parent has no physical children that resolve, so its
+				// newly added child must stay null.
 				nestedFields = nestedFields[1:]
 				rows = `[{"external_top":2,"id":1,"payload":{"external_nested":"ignored"}},{"external_top":1,"id":2,"payload":null}]`
 			}
@@ -277,13 +277,110 @@ func TestScanAndDeleteNestedInitialDefaultWithUnmappedColumns(t *testing.T) {
 
 			country := iceberg.Reference("payload.country")
 			filter := iceberg.EqualTo(country, "DE")
-			require.Equal(t, []int64{1}, filterIDs(filter))
-			require.Equal(t, []int64{2}, filterIDs(iceberg.IsNull(country)))
+			wantDefault, wantNull, wantAfterDelete := []int64{1}, []int64{2}, []int64{2}
+			if tc.onlyUnmappedChildren {
+				wantDefault = []int64{}
+				wantNull = []int64{1, 2}
+				wantAfterDelete = []int64{1, 2}
+			}
+			require.Equal(t, wantDefault, filterIDs(filter))
+			require.Equal(t, wantNull, filterIDs(iceberg.IsNull(country)))
 
 			tbl, err = tbl.Delete(ctx, filter, nil)
 			require.NoError(t, err)
-			require.Equal(t, []int64{2}, filterIDs(iceberg.AlwaysTrue{}))
+			require.Equal(t, wantAfterDelete, filterIDs(iceberg.AlwaysTrue{}))
 		})
+	}
+}
+
+func TestDeleteNestedDefaultWithUnmappedParquetStruct(t *testing.T) {
+	for _, withNameMapping := range []bool{true, false} {
+		for _, deleteMode := range []string{table.WriteModeMergeOnRead, table.WriteModeCopyOnWrite} {
+			name := "without name mapping, " + deleteMode
+			if withNameMapping {
+				name = "with name mapping, " + deleteMode
+			}
+			t.Run(name, func(t *testing.T) {
+				ctx := t.Context()
+				schema := iceberg.NewSchema(0,
+					iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+					iceberg.NestedField{ID: 2, Name: "payload", Type: iceberg.NewStructType(
+						iceberg.NestedField{ID: 3, Name: "known", Type: iceberg.PrimitiveTypes.String},
+					)},
+				)
+				props := iceberg.Properties{
+					table.PropertyFormatVersion: "3",
+					table.WriteDeleteModeKey:    deleteMode,
+				}
+				if withNameMapping {
+					props[table.DefaultNameMappingKey] = nameMappingProperties(t, iceberg.NameMapping{
+						{FieldID: new(1), Names: []string{"id"}},
+						{FieldID: new(2), Names: []string{"payload"}, Fields: []iceberg.MappedField{
+							{FieldID: new(3), Names: []string{"known"}},
+						}},
+					})[table.DefaultNameMappingKey]
+				}
+				tbl := newEqDeleteReadTestTableWithSchema(t, schema, props)
+
+				metadata := func(id string) arrow.Metadata {
+					if withNameMapping {
+						return arrow.Metadata{}
+					}
+
+					return arrow.MetadataFrom(map[string]string{table.ArrowParquetFieldIDKey: id})
+				}
+				fileSchema := arrow.NewSchema([]arrow.Field{
+					{Name: "external_top", Type: arrow.PrimitiveTypes.Int64, Nullable: true},
+					{Name: "id", Type: arrow.PrimitiveTypes.Int64, Nullable: true, Metadata: metadata("1")},
+					{Name: "payload", Type: arrow.StructOf(
+						arrow.Field{Name: "external_nested", Type: arrow.BinaryTypes.String, Nullable: true},
+					), Nullable: true, Metadata: metadata("2")},
+				}, nil)
+				filePath := tbl.Location() + "/data/unmapped-struct.parquet"
+				writeParquetFile(t, filePath, fileSchema,
+					`[{"external_top":2,"id":1,"payload":{"external_nested":"x"}},{"external_top":1,"id":2,"payload":null}]`)
+				info, err := os.Stat(filePath)
+				require.NoError(t, err)
+				builder, err := iceberg.NewDataFileBuilder(
+					*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
+					filePath, iceberg.ParquetFile, nil, nil, nil, 2, info.Size(),
+				)
+				require.NoError(t, err)
+				builder.FirstRowID(tbl.Metadata().NextRowID())
+				tx := tbl.NewTransaction()
+				require.NoError(t, tx.AddDataFiles(ctx,
+					[]iceberg.DataFile{builder.Build()}, nil, table.WithoutAutoNameMapping()))
+				tbl, err = tx.Commit(ctx)
+				require.NoError(t, err)
+
+				tx = tbl.NewTransaction()
+				require.NoError(t, tx.UpdateSchema(true, false).
+					AddColumn([]string{"payload", "country"}, iceberg.PrimitiveTypes.String, "", false, iceberg.StringLiteral("DE")).
+					Commit())
+				tbl, err = tx.Commit(ctx)
+				require.NoError(t, err)
+
+				country := iceberg.Reference("payload.country")
+				countryResult, err := tbl.Scan(table.WithSelectedFields("payload.country")).ToArrowTable(ctx)
+				require.NoError(t, err)
+				defer countryResult.Release()
+				require.EqualValues(t, 2, countryResult.NumRows())
+				countryValues := countryResult.Column(0).Data().Chunk(0)
+				require.True(t, countryValues.IsNull(0))
+				require.True(t, countryValues.IsNull(1))
+
+				tbl, err = tbl.Delete(ctx, iceberg.EqualTo(country, "DE"), nil)
+				require.NoError(t, err)
+
+				result, err := tbl.Scan(table.WithSelectedFields("id")).ToArrowTable(ctx)
+				require.NoError(t, err)
+				defer result.Release()
+				require.EqualValues(t, 2, result.NumRows())
+				values := result.Column(0).Data().Chunk(0).(*array.Int64)
+				require.EqualValues(t, 1, values.Value(0))
+				require.EqualValues(t, 2, values.Value(1))
+			})
+		}
 	}
 }
 
