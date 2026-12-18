@@ -279,6 +279,17 @@ func TestMetadataV2Parsing(t *testing.T) {
 	assert.EqualValues(t, "134217728", meta.Properties()["read.split.target.size"])
 }
 
+func TestMetadataV3RejectsRequiredUnknownField(t *testing.T) {
+	const field = `{"id": 3, "name": "z", "required": true, "type": "long"}`
+	const requiredUnknown = `{"id": 3, "name": "z", "required": true, "type": "unknown"}`
+	data := strings.Replace(ExampleTableMetadataV3, field, requiredUnknown, 1)
+	require.NotEqual(t, ExampleTableMetadataV3, data)
+
+	_, err := ParseMetadataBytes([]byte(data))
+	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+	require.ErrorContains(t, err, `unknown type field "z"`)
+}
+
 func TestMetadataV3Parsing(t *testing.T) {
 	meta, err := ParseMetadataBytes([]byte(ExampleTableMetadataV3))
 	require.NoError(t, err)

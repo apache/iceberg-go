@@ -580,6 +580,26 @@ func decodeNestedFieldDefault(raw json.RawMessage, typ Type, allowExpression boo
 	return value, nil
 }
 
+func validateUnknownField(field NestedField) error {
+	switch field.Type.(type) {
+	case UnknownType, *UnknownType:
+	default:
+		return nil
+	}
+
+	if field.Required {
+		return fmt.Errorf("%w: unknown type field %q (id: %d) must be optional", ErrInvalidSchema, field.Name, field.ID)
+	}
+	if field.InitialDefault != nil {
+		return fmt.Errorf("%w: unknown type field %q (id: %d) must have null initial-default", ErrInvalidSchema, field.Name, field.ID)
+	}
+	if field.WriteDefault != nil {
+		return fmt.Errorf("%w: unknown type field %q (id: %d) must have null write-default", ErrInvalidSchema, field.Name, field.ID)
+	}
+
+	return nil
+}
+
 func (n *NestedField) UnmarshalJSON(b []byte) error {
 	aux := struct {
 		ID             *int            `json:"id"`
@@ -620,11 +640,15 @@ func (n *NestedField) UnmarshalJSON(b []byte) error {
 		return fmt.Errorf("invalid write-default for field %q: %w", aux.Name, err)
 	}
 
-	*n = NestedField{
+	field := NestedField{
 		Type: aux.Type.Type,
 		ID:   *aux.ID, Name: aux.Name, Required: *aux.Required, Doc: aux.Doc,
 		InitialDefault: initialDefault, WriteDefault: writeDefault,
 	}
+	if err := validateUnknownField(field); err != nil {
+		return err
+	}
+	*n = field
 
 	return nil
 }
@@ -955,7 +979,11 @@ func (l *ListType) UnmarshalJSON(b []byte) error {
 		return fmt.Errorf("%w: field is missing required 'element-required' key in JSON", ErrInvalidSchema)
 	}
 
-	*l = NewListType(*aux.ID, aux.Elem.Type, *aux.Req)
+	decoded := NewListType(*aux.ID, aux.Elem.Type, *aux.Req)
+	if err := validateUnknownField(decoded.ElementField()); err != nil {
+		return err
+	}
+	*l = decoded
 
 	return nil
 }
@@ -1101,7 +1129,14 @@ func (m *MapType) UnmarshalJSON(b []byte) error {
 		return fmt.Errorf("%w: field is missing required 'value-required' key in JSON", ErrInvalidSchema)
 	}
 
-	*m = NewMapType(*aux.KeyID, aux.Key.Type, *aux.ValueID, aux.Value.Type, *aux.ValueReq)
+	decoded := NewMapType(*aux.KeyID, aux.Key.Type, *aux.ValueID, aux.Value.Type, *aux.ValueReq)
+	if err := validateUnknownField(decoded.KeyField()); err != nil {
+		return err
+	}
+	if err := validateUnknownField(decoded.ValueField()); err != nil {
+		return err
+	}
+	*m = decoded
 
 	return nil
 }
