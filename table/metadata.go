@@ -1591,19 +1591,25 @@ func (b *MetadataBuilder) deferredSnapshotOverlay() *deferredSnapshotOverlay {
 	}
 }
 
-// snapshotsForFullScan intentionally materializes deferred history for builder
-// operations, such as expiration, whose result depends on every snapshot.
-func (b *MetadataBuilder) snapshotsForFullScan() ([]Snapshot, error) {
-	if b.deferredSnapshots == nil {
-		return b.snapshotList, nil
+// snapshotsForFullScan borrows the full history and its matching index for
+// read-only operations such as expiration planning.
+func (b *MetadataBuilder) snapshotsForFullScan() ([]Snapshot, *snapshotIndexData, error) {
+	snapshots, index := b.snapshotList, b.snapshotIndex
+	if b.deferredSnapshots != nil {
+		var err error
+		snapshots, index, err = b.deferredSnapshots.load()
+		if err != nil {
+			return nil, nil, err
+		}
+		snapshots = b.deferredSnapshotOverlay().apply(snapshots)
 	}
 
-	snapshots, _, err := b.deferredSnapshots.load()
-	if err != nil {
-		return nil, err
+	// Staged additions or removals can change positions in deferred history.
+	if snapshotIndexNeedsRebuild(index, snapshots) {
+		index = buildSnapshotIndex(snapshots)
 	}
 
-	return b.deferredSnapshotOverlay().apply(snapshots), nil
+	return snapshots, index, nil
 }
 
 func (b *MetadataBuilder) buildCommonMetadata() (*commonMetadata, error) {
