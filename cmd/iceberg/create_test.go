@@ -19,11 +19,13 @@ package main
 
 import (
 	"context"
+	"iter"
 	"testing"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/table"
+	"github.com/apache/iceberg-go/view"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -34,6 +36,60 @@ type mockCatalogForCreate struct {
 	createNamespaceIdent  table.Identifier
 	createNamespaceProps  iceberg.Properties
 	createNamespaceErr    error
+}
+
+type mockViewCatalogForCreate struct {
+	*mockCatalogForCreate
+
+	createViewCalled  bool
+	createViewIdent   table.Identifier
+	createViewVersion *view.Version
+	createViewSchema  *iceberg.Schema
+	createViewCfg     catalog.CreateViewCfg
+}
+
+func (m *mockViewCatalogForCreate) ListViews(
+	context.Context, table.Identifier,
+) iter.Seq2[table.Identifier, error] {
+	return nil
+}
+
+func (m *mockViewCatalogForCreate) LoadView(
+	context.Context, table.Identifier,
+) (*view.View, error) {
+	return nil, nil
+}
+
+func (m *mockViewCatalogForCreate) CreateView(
+	_ context.Context,
+	identifier table.Identifier,
+	version *view.Version,
+	schema *iceberg.Schema,
+	opts ...catalog.CreateViewOpt,
+) (*view.View, error) {
+	m.createViewCalled = true
+	m.createViewIdent = identifier
+	m.createViewVersion = version
+	m.createViewSchema = schema
+
+	m.createViewCfg = catalog.NewCreateViewCfg()
+	for _, opt := range opts {
+		opt(&m.createViewCfg)
+	}
+
+	return nil, nil
+}
+
+func (m *mockViewCatalogForCreate) DropView(
+	context.Context, table.Identifier,
+) error {
+	return nil
+}
+
+func (m *mockViewCatalogForCreate) CheckViewExists(
+	context.Context, table.Identifier,
+) (bool, error) {
+	return false, nil
 }
 
 func (m *mockCatalogForCreate) Name() string { return "mock" }
@@ -76,5 +132,54 @@ func TestRunCreateNamespaceUsesCanonicalLowercaseProps(t *testing.T) {
 		"location": "s3://test-location",
 	}, cat.createNamespaceProps)
 	assert.Equal(t, "Namespace db created successfully", out.lastText)
+	assert.NoError(t, out.lastErr)
+}
+
+func TestRunCreateView(t *testing.T) {
+	cat := &mockViewCatalogForCreate{
+		mockCatalogForCreate: &mockCatalogForCreate{},
+	}
+
+	cmd := &CreateCmd{
+		View: &CreateViewCmd{
+			Identifier:       "prod.db.v",
+			Schema:           `[{"id":1,"name":"id","required":false,"type":"int"}]`,
+			SQL:              "SELECT id FROM prod.db.events",
+			Dialect:          "spark",
+			DefaultNamespace: "prod.db",
+			Properties:       "owner=analytics",
+			LocationURI:      "s3://warehouse/views/v",
+		},
+	}
+
+	var out errCapture
+
+	exitCode := captureBranchTagExit(func() {
+		runCreate(context.Background(), &out, cat, cmd)
+	})
+
+	if exitCode != 0 {
+		t.Fatalf("runCreate exited with code %d: %v", exitCode, out.lastErr)
+	}
+
+	assert.True(t, cat.createViewCalled)
+	assert.Equal(t, table.Identifier{"prod", "db", "v"}, cat.createViewIdent)
+
+	assert.NotNil(t, cat.createViewSchema)
+	assert.Equal(t, cat.createViewSchema.ID, cat.createViewVersion.SchemaID)
+
+	assert.Equal(t, table.Identifier{"prod", "db"},
+		cat.createViewVersion.DefaultNamespace)
+
+	assert.Equal(t, "SELECT id FROM prod.db.events",
+		cat.createViewVersion.Representations[0].SQL)
+	assert.Equal(t, "spark",
+		cat.createViewVersion.Representations[0].Dialect)
+
+	assert.Equal(t, "s3://warehouse/views/v", cat.createViewCfg.Location)
+	assert.Equal(t, iceberg.Properties{"owner": "analytics"},
+		cat.createViewCfg.Properties)
+
+	assert.Equal(t, "View prod.db.v created successfully", out.lastText)
 	assert.NoError(t, out.lastErr)
 }

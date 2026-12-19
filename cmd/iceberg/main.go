@@ -37,6 +37,7 @@ import (
 	"github.com/apache/iceberg-go/catalog/hadoop"
 	"github.com/apache/iceberg-go/catalog/hive"
 	"github.com/apache/iceberg-go/catalog/rest"
+	"github.com/apache/iceberg-go/view"
 
 	// Register the AWS SigV4 signer backend so the --sigv4 / signing-region /
 	// signing-name flags work. catalog/rest itself no longer links the AWS SDK;
@@ -289,10 +290,10 @@ func main() {
 
 	// Validate nested subcommands before catalog init.
 	switch {
-	case args.Create != nil && args.Create.Namespace == nil && args.Create.Table == nil:
+	case args.Create != nil && args.Create.Namespace == nil && args.Create.Table == nil && args.Create.View == nil:
 		_ = parser.WriteHelpForSubcommand(os.Stderr, "create")
 		osExit(1)
-	case args.Drop != nil && args.Drop.Namespace == nil && args.Drop.Table == nil:
+	case args.Drop != nil && args.Drop.Namespace == nil && args.Drop.Table == nil && args.Drop.View == nil:
 		_ = parser.WriteHelpForSubcommand(os.Stderr, "drop")
 		osExit(1)
 	case args.Properties != nil && args.Properties.Get == nil && args.Properties.Set == nil && args.Properties.Remove == nil:
@@ -336,7 +337,7 @@ func main() {
 
 	switch {
 	case args.List != nil:
-		list(ctx, output, cat, args.List.Parent, args.List.PageSize)
+		list(ctx, output, cat, args.List.Parent, args.List.PageSize, args.List.Views)
 	case args.Describe != nil:
 		runDescribe(ctx, output, cat, args.Describe)
 	case args.Schema != nil:
@@ -526,9 +527,10 @@ func getViewCatalog(cat catalog.Catalog) (catalog.ViewCatalog, error) {
 }
 
 func runDescribe(ctx context.Context, output Output, cat catalog.Catalog, cmd *DescribeCmd) {
-	// Support both:
+	// Support:
 	//   iceberg describe namespace my.ns
-	//   iceberg describe my.ns.table
+	//   iceberg describe table my.ns.table
+	//   iceberg describe view my.ns.my_view
 	entityType := "any"
 	ident := cmd.Identifier
 
@@ -547,6 +549,35 @@ func runDescribe(ctx context.Context, output Output, cat catalog.Catalog, cmd *D
 		if ident == "" {
 			logFatal("missing IDENTIFIER for describe table")
 		}
+	case "view":
+		entityType = "view"
+		ident = cmd.Target
+
+		if ident == "" {
+			logFatal("missing IDENTIFIER for describe view")
+		}
+	}
+
+	if entityType == "view" {
+		views, err := getViewCatalog(cat)
+		if err != nil {
+			output.Error(err)
+			osExit(1)
+
+			return
+		}
+
+		vw, err := views.LoadView(ctx, catalog.ToIdentifier(ident))
+		if err != nil {
+			output.Error(err)
+			osExit(1)
+
+			return
+		}
+
+		output.DescribeView(vw)
+
+		return
 	}
 
 	describe(ctx, output, cat, ident, entityType)
@@ -572,6 +603,65 @@ func runCreate(ctx context.Context, output Output, cat catalog.Catalog, cmd *Cre
 		}
 
 		output.Text("Namespace " + ns.Identifier + " created successfully")
+	case cmd.View != nil:
+		vw := cmd.View
+
+		views, err := getViewCatalog(cat)
+		if err != nil {
+			output.Error(err)
+			osExit(1)
+		}
+
+		schema, err := iceberg.NewSchemaFromJSONFields(0, vw.Schema)
+		if err != nil {
+			output.Error(fmt.Errorf("failed to parse view schema: %w", err))
+			osExit(1)
+		}
+
+		var opts []catalog.CreateViewOpt
+
+		if vw.LocationURI != "" {
+			opts = append(opts, catalog.WithViewLocation(vw.LocationURI))
+		}
+
+		if vw.Properties != "" {
+			props, err := parseProperties(vw.Properties)
+			if err != nil {
+				output.Error(fmt.Errorf("failed to parse properties: %w", err))
+				osExit(1)
+			}
+
+			opts = append(opts, catalog.WithViewProperties(props))
+		}
+
+		version, err := view.NewVersionFromSQL(
+			view.InitialVersionID,
+			schema.ID,
+			view.Representation{
+				SQL:     vw.SQL,
+				Dialect: vw.Dialect,
+			},
+			catalog.ToIdentifier(vw.DefaultNamespace),
+		)
+		if err != nil {
+			output.Error(fmt.Errorf("failed to create view version: %w", err))
+			osExit(1)
+		}
+
+		_, err = views.CreateView(
+			ctx,
+			catalog.ToIdentifier(vw.Identifier),
+			version,
+			schema,
+			opts...,
+		)
+		if err != nil {
+			output.Error(fmt.Errorf("failed to create view: %w", err))
+			osExit(1)
+		}
+
+		output.Text("View " + vw.Identifier + " created successfully")
+
 	case cmd.Table != nil:
 		tbl := cmd.Table
 		if tbl.Schema != "" && tbl.InferSchema != "" {
@@ -688,6 +778,25 @@ func runDrop(ctx context.Context, output Output, cat catalog.Catalog, cmd *DropC
 		}
 
 		output.Text("Table " + cmd.Table.Identifier + " dropped successfully")
+	case cmd.View != nil:
+		views, err := getViewCatalog(cat)
+		if err != nil {
+			output.Error(err)
+			osExit(1)
+
+			return
+		}
+
+		ident := catalog.ToIdentifier(cmd.View.Identifier)
+
+		if err := views.DropView(ctx, ident); err != nil {
+			output.Error(err)
+			osExit(1)
+
+			return
+		}
+
+		output.Text("View " + cmd.View.Identifier + " dropped successfully")
 	}
 }
 
@@ -821,18 +930,53 @@ func runCompact(ctx context.Context, output Output, cat catalog.Catalog, cmd *Co
 	}
 }
 
-func list(ctx context.Context, output Output, cat catalog.Catalog, parent string, pageSize int) {
+func list(ctx context.Context, output Output, cat catalog.Catalog, parent string, pageSize int, views bool) {
 	prnt := catalog.ToIdentifier(parent)
 
 	if pageSize < 0 {
 		output.Error(fmt.Errorf("--page-size must be non-negative, got %d", pageSize))
 		osExit(1)
+
+		return
 	}
 
 	if pageSize > 0 {
 		if rc, ok := cat.(*rest.Catalog); ok {
 			ctx = rc.SetPageSize(ctx, pageSize)
 		}
+	}
+
+	if views {
+		if parent == "" {
+			output.Error(errors.New("a namespace is required when listing views"))
+			osExit(1)
+
+			return
+		}
+
+		viewCatalog, err := getViewCatalog(cat)
+		if err != nil {
+			output.Error(err)
+			osExit(1)
+
+			return
+		}
+
+		var ids []table.Identifier
+		for id, err := range viewCatalog.ListViews(ctx, prnt) {
+			if err != nil {
+				output.Error(err)
+				osExit(1)
+
+				return
+			}
+
+			ids = append(ids, id)
+		}
+
+		output.Identifiers(ids)
+
+		return
 	}
 
 	var ids []table.Identifier
@@ -843,6 +987,8 @@ func list(ctx context.Context, output Output, cat catalog.Catalog, parent string
 			if err != nil {
 				output.Error(err)
 				osExit(1)
+
+				return
 			}
 
 			ids = append(ids, id)
@@ -854,6 +1000,8 @@ func list(ctx context.Context, output Output, cat catalog.Catalog, parent string
 		if err != nil {
 			output.Error(err)
 			osExit(1)
+
+			return
 		}
 
 		ids = ns
