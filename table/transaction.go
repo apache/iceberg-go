@@ -954,9 +954,8 @@ func removesRef(updates []Update, name string) bool {
 
 func planExpiration(meta *MetadataBuilder, cfg expireSnapshotsCfg, nowMs int64) ([]Update, []string, error) {
 	var (
-		updates     []Update
-		walked      = make([]string, 0, len(meta.refs))
-		snapsToKeep = make(map[int64]struct{})
+		updates []Update
+		walked  = make([]string, 0, len(meta.refs))
 	)
 
 	// Read table-level retention properties as the last-resort defaults,
@@ -976,40 +975,40 @@ func planExpiration(meta *MetadataBuilder, cfg expireSnapshotsCfg, nowMs int64) 
 	if cfg.maxSnapshotAgeMs != nil {
 		defaultMaxSnapshotAgeMs = *cfg.maxSnapshotAgeMs
 	}
-	snapshots, err := meta.snapshotsForFullScan()
+	snapshots, index, err := meta.snapshotsForFullScan()
 	if err != nil {
 		return nil, nil, err
 	}
-
-	lookup := func(id int64) *Snapshot {
-		s, _ := meta.SnapshotByID(id)
-
-		return s
+	position := func(id int64) (int, bool) {
+		return snapshotIndexPosition(index, snapshots, id)
 	}
 
-	retainedRefs := make(map[string]SnapshotRef, len(meta.refs))
+	// Track retention separately from reachability. A tag protects just its
+	// target, while a branch can reach snapshots beyond its retention cutoff.
+	type retention struct {
+		keep     bool
+		lastWalk int // 1-based index in walked, zero if no branch visited
+	}
+	state := make([]retention, len(snapshots))
 	for refName, ref := range meta.refs {
 		walked = append(walked, refName)
 
-		snap, err := meta.SnapshotByID(ref.SnapshotID)
-		if err != nil {
-			return nil, nil, err
+		pos, ok := position(ref.SnapshotID)
+		if !ok {
+			return nil, nil, fmt.Errorf("%w: id %d", ErrSnapshotNotFound, ref.SnapshotID)
 		}
 
 		maxRefAgeMs := cmp.Or(ref.MaxRefAgeMs, &propMaxRefAgeMs)
 
-		refAge := nowMs - snap.TimestampMs
+		refAge := nowMs - snapshots[pos].TimestampMs
 		if refAge > *maxRefAgeMs && refName != MainBranch {
 			updates = append(updates, NewRemoveSnapshotRefUpdate(refName))
 
 			continue
 		}
-		retainedRefs[refName] = ref
 
-		// Retained regardless of age: the branch walk below can skip the head
-		// when min-snapshots-to-keep is 0, and tags never run that walk.
-		snapsToKeep[ref.SnapshotID] = struct{}{}
-
+		// Keep every retained ref's head even if min-snapshots-to-keep is 0.
+		state[pos].keep = true
 		if ref.Type != BranchRef {
 			continue
 		}
@@ -1019,52 +1018,50 @@ func planExpiration(meta *MetadataBuilder, cfg expireSnapshotsCfg, nowMs int64) 
 			maxSnapshotAgeMs   = cmp.Or(ref.MaxSnapshotAgeMs, cfg.maxSnapshotAgeMs, &propMaxSnapshotAgeMs)
 		)
 
-		for numSnapshots, snap := range AncestorsOf(ref.SnapshotID, lookup) {
-			// Age against the single nowMs so this cutoff and the
-			// unreferenced-snapshot cutoff below cannot disagree.
-			snapAge := nowMs - snap.TimestampMs
-			if (snapAge > *maxSnapshotAgeMs) && (numSnapshots >= *minSnapshotsToKeep) {
+		// Apply this branch's policy even on shared history. Past its cutoff
+		// we only need to mark reachability, so a previous walk can supply
+		// the rest of the chain. Revisiting this walk means a parent cycle.
+		walkID := len(walked)
+		retaining := true
+		for depth := 0; ok; depth++ {
+			snap := &snapshots[pos]
+			if depth >= *minSnapshotsToKeep && nowMs-snap.TimestampMs > *maxSnapshotAgeMs {
+				retaining = false
+			}
+			seen := state[pos].lastWalk
+			if seen == walkID || (!retaining && seen != 0) {
 				break
 			}
-
-			snapsToKeep[snap.SnapshotID] = struct{}{}
-		}
-	}
-
-	referencedSnapshots := make(map[int64]struct{})
-	for _, ref := range retainedRefs {
-		if ref.Type != BranchRef {
-			referencedSnapshots[ref.SnapshotID] = struct{}{}
-
-			continue
-		}
-
-		for _, snap := range AncestorsOf(ref.SnapshotID, lookup) {
-			referencedSnapshots[snap.SnapshotID] = struct{}{}
+			state[pos].lastWalk = walkID
+			if retaining {
+				state[pos].keep = true
+			}
+			if snap.ParentSnapshotID == nil {
+				break
+			}
+			pos, ok = position(*snap.ParentSnapshotID)
 		}
 	}
 
 	unreferencedSnapshotCutoff := nowMs - defaultMaxSnapshotAgeMs
-	for _, snap := range snapshots {
-		if _, referenced := referencedSnapshots[snap.SnapshotID]; referenced {
+	var snapsToDelete []int64
+	for i := range snapshots {
+		if state[i].keep || (state[i].lastWalk == 0 && snapshots[i].TimestampMs >= unreferencedSnapshotCutoff) {
 			continue
 		}
-
-		if snap.TimestampMs >= unreferencedSnapshotCutoff {
-			snapsToKeep[snap.SnapshotID] = struct{}{}
-		}
-	}
-
-	var snapsToDelete []int64
-
-	for _, snap := range snapshots {
-		if _, found := snapsToKeep[snap.SnapshotID]; !found {
-			snapsToDelete = append(snapsToDelete, snap.SnapshotID)
-		}
+		snapsToDelete = append(snapsToDelete, snapshots[i].SnapshotID)
 	}
 
 	// Only add the update if there are actually snapshots to delete
 	if len(snapsToDelete) > 0 {
+		lookup := func(id int64) *Snapshot {
+			pos, ok := position(id)
+			if !ok {
+				return nil
+			}
+
+			return &snapshots[pos]
+		}
 		removal := NewRemoveSnapshotsUpdate(snapsToDelete, cfg.postCommit)
 		removal.expired = captureExpired(snapsToDelete, lookup, slices.Values(meta.statisticsList), slices.Values(meta.partitionStatsList))
 		updates = append(updates, removal)
