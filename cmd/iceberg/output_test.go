@@ -20,6 +20,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -27,6 +28,7 @@ import (
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
+	"github.com/apache/iceberg-go/view"
 	"github.com/pterm/pterm"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -522,4 +524,94 @@ func Test_textOutput_FilesSnapshotWithoutSchemaID(t *testing.T) {
 	textOutput{}.Files(t.Context(), tbl, false)
 
 	assert.True(t, strings.Contains(buf.String(), "Snapshot 100, schema unknown"))
+}
+
+func newOutputTestView(t *testing.T) *view.View {
+	t.Helper()
+
+	schema, err := iceberg.NewSchemaFromJSONFields(
+		0,
+		`[{"id":1,"name":"id","required":false,"type":"int"}]`,
+	)
+	require.NoError(t, err)
+
+	version, err := view.NewVersionFromSQL(
+		view.InitialVersionID,
+		schema.ID,
+		view.Representation{
+			SQL:     "SELECT id FROM events",
+			Dialect: "spark",
+		},
+		table.Identifier{"db"},
+	)
+	require.NoError(t, err)
+
+	meta, err := view.NewMetadataBuilder().
+		SetLoc("s3://warehouse/db/v").
+		SetCurrentVersion(version, schema).
+		SetProperties(iceberg.Properties{"owner": "analytics"}).
+		Build()
+	require.NoError(t, err)
+
+	return view.New(
+		table.Identifier{"db", "v"},
+		meta.Metadata,
+		"metadata/v.metadata.json",
+	)
+}
+
+func Test_textOutput_DescribeView(t *testing.T) {
+	var buf bytes.Buffer
+	pterm.SetDefaultOutput(&buf)
+	pterm.DisableColor()
+
+	vw := newOutputTestView(t)
+
+	textOutput{}.DescribeView(vw)
+
+	output := buf.String()
+	assert.Contains(t, output, "View format version")
+	assert.Contains(t, output, "View UUID")
+	assert.Contains(t, output, "Current version ID")
+	assert.Contains(t, output, "Current version representations")
+	assert.Contains(t, output, "SELECT id FROM events")
+	assert.Contains(t, output, "spark")
+	assert.Contains(t, output, "analytics")
+}
+
+func Test_jsonOutput_DescribeView(t *testing.T) {
+	vw := newOutputTestView(t)
+
+	oldStdout := os.Stdout
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+
+	os.Stdout = w
+	defer func() {
+		os.Stdout = oldStdout
+	}()
+
+	jsonOutput{}.DescribeView(vw)
+
+	require.NoError(t, w.Close())
+	os.Stdout = oldStdout
+
+	var buf bytes.Buffer
+	_, err = buf.ReadFrom(r)
+	require.NoError(t, err)
+	require.NoError(t, r.Close())
+
+	var result map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &result))
+
+	assert.Contains(t, result, "metadata")
+	assert.Contains(t, result, "metadata-location")
+	assert.Contains(t, result, "current-version")
+	assert.Contains(t, result, "schema")
+
+	var version view.Version
+	require.NoError(t, json.Unmarshal(result["current-version"], &version))
+
+	assert.Equal(t, "SELECT id FROM events", version.Representations[0].SQL)
+	assert.Equal(t, "spark", version.Representations[0].Dialect)
 }

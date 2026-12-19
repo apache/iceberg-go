@@ -19,12 +19,15 @@ package main
 
 import (
 	"context"
+	"iter"
 	"testing"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/table"
+	"github.com/apache/iceberg-go/view"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type mockCatalogForDescribe struct {
@@ -32,6 +35,64 @@ type mockCatalogForDescribe struct {
 
 	nsErr  error
 	tblErr error
+}
+
+type mockViewCatalogForDescribe struct {
+	*mockCatalogForDescribe
+
+	loadViewCalled bool
+	loadViewIdent  table.Identifier
+	loadedView     *view.View
+	loadViewErr    error
+}
+
+func (m *mockViewCatalogForDescribe) ListViews(
+	context.Context, table.Identifier,
+) iter.Seq2[table.Identifier, error] {
+	return nil
+}
+
+func (m *mockViewCatalogForDescribe) LoadView(
+	_ context.Context,
+	ident table.Identifier,
+) (*view.View, error) {
+	m.loadViewCalled = true
+	m.loadViewIdent = ident
+
+	return m.loadedView, m.loadViewErr
+}
+
+func (m *mockViewCatalogForDescribe) CreateView(
+	context.Context,
+	table.Identifier,
+	*view.Version,
+	*iceberg.Schema,
+	...catalog.CreateViewOpt,
+) (*view.View, error) {
+	return nil, nil
+}
+
+func (m *mockViewCatalogForDescribe) DropView(
+	context.Context, table.Identifier,
+) error {
+	return nil
+}
+
+func (m *mockViewCatalogForDescribe) CheckViewExists(
+	context.Context, table.Identifier,
+) (bool, error) {
+	return false, nil
+}
+
+type describeViewOutput struct {
+	errCapture
+	describeViewCalled bool
+	describedView      *view.View
+}
+
+func (o *describeViewOutput) DescribeView(v *view.View) {
+	o.describeViewCalled = true
+	o.describedView = v
 }
 
 func (m *mockCatalogForDescribe) LoadNamespaceProperties(ctx context.Context, namespace table.Identifier) (iceberg.Properties, error) {
@@ -61,4 +122,85 @@ func TestDescribeMissingTableReportsNoSuchTable(t *testing.T) {
 	assert.ErrorIs(t, out.lastErr, catalog.ErrNoSuchTable)
 	assert.NotErrorIs(t, out.lastErr, catalog.ErrNoSuchNamespace)
 	assert.ErrorContains(t, out.lastErr, id)
+}
+
+func TestRunDescribeView(t *testing.T) {
+	ident := table.Identifier{"prod", "db", "v"}
+	loadedView := view.New(ident, nil, "metadata-location")
+
+	cat := &mockViewCatalogForDescribe{
+		mockCatalogForDescribe: &mockCatalogForDescribe{
+			mockCatalogForDrop: mockCatalogForDrop{
+				catalogType: catalog.SQL,
+			},
+		},
+		loadedView: loadedView,
+	}
+
+	cmd := &DescribeCmd{
+		Identifier: "view",
+		Target:     "prod.db.v",
+	}
+
+	var out describeViewOutput
+
+	runDescribe(context.Background(), &out, cat, cmd)
+
+	assert.True(t, cat.loadViewCalled)
+	assert.Equal(t, ident, cat.loadViewIdent)
+	assert.True(t, out.describeViewCalled)
+	assert.Same(t, loadedView, out.describedView)
+	assert.NoError(t, out.lastErr)
+}
+
+func TestRunDescribeViewError(t *testing.T) {
+	expectedErr := catalog.ErrNoSuchView
+
+	cat := &mockViewCatalogForDescribe{
+		mockCatalogForDescribe: &mockCatalogForDescribe{
+			mockCatalogForDrop: mockCatalogForDrop{
+				catalogType: catalog.SQL,
+			},
+		},
+		loadViewErr: expectedErr,
+	}
+
+	cmd := &DescribeCmd{
+		Identifier: "view",
+		Target:     "prod.db.v",
+	}
+
+	var out describeViewOutput
+
+	exitCode := captureExit(func() {
+		runDescribe(context.Background(), &out, cat, cmd)
+	})
+
+	assert.Equal(t, 1, exitCode)
+	assert.True(t, cat.loadViewCalled)
+	assert.ErrorIs(t, out.lastErr, expectedErr)
+	assert.False(t, out.describeViewCalled)
+}
+
+func TestRunDescribeViewUnsupportedCatalog(t *testing.T) {
+	cat := &mockCatalogForDescribe{
+		mockCatalogForDrop: mockCatalogForDrop{
+			catalogType: catalog.SQL,
+		},
+	}
+
+	cmd := &DescribeCmd{
+		Identifier: "view",
+		Target:     "prod.db.v",
+	}
+
+	var out describeViewOutput
+
+	exitCode := captureExit(func() {
+		runDescribe(context.Background(), &out, cat, cmd)
+	})
+
+	assert.Equal(t, 1, exitCode)
+	require.Error(t, out.lastErr)
+	assert.Contains(t, out.lastErr.Error(), "does not support view operations")
 }

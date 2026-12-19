@@ -37,6 +37,7 @@ import (
 	"github.com/apache/iceberg-go/catalog/hadoop"
 	"github.com/apache/iceberg-go/catalog/hive"
 	"github.com/apache/iceberg-go/catalog/rest"
+	"github.com/apache/iceberg-go/view"
 
 	// Register the AWS SigV4 signer backend so the --sigv4 / signing-region /
 	// signing-name flags work. catalog/rest itself no longer links the AWS SDK;
@@ -58,11 +59,12 @@ import (
 type ListCmd struct {
 	Parent   string `arg:"positional" help:"catalog parent namespace"`
 	PageSize int    `arg:"--page-size" help:"page size for paginated list requests (REST catalog only); 0 uses the catalog default"`
+	Views    bool   `arg:"--views" help:"list views instead of tables"`
 }
 
 type DescribeCmd struct {
-	Identifier string `arg:"positional,required" help:"fully qualified identifier, or 'namespace'/'table' followed by an identifier"`
-	Target     string `arg:"positional" help:"fully qualified namespace or table (when first arg is 'namespace' or 'table')"`
+	Identifier string `arg:"positional,required" help:"fully qualified identifier, or 'namespace', 'table' or 'view' followed by an identifier"`
+	Target     string `arg:"positional" help:"fully qualified namespace, table or view"`
 }
 
 type SchemaCmd struct {
@@ -111,9 +113,20 @@ type CreateTableCmd struct {
 	LocationURI   string `arg:"--location-uri" help:"location URI for the table"`
 }
 
+type CreateViewCmd struct {
+	Identifier       string `arg:"positional,required" help:"fully qualified view identifier"`
+	Schema           string `arg:"--schema,required" help:"view schema in JSON"`
+	SQL              string `arg:"--sql,required" help:"SQL query defining the view"`
+	Dialect          string `arg:"--dialect,required" help:"SQL dialect of the view definition"`
+	DefaultNamespace string `arg:"--default-namespace" help:"default namespace for the view"`
+	Properties       string `arg:"--properties" help:"view properties as key=value pairs"`
+	LocationURI      string `arg:"--location-uri" help:"location URI for the view"`
+}
+
 type CreateCmd struct {
 	Namespace *CreateNamespaceCmd `arg:"subcommand:namespace" help:"create a namespace"`
 	Table     *CreateTableCmd     `arg:"subcommand:table" help:"create a table"`
+	View      *CreateViewCmd      `arg:"subcommand:view" help:"create a view"`
 }
 
 // Drop subcommands
@@ -127,9 +140,14 @@ type DropTableCmd struct {
 	Purge      bool   `arg:"--purge" help:"physically delete all table files"`
 }
 
+type DropViewCmd struct {
+	Identifier string `arg:"positional,required" help:"fully qualified view identifier"`
+}
+
 type DropCmd struct {
 	Namespace *DropNamespaceCmd `arg:"subcommand:namespace" help:"drop a namespace"`
 	Table     *DropTableCmd     `arg:"subcommand:table" help:"drop a table"`
+	View      *DropViewCmd      `arg:"subcommand:view" help:"drop a view"`
 }
 
 // Properties subcommands
@@ -192,14 +210,14 @@ type RewriteManifestsCmd struct {
 // Top-level args
 
 type Args struct {
-	List             *ListCmd             `arg:"subcommand:list" help:"list tables or namespaces"`
-	Describe         *DescribeCmd         `arg:"subcommand:describe" help:"describe a namespace or table"`
+	List             *ListCmd             `arg:"subcommand:list" help:"list tables, views or namespaces"`
+	Describe         *DescribeCmd         `arg:"subcommand:describe" help:"describe a namespace, table or view"`
 	Schema           *SchemaCmd           `arg:"subcommand:schema" help:"get the schema of a table"`
 	Spec             *SpecCmd             `arg:"subcommand:spec" help:"return the partition spec of a table"`
 	Uuid             *UuidCmd             `arg:"subcommand:uuid" help:"return the UUID of a table"`
 	Location         *LocationCmd         `arg:"subcommand:location" help:"return the location of a table"`
-	Create           *CreateCmd           `arg:"subcommand:create" help:"create a namespace or table"`
-	Drop             *DropCmd             `arg:"subcommand:drop" help:"drop a namespace or table"`
+	Create           *CreateCmd           `arg:"subcommand:create" help:"create a namespace, table or view"`
+	Drop             *DropCmd             `arg:"subcommand:drop" help:"drop a namespace, table or view"`
 	Files            *FilesCmd            `arg:"subcommand:files" help:"list all files of a table"`
 	Rename           *RenameCmd           `arg:"subcommand:rename" help:"rename a table"`
 	Properties       *PropertiesCmd       `arg:"subcommand:properties" help:"manage properties on tables/namespaces"`
@@ -272,10 +290,10 @@ func main() {
 
 	// Validate nested subcommands before catalog init.
 	switch {
-	case args.Create != nil && args.Create.Namespace == nil && args.Create.Table == nil:
+	case args.Create != nil && args.Create.Namespace == nil && args.Create.Table == nil && args.Create.View == nil:
 		_ = parser.WriteHelpForSubcommand(os.Stderr, "create")
 		osExit(1)
-	case args.Drop != nil && args.Drop.Namespace == nil && args.Drop.Table == nil:
+	case args.Drop != nil && args.Drop.Namespace == nil && args.Drop.Table == nil && args.Drop.View == nil:
 		_ = parser.WriteHelpForSubcommand(os.Stderr, "drop")
 		osExit(1)
 	case args.Properties != nil && args.Properties.Get == nil && args.Properties.Set == nil && args.Properties.Remove == nil:
@@ -319,7 +337,7 @@ func main() {
 
 	switch {
 	case args.List != nil:
-		list(ctx, output, cat, args.List.Parent, args.List.PageSize)
+		list(ctx, output, cat, args.List.Parent, args.List.PageSize, args.List.Views)
 	case args.Describe != nil:
 		runDescribe(ctx, output, cat, args.Describe)
 	case args.Schema != nil:
@@ -496,10 +514,23 @@ func initCatalog(ctx context.Context, args Args) catalog.Catalog {
 	return cat
 }
 
+func getViewCatalog(cat catalog.Catalog) (catalog.ViewCatalog, error) {
+	views, ok := catalog.As[catalog.ViewCatalog](cat)
+	if !ok {
+		return nil, fmt.Errorf(
+			"catalog type %q does not support view operations",
+			cat.CatalogType(),
+		)
+	}
+
+	return views, nil
+}
+
 func runDescribe(ctx context.Context, output Output, cat catalog.Catalog, cmd *DescribeCmd) {
-	// Support both:
+	// Support:
 	//   iceberg describe namespace my.ns
-	//   iceberg describe my.ns.table
+	//   iceberg describe table my.ns.table
+	//   iceberg describe view my.ns.my_view
 	entityType := "any"
 	ident := cmd.Identifier
 
@@ -518,6 +549,35 @@ func runDescribe(ctx context.Context, output Output, cat catalog.Catalog, cmd *D
 		if ident == "" {
 			logFatal("missing IDENTIFIER for describe table")
 		}
+	case "view":
+		entityType = "view"
+		ident = cmd.Target
+
+		if ident == "" {
+			logFatal("missing IDENTIFIER for describe view")
+		}
+	}
+
+	if entityType == "view" {
+		views, err := getViewCatalog(cat)
+		if err != nil {
+			output.Error(err)
+			osExit(1)
+
+			return
+		}
+
+		vw, err := views.LoadView(ctx, catalog.ToIdentifier(ident))
+		if err != nil {
+			output.Error(err)
+			osExit(1)
+
+			return
+		}
+
+		output.DescribeView(vw)
+
+		return
 	}
 
 	describe(ctx, output, cat, ident, entityType)
@@ -543,6 +603,65 @@ func runCreate(ctx context.Context, output Output, cat catalog.Catalog, cmd *Cre
 		}
 
 		output.Text("Namespace " + ns.Identifier + " created successfully")
+	case cmd.View != nil:
+		vw := cmd.View
+
+		views, err := getViewCatalog(cat)
+		if err != nil {
+			output.Error(err)
+			osExit(1)
+		}
+
+		schema, err := iceberg.NewSchemaFromJSONFields(0, vw.Schema)
+		if err != nil {
+			output.Error(fmt.Errorf("failed to parse view schema: %w", err))
+			osExit(1)
+		}
+
+		var opts []catalog.CreateViewOpt
+
+		if vw.LocationURI != "" {
+			opts = append(opts, catalog.WithViewLocation(vw.LocationURI))
+		}
+
+		if vw.Properties != "" {
+			props, err := parseProperties(vw.Properties)
+			if err != nil {
+				output.Error(fmt.Errorf("failed to parse properties: %w", err))
+				osExit(1)
+			}
+
+			opts = append(opts, catalog.WithViewProperties(props))
+		}
+
+		version, err := view.NewVersionFromSQL(
+			view.InitialVersionID,
+			schema.ID,
+			view.Representation{
+				SQL:     vw.SQL,
+				Dialect: vw.Dialect,
+			},
+			catalog.ToIdentifier(vw.DefaultNamespace),
+		)
+		if err != nil {
+			output.Error(fmt.Errorf("failed to create view version: %w", err))
+			osExit(1)
+		}
+
+		_, err = views.CreateView(
+			ctx,
+			catalog.ToIdentifier(vw.Identifier),
+			version,
+			schema,
+			opts...,
+		)
+		if err != nil {
+			output.Error(fmt.Errorf("failed to create view: %w", err))
+			osExit(1)
+		}
+
+		output.Text("View " + vw.Identifier + " created successfully")
+
 	case cmd.Table != nil:
 		tbl := cmd.Table
 		if tbl.Schema != "" && tbl.InferSchema != "" {
@@ -659,6 +778,25 @@ func runDrop(ctx context.Context, output Output, cat catalog.Catalog, cmd *DropC
 		}
 
 		output.Text("Table " + cmd.Table.Identifier + " dropped successfully")
+	case cmd.View != nil:
+		views, err := getViewCatalog(cat)
+		if err != nil {
+			output.Error(err)
+			osExit(1)
+
+			return
+		}
+
+		ident := catalog.ToIdentifier(cmd.View.Identifier)
+
+		if err := views.DropView(ctx, ident); err != nil {
+			output.Error(err)
+			osExit(1)
+
+			return
+		}
+
+		output.Text("View " + cmd.View.Identifier + " dropped successfully")
 	}
 }
 
@@ -792,18 +930,53 @@ func runCompact(ctx context.Context, output Output, cat catalog.Catalog, cmd *Co
 	}
 }
 
-func list(ctx context.Context, output Output, cat catalog.Catalog, parent string, pageSize int) {
+func list(ctx context.Context, output Output, cat catalog.Catalog, parent string, pageSize int, views bool) {
 	prnt := catalog.ToIdentifier(parent)
 
 	if pageSize < 0 {
 		output.Error(fmt.Errorf("--page-size must be non-negative, got %d", pageSize))
 		osExit(1)
+
+		return
 	}
 
 	if pageSize > 0 {
 		if rc, ok := cat.(*rest.Catalog); ok {
 			ctx = rc.SetPageSize(ctx, pageSize)
 		}
+	}
+
+	if views {
+		if parent == "" {
+			output.Error(errors.New("a namespace is required when listing views"))
+			osExit(1)
+
+			return
+		}
+
+		viewCatalog, err := getViewCatalog(cat)
+		if err != nil {
+			output.Error(err)
+			osExit(1)
+
+			return
+		}
+
+		var ids []table.Identifier
+		for id, err := range viewCatalog.ListViews(ctx, prnt) {
+			if err != nil {
+				output.Error(err)
+				osExit(1)
+
+				return
+			}
+
+			ids = append(ids, id)
+		}
+
+		output.Identifiers(ids)
+
+		return
 	}
 
 	var ids []table.Identifier
@@ -814,6 +987,8 @@ func list(ctx context.Context, output Output, cat catalog.Catalog, parent string
 			if err != nil {
 				output.Error(err)
 				osExit(1)
+
+				return
 			}
 
 			ids = append(ids, id)
@@ -825,6 +1000,8 @@ func list(ctx context.Context, output Output, cat catalog.Catalog, parent string
 		if err != nil {
 			output.Error(err)
 			osExit(1)
+
+			return
 		}
 
 		ids = ns
