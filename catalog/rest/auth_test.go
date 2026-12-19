@@ -251,6 +251,26 @@ func TestNewOauth2AuthManager_RetrieveErrorIsOAuthError(t *testing.T) {
 	assert.Contains(t, err.Error(), "Token has been expired or revoked.")
 }
 
+func TestNewOauth2AuthManager_RetrieveErrorNotOAuth(t *testing.T) {
+	manager := NewOAuth2AuthManager(&sequenceTokenSource{err: &oauth2.RetrieveError{
+		Response: &http.Response{StatusCode: http.StatusForbidden},
+		Body:     []byte(`{"message":"bad request: client_secret=hunter2"}`),
+	}})
+
+	_, _, err := manager.AuthHeader(context.Background())
+	require.ErrorIs(t, err, ErrOAuthError)
+	assert.Contains(t, err.Error(), "HTTP 403")
+	assert.NotContains(t, err.Error(), "hunter2")
+}
+
+func TestNewOauth2AuthManager_RetrieveErrorWithoutResponse(t *testing.T) {
+	manager := NewOAuth2AuthManager(&sequenceTokenSource{err: &oauth2.RetrieveError{}})
+
+	_, _, err := manager.AuthHeader(context.Background())
+	require.ErrorIs(t, err, ErrOAuthError)
+	assert.Contains(t, err.Error(), "token request failed")
+}
+
 func TestNewOauth2AuthManager_CanceledContextSkipsSource(t *testing.T) {
 	source := &sequenceTokenSource{tokens: []*oauth2.Token{{AccessToken: "a"}}}
 	manager := NewOAuth2AuthManager(source)
