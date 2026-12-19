@@ -58,11 +58,12 @@ import (
 type ListCmd struct {
 	Parent   string `arg:"positional" help:"catalog parent namespace"`
 	PageSize int    `arg:"--page-size" help:"page size for paginated list requests (REST catalog only); 0 uses the catalog default"`
+	Views    bool   `arg:"--views" help:"list views instead of tables"`
 }
 
 type DescribeCmd struct {
-	Identifier string `arg:"positional,required" help:"fully qualified identifier, or 'namespace'/'table' followed by an identifier"`
-	Target     string `arg:"positional" help:"fully qualified namespace or table (when first arg is 'namespace' or 'table')"`
+	Identifier string `arg:"positional,required" help:"fully qualified identifier, or 'namespace', 'table' or 'view' followed by an identifier"`
+	Target     string `arg:"positional" help:"fully qualified namespace, table or view"`
 }
 
 type SchemaCmd struct {
@@ -111,9 +112,20 @@ type CreateTableCmd struct {
 	LocationURI   string `arg:"--location-uri" help:"location URI for the table"`
 }
 
+type CreateViewCmd struct {
+	Identifier       string `arg:"positional,required" help:"fully qualified view identifier"`
+	Schema           string `arg:"--schema,required" help:"view schema in JSON"`
+	SQL              string `arg:"--sql,required" help:"SQL query defining the view"`
+	Dialect          string `arg:"--dialect,required" help:"SQL dialect of the view definition"`
+	DefaultNamespace string `arg:"--default-namespace" help:"default namespace for the view"`
+	Properties       string `arg:"--properties" help:"view properties as key=value pairs"`
+	LocationURI      string `arg:"--location-uri" help:"location URI for the view"`
+}
+
 type CreateCmd struct {
 	Namespace *CreateNamespaceCmd `arg:"subcommand:namespace" help:"create a namespace"`
 	Table     *CreateTableCmd     `arg:"subcommand:table" help:"create a table"`
+	View      *CreateViewCmd      `arg:"subcommand:view" help:"create a view"`
 }
 
 // Drop subcommands
@@ -127,9 +139,14 @@ type DropTableCmd struct {
 	Purge      bool   `arg:"--purge" help:"physically delete all table files"`
 }
 
+type DropViewCmd struct {
+	Identifier string `arg:"positional,required" help:"fully qualified view identifier"`
+}
+
 type DropCmd struct {
 	Namespace *DropNamespaceCmd `arg:"subcommand:namespace" help:"drop a namespace"`
 	Table     *DropTableCmd     `arg:"subcommand:table" help:"drop a table"`
+	View      *DropViewCmd      `arg:"subcommand:view" help:"drop a view"`
 }
 
 // Properties subcommands
@@ -192,14 +209,14 @@ type RewriteManifestsCmd struct {
 // Top-level args
 
 type Args struct {
-	List             *ListCmd             `arg:"subcommand:list" help:"list tables or namespaces"`
-	Describe         *DescribeCmd         `arg:"subcommand:describe" help:"describe a namespace or table"`
+	List             *ListCmd             `arg:"subcommand:list" help:"list tables, views or namespaces"`
+	Describe         *DescribeCmd         `arg:"subcommand:describe" help:"describe a namespace, table or view"`
 	Schema           *SchemaCmd           `arg:"subcommand:schema" help:"get the schema of a table"`
 	Spec             *SpecCmd             `arg:"subcommand:spec" help:"return the partition spec of a table"`
 	Uuid             *UuidCmd             `arg:"subcommand:uuid" help:"return the UUID of a table"`
 	Location         *LocationCmd         `arg:"subcommand:location" help:"return the location of a table"`
-	Create           *CreateCmd           `arg:"subcommand:create" help:"create a namespace or table"`
-	Drop             *DropCmd             `arg:"subcommand:drop" help:"drop a namespace or table"`
+	Create           *CreateCmd           `arg:"subcommand:create" help:"create a namespace, table or view"`
+	Drop             *DropCmd             `arg:"subcommand:drop" help:"drop a namespace, table or view"`
 	Files            *FilesCmd            `arg:"subcommand:files" help:"list all files of a table"`
 	Rename           *RenameCmd           `arg:"subcommand:rename" help:"rename a table"`
 	Properties       *PropertiesCmd       `arg:"subcommand:properties" help:"manage properties on tables/namespaces"`
@@ -494,6 +511,18 @@ func initCatalog(ctx context.Context, args Args) catalog.Catalog {
 	}
 
 	return cat
+}
+
+func getViewCatalog(cat catalog.Catalog) (catalog.ViewCatalog, error) {
+	views, ok := catalog.As[catalog.ViewCatalog](cat)
+	if !ok {
+		return nil, fmt.Errorf(
+			"catalog type %q does not support view operations",
+			cat.CatalogType(),
+		)
+	}
+
+	return views, nil
 }
 
 func runDescribe(ctx context.Context, output Output, cat catalog.Catalog, cmd *DescribeCmd) {

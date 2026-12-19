@@ -296,6 +296,85 @@ func TestArgsParsing(t *testing.T) {
 			args:    []string{"schema"},
 			wantErr: true,
 		},
+		{
+			name: "list views",
+			args: []string{"list", "--views", "prod.db"},
+			check: func(t *testing.T, a Args) {
+				require.NotNil(t, a.List)
+				assert.True(t, a.List.Views)
+				assert.Equal(t, "prod.db", a.List.Parent)
+			},
+		},
+		{
+			name: "create view",
+			args: []string{
+				"create", "view", "prod.db.v",
+				"--schema", `[{"name":"id","type":"int"}]`,
+				"--sql", "SELECT id FROM prod.db.events",
+				"--dialect", "spark",
+				"--default-namespace", "prod.db",
+				"--properties", "owner=analytics",
+				"--location-uri", "s3://warehouse/views/v",
+			},
+			check: func(t *testing.T, a Args) {
+				require.NotNil(t, a.Create)
+				require.NotNil(t, a.Create.View)
+
+				v := a.Create.View
+				assert.Equal(t, "prod.db.v", v.Identifier)
+				assert.Equal(t, `[{"name":"id","type":"int"}]`, v.Schema)
+				assert.Equal(t, "SELECT id FROM prod.db.events", v.SQL)
+				assert.Equal(t, "spark", v.Dialect)
+				assert.Equal(t, "prod.db", v.DefaultNamespace)
+				assert.Equal(t, "owner=analytics", v.Properties)
+				assert.Equal(t, "s3://warehouse/views/v", v.LocationURI)
+			},
+		},
+		{
+			name: "describe view",
+			args: []string{"describe", "view", "prod.db.v"},
+			check: func(t *testing.T, a Args) {
+				require.NotNil(t, a.Describe)
+				assert.Equal(t, "view", a.Describe.Identifier)
+				assert.Equal(t, "prod.db.v", a.Describe.Target)
+			},
+		},
+		{
+			name: "drop view",
+			args: []string{"drop", "view", "prod.db.v"},
+			check: func(t *testing.T, a Args) {
+				require.NotNil(t, a.Drop)
+				require.NotNil(t, a.Drop.View)
+				assert.Equal(t, "prod.db.v", a.Drop.View.Identifier)
+			},
+		},
+		{
+			name: "create view requires dialect",
+			args: []string{
+				"create", "view", "prod.db.v",
+				"--schema", `[{"name":"id","type":"int"}]`,
+				"--sql", "SELECT id FROM prod.db.events",
+			},
+			wantErr: true,
+		},
+		{
+			name: "create view requires schema",
+			args: []string{
+				"create", "view", "prod.db.v",
+				"--sql", "SELECT id FROM prod.db.events",
+				"--dialect", "spark",
+			},
+			wantErr: true,
+		},
+		{
+			name: "create view requires sql",
+			args: []string{
+				"create", "view", "prod.db.v",
+				"--schema", `[{"name":"id","type":"int"}]`,
+				"--dialect", "spark",
+			},
+			wantErr: true,
+		},
 	}
 
 	for _, tt := range tests {
