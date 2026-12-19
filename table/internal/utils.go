@@ -127,13 +127,13 @@ const (
 	maxDecBytes = 16
 )
 
-// isDecimalByteLen reports whether n bytes can hold a big-endian decimal128.
-func isDecimalByteLen(n int) bool {
+// IsDecimalByteLen reports whether n bytes can hold a big-endian decimal128.
+func IsDecimalByteLen(n int) bool {
 	return n >= minDecBytes && n <= maxDecBytes
 }
 
 func BigEndianToDecimal(buf []byte) (decimal.Decimal128, error) {
-	if !isDecimalByteLen(len(buf)) {
+	if !IsDecimalByteLen(len(buf)) {
 		return decimal.Decimal128{},
 			fmt.Errorf("invalid length for conversion to decimal: %d, must be between %d and %d",
 				len(buf), minDecBytes, maxDecBytes)

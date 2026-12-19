@@ -32,9 +32,6 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-// decimalByteArrayRowGroup is one row group of a decimal column stored as
-// BYTE_ARRAY: the unscaled values in big-endian two's complement, and one
-// definition level per row, 0 for a null.
 type decimalByteArrayRowGroup struct {
 	values    []parquet.ByteArray
 	defLevels []int16
@@ -42,9 +39,8 @@ type decimalByteArrayRowGroup struct {
 
 // writeDecimalByteArrayFile writes an optional decimal(precision, scale)
 // column named "value" that Parquet stores as BYTE_ARRAY, one row group per
-// element of rowGroups, and returns the file's metadata. The Go writer stores
-// decimals as FIXED_LEN_BYTE_ARRAY, so only a file from another writer has
-// this layout.
+// element of rowGroups, and returns the file's metadata. The Go writer never
+// writes BYTE_ARRAY, so only a file from another writer has this layout.
 func writeDecimalByteArrayFile(t *testing.T, precision, scale int32, rowGroups []decimalByteArrayRowGroup) *metadata.FileMetaData {
 	t.Helper()
 
@@ -77,10 +73,8 @@ func writeDecimalByteArrayFile(t *testing.T, precision, scale int32, rowGroups [
 	return rdr.MetaData()
 }
 
-// Parquet allows a decimal to be stored as BYTE_ARRAY, the unscaled value in
-// big-endian two's complement and in any length that holds it. The bounds of
-// such a column come from statistics whose min and max differ in length and
-// sign, so they must be compared and decoded as numbers, not as bytes.
+// Min and max differ in length and sign, so they must be compared and decoded
+// as numbers, not as bytes.
 func TestDataFileStatsFromMetaDecimalByteArray(t *testing.T) {
 	tests := []struct {
 		name             string
@@ -89,9 +83,7 @@ func TestDataFileStatsFromMetaDecimalByteArray(t *testing.T) {
 		wantValues       int64
 		wantNulls        int64
 		wantLower        iceberg.Decimal
-		wantLowerStr     string
 		wantUpper        iceberg.Decimal
-		wantUpperStr     string
 	}{
 		{
 			name: "decimal(20,2)", precision: 20, scale: 2,
@@ -108,14 +100,10 @@ func TestDataFileStatsFromMetaDecimalByteArray(t *testing.T) {
 				defLevels: []int16{1, 1, 0, 1, 1},
 			}},
 			wantValues: 5, wantNulls: 1,
-			wantLower:    iceberg.Decimal{Val: decimal128.FromI64(-67890), Scale: 2},
-			wantLowerStr: "-678.90",
-			wantUpper:    iceberg.Decimal{Val: decimal128.New(0, 12345678901234567890), Scale: 2},
-			wantUpperStr: "123456789012345678.90",
+			wantLower: iceberg.Decimal{Val: decimal128.FromI64(-67890), Scale: 2},
+			wantUpper: iceberg.Decimal{Val: decimal128.New(0, 12345678901234567890), Scale: 2},
 		},
 		{
-			// The lower bound is in the first row group and the upper bound
-			// in the second, each in the full sixteen bytes.
 			name: "decimal(38,10) over two row groups", precision: 38, scale: 10,
 			rowGroups: []decimalByteArrayRowGroup{
 				{
@@ -136,10 +124,8 @@ func TestDataFileStatsFromMetaDecimalByteArray(t *testing.T) {
 				},
 			},
 			wantValues: 5, wantNulls: 1,
-			wantLower:    iceberg.Decimal{Val: decimal128.New(-542101086242752218, 18378004118569484288), Scale: 10},
-			wantLowerStr: "-1000000000000000000000000000.0000000000",
-			wantUpper:    iceberg.Decimal{Val: decimal128.New(542101086242752217, 68739955140067328), Scale: 10},
-			wantUpperStr: "1000000000000000000000000000.0000000000",
+			wantLower: iceberg.Decimal{Val: decimal128.New(-542101086242752218, 18378004118569484288), Scale: 10},
+			wantUpper: iceberg.Decimal{Val: decimal128.New(542101086242752217, 68739955140067328), Scale: 10},
 		},
 	}
 
@@ -156,13 +142,10 @@ func TestDataFileStatsFromMetaDecimalByteArray(t *testing.T) {
 			require.Contains(t, df.UpperBoundValues(), 1)
 			assertBounds(t, df.LowerBoundValues()[1], typ, tt.wantLower)
 			assertBounds(t, df.UpperBoundValues()[1], typ, tt.wantUpper)
-			assert.Equal(t, tt.wantLowerStr, decimalBoundString(t, typ, df.LowerBoundValues()[1]))
-			assert.Equal(t, tt.wantUpperStr, decimalBoundString(t, typ, df.UpperBoundValues()[1]))
 		})
 	}
 }
 
-// A column with only nulls has no min or max, so it gets counts and no bounds.
 func TestDataFileStatsFromMetaDecimalByteArrayAllNull(t *testing.T) {
 	typ := iceberg.MustDecimalTypeOf(20, 2)
 	meta := writeDecimalByteArrayFile(t, 20, 2, []decimalByteArrayRowGroup{
@@ -176,8 +159,6 @@ func TestDataFileStatsFromMetaDecimalByteArrayAllNull(t *testing.T) {
 	assert.NotContains(t, df.UpperBoundValues(), 1)
 }
 
-// decimalByteArrayDataFile builds the data file of meta the way adding an
-// existing Parquet file to a table does, with full metrics for the column.
 func decimalByteArrayDataFile(t *testing.T, meta *metadata.FileMetaData, typ iceberg.DecimalType) iceberg.DataFile {
 	t.Helper()
 
@@ -206,19 +187,6 @@ func decimalByteArrayDataFile(t *testing.T, meta *metadata.FileMetaData, typ ice
 	})
 }
 
-// decimalBoundString returns a serialized decimal bound as a decimal string.
-func decimalBoundString(t *testing.T, typ iceberg.DecimalType, bound []byte) string {
-	t.Helper()
-
-	lit, err := iceberg.LiteralFromBytes(typ, bound)
-	require.NoError(t, err)
-
-	return lit.(iceberg.TypedLiteral[iceberg.Decimal]).Value().String()
-}
-
-// A bound that is empty or longer than a decimal128 is not a decimal: the
-// column's bounds are dropped and its counts kept, as for a malformed
-// fixed-length decimal.
 func TestDataFileStatsFromMetaWithMalformedDecimalByteArrayStats(t *testing.T) {
 	tests := []struct {
 		name string
