@@ -26,6 +26,7 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/table"
+	"github.com/apache/iceberg-go/view"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -39,6 +40,52 @@ type mockCatalogForDrop struct {
 	dropNamespaceIdent  table.Identifier
 	checkExists         bool
 	checkExistsErr      error
+}
+
+type mockViewCatalogForDrop struct {
+	*mockCatalogForDrop
+
+	dropViewCalled bool
+	dropViewIdent  table.Identifier
+	dropViewErr    error
+}
+
+func (m *mockViewCatalogForDrop) ListViews(
+	context.Context, table.Identifier,
+) iter.Seq2[table.Identifier, error] {
+	return nil
+}
+
+func (m *mockViewCatalogForDrop) LoadView(
+	context.Context, table.Identifier,
+) (*view.View, error) {
+	return nil, nil
+}
+
+func (m *mockViewCatalogForDrop) CreateView(
+	context.Context,
+	table.Identifier,
+	*view.Version,
+	*iceberg.Schema,
+	...catalog.CreateViewOpt,
+) (*view.View, error) {
+	return nil, nil
+}
+
+func (m *mockViewCatalogForDrop) DropView(
+	_ context.Context,
+	ident table.Identifier,
+) error {
+	m.dropViewCalled = true
+	m.dropViewIdent = ident
+
+	return m.dropViewErr
+}
+
+func (m *mockViewCatalogForDrop) CheckViewExists(
+	context.Context, table.Identifier,
+) (bool, error) {
+	return false, nil
 }
 
 func (m *mockCatalogForDrop) Close() error { return nil }
@@ -258,4 +305,51 @@ func TestRunDropTablePurgeError(t *testing.T) {
 	assert.Equal(t, 1, exitCode)
 	assert.True(t, cat.purgeCalled)
 	assert.ErrorIs(t, errOut.lastErr, expectedErr)
+}
+
+func TestRunDropView(t *testing.T) {
+	cat := &mockViewCatalogForDrop{
+		mockCatalogForDrop: &mockCatalogForDrop{
+			catalogType: catalog.SQL,
+		},
+	}
+
+	cmd := &DropCmd{
+		View: &DropViewCmd{
+			Identifier: "prod.db.v",
+		},
+	}
+
+	var out errCapture
+	runDrop(context.Background(), &out, cat, cmd)
+
+	assert.True(t, cat.dropViewCalled)
+	assert.Equal(t, table.Identifier{"prod", "db", "v"}, cat.dropViewIdent)
+	assert.Equal(t, "View prod.db.v dropped successfully", out.lastText)
+	assert.NoError(t, out.lastErr)
+}
+
+func TestRunDropViewError(t *testing.T) {
+	expectedErr := errors.New("view drop failed")
+	cat := &mockViewCatalogForDrop{
+		mockCatalogForDrop: &mockCatalogForDrop{
+			catalogType: catalog.SQL,
+		},
+		dropViewErr: expectedErr,
+	}
+
+	cmd := &DropCmd{
+		View: &DropViewCmd{
+			Identifier: "prod.db.v",
+		},
+	}
+
+	var out errCapture
+	exitCode := captureExit(func() {
+		runDrop(context.Background(), &out, cat, cmd)
+	})
+
+	assert.Equal(t, 1, exitCode)
+	assert.True(t, cat.dropViewCalled)
+	assert.ErrorIs(t, out.lastErr, expectedErr)
 }
