@@ -72,9 +72,10 @@ func (s *IncrementalChangelogScan) ToArrowRecords(ctx context.Context) (*arrow.S
 // are added. DeletedRowsScanTask emits rows matched by AddedDeletes and skips
 // rows matched by ExistingDeletes. Files are read in task order, so the rows
 // stay in that order. With [WithMaxConcurrency] above one, up to that many
-// files are read in parallel, each file streams its batches through an ordered
-// channel, and a later task holds at most one produced batch while an earlier
-// task is being returned. When a row limit is set, files are read one at a time
+// files are read in parallel, each with a single reader, and each file streams
+// its batches through an ordered channel; a later task holds at most one
+// produced batch while an earlier task is being returned. When a row limit is
+// set, files are read one at a time
 // in task order so the limit can stop before later files are opened. The
 // returned iterator is single-use. The caller releases every batch.
 func (s *IncrementalChangelogScan) Read(ctx context.Context, tasks []ChangelogScanTask) (*arrow.Schema, iter.Seq2[arrow.RecordBatch, error], error) {
@@ -134,8 +135,11 @@ func (s *IncrementalChangelogScan) Read(ctx context.Context, tasks []ChangelogSc
 				}
 				wg.Go(func() {
 					// Each task owns a clone so limit or plan state cannot be
-					// shared across the concurrent readers.
-					readChangelogTask(ctx, readScan.clone(), task, events[i])
+					// shared across the concurrent readers. One reader per task
+					// keeps the total readers close to the configured concurrency.
+					taskScan := readScan.clone()
+					taskScan.concurrency = 1
+					readChangelogTask(ctx, taskScan, task, events[i])
 				})
 			}
 		})
