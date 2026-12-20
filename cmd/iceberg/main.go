@@ -319,7 +319,7 @@ func main() {
 		}
 	}
 
-	cat := initCatalog(ctx, args)
+	cat := initCatalog(ctx, args, explicitFlags)
 	// Route command exits through a closer so os.Exit cannot skip cleanup.
 	defer closeCatalogBeforeExit(cat, func(err error) {
 		log.Printf("failed to close catalog: %v", err)
@@ -386,7 +386,7 @@ func main() {
 	}
 }
 
-func initCatalog(ctx context.Context, args Args) catalog.Catalog {
+func initCatalog(ctx context.Context, args Args, explicitFlags map[string]bool) catalog.Catalog {
 	var (
 		cat catalog.Catalog
 		err error
@@ -419,7 +419,7 @@ func initCatalog(ctx context.Context, args Args) catalog.Catalog {
 			opts = append(opts, rest.WithAdditionalProps(props))
 		}
 
-		if len(args.Scope) > 0 {
+		if len(args.Scope) > 0 && (explicitFlags["scope"] || props["scope"] == "") {
 			opts = append(opts, rest.WithScope(args.Scope))
 		}
 

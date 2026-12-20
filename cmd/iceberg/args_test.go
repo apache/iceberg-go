@@ -795,7 +795,7 @@ func TestInitCatalogRESTCatalogProperties(t *testing.T) {
 		CatalogProperty: []string{
 			"header.Accept=a,b",
 		},
-	})
+	}, nil)
 	defer cat.Close()
 
 	assert.Equal(t, "my-project", googProject)
@@ -838,12 +838,52 @@ func TestInitCatalogDedicatedFlagsOverrideProperties(t *testing.T) {
 			"credential": "client:wrong-secret",
 			"scope":      "property-scope",
 		},
-	})
+	}, map[string]bool{"scope": true})
 	defer cat.Close()
 
 	assert.Equal(t, "s3://cli-warehouse", warehouse)
 	assert.Equal(t, "Bearer session-token", authorization)
 	assert.Equal(t, "cli-scope", scope)
+}
+
+func TestInitCatalogPropertyScopeWhenFlagNotExplicit(t *testing.T) {
+	var scopes []string
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v1/oauth/tokens":
+			if err := r.ParseForm(); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+
+				return
+			}
+			scopes = append(scopes, r.PostForm.Get("scope"))
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"access_token":"session-token","token_type":"Bearer","expires_in":3600}`))
+		case "/v1/config":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"defaults":{},"overrides":{}}`))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	cat := initCatalog(context.Background(), Args{
+		Catalog:         "rest",
+		URI:             srv.URL,
+		Credential:      "client:secret",
+		Scope:           "catalog",
+		CatalogProps:    map[string]string{"scope": "property-scope"},
+		CatalogProperty: []string{"scope=property-scope"},
+	}, nil)
+	defer cat.Close()
+
+	require.NotEmpty(t, scopes)
+	for _, scope := range scopes {
+		assert.Contains(t, scope, "property-scope")
+		assert.NotContains(t, scope, "catalog")
+	}
 }
 
 func TestCLIRejectsCatalogPropertiesForNonRESTCatalog(t *testing.T) {
