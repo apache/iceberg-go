@@ -161,6 +161,10 @@ func TestChangelogNormalizationKeyValues(t *testing.T) {
 		{"null and empty list", arrow.ListOf(arrow.PrimitiveTypes.Int64), `[{"v":null},{"v":[]}]`, false},
 		{"null and null child struct", arrow.StructOf(arrow.Field{Name: "x", Type: arrow.BinaryTypes.String}), `[{"v":null},{"v":{"x":null}}]`, false},
 		{"struct binary content", arrow.StructOf(arrow.Field{Name: "x", Type: arrow.BinaryTypes.Binary}), `[{"v":{"x":"YWI="}},{"v":{"x":"YWI="}}]`, true},
+		{"decimal32 equality", &arrow.Decimal32Type{Precision: 7, Scale: 2}, `[{"v":"-12.30"},{"v":"-12.30"}]`, true},
+		{"decimal32 inequality", &arrow.Decimal32Type{Precision: 7, Scale: 2}, `[{"v":"-12.30"},{"v":"12.30"}]`, false},
+		{"decimal64 equality", &arrow.Decimal64Type{Precision: 15, Scale: 2}, `[{"v":"-1234567890.12"},{"v":"-1234567890.12"}]`, true},
+		{"decimal64 inequality", &arrow.Decimal64Type{Precision: 15, Scale: 2}, `[{"v":"-1234567890.12"},{"v":"1234567890.12"}]`, false},
 		{"decimal equality", &arrow.Decimal128Type{Precision: 10, Scale: 2}, `[{"v":"12.30"},{"v":"12.30"}]`, true},
 		{"decimal inequality", &arrow.Decimal128Type{Precision: 10, Scale: 2}, `[{"v":"12.30"},{"v":"12.31"}]`, false},
 	} {
