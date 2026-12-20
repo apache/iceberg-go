@@ -26,6 +26,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/decimal"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
 	"github.com/stretchr/testify/assert"
@@ -624,4 +625,31 @@ func TestMergeSortedStreams_NestedKeyRejectsUnsorted(t *testing.T) {
 			return true
 		})
 	require.ErrorContains(t, mergeErr, "is not sorted by it")
+}
+
+func TestNewValueComparator_NarrowDecimals(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+
+	b32 := array.NewDecimal32Builder(mem, &arrow.Decimal32Type{Precision: 7, Scale: 4})
+	b32.AppendValues([]decimal.Decimal32{-10, 42, 42}, nil)
+	a32 := b32.NewArray()
+	b32.Release()
+	defer a32.Release()
+
+	cmp32, err := newValueComparator(a32.DataType())
+	require.NoError(t, err)
+	assert.Less(t, cmp32.compare(a32, 0, a32, 1), 0)
+	assert.Equal(t, 0, cmp32.compare(a32, 1, a32, 2))
+
+	b64 := array.NewDecimal64Builder(mem, &arrow.Decimal64Type{Precision: 15, Scale: 4})
+	b64.AppendValues([]decimal.Decimal64{-100_000_000_000, 123_456_789_012, 123_456_789_012}, nil)
+	a64 := b64.NewArray()
+	b64.Release()
+	defer a64.Release()
+
+	cmp64, err := newValueComparator(a64.DataType())
+	require.NoError(t, err)
+	assert.Less(t, cmp64.compare(a64, 0, a64, 1), 0)
+	assert.Equal(t, 0, cmp64.compare(a64, 1, a64, 2))
 }
