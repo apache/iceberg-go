@@ -1060,6 +1060,8 @@ func setupOAuthManager(r *Catalog, cl *http.Client, opts *options) (AuthManager,
 	scope := "catalog"
 	if opts.scope != "" {
 		scope = opts.scope
+	} else if propertyScope := opts.additionalProps[keyScope]; propertyScope != "" {
+		scope = propertyScope
 	}
 	cfg.Scopes = []string{scope}
 
