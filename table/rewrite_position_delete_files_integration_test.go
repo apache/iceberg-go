@@ -336,11 +336,6 @@ func TestRewritePositionDeleteFilesStagesOnTargetBranch(t *testing.T) {
 	require.ElementsMatch(t, []int64{2}, idsOnRef(t, updated, "feature"))
 }
 
-// TestRewritePositionDeleteFilesForcesParquetOutput pins that the rewrite
-// writes Parquet position deletes whatever the table's write format
-// properties say: the action forces the format of its own writer, so tables
-// configured with delete=orc or data=orc still rewrite successfully and keep
-// the same surviving rows.
 func TestRewritePositionDeleteFilesForcesParquetOutput(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

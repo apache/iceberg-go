@@ -48,8 +48,6 @@ func deleteFormatTableWithData(t *testing.T, partitioned bool, setProps iceberg.
 	return tbl
 }
 
-// deleteFormatEqualityRecords returns four records (ids 0-3) in the schema
-// WriteEqualityDeletes expects, partitioned tables included.
 func deleteFormatEqualityRecords(t *testing.T, tbl *table.Table, partitioned bool) (iter.Seq2[arrow.RecordBatch, error], func()) {
 	t.Helper()
 	deleteSchema := iceberg.NewSchema(0, tbl.Schema().Field(0))
@@ -62,25 +60,16 @@ func deleteFormatEqualityRecords(t *testing.T, tbl *table.Table, partitioned boo
 	return deleteTargetRecords(t, arrowSchema, 4)
 }
 
-// writeDeleteFormatOverrideProps is data=orc, delete=parquet.
-func writeDeleteFormatOverrideProps() iceberg.Properties {
-	return iceberg.Properties{
+func TestWritePathsDeleteFormatOverride(t *testing.T) {
+	props := iceberg.Properties{
 		table.WriteFormatDefaultKey:       "orc",
 		table.WriteDeleteFormatDefaultKey: "parquet",
 	}
-}
-
-// TestWritePathsDeleteFormatOverride pins that delete writers honor
-// write.delete.format.default while data files keep using write.format.default:
-// with data=orc, delete=parquet, both delete kinds still write Parquet files.
-// Data=orc means no new data file can be appended, so the data is written
-// before the properties are set (see deleteFormatTableWithData).
-func TestWritePathsDeleteFormatOverride(t *testing.T) {
 	for _, partitioned := range []bool{false, true} {
 		p := fmt.Sprintf("partitioned=%t", partitioned)
 
 		t.Run("equality/"+p, func(t *testing.T) {
-			tbl := deleteFormatTableWithData(t, partitioned, writeDeleteFormatOverrideProps())
+			tbl := deleteFormatTableWithData(t, partitioned, props)
 			records, release := deleteFormatEqualityRecords(t, tbl, partitioned)
 			defer release()
 			files, err := tbl.NewTransaction().WriteEqualityDeletes(t.Context(), []int{1}, records)
@@ -98,7 +87,7 @@ func TestWritePathsDeleteFormatOverride(t *testing.T) {
 		})
 
 		t.Run("position/"+p, func(t *testing.T) {
-			tbl := deleteFormatTableWithData(t, partitioned, writeDeleteFormatOverrideProps())
+			tbl := deleteFormatTableWithData(t, partitioned, props)
 			tbl, err := tbl.Delete(t.Context(), iceberg.LessThan(iceberg.Reference("id"), int64(4)), nil)
 			require.NoError(t, err)
 			tasks, err := tbl.Scan().PlanFiles(t.Context())
@@ -117,9 +106,6 @@ func TestWritePathsDeleteFormatOverride(t *testing.T) {
 	}
 }
 
-// TestWritePathsDeleteFormatUnsupported pins that with data=parquet,
-// delete=orc, appends succeed but both delete kinds are rejected with the
-// property that chose the format named in the error.
 func TestWritePathsDeleteFormatUnsupported(t *testing.T) {
 	const wantErr = "not implemented: write.delete.format.default=orc, only Parquet files can be written"
 
@@ -173,11 +159,6 @@ func TestWritePathsDeleteFormatUnsupported(t *testing.T) {
 	})
 }
 
-// TestWritePathsDeleteFormatV3 pins the format-version-3 behaviour:
-// merge-on-read deletes go through the deletion-vector path, which is always
-// Puffin and never consults a write format, so delete=orc cannot break it.
-// Equality deletes are real delete files: they are rejected with
-// write.delete.format.default=orc.
 func TestWritePathsDeleteFormatV3(t *testing.T) {
 	const wantErr = "not implemented: write.delete.format.default=orc, only Parquet files can be written"
 
@@ -211,24 +192,21 @@ func TestWritePathsDeleteFormatV3(t *testing.T) {
 	assert.EqualError(t, err, wantErr)
 }
 
-// TestWritePathsDeleteFormatInvalidValue pins that an unknown or empty format
-// value fails naming the property that chose it, for the delete key and for
-// the data key deletes fall back to.
 func TestWritePathsDeleteFormatInvalidValue(t *testing.T) {
 	t.Run("delete-unknown", func(t *testing.T) {
 		tbl := deleteFormatTableWithData(t, false,
 			iceberg.Properties{table.WriteDeleteFormatDefaultKey: "parqet"})
 		_, err := tbl.Delete(t.Context(), iceberg.LessThan(iceberg.Reference("id"), int64(4)), nil)
-		require.ErrorContains(t, err, "unknown file format: parqet")
-		require.ErrorContains(t, err, table.WriteDeleteFormatDefaultKey+"=parqet")
+		require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+		require.ErrorContains(t, err, table.WriteDeleteFormatDefaultKey)
 	})
 
 	t.Run("delete-empty", func(t *testing.T) {
 		tbl := deleteFormatTableWithData(t, false,
 			iceberg.Properties{table.WriteDeleteFormatDefaultKey: ""})
 		_, err := tbl.Delete(t.Context(), iceberg.LessThan(iceberg.Reference("id"), int64(4)), nil)
-		require.ErrorContains(t, err, "unknown file format")
-		require.ErrorContains(t, err, table.WriteDeleteFormatDefaultKey+"=")
+		require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+		require.ErrorContains(t, err, table.WriteDeleteFormatDefaultKey)
 	})
 
 	t.Run("data-unknown", func(t *testing.T) {
@@ -239,7 +217,7 @@ func TestWritePathsDeleteFormatInvalidValue(t *testing.T) {
 		// Append writes the data file eagerly, so the format error
 		// surfaces there rather than at commit.
 		err := tbl.NewTransaction().Append(t.Context(), rdr, nil)
-		require.ErrorContains(t, err, "unknown file format: parqet")
-		require.ErrorContains(t, err, table.WriteFormatDefaultKey+"=parqet")
+		require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+		require.ErrorContains(t, err, table.WriteFormatDefaultKey)
 	})
 }

@@ -199,7 +199,7 @@ func writeFileFormat(props iceberg.Properties, content iceberg.ManifestEntryCont
 	}
 	fileFormat, err := iceberg.FileFormatFromString(value)
 	if err != nil {
-		return "", nil, fmt.Errorf("%w: %s=%s", err, key, value)
+		return "", nil, fmt.Errorf("%w: %s: %w", iceberg.ErrInvalidArgument, key, err)
 	}
 
 	format := tblutils.GetFileFormat(fileFormat)
