@@ -23,6 +23,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/decimal"
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/arrow/scalar"
@@ -269,6 +270,20 @@ func TestPartitionValueScalarDecimal(t *testing.T) {
 	got, err := internal.PartitionValueScalar(value, typ, arrowType)
 	require.NoError(t, err)
 	require.Equal(t, value.Val, got.(*scalar.Decimal128).Value)
+
+	d32Type := iceberg.MustDecimalTypeOf(7, 2)
+	d32Arrow := &arrow.Decimal32Type{Precision: 7, Scale: 2}
+	neg32 := iceberg.DecimalLiteral{Val: decimal128.FromI64(-12345), Scale: 2}
+	got32, err := internal.PartitionValueScalar(neg32, d32Type, d32Arrow)
+	require.NoError(t, err)
+	require.Equal(t, decimal.Decimal32(-12345), got32.(*scalar.Decimal32).Value)
+
+	d64Type := iceberg.MustDecimalTypeOf(15, 2)
+	d64Arrow := &arrow.Decimal64Type{Precision: 15, Scale: 2}
+	neg64 := iceberg.DecimalLiteral{Val: decimal128.FromI64(-123_456_789_012), Scale: 2}
+	got64, err := internal.PartitionValueScalar(neg64, d64Type, d64Arrow)
+	require.NoError(t, err)
+	require.Equal(t, decimal.Decimal64(-123_456_789_012), got64.(*scalar.Decimal64).Value)
 }
 
 func TestPartitionValueScalarWidensPromotedValues(t *testing.T) {
