@@ -922,3 +922,45 @@ func TestVariantExtractDeleteAndOverwrite(t *testing.T) {
 		})
 	}
 }
+
+func TestVariantExtractScanWithRowID(t *testing.T) {
+	ctx := context.Background()
+	// The row with $.a = 2 has id 1, and the row with _row_id 2 has id 2,
+	// so a filter that reads the wrong column returns a different row.
+	rows := []map[string]any{
+		{"a": int64(1), "b": "x"},
+		{"a": int64(2), "b": "y"},
+		{"a": "hello", "b": "x"},
+		{"b": "only-b"},
+	}
+	extA := iceberg.Extract("payload", "$.a", iceberg.PrimitiveTypes.Int64)
+	extB := iceberg.Extract("payload", "$.b", iceberg.PrimitiveTypes.String)
+
+	tests := []struct {
+		name   string
+		filter iceberg.BooleanExpression
+		want   []int64
+	}{
+		{"long extract", iceberg.EqualTo(extA, int64(2)), []int64{1}},
+		{"string extract", iceberg.EqualTo(extB, "y"), []int64{1}},
+		{"extract and column", iceberg.NewOr(iceberg.EqualTo(extA, int64(2)), iceberg.EqualTo(iceberg.Reference("id"), int64(3))), []int64{1, 3}},
+	}
+
+	tbl, _ := setupVariantScanTable(t, "variant_scan_row_id", rows)
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := tbl.Scan(
+				table.WithSelectedFields("id", "_row_id"),
+				table.WithRowFilter(tt.filter),
+			).ToArrowTable(ctx)
+			require.NoError(t, err)
+			defer result.Release()
+
+			ids := make([]int64, 0, result.NumRows())
+			for _, ch := range result.Column(result.Schema().FieldIndices("id")[0]).Data().Chunks() {
+				ids = append(ids, ch.(*array.Int64).Int64Values()...)
+			}
+			require.ElementsMatch(t, tt.want, ids)
+		})
+	}
+}
