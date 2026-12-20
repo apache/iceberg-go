@@ -29,6 +29,10 @@ func TestEagerMetadataV2Parity(t *testing.T) {
 	fixture := benchmarkMetadataJSON(1, 1, 64, 16, 0)
 	largeSummary := `"summary":{"operation":"append","note":"first","payload":"` +
 		strings.Repeat("é", 512) + `","note":"last","other":"preserved"}`
+	const metadataLog = `"metadata-log":[{"metadata-file":"s3://bucket/metadata/v1.json","timestamp-ms":0}]`
+	const mixedMetadataLog = `"metadata-log":[{"metadata-file":"s3://bucket/metadata/v1.json","timestamp-ms":0},` +
+		`{"timestamp-ms":1,"metadata-file":"s3://bucket/metadata/v\u0032.json"},` +
+		`{"timestamp-ms":2,"metadata-file":"s3://bucket/metadata/v3.json"}]`
 	for _, test := range []struct {
 		name string
 		old  string
@@ -36,6 +40,7 @@ func TestEagerMetadataV2Parity(t *testing.T) {
 		fast bool
 	}{
 		{name: "canonical", fast: true},
+		{name: "legacy empty manifests", old: `"manifest-list":"s3://bucket/manifests/1.avro"`, new: `"manifests":[]`, fast: true},
 		{name: "escaped field", old: `"snapshots":`, new: `"snap\u0073hots":`},
 		{name: "case folded field", old: `"snapshots":`, new: `"Snapshots":`},
 		{name: "duplicate history", old: `"snapshots":`, new: `"snapshots":[], "snapshots":`},
@@ -52,6 +57,14 @@ func TestEagerMetadataV2Parity(t *testing.T) {
 		{name: "root trailing comma", old: `"snapshots":`, new: `"unknown":{"value":1,},"snapshots":`},
 		{name: "summary trailing comma", old: `"summary":{"operation":"append"}`, new: `"summary":{"operation":"append",}`},
 		{name: "control character", old: `"append"`, new: "\"ap\x01pend\""},
+		{name: "escaped metadata log filename", old: `"metadata-file":"s3://bucket/metadata/v1.json"`, new: `"metadata-file":"s3://bucket/metadata/v\u0031.json"`, fast: true},
+		{name: "null metadata log", old: `"metadata-log":[{"metadata-file":"s3://bucket/metadata/v1.json","timestamp-ms":0}]`, new: `"metadata-log":null`, fast: true},
+		{name: "empty metadata log", old: `"metadata-log":[{"metadata-file":"s3://bucket/metadata/v1.json","timestamp-ms":0}]`, new: `"metadata-log":[]`, fast: true},
+		{name: "mixed metadata log entries", old: metadataLog, new: mixedMetadataLog, fast: true},
+		{name: "invalid metadata log literal", old: `"metadata-log":[{"metadata-file":"s3://bucket/metadata/v1.json","timestamp-ms":0}]`, new: `"metadata-log":nullx`},
+		{name: "unknown snapshot log field", old: `"snapshot-log":[{`, new: `"snapshot-log":[{"unknown":"value",`, fast: true},
+		{name: "missing metadata log timestamp", old: `"metadata-log":[{"metadata-file":"s3://bucket/metadata/v1.json","timestamp-ms":0}]`, new: `"metadata-log":[{"metadata-file":"s3://bucket/metadata/v1.json"}]`},
+		{name: "duplicate metadata log", old: `"metadata-log":`, new: `"metadata-log":[],"metadata-log":`},
 		{name: "invalid utf8", old: `"append"`, new: "\"ap\xffpend\""},
 	} {
 		t.Run(test.name, func(t *testing.T) {
@@ -77,6 +90,45 @@ func TestEagerMetadataV2Parity(t *testing.T) {
 			}
 			clear(input)
 			checkEagerMetadataEqual(t, got, want)
+		})
+	}
+}
+
+func TestEagerMetadataV2RejectsMissingManifestSource(t *testing.T) {
+	fixture := benchmarkMetadataJSON(1, 1, 64, 16, 0)
+	manifestList := []byte(`"manifest-list":"s3://bucket/manifests/1.avro",`)
+	if !bytes.Contains(fixture, manifestList) {
+		t.Fatal("fixture lacks the first snapshot's manifest list")
+	}
+	if _, fast := parseEagerMetadataV2(fixture); !fast {
+		t.Fatal("valid history did not take the fast path")
+	}
+	for _, tc := range []struct {
+		name        string
+		replacement string
+	}{
+		{name: "missing"},
+		{name: "empty", replacement: `"manifest-list":"",`},
+		{name: "null", replacement: `"manifest-list":null,`},
+		{name: "null manifests", replacement: `"manifests":null,`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Snapshot 1 is historical; only the last snapshot is referenced.
+			input := replaceSnapshotJSON(fixture, manifestList, []byte(tc.replacement))
+			if len(input) < 4096 || bytes.Equal(input, fixture) {
+				t.Fatal("expected a modified history above the fast-path size threshold")
+			}
+			if _, fast := parseEagerMetadataV2(input); fast {
+				t.Fatal("fast path accepted a snapshot without a manifest source")
+			}
+			_, err := ParseMetadataBytes(input)
+			if !errors.Is(err, ErrInvalidMetadata) || !strings.Contains(err.Error(), "snapshot 1 requires manifest-list or manifests") {
+				t.Fatalf("got error %v, want invalid metadata for snapshot 1", err)
+			}
+			_, wantErr := parseMetadataBytes(input)
+			if wantErr == nil || err.Error() != wantErr.Error() {
+				t.Fatalf("got error %v, expected %v from general decoder", err, wantErr)
+			}
 		})
 	}
 }
@@ -213,33 +265,37 @@ func TestEagerMetadataV2LargeDocumentOwnership(t *testing.T) {
 
 func TestEagerMetadataV2HistoryDepth(t *testing.T) {
 	fixture := benchmarkMetadataJSON(1, 1, 64, 16, 0)
-	entryStart := []byte(`"snapshots":[{`)
-	for _, depth := range []int{9997, 9998} {
-		annotated := append(bytes.Clone(entryStart), `"annotation":`...)
-		annotated = append(annotated, bytes.Repeat([]byte{'['}, depth)...)
-		annotated = append(annotated, '0')
-		annotated = append(annotated, bytes.Repeat([]byte{']'}, depth)...)
-		annotated = append(annotated, ',')
-		input := bytes.Replace(fixture, entryStart, annotated, 1)
-		if bytes.Equal(input, fixture) {
-			t.Fatal("missing history entry")
-		}
-		got, err := ParseMetadataBytes(input)
-		if depth == 9998 {
-			if _, ok := errors.AsType[*json.SyntaxError](err); !ok {
-				t.Fatalf("got %v, want a JSON syntax error at excess depth", err)
-			}
+	for _, field := range []string{"snapshots", "snapshot-log", "metadata-log"} {
+		t.Run(field, func(t *testing.T) {
+			entryStart := []byte(`"` + field + `":[{`)
+			for _, depth := range []int{9997, 9998} {
+				annotated := append(bytes.Clone(entryStart), `"annotation":`...)
+				annotated = append(annotated, bytes.Repeat([]byte{'['}, depth)...)
+				annotated = append(annotated, '0')
+				annotated = append(annotated, bytes.Repeat([]byte{']'}, depth)...)
+				annotated = append(annotated, ',')
+				input := bytes.Replace(fixture, entryStart, annotated, 1)
+				if bytes.Equal(input, fixture) {
+					t.Fatal("missing history entry")
+				}
+				got, err := ParseMetadataBytes(input)
+				if depth == 9998 {
+					if _, ok := errors.AsType[*json.SyntaxError](err); !ok {
+						t.Fatalf("got %v, want a JSON syntax error at excess depth", err)
+					}
 
-			continue
-		}
-		if err != nil {
-			t.Fatalf("could not parse metadata at the depth limit: %v", err)
-		}
-		want, err := parseMetadataBytes(input)
-		if err != nil {
-			t.Fatal(err)
-		}
-		checkEagerMetadataEqual(t, got, want)
+					continue
+				}
+				if err != nil {
+					t.Fatalf("could not parse metadata at the depth limit: %v", err)
+				}
+				want, err := parseMetadataBytes(input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				checkEagerMetadataEqual(t, got, want)
+			}
+		})
 	}
 }
 

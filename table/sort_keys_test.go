@@ -31,7 +31,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
-	"github.com/google/uuid"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -587,7 +586,7 @@ func TestSortRecordBatchMatchesRowComparator(t *testing.T) {
 		if rng.IntN(8) == 0 {
 			u.AppendNull()
 		} else {
-			u.Append(uuid.UUID{byte(rng.IntN(4)), byte(rng.IntN(4))})
+			u.AppendBytes([16]byte{byte(rng.IntN(4)), byte(rng.IntN(4))})
 		}
 		str.Append(fmt.Sprintf("s%d", rng.IntN(8)))
 	}

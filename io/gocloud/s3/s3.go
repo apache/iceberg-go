@@ -215,10 +215,10 @@ func resolveS3AWSConfig(ctx context.Context, props map[string]string) (*aws.Conf
 	return &cfg, nil
 }
 
-func createS3Bucket(ctx context.Context, parsed *url.URL, props map[string]string) (*blob.Bucket, error) {
+func createS3Bucket(ctx context.Context, parsed *url.URL, props map[string]string) (*blob.Bucket, *s3.Client, error) {
 	awscfg, err := resolveS3AWSConfig(ctx, props)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	// Default HTTP client when not configured: use the SDK buildable client so
@@ -230,7 +230,7 @@ func createS3Bucket(ctx context.Context, parsed *url.URL, props map[string]strin
 
 	if remoteSigningEnabled(props) {
 		if err := configureRemoteSigning(ctx, props, awscfg); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
@@ -270,10 +270,10 @@ func createS3Bucket(ctx context.Context, parsed *url.URL, props map[string]strin
 	}
 	bucket, err := s3blob.OpenBucketV2(ctx, client, parsed.Host, bucketOpts)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	return bucket, nil
+	return bucket, client, nil
 }
 
 // awsChecksumSetupInputContextID is the ID of the SDK middleware that records

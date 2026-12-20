@@ -18,12 +18,10 @@
 package table
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"iter"
-	"slices"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/iceberg-go"
@@ -106,8 +104,6 @@ func clusteredPartitionedWrite(
 			}
 		}()
 
-		takeFn := partitionBatchByKey(ctx)
-
 		writePart := func(subBatch arrow.RecordBatch, part *partitionInfo) error {
 			if currentWriter == nil || !partitionRecordsEqual(currentRec, part.partitionRec) {
 				if err := closeCurrentWriter(); err != nil {
@@ -128,16 +124,6 @@ func clusteredPartitionedWrite(
 			return currentWriter.Add(subBatch)
 		}
 
-		processPart := func(rec arrow.RecordBatch, part *partitionInfo) error {
-			subBatch, err := takeFn(rec, part.rows)
-			if err != nil {
-				return err
-			}
-			defer subBatch.Release()
-
-			return writePart(subBatch, part)
-		}
-
 		for rec, err := range records {
 			if err != nil {
 				fail(err)
@@ -150,59 +136,17 @@ func clusteredPartitionedWrite(
 				return
 			}
 
-			if extractionPlan == nil {
-				extractionPlan, err = newPartitionExtractionPlan(spec, schema, rec.Schema())
-			} else {
-				extractionPlan, err = extractionPlan.forSchema(rec.Schema())
-			}
+			extractionPlan, err = partitionPlanForSchema(extractionPlan, spec, schema, rec.Schema())
 			if err != nil {
 				fail(err)
 
 				return
 			}
 
-			if uniform, ok, err := extractionPlan.tryUniformPartition(rec); err != nil {
+			if err := extractionPlan.forEachPartition(ctx, rec, writePart); err != nil {
 				fail(err)
 
 				return
-			} else if ok {
-				if err := writePart(rec, uniform); err != nil {
-					fail(err)
-
-					return
-				}
-
-				continue
-			}
-
-			partitions, err := extractionPlan.getRecordPartitions(rec)
-			if err != nil {
-				fail(err)
-
-				return
-			}
-
-			// Process partitions in input row order so the revisit
-			// check is deterministic; getRecordPartitions returns
-			// them in arbitrary (Go map iteration) order.
-			slices.SortFunc(partitions, func(a, b *partitionInfo) int {
-				return cmp.Compare(a.rows[0], b.rows[0])
-			})
-
-			for _, part := range partitions {
-				select {
-				case <-ctx.Done():
-					fail(context.Cause(ctx))
-
-					return
-				default:
-				}
-
-				if err := processPart(rec, part); err != nil {
-					fail(err)
-
-					return
-				}
 			}
 		}
 

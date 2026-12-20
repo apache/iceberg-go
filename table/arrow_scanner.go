@@ -1732,14 +1732,14 @@ type arrowScanInvariants struct {
 // collectLeafIDs recursively collects leaf field IDs from a type
 func collectLeafIDs(typ iceberg.Type, fieldID int, idset set[int]) {
 	switch t := typ.(type) {
-	case *iceberg.MapType:
+	case iceberg.MapType:
 		// For maps, collect leaf IDs from both key and value
 		collectLeafIDs(t.KeyType(), t.KeyID(), idset)
 		collectLeafIDs(t.ValueType(), t.ValueID(), idset)
-	case *iceberg.ListType:
+	case iceberg.ListType:
 		// For lists, collect leaf IDs from the element
 		collectLeafIDs(t.Element(), t.ElementID(), idset)
-	case *iceberg.StructType:
+	case iceberg.StructType:
 		// For structs, collect leaf IDs from all fields
 		for _, field := range t.Fields() {
 			collectLeafIDs(field.Type, field.ID, idset)
@@ -2106,7 +2106,7 @@ func (as *arrowScan) projectEqualityDeleteFields(
 
 	for _, projectedField := range missingFields {
 		projectedIDs[projectedField.ID] = struct{}{}
-		if _, isStruct := projectedField.Type.(*iceberg.StructType); !isStruct {
+		if _, isStruct := projectedField.Type.(iceberg.StructType); !isStruct {
 			continue
 		}
 
@@ -2187,7 +2187,7 @@ func positionDeleteFallbackNumericField(fields []iceberg.NestedField) (iceberg.N
 		switch typ := field.Type.(type) {
 		case iceberg.BooleanType, iceberg.Int32Type, iceberg.Int64Type, iceberg.Float32Type, iceberg.Float64Type:
 			return field, true
-		case *iceberg.StructType:
+		case iceberg.StructType:
 			if nested, found := positionDeleteFallbackNumericField(typ.Fields()); found {
 				return nested, true
 			}
@@ -2839,9 +2839,9 @@ func identityPartitionConstants(meta Metadata, file iceberg.DataFile) map[int]an
 	if spec == nil {
 		return nil
 	}
-	partition := file.Partition()
+	var partition map[int]any
 	var constants map[int]any
-	for _, field := range spec.FieldsRef(iceinternal.PartitionSpecRef{}) {
+	for _, field := range spec.Fields() {
 		switch field.Transform.(type) {
 		case iceberg.IdentityTransform, *iceberg.IdentityTransform:
 		default:
@@ -2850,9 +2850,18 @@ func identityPartitionConstants(meta Metadata, file iceberg.DataFile) map[int]an
 		if len(field.SourceIDs) != 1 {
 			continue
 		}
+		if partition == nil {
+			partition = dataFilePartition(file)
+			if len(partition) == 0 {
+				return nil
+			}
+		}
 		value, ok := partition[field.FieldID]
 		if !ok {
 			continue
+		}
+		if b, isBytes := value.([]byte); isBytes {
+			value = slices.Clone(b)
 		}
 		// Partition() returns decimals as DecimalLiteral; the projection's
 		// default path takes the Decimal it wraps.
@@ -3082,45 +3091,6 @@ type partitionConstantRow [1]any
 func (r partitionConstantRow) Size() int       { return len(r) }
 func (r partitionConstantRow) Get(pos int) any { return r[pos] }
 func (partitionConstantRow) Set(int, any)      {}
-
-// canReuseFlatProjection detects the common case of flat, already-typed
-// batches. Full schema projection still handles nested types, schema evolution,
-// promotions, defaults, and changed column ordering. A matching Arrow type alone
-// is not enough: the file field ID and Iceberg type must also agree.
-func canReuseFlatProjection(requested, fileSchema *iceberg.Schema, input, output *arrow.Schema) bool {
-	if requested == nil || fileSchema == nil || input == nil || output == nil {
-		return false
-	}
-
-	fields := requested.FieldsRef(iceinternal.SchemaRef{})
-	if len(fields) != input.NumFields() || len(fields) != output.NumFields() {
-		return false
-	}
-
-	for i, field := range fields {
-		if _, ok := field.Type.(iceberg.PrimitiveType); !ok {
-			return false
-		}
-		fileField, ok := fileSchema.FindFieldByIDRef(field.ID, iceinternal.SchemaRef{})
-		if !ok || fileField.Name != field.Name || !fileField.Type.Equals(field.Type) {
-			return false
-		}
-
-		source, target := input.Field(i), output.Field(i)
-		if source.Name != field.Name || target.Name != field.Name ||
-			!arrow.TypeEqual(source.Type, target.Type) || len(input.FieldIndices(field.Name)) != 1 {
-			return false
-		}
-		if id, ok := source.Metadata.GetValue(ArrowParquetFieldIDKey); ok {
-			parsed, err := strconv.Atoi(id)
-			if err != nil || parsed != field.ID {
-				return false
-			}
-		}
-	}
-
-	return true
-}
 
 func (as *arrowScan) streamUnorderedRecords(
 	ctx context.Context,
@@ -3457,31 +3427,22 @@ func (p *preparedTaskPipeline) buildPipeline(
 		}
 	}
 
-	var lastInputSchema *arrow.Schema
-	var reuseFlatProjection bool
+	projector := newRecordProjector(as.projectedSchema, readSchema, SchemaOptions{
+		// A nanosecond file column under a microsecond table column, such
+		// as Spark's INT96 timestamps, is floored to the microsecond on
+		// every format version, as Java's Parquet readers do. A column the
+		// table declares as timestamp_ns is read as is. The row filter
+		// compares the same floored values (flooredTimestampPredicate).
+		DowncastTimestamp:  true,
+		UseLargeTypes:      as.useLargeTypes,
+		TableProperties:    invariants.tableProperties,
+		dictionaryFieldIDs: as.dictionaryFieldIDs,
+	}, invariants.outputArrowSchema)
+	projector.partitionConstants = p.projectedConstants
 	pipeline = append(pipeline, func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
 		defer r.Release()
 
-		if r.Schema() != lastInputSchema {
-			lastInputSchema = r.Schema()
-			reuseFlatProjection = canReuseFlatProjection(
-				as.projectedSchema, readSchema, lastInputSchema, invariants.outputArrowSchema)
-		}
-		if reuseFlatProjection {
-			return array.NewRecordBatch(invariants.outputArrowSchema, r.Columns(), r.NumRows()), nil
-		}
-
-		return projectToRequestedSchema(ctx, as.projectedSchema, readSchema, r, SchemaOptions{
-			// A nanosecond file column under a microsecond table column, such
-			// as Spark's INT96 timestamps, is floored to the microsecond on
-			// every format version, as Java's Parquet readers do. A column the
-			// table declares as timestamp_ns is read as is. The row filter
-			// compares the same floored values (flooredTimestampPredicate).
-			DowncastTimestamp:  true,
-			UseLargeTypes:      as.useLargeTypes,
-			TableProperties:    invariants.tableProperties,
-			dictionaryFieldIDs: as.dictionaryFieldIDs,
-		}, nil, p.projectedConstants)
+		return projector.project(ctx, r)
 	})
 
 	return pipeline, nil
@@ -4058,22 +4019,14 @@ func (as *arrowScan) prepareTaskReads(ctx context.Context, tasks []FileScanTask)
 	}
 
 	tableProperties := as.metadata.Properties()
-	batchSize := as.options.Get(ParquetBatchSizeKey, "")
-	if as.arrowBatchSize > 0 {
-		batchSize = strconv.Itoa(as.arrowBatchSize)
-	}
-	if batchSize != "" {
-		tableProperties = maps.Clone(tableProperties)
-		if tableProperties == nil {
-			tableProperties = iceberg.Properties{}
-		}
-		tableProperties[ParquetBatchSizeKey] = batchSize
-	}
-	tableProperties = tblutils.ApplyParquetReadOptionOverrides(tableProperties, as.options)
-	if err := tblutils.ValidateParquetReadProperties(tableProperties); err != nil {
+	parquetCfg, err := tblutils.ParseParquetReadConfigWithOverrides(tableProperties, as.options)
+	if err != nil {
 		return nil, nil, err
 	}
-	ctx = tblutils.WithTableProperties(ctx, tableProperties)
+	if as.arrowBatchSize > 0 {
+		parquetCfg.BatchSize = int64(as.arrowBatchSize)
+	}
+	ctx = tblutils.WithParquetReadConfig(ctx, parquetCfg)
 
 	resultSchema, err := SchemaToArrowSchemaWithOptions(as.projectedSchema, ArrowSchemaOptions{
 		UseLargeTypes:      as.useLargeTypes,

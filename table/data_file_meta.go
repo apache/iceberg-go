@@ -115,25 +115,9 @@ type DataFileArgs struct {
 	FormatVersion int
 
 	// FirstRowID sets the data file's first_row_id (requires FormatVersion >= 3).
-	// It must always be nil for delete files, and for v1/v2 data files (the
-	// field is absent from those schemas).
-	//
-	// For v3 data files, whether it is required depends on which consuming API
-	// the resulting DataFile is handed to:
-	//   - [Transaction.AddDataFiles]: REQUIRED. These are externally-written
-	//     files, so the library cannot fabricate row IDs for them; a nil
-	//     first_row_id is rejected at commit time.
-	//   - [Transaction.ReplaceDataFiles]: REQUIRED for the added
-	//     files, except when the caller opts into rewrite/compaction semantics
-	//     (WithRewriteSemantics), where the manifest-list writer assigns it by
-	//     inheritance and it may be left nil.
-	//   - [Transaction.NewRowDelta] (via RowDelta.AddRows): NOT required — the
-	//     value is assigned by inheritance from the manifest at commit time, so
-	//     leaving it nil is correct.
-	//
-	// In short: set it explicitly whenever the file goes through AddDataFiles
-	// (or a non-rewrite replace); otherwise leave it nil and let inheritance
-	// assign it.
+	// It must be nil for delete files and v1/v2 data files. New data files
+	// added to a table inherit their IDs from the manifest at commit time,
+	// so a supplied value is ignored when appending them.
 	FirstRowID *int64
 
 	// ReferencedDataFile, when non-nil, records the single data file that a

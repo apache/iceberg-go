@@ -19,6 +19,7 @@ package table
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -201,37 +202,9 @@ func (p *partitionedFanoutWriter) processRecord(ctx context.Context, writerCtx c
 		return err
 	}
 
-	if uniform, ok, err := plan.tryUniformPartition(record); err != nil {
-		return err
-	} else if ok {
-		return p.writePartitionBatch(ctx, writerCtx, record, uniform, dataFilesChannel)
-	}
-
-	partitions, err := plan.getRecordPartitions(record)
-	if err != nil {
-		return err
-	}
-
-	for _, val := range partitions {
-		select {
-		case <-ctx.Done():
-			return context.Cause(ctx)
-		default:
-		}
-
-		partitionRecord, err := partitionBatchByKey(ctx)(record, val.rows)
-		if err != nil {
-			return err
-		}
-
-		writeErr := p.writePartitionBatch(ctx, writerCtx, partitionRecord, val, dataFilesChannel)
-		partitionRecord.Release()
-		if writeErr != nil {
-			return writeErr
-		}
-	}
-
-	return nil
+	return plan.forEachPartition(ctx, record, func(batch arrow.RecordBatch, part *partitionInfo) error {
+		return p.writePartitionBatch(ctx, writerCtx, batch, part, dataFilesChannel)
+	})
 }
 
 func (p *partitionedFanoutWriter) writePartitionBatch(
@@ -332,7 +305,7 @@ func (p *partitionedFanoutWriter) ensurePlan(recordSchema *arrow.Schema) (*parti
 		return nil, p.planErr
 	}
 
-	return p.plan.forSchema(recordSchema)
+	return partitionPlanForSchema(p.plan, p.partitionSpec, p.schema, recordSchema)
 }
 
 func (p *partitionedFanoutWriter) getPartitions(record arrow.RecordBatch) ([]*partitionInfo, error) {
@@ -625,12 +598,76 @@ func (p *partitionExtractionPlan) matchesSchema(recordSchema *arrow.Schema) bool
 	return recordSchema == p.recordSchema || recordSchema.Equal(p.recordSchema)
 }
 
-func (p *partitionExtractionPlan) forSchema(recordSchema *arrow.Schema) (*partitionExtractionPlan, error) {
-	if p.matchesSchema(recordSchema) {
-		return p, nil
+func partitionPlanForSchema(
+	plan *partitionExtractionPlan,
+	spec iceberg.PartitionSpec,
+	schema *iceberg.Schema,
+	recordSchema *arrow.Schema,
+) (*partitionExtractionPlan, error) {
+	if plan != nil && plan.matchesSchema(recordSchema) {
+		return plan, nil
 	}
 
-	return newPartitionExtractionPlan(p.spec, p.schema, recordSchema)
+	return newPartitionExtractionPlan(spec, schema, recordSchema)
+}
+
+// forEachPartition routes record by partition using the uniform-batch fast path
+// when possible, invoking fn once per distinct partition in ascending first-row
+// order.
+//
+// Each batch passed to fn is valid only for the duration of the call; callers
+// that retain it beyond fn must call batch.Retain().
+func (p *partitionExtractionPlan) forEachPartition(
+	ctx context.Context,
+	record arrow.RecordBatch,
+	fn func(arrow.RecordBatch, *partitionInfo) error,
+) error {
+	if ctx.Err() != nil {
+		return context.Cause(ctx)
+	}
+
+	if uniform, ok, err := p.tryUniformPartition(record); err != nil {
+		return err
+	} else if ok {
+		return fn(record, uniform)
+	}
+
+	partitions, err := p.getRecordPartitions(record)
+	if err != nil {
+		return err
+	}
+
+	slices.SortFunc(partitions, func(a, b *partitionInfo) int {
+		return cmp.Compare(a.rows[0], b.rows[0])
+	})
+
+	takeFn := partitionBatchByKey(ctx)
+	for _, part := range partitions {
+		if ctx.Err() != nil {
+			return context.Cause(ctx)
+		}
+
+		if err := callPartitionBatch(takeFn, record, part, fn); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+func callPartitionBatch(
+	takeFn partitionBatchFn,
+	record arrow.RecordBatch,
+	part *partitionInfo,
+	fn func(arrow.RecordBatch, *partitionInfo) error,
+) error {
+	subBatch, err := takeFn(record, part.rows)
+	if err != nil {
+		return err
+	}
+	defer subBatch.Release()
+
+	return fn(subBatch, part)
 }
 
 func bindPartitionValue(transform iceberg.Transform, sourceType iceberg.Type) func(arrow.Array, int) (any, error) {

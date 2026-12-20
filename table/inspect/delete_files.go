@@ -42,6 +42,6 @@ func (i inspector) deleteFiles(ctx context.Context) (array.RecordReader, error) 
 // DeleteFilesSchema returns the content-file schema used by the delete_files
 // metadata table. It is shared with DataFilesSchema so both tables expose the
 // same partition-evolution and nested metric semantics.
-func DeleteFilesSchema(partitionType *iceberg.StructType) *iceberg.Schema {
+func DeleteFilesSchema(partitionType iceberg.StructType) *iceberg.Schema {
 	return DataFilesSchema(partitionType)
 }
