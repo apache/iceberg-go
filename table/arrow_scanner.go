@@ -50,8 +50,9 @@ import (
 )
 
 const (
-	ScanOptionArrowUseLargeTypes = "arrow.use_large_types"
-	ScanOptionRowLineageEnabled  = "row_lineage.enabled"
+	ScanOptionArrowUseLargeTypes     = "arrow.use_large_types"
+	ScanOptionArrowUseNarrowDecimals = "arrow.use_narrow_decimals"
+	ScanOptionRowLineageEnabled      = "row_lineage.enabled"
 	// This must stay a power of two because appendFilePathChunk uses a bit mask
 	// for periodic cancellation checks.
 	positionalDeleteCancellationCheckInterval = 16 * 1024
@@ -1658,8 +1659,9 @@ type arrowScan struct {
 	// bound and validated against filterSchema, so rowFilterForTask can skip binding.
 	taskResidualsBound bool
 
-	useLargeTypes bool
-	concurrency   int
+	useLargeTypes     bool
+	useNarrowDecimals bool
+	concurrency       int
 
 	// arrowBatchSize, when positive, overrides the table's
 	// read.parquet.batch-size property for this scan's reads.
@@ -1986,6 +1988,7 @@ func (s *recordSink) handOff() taskCredits {
 func (as *arrowScan) emptyBatchSchema() (*arrow.Schema, error) {
 	return SchemaToArrowSchemaWithOptions(as.projectedSchema, ArrowSchemaOptions{
 		UseLargeTypes:      as.useLargeTypes,
+		UseNarrowDecimals:  as.useNarrowDecimals,
 		dictionaryFieldIDs: as.dictionaryFieldIDs,
 	})
 }
@@ -3562,6 +3565,7 @@ func (p *preparedTaskPipeline) buildPipeline(
 				DowncastTimestamp: true,
 				IncludeFieldIDs:   true,
 				UseLargeTypes:     as.useLargeTypes,
+				UseNarrowDecimals: as.useNarrowDecimals,
 				TableProperties:   invariants.tableProperties,
 			}, nil, equalityConstants)
 		})
@@ -3607,9 +3611,10 @@ func (p *preparedTaskPipeline) buildPipeline(
 			defer r.Release()
 
 			return projectToRequestedSchema(ctx, outputSchema, inputSchema, r, SchemaOptions{
-				IncludeFieldIDs: true,
-				UseLargeTypes:   as.useLargeTypes,
-				TableProperties: invariants.tableProperties,
+				IncludeFieldIDs:   true,
+				UseLargeTypes:     as.useLargeTypes,
+				UseNarrowDecimals: as.useNarrowDecimals,
+				TableProperties:   invariants.tableProperties,
 			}, nil, logicalDefaultConstants)
 		})
 		readSchema = outputSchema
@@ -3629,6 +3634,7 @@ func (p *preparedTaskPipeline) buildPipeline(
 		// compares the same floored values (flooredTimestampPredicate).
 		DowncastTimestamp:  true,
 		UseLargeTypes:      as.useLargeTypes,
+		UseNarrowDecimals:  as.useNarrowDecimals,
 		TableProperties:    invariants.tableProperties,
 		dictionaryFieldIDs: as.dictionaryFieldIDs,
 	}, invariants.outputArrowSchema)
@@ -4212,6 +4218,10 @@ func (as *arrowScan) prepareTaskReads(ctx context.Context, tasks []FileScanTask)
 	if err != nil {
 		as.useLargeTypes = false
 	}
+	as.useNarrowDecimals, err = strconv.ParseBool(as.options.Get(ScanOptionArrowUseNarrowDecimals, "false"))
+	if err != nil {
+		as.useNarrowDecimals = false
+	}
 
 	tableProperties := as.metadata.Properties()
 	parquetCfg, err := tblutils.ParseParquetReadConfigWithOverrides(tableProperties, as.options)
@@ -4225,6 +4235,7 @@ func (as *arrowScan) prepareTaskReads(ctx context.Context, tasks []FileScanTask)
 
 	resultSchema, err := SchemaToArrowSchemaWithOptions(as.projectedSchema, ArrowSchemaOptions{
 		UseLargeTypes:      as.useLargeTypes,
+		UseNarrowDecimals:  as.useNarrowDecimals,
 		TableProperties:    tableProperties,
 		dictionaryFieldIDs: as.dictionaryFieldIDs,
 	})

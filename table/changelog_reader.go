@@ -86,7 +86,7 @@ func (s *IncrementalChangelogScan) Read(ctx context.Context, tasks []ChangelogSc
 		}
 	}
 
-	schema, useLargeTypes, err := changelogArrowSchema(s.scan)
+	schema, useLargeTypes, _, err := changelogArrowSchema(s.scan)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -161,27 +161,31 @@ func readableChangelogTask(task ChangelogScanTask) error {
 	}
 }
 
-func changelogArrowSchema(scan *Scan) (*arrow.Schema, bool, error) {
+func changelogArrowSchema(scan *Scan) (*arrow.Schema, bool, bool, error) {
 	if atomic.LoadUint32(&scan.closed) != 0 {
-		return nil, false, fmt.Errorf("%w: scan is closed", ErrInvalidOperation)
+		return nil, false, false, fmt.Errorf("%w: scan is closed", ErrInvalidOperation)
 	}
 	if scan.selectorErr != nil {
-		return nil, false, scan.selectorErr
+		return nil, false, false, scan.selectorErr
 	}
 
 	projected, err := scan.Projection()
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 
 	dictionaryFieldIDs, err := scan.dictionaryFieldIDs(projected)
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 
 	useLargeTypes, err := strconv.ParseBool(scan.options.Get(ScanOptionArrowUseLargeTypes, "false"))
 	if err != nil {
 		useLargeTypes = false
+	}
+	useNarrowDecimals, err := strconv.ParseBool(scan.options.Get(ScanOptionArrowUseNarrowDecimals, "false"))
+	if err != nil {
+		useNarrowDecimals = false
 	}
 
 	props := scan.metadata.Properties()
@@ -195,26 +199,27 @@ func changelogArrowSchema(scan *Scan) (*arrow.Schema, bool, error) {
 
 	dataSchema, err := SchemaToArrowSchemaWithOptions(projected, ArrowSchemaOptions{
 		UseLargeTypes:      useLargeTypes,
+		UseNarrowDecimals:  useNarrowDecimals,
 		TableProperties:    props,
 		dictionaryFieldIDs: dictionaryFieldIDs,
 	})
 	if err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 
 	if err := rejectChangelogColumnCollision(dataSchema); err != nil {
-		return nil, false, err
+		return nil, false, false, err
 	}
 
 	schema := dataSchema
 	for _, field := range changelogArrowFields(useLargeTypes) {
 		schema, err = schema.AddField(schema.NumFields(), field)
 		if err != nil {
-			return nil, false, err
+			return nil, false, false, err
 		}
 	}
 
-	return schema, useLargeTypes, nil
+	return schema, useLargeTypes, useNarrowDecimals, nil
 }
 
 func rejectChangelogColumnCollision(schema *arrow.Schema) error {
