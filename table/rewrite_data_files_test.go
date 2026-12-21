@@ -1753,6 +1753,7 @@ func TestRewriteDataFiles_PartialProgressRefreshCatchesPeerDeleteForLaterBatch(t
 	assert.ErrorIs(t, result.FailedGroups[1].Err, table.ErrConflictingDeleteFiles)
 	assert.Equal(t, 1, cat.loadCalls, "must refresh once after batch 1 conflict")
 	assert.Equal(t, callsBefore+1, cat.calls, "must not attempt a catalog commit for batch 2")
+	assert.Equal(t, tbl.CurrentSnapshot().SnapshotID, result.Table.CurrentSnapshot().SnapshotID)
 	assert.ElementsMatch(t, beforeFiles, parquetFiles(t, tbl.Location()),
 		"batch 2 must be rejected before writing new output files")
 
