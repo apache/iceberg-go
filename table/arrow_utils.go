@@ -1129,6 +1129,7 @@ type arrowProjectionVisitor struct {
 	includeFieldIDs      bool
 	downcastNsTimestamp  bool
 	useLargeTypes        bool
+	useNarrowDecimals    bool
 	useWriteDefault      bool
 	allowMissingRequired bool
 	dictionaryFieldIDs   set[int]
@@ -1142,6 +1143,7 @@ func (a *arrowProjectionVisitor) typeToArrowType(t iceberg.Type) arrow.DataType 
 	return retOrPanic(TypeToArrowTypeWithOptions(t, ArrowSchemaOptions{
 		IncludeFieldIDs:    a.includeFieldIDs,
 		UseLargeTypes:      a.useLargeTypes,
+		UseNarrowDecimals:  a.useNarrowDecimals,
 		TableProperties:    a.tableProperties,
 		dictionaryFieldIDs: a.dictionaryFieldIDs,
 	}))
@@ -1566,6 +1568,7 @@ type SchemaOptions struct {
 	FormatVersion        int
 	IncludeFieldIDs      bool
 	UseLargeTypes        bool
+	UseNarrowDecimals    bool
 	UseWriteDefault      bool
 	AllowMissingRequired bool
 	TableProperties      iceberg.Properties
@@ -1611,6 +1614,7 @@ func projectToRequestedSchema(ctx context.Context, requested, fileSchema *iceber
 			includeFieldIDs:      opts.IncludeFieldIDs,
 			downcastNsTimestamp:  opts.DowncastTimestamp,
 			useLargeTypes:        opts.UseLargeTypes,
+			useNarrowDecimals:    opts.UseNarrowDecimals,
 			useWriteDefault:      opts.UseWriteDefault,
 			allowMissingRequired: opts.AllowMissingRequired,
 			dictionaryFieldIDs:   opts.dictionaryFieldIDs,
