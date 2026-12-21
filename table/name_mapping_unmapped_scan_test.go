@@ -17,6 +17,7 @@
 package table_test
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"slices"
@@ -33,6 +34,8 @@ import (
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 	"github.com/stretchr/testify/require"
+	avro "github.com/twmb/avro"
+	"github.com/twmb/avro/ocf"
 )
 
 func TestScanWithIDLessNameMappingFields(t *testing.T) {
@@ -277,18 +280,12 @@ func TestScanAndDeleteNestedInitialDefaultWithUnmappedColumns(t *testing.T) {
 
 			country := iceberg.Reference("payload.country")
 			filter := iceberg.EqualTo(country, "DE")
-			wantDefault, wantNull, wantAfterDelete := []int64{1}, []int64{2}, []int64{2}
-			if tc.onlyUnmappedChildren {
-				wantDefault = []int64{}
-				wantNull = []int64{1, 2}
-				wantAfterDelete = []int64{1, 2}
-			}
-			require.Equal(t, wantDefault, filterIDs(filter))
-			require.Equal(t, wantNull, filterIDs(iceberg.IsNull(country)))
+			require.Equal(t, []int64{1}, filterIDs(filter))
+			require.Equal(t, []int64{2}, filterIDs(iceberg.IsNull(country)))
 
 			tbl, err = tbl.Delete(ctx, filter, nil)
 			require.NoError(t, err)
-			require.Equal(t, wantAfterDelete, filterIDs(iceberg.AlwaysTrue{}))
+			require.Equal(t, []int64{2}, filterIDs(iceberg.AlwaysTrue{}))
 		})
 	}
 }
@@ -361,13 +358,16 @@ func TestDeleteNestedDefaultWithUnmappedParquetStruct(t *testing.T) {
 				require.NoError(t, err)
 
 				country := iceberg.Reference("payload.country")
-				countryResult, err := tbl.Scan(table.WithSelectedFields("payload.country")).ToArrowTable(ctx)
-				require.NoError(t, err)
-				defer countryResult.Release()
-				require.EqualValues(t, 2, countryResult.NumRows())
-				countryValues := countryResult.Column(0).Data().Chunk(0)
-				require.True(t, countryValues.IsNull(0))
-				require.True(t, countryValues.IsNull(1))
+				for _, fields := range [][]string{{"payload.country"}, {"id", "payload.country"}} {
+					countryResult, err := tbl.Scan(table.WithSelectedFields(fields...)).ToArrowTable(ctx)
+					require.NoError(t, err)
+					defer countryResult.Release()
+					require.EqualValues(t, 2, countryResult.NumRows())
+					payload := countryResult.Column(len(fields) - 1).Data().Chunk(0).(*array.Struct)
+					require.True(t, payload.IsValid(0), fields)
+					require.Equal(t, "DE", payload.Field(0).ValueStr(0), fields)
+					require.True(t, payload.IsNull(1))
+				}
 
 				tbl, err = tbl.Delete(ctx, iceberg.EqualTo(country, "DE"), nil)
 				require.NoError(t, err)
@@ -375,10 +375,9 @@ func TestDeleteNestedDefaultWithUnmappedParquetStruct(t *testing.T) {
 				result, err := tbl.Scan(table.WithSelectedFields("id")).ToArrowTable(ctx)
 				require.NoError(t, err)
 				defer result.Release()
-				require.EqualValues(t, 2, result.NumRows())
+				require.EqualValues(t, 1, result.NumRows())
 				values := result.Column(0).Data().Chunk(0).(*array.Int64)
-				require.EqualValues(t, 1, values.Value(0))
-				require.EqualValues(t, 2, values.Value(1))
+				require.EqualValues(t, 2, values.Value(0))
 			})
 		}
 	}
@@ -494,4 +493,54 @@ func TestParquetUnmappedLeadingColumnEqualityDeleteKeepsIDs(t *testing.T) {
 			require.Equal(t, []int64{1, 3}, ids)
 		})
 	}
+}
+
+func TestMergeOnReadDeleteWithUnmappedLeadingAvroChild(t *testing.T) {
+	ctx := t.Context()
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "payload", Type: iceberg.NewStructType(
+			iceberg.NestedField{ID: 3, Name: "known", Type: iceberg.PrimitiveTypes.String},
+		)},
+	)
+	tbl := newEqDeleteReadTestTableWithSchema(t, schema, iceberg.Properties{
+		table.PropertyFormatVersion: "3",
+		table.WriteDeleteModeKey:    table.WriteModeMergeOnRead,
+	})
+	sc, err := avro.Parse(`{"type":"record","name":"row","fields":[
+		{"name":"id","type":"long","field-id":1},
+		{"name":"payload","field-id":2,"type":{"type":"record","name":"payload","fields":[
+			{"name":"external","type":"string"},
+			{"name":"known","type":"string","field-id":3}
+		]}}
+	]}`)
+	require.NoError(t, err)
+	var buf bytes.Buffer
+	writer, err := ocf.NewWriter(&buf, sc)
+	require.NoError(t, err)
+	for _, row := range []map[string]any{
+		{"id": int64(1), "payload": map[string]any{"external": "drop", "known": "keep"}},
+		{"id": int64(2), "payload": map[string]any{"external": "keep", "known": "drop"}},
+	} {
+		require.NoError(t, writer.Encode(row))
+	}
+	require.NoError(t, writer.Close())
+	path := tbl.Location() + "/nested.avro"
+	require.NoError(t, os.WriteFile(path, buf.Bytes(), 0o600))
+	builder, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
+		path, iceberg.AvroFile, nil, nil, nil, 2, int64(buf.Len()))
+	require.NoError(t, err)
+	builder.FirstRowID(tbl.Metadata().NextRowID())
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.AddDataFiles(ctx, []iceberg.DataFile{builder.Build()}, nil, table.WithoutAutoNameMapping()))
+	tbl, err = tx.Commit(ctx)
+	require.NoError(t, err)
+
+	tbl, err = tbl.Delete(ctx, iceberg.EqualTo(iceberg.Reference("payload.known"), "drop"), nil)
+	require.NoError(t, err)
+	result, err := tbl.Scan(table.WithSelectedFields("id")).ToArrowTable(ctx)
+	require.NoError(t, err)
+	defer result.Release()
+	require.EqualValues(t, 1, result.NumRows())
+	require.EqualValues(t, 1, result.Column(0).Data().Chunk(0).(*array.Int64).Value(0))
 }

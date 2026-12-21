@@ -1722,11 +1722,12 @@ func (c *preparedFileReadPlanCache) entry(path, equalityFieldIDs string) *prepar
 // a scan. The snapshots returned by Metadata are owned by the scan and are
 // safe to share read-only across file workers.
 type arrowScanInvariants struct {
-	tableSchema       *iceberg.Schema
-	tableProperties   iceberg.Properties
-	projectedIDs      set[int]
-	nameMapping       iceberg.NameMapping
-	outputArrowSchema *arrow.Schema
+	tableSchema        *iceberg.Schema
+	tableProperties    iceberg.Properties
+	projectedIDs       set[int]
+	projectedStructIDs []int
+	nameMapping        iceberg.NameMapping
+	outputArrowSchema  *arrow.Schema
 }
 
 // collectLeafIDs recursively collects leaf field IDs from a type
@@ -1801,11 +1802,23 @@ func (as *arrowScan) scanInvariants(tableProperties iceberg.Properties) (*arrowS
 		return nil, err
 	}
 
+	fields, err := as.projectedSchema.FlatFields()
+	if err != nil {
+		return nil, err
+	}
+	var structIDs []int
+	for field := range fields {
+		if _, ok := field.Type.(iceberg.StructType); ok {
+			structIDs = append(structIDs, field.ID)
+		}
+	}
+
 	return &arrowScanInvariants{
-		tableSchema:     as.metadata.CurrentSchema(),
-		tableProperties: tableProperties,
-		projectedIDs:    projectedIDs,
-		nameMapping:     nameMapping,
+		tableSchema:        as.metadata.CurrentSchema(),
+		tableProperties:    tableProperties,
+		projectedIDs:       projectedIDs,
+		projectedStructIDs: structIDs,
+		nameMapping:        nameMapping,
 	}, nil
 }
 
@@ -2102,6 +2115,26 @@ func (as *arrowScan) prepareToRead(
 		})
 		if err != nil {
 			return nil, nil, err
+		}
+
+		// Pruning can discard every leaf of a requested struct while keeping
+		// other columns. Recover its validity if the parent exists in the file.
+		if colIndices != nil {
+			var full *iceberg.Schema
+			for _, id := range invariants.projectedStructIDs {
+				if _, ok := iceSchema.FindFieldByID(id); ok {
+					continue
+				}
+				if full == nil {
+					full, err = fullPhysicalReadSchema(rdr, invariants)
+					if err != nil {
+						return nil, nil, err
+					}
+				}
+				if _, ok := full.FindFieldByID(id); ok {
+					return full, nil, nil
+				}
+			}
 		}
 
 		return iceSchema, colIndices, nil
