@@ -493,6 +493,7 @@ func planOrphanFiles(ctx context.Context, tbl *table.Table, cfg *orphanCleanupCo
 	if scanLocation == "" {
 		scanLocation = tbl.Metadata().Location()
 	}
+	cfg.location = scanLocation
 
 	// Run the S3 walk and referenced-file collection concurrently.
 	// Each goroutine owns its variable exclusively — no shared writes.
@@ -817,19 +818,35 @@ func isHiddenPath(path, root string, partitionNames map[string]struct{}) bool {
 // so that differing schemes or authorities for the same location still match.
 func relativeToRoot(path, root string) string {
 	pathPart := urlPath(path)
-	rootPart := strings.TrimSuffix(urlPath(root), "/")
+	rootPart := strings.TrimSuffix(urlRootPath(root), "/")
 	if rootPart != "" && strings.HasPrefix(pathPart, rootPart+"/") {
 		return strings.TrimPrefix(pathPart, rootPart+"/")
+	}
+	// A bare-key location ("bucket/_wh/tbl") keeps the bucket in the root,
+	// while the object walker yields keys without it (see blobfs
+	// DefaultObjectLocationExtractor). Drop that leading segment and retry,
+	// otherwise nothing prefix-matches and every file looks hidden.
+	if !strings.Contains(root, "://") && !strings.HasPrefix(root, "file:/") {
+		if _, rest, found := strings.Cut(rootPart, "/"); found && rest != "" &&
+			strings.HasPrefix(pathPart, rest+"/") {
+			return strings.TrimPrefix(pathPart, rest+"/")
+		}
 	}
 
 	return strings.TrimPrefix(pathPart, "/")
 }
 
 // urlPath returns the path of raw without its scheme and authority. It also
-// accepts Hadoop-style "file:/path" locations, collapses repeated slashes,
-// and unescapes and cleans the result, so it matches the cleaned and decoded
-// paths that LocalFS yields while walking (see io/local.go localPath).
+// accepts Hadoop-style "file:/path" locations, turns Windows separators into
+// slashes, and collapses repeated slashes and cleans the result, so it matches
+// the cleaned paths that LocalFS yields while walking (see io/local.go
+// localPath).
+//
+// It deliberately does not unescape: object stores keep keys raw, so decoding
+// them here would turn a key like "data/%5Ffoo.parquet" into "_foo.parquet"
+// and hide a file that is not hidden. Roots go through urlRootPath instead.
 func urlPath(raw string) string {
+	raw = strings.ReplaceAll(raw, `\`, "/")
 	switch {
 	case strings.Contains(raw, "://"):
 		_, rest, _ := strings.Cut(raw, "://")
@@ -844,11 +861,19 @@ func urlPath(raw string) string {
 	for strings.Contains(raw, "//") {
 		raw = strings.ReplaceAll(raw, "//", "/")
 	}
-	if unescaped, err := url.PathUnescape(raw); err == nil {
-		raw = unescaped
-	}
 
 	return pathpkg.Clean(raw)
+}
+
+// urlRootPath is urlPath for a cleanup root. LocalFS walks the decoded path
+// (see io/local.go localPath), so the root is unescaped to match it.
+func urlRootPath(raw string) string {
+	cleaned := urlPath(raw)
+	if unescaped, err := url.PathUnescape(cleaned); err == nil {
+		return unescaped
+	}
+
+	return cleaned
 }
 
 func walkDirectory(ctx context.Context, fsys io.IO, root string, fn func(path string, info stdfs.FileInfo) error) error {
@@ -1148,7 +1173,43 @@ func normalizeFilePathWithConfig(path string, cfg *orphanCleanupConfig) string {
 	return normalizeNonURLPath(path)
 }
 
+// bareKeyBucketPrefix returns the leading "bucket/" segment of a bare-key
+// location ("my-bucket/_wh/tbl"), or "" when the location is not one: URL,
+// file: and absolute or relative local paths all address files directly.
+func bareKeyBucketPrefix(location string) string {
+	if location == "" || strings.Contains(location, "://") ||
+		strings.HasPrefix(strings.ToLower(location), "file:") {
+		return ""
+	}
+	cleaned := urlPath(location)
+	if cleaned == "" || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, ".") {
+		return ""
+	}
+	if bucket, _, found := strings.Cut(cleaned, "/"); found {
+		return bucket + "/"
+	}
+
+	return ""
+}
+
 func normalizedFilePathAliases(path string, cfg *orphanCleanupConfig) []string {
+	aliases := normalizedFilePathAliasesInner(path, cfg)
+	// A bare-key location keeps the bucket in every reference, while the
+	// object walker yields keys without it. Add the bucket-prefixed form so a
+	// walked key still matches the reference that owns it; without it every
+	// referenced file under such a location looks like an orphan.
+	if cfg != nil {
+		if prefix := bareKeyBucketPrefix(cfg.location); prefix != "" {
+			for _, alias := range slices.Clone(aliases) {
+				aliases = append(aliases, prefix+strings.TrimPrefix(alias, "/"))
+			}
+		}
+	}
+
+	return aliases
+}
+
+func normalizedFilePathAliasesInner(path string, cfg *orphanCleanupConfig) []string {
 	normalized := normalizeFilePathWithConfig(path, cfg)
 	aliases := []string{normalized}
 	appendAlias := func(alias string) {

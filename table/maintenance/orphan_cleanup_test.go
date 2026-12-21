@@ -38,9 +38,11 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
+	"github.com/apache/iceberg-go/io/gocloud/blobfs"
 	"github.com/apache/iceberg-go/table"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"gocloud.dev/blob/memblob"
 )
 
 func TestPrefixMismatchMode_String(t *testing.T) {
@@ -2965,6 +2967,51 @@ func TestIsHiddenPath(t *testing.T) {
 	assert.True(t, isHiddenPath("/tmp/_wh/my tbl/_delta_log/0.json", "file:///tmp/_wh/my%20tbl", nil))
 	assert.False(t, isHiddenPath("./_wh/tbl/data/a.parquet", "./_wh/tbl", nil))
 	assert.True(t, isHiddenPath("./_wh/tbl/_delta_log/0.json", "./_wh/tbl", nil))
+	// Windows walks yield backslash separators; a root written with slashes
+	// must still match them, or the hidden directory is one long segment.
+	assert.True(t, isHiddenPath(`C:\wh\tbl\_delta_log\0.json`, "file:///C:/wh/tbl", nil))
+	// Object keys are kept raw: a percent-encoded underscore is not a hidden
+	// segment, so the file is still a cleanup candidate.
+	assert.False(t, isHiddenPath("my-bucket/_wh/tbl/data/%5Fencoded.parquet", "my-bucket/_wh/tbl", nil))
+}
+
+func TestPlanOrphanFilesSkipsHiddenPathsOnBareKeyObjectStore(t *testing.T) {
+	ctx := context.Background()
+	bucket := memblob.OpenBucket(nil)
+	t.Cleanup(func() { require.NoError(t, bucket.Close()) })
+
+	// A bare-key location keeps the bucket in the table location, while the
+	// object walker yields keys without it, so the prefix check has to drop
+	// the bucket to see the files at all.
+	const location = "my-bucket/_wh/tbl"
+	for _, key := range []string{
+		"_wh/tbl/metadata/v1.metadata.json",
+		"_wh/tbl/data/orphan.parquet",
+		"_wh/tbl/data/%5Fencoded.parquet",
+		"_wh/tbl/_delta_log/00000.json",
+	} {
+		require.NoError(t, bucket.WriteAll(ctx, key, []byte("x"), nil))
+	}
+
+	meta, err := table.NewMetadata(iceberg.NewSchema(0), nil, table.UnsortedSortOrder, location, nil)
+	require.NoError(t, err)
+	tbl := table.New(
+		table.Identifier{"db", "tbl"},
+		meta,
+		location+"/metadata/v1.metadata.json",
+		func(context.Context) (iceio.IO, error) {
+			return blobfs.New(ctx, bucket, blobfs.DefaultObjectLocationExtractor("my-bucket")), nil
+		},
+		nil,
+	)
+
+	plan, err := PlanOrphanFiles(ctx, tbl, WithCleanupFilesOlderThan(0))
+	require.NoError(t, err)
+
+	planned := append([]string{}, plan.Files()...)
+	assert.Len(t, planned, 2, planned)
+	assert.Contains(t, planned, "_wh/tbl/data/orphan.parquet")
+	assert.Contains(t, planned, "_wh/tbl/data/%5Fencoded.parquet")
 }
 
 func TestPlanOrphanFilesSkipsHiddenPathsOnLocalFS(t *testing.T) {
