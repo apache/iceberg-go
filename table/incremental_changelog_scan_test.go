@@ -1325,7 +1325,7 @@ func TestDataManifestsForAddedDeletes(t *testing.T) {
 	// A deletion vector with no partition values gives no partition filter,
 	// so every manifest of its spec is kept.
 	pathOnly := changelogManifestEntry(iceberg.EntryStatusADDED, 3, 3, newChangelogDeletionVector(t, spec,
-		"mem://default/changelog-manifest-filter/dv.puffin", partOne.FilePath()))
+		"mem://default/changelog-manifest-filter/dv.puffin", partOne.FilePath(), nil))
 	require.Equal(t, []string{both.FilePath(), onlyThree.FilePath(), noSummary.FilePath()},
 		changelogManifestPaths(dataManifestsForAddedDeletes(manifests, []iceberg.ManifestEntry{pathOnly}, specs, schema)))
 

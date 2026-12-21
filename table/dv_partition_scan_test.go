@@ -123,6 +123,17 @@ func TestLocalScanValidatesDeletionVectorPartitionsAcrossSchemaPromotion(t *test
 			deleteManifest, err := deleteWriter.ToManifestFile(deleteManifestPath, int64(deleteManifestBytes.Len()))
 			require.NoError(t, err)
 			require.NoError(t, fs.WriteFile(ctx, deleteManifestPath, deleteManifestBytes.Bytes()))
+			// Partition summaries are optional. Leave them out so copy-on-write
+			// reads the DV and exercises partition validation after manifest pruning.
+			// #2849 tracks mismatched DVs pruned by their summaries.
+			deleteManifest = iceberg.NewManifestBuilder(deleteManifest.Version(), deleteManifest.FilePath(),
+				deleteManifest.Length(), deleteManifest.PartitionSpecID(), deleteManifest.SnapshotID()).
+				Content(deleteManifest.ManifestContent()).
+				SequenceNumber(deleteManifest.SequenceNumber(), deleteManifest.MinSequenceNumber()).
+				AddedFiles(deleteManifest.AddedDataFiles()).ExistingFiles(deleteManifest.ExistingDataFiles()).
+				DeletedFiles(deleteManifest.DeletedDataFiles()).
+				AddedRows(deleteManifest.AddedRows()).ExistingRows(deleteManifest.ExistingRows()).
+				DeletedRows(deleteManifest.DeletedRows()).Build()
 
 			// Reuse the first snapshot's manifest-list entry so its assigned row ID
 			// stays attached to the historical data manifest.

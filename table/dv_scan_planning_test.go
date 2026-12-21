@@ -583,6 +583,43 @@ func TestMatchDVToData_SequenceNumberGuard(t *testing.T) {
 	}
 }
 
+func TestMatchDVToData_LooksUpSpecOnlyForApplicableVectors(t *testing.T) {
+	const dataPath = "s3://bucket/data/data-001.parquet"
+	dataFile := &mockDataFile{path: dataPath, contentType: iceberg.EntryContentData}
+	dvFile := &mockDataFile{path: "s3://bucket/data/dv-001.puffin", contentType: iceberg.EntryContentPosDeletes}
+
+	for _, tt := range []struct {
+		name    string
+		dataSeq int64
+		dvSeq   *int64
+		lookup  bool
+	}{
+		{"older DV", 7, new(int64(5)), false},
+		{"same sequence", 5, new(int64(5)), true},
+		{"newer DV", 3, new(int64(5)), true},
+		{"unset DV sequence", 7, nil, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dataEntry := iceberg.NewManifestEntry(iceberg.EntryStatusADDED, nil, &tt.dataSeq, nil, dataFile)
+			dvEntry := iceberg.NewManifestEntry(iceberg.EntryStatusADDED, nil, tt.dvSeq, nil, dvFile)
+			called := false
+			lookup := func(int) (*iceberg.PartitionSpec, error) {
+				called = true
+
+				return nil, ErrPartitionSpecNotFound
+			}
+			matched, err := matchDVToData(dataEntry, map[string]iceberg.ManifestEntry{dataPath: dvEntry}, lookup, nil)
+			assert.Equal(t, tt.lookup, called)
+			assert.Empty(t, matched)
+			if tt.lookup {
+				assert.ErrorIs(t, err, ErrPartitionSpecNotFound)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
+}
+
 // TestMatchDVToData_NilDVSequenceNumber covers indeterminate sequence
 // numbers, for which ManifestEntry.SequenceNum reports the -1 sentinel. An
 // unset sequence number on either side must be treated as "applies": before

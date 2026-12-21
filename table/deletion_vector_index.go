@@ -183,6 +183,10 @@ func matchDVToData(
 	if !ok {
 		return nil, nil
 	}
+	// An older DV cannot apply, even if the data file's spec is unavailable.
+	if dvSeq := dvEntry.DataSequenceNumber(); dvSeq >= 0 && dataEntry.DataSequenceNumber() > dvSeq {
+		return nil, nil
+	}
 	var spec *iceberg.PartitionSpec
 	if specByID != nil {
 		var err error
@@ -192,10 +196,6 @@ func matchDVToData(
 				dataFile.SpecID(), dataFile.FilePath(), err)
 		}
 	}
-	if dvSeq := dvEntry.DataSequenceNumber(); dvSeq >= 0 && dataEntry.DataSequenceNumber() > dvSeq {
-		return nil, nil
-	}
-
 	dvFile := dvEntry.DataFile()
 	// A path reference alone does not make a DV applicable: the partition
 	// spec and values must match the data file (Iceberg spec, Scan Planning).
