@@ -473,12 +473,6 @@ func allowNoContent() reqOption {
 	return func(c *reqConfig) { c.allowNoContent = true }
 }
 
-// unknownCommitStateOnTransport marks POST requests that can commit state
-// before a transport error prevents the client from receiving the response.
-func unknownCommitStateOnTransport() reqOption {
-	return func(c *reqConfig) { c.unknownCommitStateOnTransport = true }
-}
-
 // requireBody rejects an HTTP 200 with an empty body rather than decoding it to
 // the zero result. Use it when a 200 must carry a payload, so a truncated or
 // proxy-stripped response cannot masquerade as a successful empty result (e.g.
@@ -639,6 +633,18 @@ func doPost[Payload, Result any](ctx context.Context, baseURI *url.URL, path []s
 		return ret, err
 	}
 
+	// A retry can fail to dial after an earlier attempt wrote the commit.
+	// Track writes across both transport retries and keyed resends.
+	var written atomic.Bool
+	if cfg.commit {
+		if err := ctx.Err(); err != nil {
+			return ret, err
+		}
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			WroteRequest: func(httptrace.WroteRequestInfo) { written.Store(true) },
+		})
+	}
+
 	ctx = withSuppressedHeadersCtx(ctx, cfg.suppressHeaders)
 	rsp, err = send(ctx, cl, kc, &cfg, override, func() (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, uri, bytes.NewReader(data))
@@ -649,9 +655,7 @@ func doPost[Payload, Result any](ctx context.Context, baseURI *url.URL, path []s
 		return req, err
 	})
 	if err != nil {
-		if cfg.unknownCommitStateOnTransport && requestWritten.Load() {
-			// A later retry may fail to dial after an earlier attempt wrote the
-			// request, so its error still has an unknown commit outcome.
+		if written.Load() && !errors.Is(err, ErrCommitStateUnknown) {
 			return ret, fmt.Errorf("%w: %w", ErrCommitStateUnknown, err)
 		}
 
@@ -670,20 +674,13 @@ func doPost[Payload, Result any](ctx context.Context, baseURI *url.URL, path []s
 		return ret, handleNon200(rsp, override, cfg.errorTypeOverride)
 	}
 
-	if rsp.ContentLength == 0 {
-		if cfg.requireBody {
-			return ret, fmt.Errorf("%w: empty response body on %s %s", ErrRESTError, rsp.Request.Method, rsp.Request.URL.Path)
-		}
-
-		return ret, err
+	if rsp.ContentLength != 0 {
+		err = decodeJSONResponse(rsp.Body, &ret)
+	} else if cfg.requireBody {
+		err = fmt.Errorf("%w: empty response body on %s %s", ErrRESTError, rsp.Request.Method, rsp.Request.URL.Path)
 	}
-
-	if err = decodeJSONResponse(rsp.Body, &ret); err != nil {
-		if cfg.unknownCommitStateOnTransport {
-			return ret, fmt.Errorf("%w: %w", ErrCommitStateUnknown, err)
-		}
-
-		return ret, err
+	if cfg.commit && err != nil {
+		return ret, fmt.Errorf("%w: %w", ErrCommitStateUnknown, err)
 	}
 
 	return ret, err
@@ -1922,7 +1919,7 @@ func (r *Catalog) CommitTable(ctx context.Context, ident table.Identifier, requi
 
 	ret, err := doPost[payload, commitTableResponse](ctx, r.baseURI, path,
 		payload{Identifier: restIdentifier, Requirements: requirements, Updates: updates}, r.cl,
-		commitStatusErrors, r.mutationHeaders(), withCommitState())
+		commitStatusErrors, r.mutationHeaders(), withCommitState(), requireBody())
 	if err != nil {
 		return nil, "", err
 	}
@@ -2152,7 +2149,7 @@ func (r *Catalog) UpdateTable(ctx context.Context, ident table.Identifier, requi
 
 	ret, err := doPost[payload, commitTableResponse](ctx, r.baseURI, path,
 		payload{Identifier: restIdentifier, Requirements: requirements, Updates: updates}, r.cl,
-		commitStatusErrors, r.mutationHeaders(), withCommitState())
+		commitStatusErrors, r.mutationHeaders(), withCommitState(), requireBody())
 	if err != nil {
 		return nil, err
 	}

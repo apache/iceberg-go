@@ -33,6 +33,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"runtime"
 	"strings"
@@ -1450,7 +1451,7 @@ type failingAuthManager struct {
 	err error
 }
 
-func (a failingAuthManager) AuthHeader() (string, string, error) {
+func (a failingAuthManager) AuthHeader(context.Context) (string, string, error) {
 	return "", "", a.err
 }
 
@@ -1835,6 +1836,27 @@ func TestHandleNon200_StatusOverrideAppliesOnMalformedBody(t *testing.T) {
 	}
 }
 
+func TestCommitTransportErrorAfterWrite(t *testing.T) {
+	t.Parallel()
+
+	baseURI, err := url.Parse("http://example.com")
+	require.NoError(t, err)
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		defer req.Body.Close()
+		trace := httptrace.ContextClientTrace(req.Context())
+		require.NotNil(t, trace)
+		require.NotNil(t, trace.WroteRequest)
+		trace.WroteRequest(httptrace.WroteRequestInfo{})
+
+		return nil, io.ErrUnexpectedEOF
+	})}
+
+	_, err = doPost[struct{}, struct{}](t.Context(), baseURI, []string{"commit"},
+		struct{}{}, client, nil, withCommitState())
+	require.ErrorIs(t, err, ErrCommitStateUnknown)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
 func TestCommitRetryDialFailureHasUnknownState(t *testing.T) {
 	mux := http.NewServeMux()
 	srv := httptest.NewUnstartedServer(mux)
@@ -1928,7 +1950,7 @@ func TestCommitPreDispatchFailuresHaveKnownState(t *testing.T) {
 			client := &http.Client{Transport: transport}
 
 			_, err := doPost[struct{}, struct{}](context.Background(), baseURI, []string{"commit"},
-				struct{}{}, client, nil, unknownCommitStateOnTransport())
+				struct{}{}, client, nil, withCommitState())
 			require.ErrorIs(t, err, tc.wantErr)
 			require.NotErrorIs(t, err, ErrCommitStateUnknown)
 			require.False(t, roundTripCalled, "auth and signing failures must happen before dispatch")
@@ -1952,7 +1974,7 @@ func TestCommitFirstDialFailureHasKnownState(t *testing.T) {
 
 	_, err = doPost[struct{}, struct{}](context.Background(), baseURI, []string{"commit"},
 		struct{}{}, client, nil, withHeaders(map[string]string{"Idempotency-Key": "some-key"}),
-		unknownCommitStateOnTransport())
+		withCommitState())
 	require.Error(t, err)
 	require.NotErrorIs(t, err, ErrCommitStateUnknown)
 	var opErr *net.OpError
