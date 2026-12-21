@@ -493,6 +493,9 @@ func (binPackStrategy) writeOptions() []WriteRecordOption { return nil }
 // here. Distributed coordinators stage worker results via
 // [ExecuteCompactionGroup] and commit them via [Transaction.NewRewrite]
 // + [RewriteFiles.ApplyResult] + [RewriteFiles.Commit] instead.
+// Plan all groups from the same snapshot. Tasks from [Scan.PlanFiles] carry
+// this ID so the rewrite can detect deletes committed before the transaction
+// began. If supplying tasks without an ID, plan from the transaction's table.
 func (t *Transaction) RewriteDataFiles(ctx context.Context, groups []CompactionTaskGroup, opts RewriteDataFilesOptions) (_ *RewriteResult, err error) {
 	if opts.PartialProgress {
 		return t.rewriteDataFilesPartial(ctx, groups, opts)
@@ -514,6 +517,22 @@ func (t *Transaction) RewriteDataFiles(ctx context.Context, groups []CompactionT
 	if err != nil {
 		return nil, err
 	}
+	snapshotID, err := compactionPlanningSnapshotID(groups)
+	if err != nil {
+		return nil, err
+	}
+	snapshotID = planning.rewriteStartSnapshotID(snapshotID)
+	checkedHead := planning.planningSnapshot(planning.meta)
+	if snapshotID != nil {
+		files, err := compactionSourceFiles(groups)
+		if err != nil {
+			return nil, err
+		}
+		if err := planning.validateRewriteFromSnapshot(ctx, planning.meta, checkedHead, snapshotID, files); err != nil {
+			return nil, fmt.Errorf("validate compaction from planning snapshot: %w", err)
+		}
+	}
+
 	staged, err := planning.StagedTable()
 	if err != nil {
 		return nil, err
@@ -556,18 +575,11 @@ func (t *Transaction) RewriteDataFiles(ctx context.Context, groups []CompactionT
 			outputs = append(outputs, gr)
 		}
 		if err != nil {
-			if len(gr.NewDataFiles) > 0 {
-				outputs = append(outputs, gr)
-			}
-
 			return result, err
 		}
 
 		if len(gr.OldDataFiles) == 0 && len(gr.NewDataFiles) == 0 {
 			continue
-		}
-		if len(gr.NewDataFiles) > 0 {
-			outputs = append(outputs, gr)
 		}
 
 		rewrite.ApplyResult(gr)

@@ -20,6 +20,7 @@ package table
 import (
 	"context"
 	"errors"
+	"strings"
 	"testing"
 	"time"
 
@@ -273,8 +274,8 @@ func TestReadTasksKeepsRetiredPlanIOAliveForIterator(t *testing.T) {
 	planner := &sequenceScanPlanner{
 		results: []ScanPlanningResult{{IO: first}, {IO: second}},
 	}
-	txn, _ := createTestTransactionWithMemIO(t, *iceberg.UnpartitionedSpec)
-	txn.tbl.metadata = withScanPlanningTestSnapshot(t, txn.tbl.metadata)
+	txn, fs := createTestTransactionWithMemIO(t, *iceberg.UnpartitionedSpec)
+	txn.tbl.metadata = withScanPlanningTestSnapshot(t, txn.tbl.metadata, fs)
 	scan := txn.tbl.Scan(WithScanPlanningMode(ScanPlanningRemote))
 	scan.planner = planner
 
@@ -897,9 +898,9 @@ func TestScanEnforcesPlanningDirective(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			txn, _ := createTestTransactionWithMemIO(t, *iceberg.UnpartitionedSpec)
+			txn, fs := createTestTransactionWithMemIO(t, *iceberg.UnpartitionedSpec)
 			tbl := txn.tbl
-			tbl.metadata = withScanPlanningTestSnapshot(t, tbl.metadata)
+			tbl.metadata = withScanPlanningTestSnapshot(t, tbl.metadata, fs)
 			planner := &fakeScanPlanner{result: remoteTasks, supports: tt.supports}
 			tbl.planner = planner
 			if tt.directive != nil {
@@ -926,12 +927,16 @@ func TestScanEnforcesPlanningDirective(t *testing.T) {
 	}
 }
 
-func withScanPlanningTestSnapshot(t *testing.T, metadata Metadata) Metadata {
+func withScanPlanningTestSnapshot(t *testing.T, metadata Metadata, fs ...icebergio.WriteFileIO) Metadata {
 	t.Helper()
 
 	b, err := MetadataBuilderFromBase(metadata, "")
 	require.NoError(t, err)
-	snapshot := &Snapshot{SnapshotID: 10, SequenceNumber: 1, TimestampMs: time.Now().UnixMilli()}
+	manifestList := metadata.Location() + "/metadata/scan-planning-" + strings.ReplaceAll(t.Name(), "/", "-") + ".avro"
+	if len(fs) > 0 {
+		writeTestManifestListToIO(t, fs[0], manifestList, 10, nil)
+	}
+	snapshot := &Snapshot{SnapshotID: 10, SequenceNumber: 1, TimestampMs: time.Now().UnixMilli(), ManifestList: manifestList}
 	require.NoError(t, b.AddSnapshot(snapshot))
 	require.NoError(t, b.SetSnapshotRef(MainBranch, snapshot.SnapshotID, BranchRef))
 	metadata, err = b.Build()

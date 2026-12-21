@@ -1960,7 +1960,7 @@ func limitDataManifestsAboveDeletes(manifestList []iceberg.ManifestFile, limit i
 	return manifestList, false
 }
 
-func (scan *Scan) planFilesRemote(ctx context.Context) ([]FileScanTask, error) {
+func (scan *Scan) planFilesRemote(ctx context.Context, recordPlanningSnapshot bool) ([]FileScanTask, error) {
 	if scan.requiresLastUpdatedSequenceNumber() {
 		return nil, fmt.Errorf(
 			"%w: remote scan planning cannot populate %s",

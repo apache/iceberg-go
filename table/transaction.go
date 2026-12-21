@@ -1989,7 +1989,7 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 	if s == nil {
 		return fmt.Errorf("%w: cannot replace files in a table without an existing snapshot", ErrInvalidOperation)
 	}
-	if err := t.validateRewriteFromSnapshot(ctx, meta, s, cfg.rewriteFromSnapshotID, filesToDelete); err != nil {
+	if err := planning.validateRewriteFromSnapshot(ctx, meta, s, cfg.rewriteFromSnapshotID, filesToDelete); err != nil {
 		return err
 	}
 
@@ -2047,12 +2047,6 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 		op = OpReplace
 	}
 
-	t.mx.Lock()
-	defer t.mx.Unlock()
-	if err := t.checkRewriteParentLocked(s); err != nil {
-		return err
-	}
-
 	commitUUID := uuid.New()
 	updater := planning.updateSnapshot(wfs, snapshotProps, op).mergeOverwrite(&commitUUID, nil)
 	if !cfg.skipReplacementPathTracking && len(setToAdd) > 0 {
@@ -2078,7 +2072,7 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 		updater.appendDataFile(df)
 	}
 
-	updates, reqs, pins, err := t.prepareRewriteCommit(ctx, updater, cfg.rewriteSemantics)
+	updates, reqs, pins, err := planning.prepareRewriteCommit(ctx, updater, cfg.rewriteSemantics)
 	if err != nil {
 		return err
 	}
@@ -2112,6 +2106,7 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 	if err := t.applyLocked(updates, reqs); err != nil {
 		return err
 	}
+	t.recordPinnedRefsLocked(pins)
 	t.validators = append(t.validators, planning.validators...)
 	t.noReplay = t.noReplay || planning.noReplay
 	if len(filesToAdd) > 0 || cfg.rewriteSemantics {
@@ -2264,7 +2259,7 @@ func (t *Transaction) replaceFiles(
 	if s == nil {
 		return fmt.Errorf("%w: cannot replace files in a table without an existing snapshot", ErrInvalidOperation)
 	}
-	if err := t.validateRewriteFromSnapshot(ctx, meta, s, cfg.rewriteFromSnapshotID, dataFilesToDelete); err != nil {
+	if err := planning.validateRewriteFromSnapshot(ctx, meta, s, cfg.rewriteFromSnapshotID, dataFilesToDelete); err != nil {
 		return err
 	}
 
@@ -2517,12 +2512,6 @@ func (t *Transaction) replaceFiles(
 		op = OpReplace
 	}
 
-	t.mx.Lock()
-	defer t.mx.Unlock()
-	if err := t.checkRewriteParentLocked(s); err != nil {
-		return err
-	}
-
 	commitUUID := uuid.New()
 	updater := planning.updateSnapshot(wfs, snapshotProps, op).mergeOverwrite(&commitUUID, nil)
 	if !cfg.skipReplacementPathTracking && len(setToAdd) > 0 {
@@ -2566,7 +2555,7 @@ func (t *Transaction) replaceFiles(
 		updater.removeDeletionVector(df)
 	}
 
-	updates, reqs, pins, err := t.prepareRewriteCommit(ctx, updater, cfg.rewriteSemantics && len(markedDataForDeletion) > 0)
+	updates, reqs, pins, err := planning.prepareRewriteCommit(ctx, updater, cfg.rewriteSemantics && len(markedDataForDeletion) > 0)
 	if err != nil {
 		return err
 	}
@@ -2607,6 +2596,7 @@ func (t *Transaction) replaceFiles(
 	if err := t.applyLocked(updates, reqs); err != nil {
 		return err
 	}
+	t.recordPinnedRefsLocked(pins)
 	t.validators = append(t.validators, planning.validators...)
 	if validator != nil {
 		t.validators = append(t.validators, validator)

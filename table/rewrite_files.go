@@ -57,6 +57,10 @@ import (
 // Commit has been called, a second call returns an error regardless
 // of whether the first call succeeded.
 type RewriteFiles struct {
+	planningSnapshotID  *int64
+	workerSnapshots     compactionPlanningSnapshots
+	validatedPlanHeadID *int64 // Set after preflight, to check only subsequent staged changes.
+
 	txn                         *Transaction
 	dataFilesToDelete           []iceberg.DataFile
 	dataFilesToAdd              []iceberg.DataFile
@@ -368,8 +372,19 @@ func (r *RewriteFiles) commit(ctx context.Context, extraOpts ...WriteOption) err
 	if err := r.validateWorkerLineage(); err != nil {
 		return err
 	}
-
-	opts := []WriteOption{withRewriteSemantics()}
+	snapshotID, err := r.workerSnapshots.resolve(r.planningSnapshotID)
+	if err != nil {
+		return err
+	}
+	if r.validatedPlanHeadID != nil {
+		snapshotID = r.validatedPlanHeadID
+	} else if snapshotID == nil && r.workerSnapshots.missing {
+		if _, err := r.txn.txnMeta(); err != nil {
+			return err
+		}
+		snapshotID = r.txn.rewriteStartSnapshotID(nil)
+	}
+	opts := []WriteOption{withRewriteSemantics(), func(cfg *dataFileCfg) { cfg.rewriteFromSnapshotID = snapshotID }}
 	if r.skipReplacementPathTracking {
 		opts = append(opts, withSkipReplacementPathTracking())
 	}
