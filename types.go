@@ -581,9 +581,7 @@ func decodeNestedFieldDefault(raw json.RawMessage, typ Type, allowExpression boo
 }
 
 func validateUnknownField(field NestedField) error {
-	switch field.Type.(type) {
-	case UnknownType, *UnknownType:
-	default:
+	if _, ok := field.Type.(UnknownType); !ok {
 		return nil
 	}
 
@@ -722,14 +720,18 @@ func (m *MapType) deref() Type {
 	return *m
 }
 
-// normalizeType replaces a pointer to a StructType, ListType or MapType with
-// the value it points to; a nil pointer becomes the zero value. The pointer
-// types still implement Type through the value method set, but every type
-// switch in this module matches the values, so a pointer kept in a schema
-// would break field lookups without any error.
+// normalizeType stores composite types and variants as values. Their visitors
+// match value types, so retaining a pointer would break schema traversal.
 func normalizeType(t Type) Type {
 	if p, ok := t.(compositePointer); ok {
 		return p.deref()
+	}
+	if v, ok := t.(*VariantType); ok {
+		if v == nil {
+			return VariantType{}
+		}
+
+		return *v
 	}
 
 	return t

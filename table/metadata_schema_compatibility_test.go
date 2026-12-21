@@ -148,7 +148,8 @@ func TestUnknownTypeValidatorRetainsErrorBehavior(t *testing.T) {
 			if tt.want == "" {
 				require.NoError(t, err)
 			} else {
-				require.EqualError(t, err, tt.want)
+				require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+				require.ErrorContains(t, err, tt.want)
 			}
 		})
 	}
@@ -235,6 +236,67 @@ func TestUnknownPointerSchemaCompatibility(t *testing.T) {
 	}
 }
 
+func TestV3TypePointerSchemaCompatibility(t *testing.T) {
+	types := []struct {
+		name         string
+		value        iceberg.Type
+		pointer      iceberg.Type
+		nullDefaults bool
+	}{
+		{"timestamp_ns", iceberg.TimestampNsType{}, &iceberg.TimestampNsType{}, false},
+		{"timestamptz_ns", iceberg.TimestampTzNsType{}, &iceberg.TimestampTzNsType{}, false},
+		{"unknown", iceberg.UnknownType{}, &iceberg.UnknownType{}, true},
+		{"variant", iceberg.VariantType{}, &iceberg.VariantType{}, true},
+		{"geometry", iceberg.GeometryType{}, &iceberg.GeometryType{}, true},
+		{"geography", iceberg.GeographyType{}, &iceberg.GeographyType{}, true},
+	}
+	for _, typ := range types {
+		for _, form := range []struct {
+			name string
+			typ  iceberg.Type
+		}{{"value", typ.value}, {"pointer", typ.pointer}} {
+			t.Run(typ.name+"/"+form.name, func(t *testing.T) {
+				require.Equal(t, 3, minFormatVersionForType(form.typ))
+				field := iceberg.NestedField{ID: 1, Name: "field", Type: form.typ}
+				schema := iceberg.NewSchema(0, field)
+				for _, version := range []int{1, 2} {
+					err := checkSchemaCompatibility(schema, version)
+					require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+					require.ErrorContains(t, err, "not supported until v3")
+				}
+				require.NoError(t, checkSchemaCompatibility(schema, 3))
+				if typ.nullDefaults {
+					for _, defaultField := range []string{"initial", "write"} {
+						invalid := field
+						if defaultField == "initial" {
+							invalid.InitialDefault = false
+						} else {
+							invalid.WriteDefault = false
+						}
+						err := checkSchemaCompatibility(iceberg.NewSchema(0, invalid), 3)
+						require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+						if typ.name == "geometry" || typ.name == "geography" {
+							require.ErrorContains(t, err, "invalid "+defaultField+" default")
+						} else {
+							require.ErrorContains(t, err, defaultField+"-default")
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+func TestVariantPointerInNestedSchema(t *testing.T) {
+	variant := &iceberg.VariantType{}
+	field := iceberg.NestedField{ID: 1, Name: "items", Type: iceberg.NewListType(2, variant, false)}
+	schema := iceberg.NewSchema(0, field)
+	require.NoError(t, checkSchemaCompatibility(schema, 3))
+	err := checkSchemaCompatibility(schema, 2)
+	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+	require.ErrorContains(t, err, "not supported until v3")
+}
+
 func TestValidateComplexDefaultRetainsShapeRules(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -318,7 +380,8 @@ func TestValidateComplexDefaultRetainsShapeRules(t *testing.T) {
 			if tt.want == "" {
 				require.NoError(t, err)
 			} else {
-				require.EqualError(t, err, tt.want)
+				require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+				require.ErrorContains(t, err, tt.want)
 			}
 		})
 	}

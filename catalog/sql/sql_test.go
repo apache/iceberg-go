@@ -3586,6 +3586,7 @@ func (s *SqliteCatalogTestSuite) TestRequiredUnknownPointerDoesNotCommit() {
 	)
 	opts := catalog.WithProperties(iceberg.Properties{"format-version": "3"})
 	_, err := cat.CreateTable(ctx, tblID, invalid, opts)
+	s.Require().ErrorIs(err, iceberg.ErrInvalidSchema)
 	s.Require().ErrorContains(err, "must be optional")
 	exists, err := cat.CheckTableExists(ctx, tblID)
 	s.Require().NoError(err)
@@ -3595,10 +3596,51 @@ func (s *SqliteCatalogTestSuite) TestRequiredUnknownPointerDoesNotCommit() {
 	s.Require().NoError(err)
 	txn := tbl.NewTransaction()
 	err = txn.UpdateSchema(true, true).AddColumn([]string{"future"}, &iceberg.UnknownType{}, "", true, nil).Commit()
+	s.Require().ErrorIs(err, iceberg.ErrInvalidSchema)
 	s.Require().ErrorContains(err, "must be optional")
 	loaded, err := cat.LoadTable(ctx, tblID)
 	s.Require().NoError(err)
 	s.Equal(tbl.MetadataLocation(), loaded.MetadataLocation())
+}
+
+func (s *SqliteCatalogTestSuite) TestV3TypePointersDoNotCommitToV2() {
+	ctx := context.Background()
+	cat := s.getCatalogSqlite()
+	opts := catalog.WithProperties(iceberg.Properties{"format-version": "2"})
+	for _, tt := range []struct {
+		name string
+		typ  iceberg.Type
+	}{
+		{"timestamp_ns", &iceberg.TimestampNsType{}},
+		{"timestamptz_ns", &iceberg.TimestampTzNsType{}},
+		{"unknown", &iceberg.UnknownType{}},
+		{"variant", &iceberg.VariantType{}},
+		{"geometry", &iceberg.GeometryType{}},
+		{"geography", &iceberg.GeographyType{}},
+	} {
+		s.Run(tt.name, func() {
+			ident := s.randomTableIdentifier()
+			s.Require().NoError(cat.CreateNamespace(ctx, catalog.NamespaceFromIdent(ident), nil))
+			id := iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.Int64Type{}, Required: true}
+			invalid := iceberg.NewSchema(0, id, iceberg.NestedField{ID: 2, Name: "future", Type: tt.typ})
+			_, err := cat.CreateTable(ctx, ident, invalid, opts)
+			s.Require().ErrorIs(err, iceberg.ErrInvalidSchema)
+			s.Require().ErrorContains(err, "not supported until v3")
+			exists, err := cat.CheckTableExists(ctx, ident)
+			s.Require().NoError(err)
+			s.False(exists)
+
+			tbl, err := cat.CreateTable(ctx, ident, iceberg.NewSchema(0, id), opts)
+			s.Require().NoError(err)
+			txn := tbl.NewTransaction()
+			err = txn.UpdateSchema(true, true).AddColumn([]string{"future"}, tt.typ, "", false, nil).Commit()
+			s.Require().ErrorIs(err, iceberg.ErrInvalidSchema)
+			s.Require().ErrorContains(err, "not supported until v3")
+			loaded, err := cat.LoadTable(ctx, ident)
+			s.Require().NoError(err)
+			s.Equal(tbl.MetadataLocation(), loaded.MetadataLocation())
+		})
+	}
 }
 
 func (s *SqliteCatalogTestSuite) TestCommitTableWithStatisticsUpdate() {
