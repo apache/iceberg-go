@@ -108,6 +108,7 @@ func TestManifestDeflateCodecRejectsOversizedAndTruncatedBlocks(t *testing.T) {
 	require.Zero(t, codec.output.Cap())
 	_, err = codec.DecompressBounded(encoded[:len(encoded)/2], int64(len(data)))
 	require.Error(t, err)
+	require.Zero(t, codec.output.Cap())
 
 	decoded, err := codec.DecompressBounded(encoded, int64(len(data)))
 	require.NoError(t, err)
