@@ -268,12 +268,6 @@ func newPartitionedMergeOnReadTestTable(t *testing.T) *table.Table {
 func newPartitionedMergeOnReadTestTableVersion(t testing.TB, formatVersion string) *table.Table {
 	t.Helper()
 
-	return newPartitionedMergeOnReadTestTableVersion(t, "3")
-}
-
-func newPartitionedMergeOnReadTestTableVersion(t *testing.T, formatVersion string) *table.Table {
-	t.Helper()
-
 	location := filepath.ToSlash(t.TempDir())
 	schema := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
@@ -620,7 +614,7 @@ func TestV3MergeOnReadUpgradeUsesBranchPositionDeletes(t *testing.T) {
 	require.Equal(t, mainDeletes, remainingMainDeletes)
 }
 
-func TestV3MergeOnReadUpgradeKeepsEqualityDeletes(t *testing.T) {
+func TestV3MergeOnReadUpgradeKeepsEqualityDeletesDuringVectorWrite(t *testing.T) {
 	ctx := t.Context()
 	tbl := appendRows(t, newMergeOnReadTestTable(t),
 		`[{"id":1,"data":"a"},{"id":2,"data":"b"},{"id":3,"data":"c"},{"id":4,"data":"d"}]`)
