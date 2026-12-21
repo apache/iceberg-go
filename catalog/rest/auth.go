@@ -124,8 +124,11 @@ func newOAuthError(re *oauth2.RetrieveError) error {
 		Desc string `json:"error_description"`
 		URI  string `json:"error_uri"`
 	}
-	if err := json.Unmarshal(re.Body, &body); err == nil && body.Code != "" {
-		return oauthError{code: body.Code, desc: body.Desc, uri: body.URI}
+	if err := json.Unmarshal(re.Body, &body); err == nil {
+		fields = oauthError{code: body.Code, desc: body.Desc, uri: body.URI}
+	}
+	if fields != (oauthError{}) {
+		return fields
 	}
 
 	if re.Response == nil {
