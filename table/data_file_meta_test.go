@@ -1115,13 +1115,13 @@ func TestDataFileFromMetadata_EndToEndAddDataFiles(t *testing.T) {
 	assert.True(t, checked, "expected a committed data-file manifest entry to inspect")
 }
 
-func TestDataFileFromMetadata_V3AddDataFilesRequiresFirstRowID(t *testing.T) {
+func TestDataFileFromMetadata_V3AddDataFilesInheritsFirstRowID(t *testing.T) {
 	tbl := newRowDeltaCommitTestTableVersion(t, 3)
 	sch := tbl.Schema()
 
 	rows := `[{"id": 1, "data": "a"}, {"id": 2, "data": "b"}]`
 
-	t.Run("missing first_row_id is rejected at commit time", func(t *testing.T) {
+	t.Run("missing first_row_id is accepted", func(t *testing.T) {
 		pqBytes, pqMeta := parquetMetaFromSchema(t, sch, rows)
 		df, err := table.DataFileFromMetadata(table.DataFileArgs{
 			Schema:   sch,
@@ -1138,8 +1138,7 @@ func TestDataFileFromMetadata_V3AddDataFilesRequiresFirstRowID(t *testing.T) {
 
 		tx := tbl.NewTransaction()
 		err = tx.AddDataFiles(t.Context(), []iceberg.DataFile{df}, nil)
-		require.ErrorContains(t, err, "first_row_id")
-		require.ErrorContains(t, err, "required for v3")
+		require.NoError(t, err)
 	})
 
 	t.Run("setting first_row_id lets v3 AddDataFiles commit", func(t *testing.T) {
@@ -1171,7 +1170,7 @@ func TestDataFileFromMetadata_V3AddDataFilesRequiresFirstRowID(t *testing.T) {
 	})
 }
 
-func TestDataFileFromMetadata_V3ReplaceDataFilesRequiresFirstRowID(t *testing.T) {
+func TestDataFileFromMetadata_V3ReplaceDataFilesInheritsFirstRowID(t *testing.T) {
 	tbl := newRowDeltaCommitTestTableVersion(t, 3)
 	sch := tbl.Schema()
 	rows := `[{"id": 1, "data": "a"}]`
@@ -1212,8 +1211,7 @@ func TestDataFileFromMetadata_V3ReplaceDataFilesRequiresFirstRowID(t *testing.T)
 	tx = tbl.NewTransaction()
 	err = tx.ReplaceDataFiles(t.Context(),
 		[]iceberg.DataFile{initial}, []iceberg.DataFile{replacement}, nil)
-	require.ErrorContains(t, err, "first_row_id")
-	require.ErrorContains(t, err, "required for v3")
+	require.NoError(t, err)
 }
 
 func TestDataFileFromMetadata_V3RewriteAcceptsNilFirstRowID(t *testing.T) {

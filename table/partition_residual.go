@@ -29,7 +29,7 @@ import (
 // reused for every data file in that spec.
 type partitionResidualEvaluator struct {
 	root          *partitionResidualNode
-	partitionType *iceberg.StructType
+	partitionType iceberg.StructType
 }
 
 type partitionResidualNodeKind uint8

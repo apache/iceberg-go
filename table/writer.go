@@ -72,18 +72,91 @@ type defaultDataFileWriter struct {
 	invariants       dataWriterInvariants
 }
 
-// dataWriterInvariants contains the write configuration shared by every task
-// handled by a defaultDataFileWriter.
+// dataWriterInvariants contains the precomputed write configuration shared
+// across files written by defaultDataFileWriter and writerFactory.
 type dataWriterInvariants struct {
 	statsCols       map[int]tblutils.StatisticsCollector
 	colMapping      map[string]int
 	variantFieldIDs map[int]struct{}
 	writeProps      any
 	rowGroupBytes   int64
-	spec            iceberg.PartitionSpec
+	currentSpec     iceberg.PartitionSpec
 	extension       string
 	arrowSchema     *arrow.Schema
 	schemaOpts      SchemaOptions
+}
+
+type dataWriterInvariantParams struct {
+	meta       *MetadataBuilder
+	fileSchema *iceberg.Schema
+	fileFormat iceberg.FileFormat
+	format     tblutils.FileFormat
+	content    iceberg.ManifestEntryContent
+	props      iceberg.Properties
+}
+
+func buildDataWriterInvariants(p dataWriterInvariantParams) (dataWriterInvariants, error) {
+	currentSpec, err := p.meta.CurrentSpec()
+	if err != nil {
+		return dataWriterInvariants{}, fmt.Errorf("%w: cannot write files without a current spec", err)
+	}
+
+	arrowSchema, err := SchemaToArrowSchemaWithOptions(p.fileSchema, ArrowSchemaOptions{
+		IncludeFieldIDs: true,
+		TableProperties: p.meta.props,
+	})
+	if err != nil {
+		return dataWriterInvariants{}, err
+	}
+
+	writeProps := p.props
+	var (
+		rowGroupBytes   int64
+		colMapping      map[string]int
+		variantFieldIDs map[int]struct{}
+	)
+	if p.fileFormat == iceberg.ParquetFile {
+		writeProps, err = parquetPropsFor(p.content, p.props)
+		if err != nil {
+			return dataWriterInvariants{}, err
+		}
+		rowGroupBytes, err = tblutils.ParquetRowGroupTargetSizeBytes(writeProps)
+		if err != nil {
+			return dataWriterInvariants{}, err
+		}
+		colMapping, err = p.format.PathToIDMapping(p.fileSchema)
+		if err != nil {
+			return dataWriterInvariants{}, err
+		}
+		variantFieldIDs = tblutils.VariantFieldIDsFromSchema(p.fileSchema)
+		writeProps = tblutils.ResolveParquetBloomColumnPaths(writeProps, p.meta.CurrentSchema(), p.fileSchema, colMapping, p.content)
+		writeProps = tblutils.ResolveParquetStatsColumnPaths(writeProps, p.meta.CurrentSchema(), p.fileSchema, colMapping, p.content)
+		if err := tblutils.ValidateParquetWriteProperties(writeProps); err != nil {
+			return dataWriterInvariants{}, err
+		}
+	}
+
+	statsCols, err := computeStatsPlan(p.fileSchema, metricsPropsFor(p.content, p.meta.props))
+	if err != nil {
+		return dataWriterInvariants{}, err
+	}
+
+	return dataWriterInvariants{
+		statsCols:       statsCols,
+		colMapping:      colMapping,
+		variantFieldIDs: variantFieldIDs,
+		writeProps:      p.format.GetWriteProperties(writeProps),
+		rowGroupBytes:   rowGroupBytes,
+		currentSpec:     *currentSpec,
+		extension:       strings.ToLower(string(p.fileFormat)),
+		arrowSchema:     arrowSchema,
+		schemaOpts: SchemaOptions{
+			DowncastTimestamp: true,
+			IncludeFieldIDs:   true,
+			UseWriteDefault:   true,
+			TableProperties:   p.meta.props,
+		},
+	}, nil
 }
 
 type dataFileWriterOption func(writer *defaultDataFileWriter)
@@ -112,14 +185,31 @@ func withEqualityFieldIDs(ids []int) dataFileWriterOption {
 	}
 }
 
+// writeFileFormat returns the file format that write.format.default selects.
+// Only Parquet files can be written.
+func writeFileFormat(props iceberg.Properties) (iceberg.FileFormat, tblutils.FileFormat, error) {
+	value := props.Get(WriteFormatDefaultKey, WriteFormatDefaultDefault)
+	fileFormat, err := iceberg.FileFormatFromString(value)
+	if err != nil {
+		return "", nil, err
+	}
+
+	format := tblutils.GetFileFormat(fileFormat)
+	if format == nil {
+		return "", nil, fmt.Errorf("%w: %s=%s, only Parquet files can be written",
+			iceberg.ErrNotImplemented, WriteFormatDefaultKey, value)
+	}
+
+	return fileFormat, format, nil
+}
+
 func newDataFileWriter(rootLocation string, fs io.WriteFileIO, meta *MetadataBuilder, props iceberg.Properties, opts ...dataFileWriterOption) (*defaultDataFileWriter, error) {
 	locProvider, err := LoadLocationProvider(rootLocation, props)
 	if err != nil {
 		return nil, err
 	}
 
-	fileFormat, err := iceberg.FileFormatFromString(
-		props.Get(WriteFormatDefaultKey, WriteFormatDefaultDefault))
+	fileFormat, format, err := writeFileFormat(props)
 	if err != nil {
 		return nil, err
 	}
@@ -129,76 +219,24 @@ func newDataFileWriter(rootLocation string, fs io.WriteFileIO, meta *MetadataBui
 		fileSchema:     meta.CurrentSchema(),
 		propertySchema: meta.CurrentSchema(),
 		fileFormat:     fileFormat,
-		format:         tblutils.GetFileFormat(fileFormat),
+		format:         format,
 		content:        iceberg.EntryContentData,
 		props:          props,
 	}
 	for _, apply := range opts {
 		apply(&w)
 	}
-	if w.fileFormat == iceberg.ParquetFile {
-		w.props, err = parquetPropsFor(w.content, w.props)
-		if err != nil {
-			return nil, err
-		}
-	}
 
-	statsCols, err := computeStatsPlan(w.fileSchema, metricsPropsFor(w.content, meta.props))
-	if err != nil {
-		return nil, err
-	}
-
-	currentSpec, err := meta.CurrentSpec()
-	if err != nil {
-		return nil, err
-	}
-
-	var rowGroupBytes int64
-	if w.fileFormat == iceberg.ParquetFile {
-		rowGroupBytes, err = tblutils.ParquetRowGroupTargetSizeBytes(w.props)
-		if err != nil {
-			return nil, err
-		}
-	}
-	arrowSchema, err := SchemaToArrowSchemaWithOptions(w.fileSchema, ArrowSchemaOptions{
-		IncludeFieldIDs: true,
-		TableProperties: meta.props,
+	w.invariants, err = buildDataWriterInvariants(dataWriterInvariantParams{
+		meta:       meta,
+		fileSchema: w.fileSchema,
+		fileFormat: w.fileFormat,
+		format:     w.format,
+		content:    w.content,
+		props:      w.props,
 	})
 	if err != nil {
 		return nil, err
-	}
-
-	var colMapping map[string]int
-	var variantFieldIDs map[int]struct{}
-	writeProps := w.props
-	if w.fileFormat == iceberg.ParquetFile {
-		colMapping, err = w.format.PathToIDMapping(w.fileSchema)
-		if err != nil {
-			return nil, err
-		}
-		variantFieldIDs = tblutils.VariantFieldIDsFromSchema(w.fileSchema)
-		writeProps = tblutils.ResolveParquetBloomColumnPaths(w.props, meta.CurrentSchema(), w.fileSchema, colMapping, w.content)
-		writeProps = tblutils.ResolveParquetStatsColumnPaths(writeProps, meta.CurrentSchema(), w.fileSchema, colMapping, w.content)
-		if err := tblutils.ValidateParquetWriteProperties(writeProps); err != nil {
-			return nil, err
-		}
-	}
-
-	w.invariants = dataWriterInvariants{
-		statsCols:       statsCols,
-		colMapping:      colMapping,
-		variantFieldIDs: variantFieldIDs,
-		writeProps:      w.format.GetWriteProperties(writeProps),
-		rowGroupBytes:   rowGroupBytes,
-		spec:            *currentSpec,
-		extension:       strings.ToLower(string(w.fileFormat)),
-		arrowSchema:     arrowSchema,
-		schemaOpts: SchemaOptions{
-			DowncastTimestamp: true,
-			IncludeFieldIDs:   true,
-			UseWriteDefault:   true,
-			TableProperties:   meta.props,
-		},
 	}
 
 	return &w, nil
@@ -244,7 +282,7 @@ func (w *defaultDataFileWriter) writeFile(ctx context.Context, partitionValues m
 		VariantFieldIDs:  w.invariants.variantFieldIDs,
 		WriteProps:       w.invariants.writeProps,
 		RowGroupBytes:    w.invariants.rowGroupBytes,
-		Spec:             w.invariants.spec,
+		Spec:             w.invariants.currentSpec,
 		EqualityFieldIDs: w.equalityFieldIDs,
 		SortOrderID:      task.SortOrderID,
 	}, batches)

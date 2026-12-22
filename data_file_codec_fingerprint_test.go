@@ -53,18 +53,18 @@ func TestPartitionTypeFingerprintMatchesAvroConversion(t *testing.T) {
 		MustDecimalTypeOf(10, 2),
 		MustDecimalTypeOf(11, 2),
 		MustDecimalTypeOf(10, 3),
-		&StructType{fields: []NestedField{{ID: 2, Name: "child", Type: StringType{}}}},
-		&ListType{elementID: 2, element: StringType{}},
-		&MapType{keyID: 2, keyType: StringType{}, valueID: 3, valueType: Int64Type{}},
+		newStructType([]NestedField{{ID: 2, Name: "child", Type: StringType{}}}),
+		NewListType(2, StringType{}, false),
+		NewMapType(2, StringType{}, 3, Int64Type{}, false),
 	}
 	shapes := make(map[string]string, len(types))
 	for _, typ := range types {
 		t.Run(typ.String(), func(t *testing.T) {
 			var key strings.Builder
 			fingerprintErr := writePartitionTypeFingerprint(&key, typ)
-			partition, avroErr := partitionTypeToAvroSchema(&StructType{fields: []NestedField{
+			partition, avroErr := partitionTypeToAvroSchema(newStructType([]NestedField{
 				{ID: 1000, Name: "partition", Type: typ},
-			}})
+			}))
 			if avroErr != nil {
 				require.EqualError(t, fingerprintErr, avroErr.Error())
 

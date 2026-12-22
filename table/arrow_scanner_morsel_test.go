@@ -1377,7 +1377,7 @@ func TestMorselizedColumnParallelism(t *testing.T) {
 					selected:   selected,
 				}
 				as := &arrowScan{concurrency: 4}
-				err := as.readParquetMorsel(context.Background(), pf, selected[0], spy, nil, nil)
+				err := as.readParquetMorsel(context.Background(), pf, selected[0], spy, nil, &arrowScanInvariants{})
 				require.ErrorIs(t, err, stopErr)
 				require.True(t, spy.called)
 				require.Equal(t, tc.want, spy.parallelColumns)

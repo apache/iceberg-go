@@ -169,7 +169,7 @@ func TestPositionDeleteAppenderDoesNotReadUnpartitionedPartition(t *testing.T) {
 	require.Zero(t, file.partitionCalls)
 }
 
-var positionDeletesPartitionTypeBenchmarkSink *iceberg.StructType
+var positionDeletesPartitionTypeBenchmarkSink iceberg.StructType
 
 func BenchmarkPositionDeletesPartitionType(b *testing.B) {
 	for _, schemaCount := range []int{1, 16, 128, 1024} {
