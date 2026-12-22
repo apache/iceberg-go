@@ -137,13 +137,22 @@ func (t textOutput) DescribeView(v *view.View) {
 	meta := v.Metadata()
 	version := v.CurrentVersion()
 
-	pterm.DefaultTable.WithData(pterm.TableData{
+	metadataData := pterm.TableData{
 		{"View format version", strconv.Itoa(meta.FormatVersion())},
 		{"Metadata location", v.MetadataLocation()},
 		{"View UUID", meta.ViewUUID().String()},
 		{"Location", v.Location()},
 		{"Current version ID", strconv.FormatInt(meta.CurrentVersionID(), 10)},
-	}).Render()
+	}
+
+	if version != nil {
+		metadataData = append(metadataData,
+			[]string{"Default catalog", version.DefaultCatalog},
+			[]string{"Default namespace", strings.Join(version.DefaultNamespace, ".")},
+		)
+	}
+
+	pterm.DefaultTable.WithData(metadataData).Render()
 
 	t.Schema(v.CurrentSchema())
 

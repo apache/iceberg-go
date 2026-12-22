@@ -57,6 +57,7 @@ func TestViewCommandsThroughMain(t *testing.T) {
 	run := func(args ...string) string {
 		out, err := runViewCLI(t, append(catalogArgs, args...)...)
 		require.NoError(t, err, "CLI output: %s", out)
+
 		return out
 	}
 
@@ -78,6 +79,10 @@ func TestViewCommandsThroughMain(t *testing.T) {
 	describeOutput := run("describe", "view", "db.v")
 	assert.Contains(t, describeOutput, "SELECT 1 AS id")
 	assert.Contains(t, describeOutput, "spark")
+	assert.Contains(t, describeOutput, "Default catalog")
+	assert.Contains(t, describeOutput, "analytics")
+	assert.Contains(t, describeOutput, "Default namespace")
+	assert.Contains(t, describeOutput, "db")
 
 	dropOutput := run("drop", "view", "db.v")
 	assert.Contains(t, dropOutput, "View db.v dropped successfully")

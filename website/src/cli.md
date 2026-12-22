@@ -182,10 +182,12 @@ The following options are available:
 | `--schema` | View schema as a JSON array of fields (required) |
 | `--sql` | SQL query defining the view (required) |
 | `--dialect` | SQL dialect of the view definition (required) |
-| `--default-namespace` | Default namespace for resolving references |
-| `--default-catalog` | Default catalog for resolving references; unset by default |
+| `--default-namespace` | Default namespace for resolving references; defaults to the view's own namespace |
+| `--default-catalog` | Explicit default catalog for resolving references in the view SQL; unset by default for REST catalogs. SQL catalogs retain their existing behavior of defaulting to the configured catalog name. |
 | `--properties` | View properties as key=value pairs |
 | `--location-uri` | Location URI for the view |
+
+The CLI configuration key `default-catalog` selects the catalog used by the CLI itself. The `--default-catalog` flag above instead sets the view's default catalog for resolving SQL references.
 
 **List views**
 

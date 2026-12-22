@@ -543,6 +543,7 @@ func newOutputTestView(t *testing.T) *view.View {
 			Dialect: "spark",
 		},
 		table.Identifier{"db"},
+		view.WithDefaultViewCatalog("analytics"),
 	)
 	require.NoError(t, err)
 
@@ -577,6 +578,9 @@ func Test_textOutput_DescribeView(t *testing.T) {
 	assert.Contains(t, output, "SELECT id FROM events")
 	assert.Contains(t, output, "spark")
 	assert.Contains(t, output, "analytics")
+	assert.Contains(t, output, "Default catalog")
+	assert.Contains(t, output, "Default namespace")
+	assert.Contains(t, output, "db")
 }
 
 func Test_jsonOutput_DescribeView(t *testing.T) {
