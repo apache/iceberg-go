@@ -2648,11 +2648,6 @@ func (r *Catalog) CreateView(ctx context.Context, identifier table.Identifier, v
 		version.DefaultNamespace = slices.Clone(catalog.NamespaceFromIdent(identifier))
 	}
 
-	// Set default catalog unless set by caller
-	if len(version.DefaultCatalog) == 0 {
-		version.DefaultCatalog = r.name
-	}
-
 	payload := createViewRequest{
 		Name:        identPath.rawName,
 		Location:    cfg.Location,

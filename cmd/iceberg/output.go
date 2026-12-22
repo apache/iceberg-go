@@ -28,6 +28,7 @@ import (
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table"
+	"github.com/apache/iceberg-go/view"
 
 	"github.com/pterm/pterm"
 	"github.com/pterm/pterm/putils"
@@ -36,6 +37,7 @@ import (
 type Output interface {
 	Identifiers([]table.Identifier)
 	DescribeTable(*table.Table)
+	DescribeView(*view.View)
 	Files(ctx context.Context, tbl *table.Table, history bool)
 	PlannedFiles(tbl *table.Table, tasks []table.FileScanTask)
 	DescribeProperties(iceberg.Properties)
@@ -129,6 +131,46 @@ func (t textOutput) DescribeTable(tbl *table.Table) {
 	pterm.DefaultTree.WithRoot(snapshotTreeNode).Render()
 	pterm.Println("Properties")
 	propTable.Render()
+}
+
+func (t textOutput) DescribeView(v *view.View) {
+	meta := v.Metadata()
+	version := v.CurrentVersion()
+
+	metadataData := pterm.TableData{
+		{"View format version", strconv.Itoa(meta.FormatVersion())},
+		{"Metadata location", v.MetadataLocation()},
+		{"View UUID", meta.ViewUUID().String()},
+		{"Location", v.Location()},
+		{"Current version ID", strconv.FormatInt(meta.CurrentVersionID(), 10)},
+	}
+
+	if version != nil {
+		metadataData = append(metadataData,
+			[]string{"Default catalog", version.DefaultCatalog},
+			[]string{"Default namespace", strings.Join(version.DefaultNamespace, ".")},
+		)
+	}
+
+	pterm.DefaultTable.WithData(metadataData).Render()
+
+	t.Schema(v.CurrentSchema())
+
+	if version != nil {
+		versionData := pterm.TableData{{"Dialect", "SQL"}}
+		for _, repr := range version.Representations {
+			versionData = append(versionData, []string{repr.Dialect, repr.SQL})
+		}
+
+		pterm.Println("Current version representations")
+		pterm.DefaultTable.
+			WithHasHeader(true).
+			WithHeaderRowSeparator("-").
+			WithData(versionData).Render()
+	}
+
+	pterm.Println("Properties")
+	t.DescribeProperties(v.Properties())
 }
 
 func (t textOutput) Files(ctx context.Context, tbl *table.Table, history bool) {
@@ -307,6 +349,26 @@ func (j jsonOutput) DescribeTable(tbl *table.Table) {
 		Spec:             tbl.Spec(),
 		Schema:           tbl.Schema(),
 	}
+	if err := json.NewEncoder(os.Stdout).Encode(data); err != nil {
+		j.Error(err)
+	}
+}
+
+func (j jsonOutput) DescribeView(v *view.View) {
+	type dataType struct {
+		Metadata         view.Metadata   `json:"metadata"`
+		MetadataLocation string          `json:"metadata-location"`
+		CurrentVersion   *view.Version   `json:"current-version"`
+		Schema           *iceberg.Schema `json:"schema"`
+	}
+
+	data := dataType{
+		Metadata:         v.Metadata(),
+		MetadataLocation: v.MetadataLocation(),
+		CurrentVersion:   v.CurrentVersion(),
+		Schema:           v.CurrentSchema(),
+	}
+
 	if err := json.NewEncoder(os.Stdout).Encode(data); err != nil {
 		j.Error(err)
 	}

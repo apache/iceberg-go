@@ -3887,7 +3887,7 @@ func (r *RestCatalogSuite) TestCreateViewDefaultsMissingNamespace() {
 		r.NoError(json.NewDecoder(req.Body).Decode(&payload))
 		r.Equal(1, payload.ViewVersion.VersionID)
 		r.Equal([]string{namespace}, payload.ViewVersion.DefaultNamespace)
-
+		r.Empty(payload.ViewVersion.DefaultCatalog)
 		w.Header().Set("Content-Type", "application/json")
 		w.WriteHeader(http.StatusOK)
 		_, err := w.Write([]byte(createViewRestExample))
