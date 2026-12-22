@@ -260,6 +260,7 @@ func TestDynamoDBLoaderReturnsNilOnError(t *testing.T) {
 }
 
 func TestDynamoDBOrphanCleanupRejectsBaseEndpointChange(t *testing.T) {
+	t.Setenv("AWS_S3_ENDPOINT", "")
 	ctx := t.Context()
 	const (
 		bucketName       = "warehouse"
