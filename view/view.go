@@ -18,12 +18,14 @@
 package view
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"slices"
 	"time"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 )
@@ -109,7 +111,17 @@ func NewFromLocation(
 			return nil, err
 		}
 
-		if meta, err = ParseMetadataBytes(data); err != nil {
+		if codec := internal.MetadataCompressionCodec(metalocation); codec != "" {
+			rc, err := internal.NewMetadataDecompressor(bytes.NewReader(data), codec)
+			if err != nil {
+				return nil, err
+			}
+			defer rc.Close()
+
+			if meta, err = ParseMetadata(rc); err != nil {
+				return nil, err
+			}
+		} else if meta, err = ParseMetadataBytes(data); err != nil {
 			return nil, err
 		}
 	} else {
@@ -119,7 +131,17 @@ func NewFromLocation(
 		}
 		defer f.Close()
 
-		if meta, err = ParseMetadata(f); err != nil {
+		if codec := internal.MetadataCompressionCodec(metalocation); codec != "" {
+			rc, err := internal.NewMetadataDecompressor(f, codec)
+			if err != nil {
+				return nil, err
+			}
+			defer rc.Close()
+
+			if meta, err = ParseMetadata(rc); err != nil {
+				return nil, err
+			}
+		} else if meta, err = ParseMetadata(f); err != nil {
 			return nil, err
 		}
 	}

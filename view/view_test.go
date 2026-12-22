@@ -19,6 +19,7 @@ package view
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"net/url"
 	"testing"
@@ -92,6 +93,48 @@ func (t *ViewTestSuite) TestNewViewFromReadFile() {
 	t.Equal("caller", mockfsReadFile.ReadFileCtx.Value(key{}))
 
 	t.True(t.view.Equals(*vw2))
+}
+
+func (t *ViewTestSuite) TestNewViewFromGzipMetadata() {
+	var buf bytes.Buffer
+	gw := gzip.NewWriter(&buf)
+	_, err := gw.Write([]byte(exampleViewJSON))
+	t.Require().NoError(err)
+	t.Require().NoError(gw.Close())
+
+	// Java writes view metadata with gzip by default and names the file
+	// "<version>-<uuid>.gz.metadata.json". Older files may end in ".metadata.json.gz".
+	for _, location := range []string{
+		"s3://bucket/test/location/00001-uuid.gz.metadata.json",
+		"s3://bucket/test/location/00001-uuid.metadata.json.gz",
+	} {
+		t.Run(location, func() {
+			var mockfs iomock.MockFS
+			mockfs.Test(t.T())
+			mockfs.On("Open", location).
+				Return(&iomock.MockFile{Contents: bytes.NewReader(buf.Bytes())}, nil)
+			defer mockfs.AssertExpectations(t.T())
+
+			vw, err := NewFromLocation(t.T().Context(), []string{"foo"}, location,
+				func(ctx context.Context) (iceio.IO, error) {
+					return &mockfs, nil
+				})
+			t.Require().NoError(err)
+			t.True(t.view.Metadata().Equals(vw.Metadata()))
+
+			var mockfsReadFile iomock.MockFSReadFile
+			mockfsReadFile.Test(t.T())
+			mockfsReadFile.On("ReadFile", location).Return(buf.Bytes(), nil)
+			defer mockfsReadFile.AssertExpectations(t.T())
+
+			vw, err = NewFromLocation(t.T().Context(), []string{"foo"}, location,
+				func(ctx context.Context) (iceio.IO, error) {
+					return &mockfsReadFile, nil
+				})
+			t.Require().NoError(err)
+			t.True(t.view.Metadata().Equals(vw.Metadata()))
+		})
+	}
 }
 
 func (t *ViewTestSuite) TestEqualsIncludesMetadataProperties() {
