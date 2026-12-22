@@ -25,6 +25,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2101,6 +2102,34 @@ func (scan *Scan) requiresLastUpdatedSequenceNumber() bool {
 	return false
 }
 
+// checkTaskSequenceNumbers rejects a read that needs
+// _last_updated_sequence_number when a task has a first_row_id but no data
+// sequence number, as tasks from remote planning do. The reader keeps a stored
+// non-null value but cannot fill in a null one, so the column would silently
+// mix real values and nulls. Planning already refuses such scans (see
+// requiresLastUpdatedSequenceNumber); this covers tasks passed to ReadTasks.
+func checkTaskSequenceNumbers(projected *iceberg.Schema, options iceberg.Properties, tasks []FileScanTask) error {
+	if enabled, err := strconv.ParseBool(options.Get(ScanOptionRowLineageEnabled, "true")); err == nil && !enabled {
+		return nil
+	}
+	if _, ok := projected.FindFieldByID(iceberg.LastUpdatedSequenceNumberFieldID); !ok {
+		return nil
+	}
+	for i, task := range tasks {
+		if task.FirstRowID != nil && task.DataSequenceNumber == nil {
+			path := "<nil>"
+			if task.File != nil {
+				path = task.File.FilePath()
+			}
+
+			return fmt.Errorf("%w: cannot populate %s: task %d (%s) has a first_row_id but no data sequence number",
+				ErrInvalidOperation, iceberg.LastUpdatedSequenceNumberColumnName, i, path)
+		}
+	}
+
+	return nil
+}
+
 func (scan *Scan) remoteSelectedFields(schema *iceberg.Schema) []string {
 	if !slices.Contains(scan.selectedFields, "*") {
 		return slices.Clone(scan.selectedFields)
@@ -2296,6 +2325,10 @@ func bindReadTasksResiduals(
 // read errors are delivered through the iterator when a task referencing that file is
 // reached; if no such task is processed, the file is not read and its error is not
 // returned. The returned iterator is single-use.
+//
+// When the projection includes _last_updated_sequence_number, every task with a
+// FirstRowID must also carry a DataSequenceNumber; otherwise ReadTasks fails during
+// setup with [ErrInvalidOperation]. Tasks from remote scan planning do not carry one.
 //
 // On success, callers must not modify tasks or its elements until
 // the range over the returned iterator has finished, including an early break.
@@ -2498,6 +2531,10 @@ func (scan *Scan) arrowScanForTasks(ctx context.Context, tasks []FileScanTask) (
 
 	dictionaryFieldIDs, err := scan.dictionaryFieldIDs(schema)
 	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	if err := checkTaskSequenceNumbers(schema, scan.options, tasks); err != nil {
 		return nil, nil, nil, err
 	}
 
