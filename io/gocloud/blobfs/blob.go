@@ -237,12 +237,26 @@ func WithBatchDeleter(fn BatchDeleter) Option {
 	}
 }
 
+// WithStorageIdentity configures the opaque storage identity (or resolution
+// error) returned by io.StorageIdentityIO.
+func WithStorageIdentity(id string, err error) Option {
+	if err != nil {
+		id = ""
+	}
+
+	return func(bfs *fileIO) {
+		bfs.storageIdentity, bfs.storageIdentityErr = id, err
+	}
+}
+
 type fileIO struct {
 	*blob.Bucket
 
-	extractObject ObjectLocationExtractor
-	ctx           context.Context
-	batchDeleter  BatchDeleter
+	extractObject      ObjectLocationExtractor
+	ctx                context.Context
+	batchDeleter       BatchDeleter
+	storageIdentity    string
+	storageIdentityErr error
 
 	closeMu sync.RWMutex
 	closed  bool
@@ -250,6 +264,10 @@ type fileIO struct {
 	// newRangeReader is an optional hook for testing.
 	// It allows injecting a mock reader to verify Close calls.
 	newRangeReader func(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error)
+}
+
+func (bfs *fileIO) StorageIdentity() (string, error) {
+	return bfs.storageIdentity, bfs.storageIdentityErr
 }
 
 func (bfs *fileIO) Close() error {
@@ -261,7 +279,10 @@ func (bfs *fileIO) Close() error {
 	return err
 }
 
-var _ FileIO = (*fileIO)(nil)
+var (
+	_ FileIO                      = (*fileIO)(nil)
+	_ icebergio.StorageIdentityIO = (*fileIO)(nil)
+)
 
 // deleteFilesMaxConcurrency bounds the number of in-flight object-store
 // deletes without creating one goroutine per path for large cleanup jobs.

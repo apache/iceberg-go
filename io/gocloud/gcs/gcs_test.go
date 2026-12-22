@@ -20,6 +20,7 @@ package gcs
 import (
 	"context"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -214,4 +215,41 @@ func TestGCSEndpointPrefersServiceHost(t *testing.T) {
 	assert.Equal(t, "ep", gcsEndpoint(map[string]string{io.GCSEndpoint: "ep"}))
 	assert.Equal(t, "svc", gcsEndpoint(map[string]string{io.GCSServiceHost: "svc", io.GCSEndpoint: "ep"}))
 	assert.Empty(t, gcsEndpoint(map[string]string{}))
+}
+
+func TestGCSStorageIdentity(t *testing.T) {
+	t.Setenv("STORAGE_EMULATOR_HOST", "")
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	ctx := t.Context()
+
+	idOf := func(t *testing.T, location string, props map[string]string) string {
+		t.Helper()
+		merged := map[string]string{io.GCSNoAuth: "true"}
+		maps.Copy(merged, props)
+		fsys, err := io.LoadFS(ctx, merged, location)
+		require.NoError(t, err)
+		sio, ok := fsys.(io.StorageIdentityIO)
+		require.True(t, ok)
+		id, err := sio.StorageIdentity()
+		require.NoError(t, err)
+		require.NotEmpty(t, id)
+
+		return id
+	}
+
+	base := idOf(t, "gs://bucket-a/table", nil)
+	assert.Equal(t, base, idOf(t, "gs://bucket-a/table", map[string]string{"comment": "ok", io.GCSUseJSONAPI: "true"}))
+	assert.NotEqual(t, base, idOf(t, "gs://bucket-b/table", nil))
+	assert.NotEqual(t, base, idOf(t, "gs://bucket-a/table", map[string]string{io.GCSServiceHost: "http://gcs-a.example"}))
+	assert.NotEqual(t, base, idOf(t, "gs://bucket-a/table", map[string]string{io.GCSEndpoint: "http://gcs-b.example"}))
+
+	t.Run("GOOGLE_CLOUD_UNIVERSE_DOMAIN", func(t *testing.T) {
+		t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "custom.universe.example")
+		assert.NotEqual(t, base, idOf(t, "gs://bucket-a/table", nil))
+	})
+
+	bareEndpoint := idOf(t, "gs://bucket-a/table", map[string]string{io.GCSEndpoint: "127.0.0.1:4443"})
+	t.Setenv("STORAGE_EMULATOR_HOST", "localhost:4443")
+	assert.NotEqual(t, base, idOf(t, "gs://bucket-a/table", nil))
+	assert.NotEqual(t, bareEndpoint, idOf(t, "gs://bucket-a/table", map[string]string{io.GCSEndpoint: "127.0.0.1:4443"}))
 }

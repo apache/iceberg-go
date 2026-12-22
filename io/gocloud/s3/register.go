@@ -39,18 +39,16 @@ func init() {
 		}
 
 		extractor := blobfs.DefaultObjectLocationExtractor(parsed.Host, schemes.S3...)
+		opts := []blobfs.Option{
+			blobfs.WithStorageIdentity(s3StorageIdentity(ctx, parsed.Host, client.Options(), props)),
+		}
 		// Compat-mode endpoints (e.g. GCS S3 interop) reject the checksum
 		// header required by S3 DeleteObjects, so stay on per-key deletes.
-		if s3CompatModeEnabled(props) {
-			return blobfs.New(ctx, bucket, extractor), nil
+		if !s3CompatModeEnabled(props) {
+			opts = append(opts, blobfs.WithBatchDeleter(newS3BatchDeleter(client, parsed.Host, bucket)))
 		}
 
-		return blobfs.NewWithOptions(
-			ctx,
-			bucket,
-			extractor,
-			blobfs.WithBatchDeleter(newS3BatchDeleter(client, parsed.Host, bucket)),
-		), nil
+		return blobfs.NewWithOptions(ctx, bucket, extractor, opts...), nil
 	}
 
 	for _, scheme := range schemes.S3 {

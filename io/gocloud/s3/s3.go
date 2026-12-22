@@ -19,8 +19,12 @@ package s3
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
@@ -30,6 +34,7 @@ import (
 
 	"github.com/apache/iceberg-go/awsconfig"
 	internalaws "github.com/apache/iceberg-go/internal/awsconfig"
+	"github.com/apache/iceberg-go/internal/remotesigning"
 	"github.com/apache/iceberg-go/io"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
@@ -467,4 +472,155 @@ func s3CompatModeEnabled(props map[string]string) bool {
 	}
 
 	return false
+}
+
+type s3Identity struct {
+	Bucket                            string                `json:"bucket"`
+	BaseEndpoint                      string                `json:"base_endpoint,omitempty"`
+	ResolvedEndpointVersion           int                   `json:"resolved_endpoint_version,omitempty"`
+	ResolvedEndpoint                  string                `json:"resolved_endpoint,omitempty"`
+	ResolvedEndpointHostnameImmutable bool                  `json:"resolved_endpoint_hostname_immutable,omitempty"`
+	ResolvedEndpointHeaders           http.Header           `json:"resolved_endpoint_headers,omitempty"`
+	Region                            string                `json:"region,omitempty"`
+	UsePathStyle                      bool                  `json:"use_path_style,omitempty"`
+	UseDualStack                      bool                  `json:"use_dual_stack,omitempty"`
+	UseFIPS                           bool                  `json:"use_fips,omitempty"`
+	DisableHTTPS                      bool                  `json:"disable_https,omitempty"`
+	UseAccelerate                     bool                  `json:"use_accelerate,omitempty"`
+	UseARNRegion                      bool                  `json:"use_arn_region,omitempty"`
+	DisableMultiRegionAP              bool                  `json:"disable_multi_region_ap,omitempty"`
+	ProxyURI                          string                `json:"proxy_uri,omitempty"`
+	RemoteSigningEndpoint             string                `json:"remote_signing_endpoint,omitempty"`
+	RemoteSigningConfig               *remotesigning.Config `json:"remote_signing_config,omitempty"`
+}
+
+func s3StorageIdentity(ctx context.Context, bucket string, opts s3.Options, props map[string]string) (string, error) {
+	//nolint:staticcheck // SA1019: promote deprecated UseDualstack into EndpointOptions
+	useDualStack := opts.EndpointOptions.UseDualStackEndpoint == aws.DualStackEndpointStateEnabled ||
+		(opts.EndpointOptions.UseDualStackEndpoint == aws.DualStackEndpointStateUnset && opts.UseDualstack)
+	useFIPS := opts.EndpointOptions.UseFIPSEndpoint == aws.FIPSEndpointStateEnabled
+
+	id := s3Identity{
+		Bucket:               bucket,
+		BaseEndpoint:         aws.ToString(opts.BaseEndpoint),
+		Region:               opts.Region,
+		UsePathStyle:         opts.UsePathStyle,
+		UseDualStack:         useDualStack,
+		UseFIPS:              useFIPS,
+		DisableHTTPS:         opts.EndpointOptions.DisableHTTPS,
+		UseAccelerate:        opts.UseAccelerate,
+		UseARNRegion:         opts.UseARNRegion,
+		DisableMultiRegionAP: opts.DisableMultiRegionAccessPoints,
+	}
+	if err := id.resolveEndpoint(ctx, opts); err != nil {
+		return "", err
+	}
+	if awsconfig.FromContext(ctx) == nil {
+		if rawProxy := props[io.S3ProxyURI]; rawProxy != "" {
+			if u, err := url.Parse(rawProxy); err == nil {
+				u.User = nil
+				id.ProxyURI = u.String()
+			}
+		}
+	}
+	if rs, ok := opts.HTTPClient.(*remoteSigningClient); ok && rs != nil {
+		id.RemoteSigningEndpoint = rs.endpoint
+		cfg := canonicalRemoteSigningConfig(rs.config)
+		id.RemoteSigningConfig = &cfg
+	}
+
+	encoded, _ := json.Marshal(id)
+	sum := sha256.Sum256(encoded)
+
+	return "s3:" + hex.EncodeToString(sum[:]), nil
+}
+
+func (id *s3Identity) resolveEndpoint(ctx context.Context, opts s3.Options) error {
+	//nolint:staticcheck // SA1019: inspect deprecated EndpointResolver when configured
+	if opts.EndpointResolver != nil {
+		//nolint:staticcheck // SA1019: inspect deprecated EndpointResolver when configured
+		ep, err := opts.EndpointResolver.ResolveEndpoint(opts.Region, opts.EndpointOptions)
+		if err == nil {
+			id.ResolvedEndpointVersion = 1
+			id.ResolvedEndpoint = ep.URL
+			id.ResolvedEndpointHostnameImmutable = ep.HostnameImmutable
+
+			return nil
+		}
+		if _, ok := errors.AsType[*aws.EndpointNotFoundError](err); !ok {
+			return fmt.Errorf("resolve S3 endpoint: %w", err)
+		}
+	}
+	if opts.EndpointResolverV2 != nil {
+		params := s3.EndpointParameters{
+			Bucket:                         aws.String(id.Bucket),
+			Endpoint:                       opts.BaseEndpoint,
+			ForcePathStyle:                 aws.Bool(opts.UsePathStyle),
+			UseDualStack:                   aws.Bool(id.UseDualStack),
+			UseFIPS:                        aws.Bool(id.UseFIPS),
+			Accelerate:                     aws.Bool(opts.UseAccelerate),
+			UseArnRegion:                   aws.Bool(opts.UseARNRegion),
+			DisableMultiRegionAccessPoints: aws.Bool(opts.DisableMultiRegionAccessPoints),
+		}
+		if opts.Region != "" {
+			params.Region = aws.String(opts.Region)
+		}
+		ep, err := opts.EndpointResolverV2.ResolveEndpoint(ctx, params)
+		if err != nil {
+			return fmt.Errorf("resolve S3 endpoint: %w", err)
+		}
+		id.ResolvedEndpointVersion = 2
+		id.ResolvedEndpoint = ep.URI.String()
+		id.ResolvedEndpointHeaders = effectiveEndpointHeaders(ep.Headers)
+
+		return nil
+	}
+
+	return errors.New("S3 client has no endpoint resolver")
+}
+
+func effectiveEndpointHeaders(h http.Header) http.Header {
+	if len(h) == 0 {
+		return nil
+	}
+	headers := make(http.Header, len(h))
+	for k := range h {
+		headers.Set(k, h.Get(k))
+	}
+	headers.Del("Authorization")
+	headers.Del("Proxy-Authorization")
+
+	return headers
+}
+
+func stripAuthHeaders(h http.Header) http.Header {
+	if len(h) == 0 {
+		return nil
+	}
+	headers := remotesigning.CloneHeaders(h)
+	headers.Del("Authorization")
+	headers.Del("Proxy-Authorization")
+
+	return headers
+}
+
+func canonicalRemoteSigningConfig(cfg remotesigning.Config) remotesigning.Config {
+	props := maps.Clone(cfg.Properties)
+	for _, key := range []string{
+		io.S3AccessKeyID,
+		io.S3SecretAccessKey,
+		io.S3SessionToken,
+		"s3.session-token-expires-at-ms",
+		"credential",
+		"token",
+		"expiration-time",
+		remotesigning.TokenProperty,
+	} {
+		delete(props, key)
+	}
+
+	return remotesigning.Config{
+		Properties: props,
+		Headers:    stripAuthHeaders(cfg.Headers),
+	}
 }

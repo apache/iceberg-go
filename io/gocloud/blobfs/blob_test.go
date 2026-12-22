@@ -1002,6 +1002,29 @@ func TestBlobFileIODeleteFilesEmpty(t *testing.T) {
 	assert.Nil(t, deleted)
 }
 
+func TestBlobFileIOStorageIdentity(t *testing.T) {
+	ctx := t.Context()
+	bucket := memblob.OpenBucket(nil)
+	defer bucket.Close()
+
+	extractor := DefaultObjectLocationExtractor("test-bucket")
+	defaultFS := New(ctx, bucket, extractor)
+	id, err := defaultFS.(icebergio.StorageIdentityIO).StorageIdentity()
+	require.NoError(t, err)
+	assert.Empty(t, id)
+
+	identifiedFS := NewWithOptions(ctx, bucket, extractor, WithStorageIdentity("s3:abc123", nil))
+	id, err = identifiedFS.(icebergio.StorageIdentityIO).StorageIdentity()
+	require.NoError(t, err)
+	assert.Equal(t, "s3:abc123", id)
+
+	wantErr := errors.New("unresolved endpoint")
+	erroredFS := NewWithOptions(ctx, bucket, extractor, WithStorageIdentity("ignored", wantErr))
+	id, err = erroredFS.(icebergio.StorageIdentityIO).StorageIdentity()
+	require.ErrorIs(t, err, wantErr)
+	assert.Empty(t, id)
+}
+
 type trackingDeleteBucket struct {
 	started chan<- struct{}
 	release chan struct{}

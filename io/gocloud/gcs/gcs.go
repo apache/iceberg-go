@@ -19,6 +19,8 @@ package gcs
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"net/url"
 	"os"
@@ -63,6 +65,23 @@ func gcsEndpoint(props map[string]string) string {
 	}
 
 	return props[io.GCSEndpoint]
+}
+
+func gcsStorageIdentity(bucket string, props map[string]string) string {
+	endpoint := gcsEndpoint(props)
+	emulator := os.Getenv("STORAGE_EMULATOR_HOST")
+	var universe string
+	if endpoint == "" && emulator == "" {
+		universe = os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN")
+	}
+	sum := sha256.Sum256([]byte(
+		strconv.Itoa(len(bucket)) + ":" + bucket + "|" +
+			strconv.Itoa(len(endpoint)) + ":" + endpoint + "|" +
+			strconv.Itoa(len(emulator)) + ":" + emulator + "|" +
+			strconv.Itoa(len(universe)) + ":" + universe,
+	))
+
+	return "gcs:" + hex.EncodeToString(sum[:])
 }
 
 // parseGCSConfig parses non-credential GCS blob options; credentials are set on

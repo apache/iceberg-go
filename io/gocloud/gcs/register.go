@@ -38,7 +38,12 @@ func init() {
 			return nil, err
 		}
 
-		return blobfs.New(ctx, bucket, blobfs.DefaultObjectLocationExtractor(parsed.Host, schemes.GCS...)), nil
+		return blobfs.NewWithOptions(
+			ctx,
+			bucket,
+			blobfs.DefaultObjectLocationExtractor(parsed.Host, schemes.GCS...),
+			blobfs.WithStorageIdentity(gcsStorageIdentity(parsed.Host, props), nil),
+		), nil
 	}
 
 	for _, scheme := range schemes.GCS {

@@ -32,6 +32,10 @@ import (
 // the local file system.
 type LocalFS struct{}
 
+var _ StorageIdentityIO = LocalFS{}
+
+func (LocalFS) StorageIdentity() (string, error) { return "local", nil }
+
 func localPath(name string) (string, error) {
 	if filepath.VolumeName(name) != "" {
 		return name, nil

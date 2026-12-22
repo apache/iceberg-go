@@ -511,3 +511,23 @@ func TestRegistryStillRecognizesOpaqueRegisteredScheme(t *testing.T) {
 	_, err = reg.LoadFS(t.Context(), nil, "unregistered-scheme:resource")
 	require.ErrorIs(t, err, io.ErrIOSchemeNotFound)
 }
+
+func TestRegistryLoadFSFuncClonesProps(t *testing.T) {
+	t.Parallel()
+
+	reg := io.NewRegistry()
+	var gotEndpoint string
+	require.NoError(t, reg.Register("clone-check", func(_ context.Context, _ *url.URL, props map[string]string) (io.IO, error) {
+		gotEndpoint = props["s3.endpoint"]
+
+		return io.LocalFS{}, nil
+	}))
+
+	props := map[string]string{"s3.endpoint": "https://store-a.example"}
+	load := reg.LoadFSFunc(props, "clone-check://bucket/table")
+	props["s3.endpoint"] = "https://store-b.example"
+
+	_, err := load(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, "https://store-a.example", gotEndpoint)
+}

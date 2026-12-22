@@ -20,6 +20,7 @@ package dynamodb
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -31,8 +32,11 @@ import (
 	"github.com/apache/iceberg-go/awsconfig"
 	"github.com/apache/iceberg-go/catalog"
 	iceio "github.com/apache/iceberg-go/io"
+	_ "github.com/apache/iceberg-go/io/gocloud/s3"
 	"github.com/apache/iceberg-go/table"
+	"github.com/apache/iceberg-go/table/maintenance"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	sdk "github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -253,4 +257,99 @@ func TestDynamoDBLoaderReturnsNilOnError(t *testing.T) {
 			require.Truef(t, loaded == nil, "expected untyped nil catalog interface, got %T", loaded)
 		})
 	}
+}
+
+func TestDynamoDBOrphanCleanupRejectsBaseEndpointChange(t *testing.T) {
+	ctx := t.Context()
+	const (
+		bucketName       = "warehouse"
+		tableLoc         = "s3://" + bucketName + "/db/tbl"
+		metadataKey      = "db/tbl/metadata/v1.metadata.json"
+		metadataLocation = "s3://" + bucketName + "/" + metadataKey
+		orphanKey        = "db/tbl/data/orphan.parquet"
+		orphanLocation   = "s3://" + bucketName + "/" + orphanKey
+	)
+
+	schema := iceberg.NewSchema(0, iceberg.NestedField{
+		ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true,
+	})
+	meta, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, tableLoc, nil)
+	require.NoError(t, err)
+	metaBytes, err := json.Marshal(meta)
+	require.NoError(t, err)
+
+	listXML := fmt.Sprintf(
+		`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>%s</Name><IsTruncated>false</IsTruncated><Contents><Key>%s</Key><LastModified>2020-01-01T00:00:00.000Z</LastModified><Size>6</Size></Contents></ListBucketResult>`,
+		bucketName, orphanKey,
+	)
+	newMockS3 := func() *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method == http.MethodDelete || (r.Method == http.MethodPost && r.URL.Query().Has("delete")) {
+				t.Errorf("unexpected delete: %s %s", r.Method, r.URL.String())
+				w.WriteHeader(http.StatusInternalServerError)
+
+				return
+			}
+			if r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2" {
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = w.Write([]byte(listXML))
+
+				return
+			}
+			if r.URL.Path == "/"+bucketName+"/"+metadataKey {
+				w.Header().Set("Content-Type", "application/octet-stream")
+				_, _ = w.Write(metaBytes)
+
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		t.Cleanup(srv.Close)
+
+		return srv
+	}
+
+	storeA := newMockS3()
+	storeB := newMockS3()
+	ddbServer := tableMetadataServer(t, metadataLocation)
+
+	props := iceberg.Properties{
+		"warehouse":                    "s3://" + bucketName + "/wh",
+		iceio.S3ForceVirtualAddressing: "false",
+	}
+	newCat := func(s3Endpoint string) *Catalog {
+		cfg := aws.Config{
+			Region:       "us-east-1",
+			Credentials:  credentials.NewStaticCredentialsProvider("AKIA", "SECRET", ""),
+			BaseEndpoint: aws.String(s3Endpoint),
+		}
+		cat, err := NewCatalog(
+			ctx,
+			"ddb",
+			cfg,
+			props,
+			WithClientOptions(func(o *sdk.Options) { o.BaseEndpoint = aws.String(ddbServer.URL) }),
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, cat.Close()) })
+
+		return cat
+	}
+
+	catA := newCat(storeA.URL)
+	catB := newCat(storeB.URL)
+
+	tblA, err := catA.LoadTable(ctx, table.Identifier{"db", "tbl"})
+	require.NoError(t, err)
+	plan, err := maintenance.PlanOrphanFiles(ctx, tblA,
+		maintenance.WithCleanupLocation(tableLoc+"/data"),
+		maintenance.WithCleanupFilesOlderThan(0),
+	)
+	require.NoError(t, err)
+	require.Equal(t, []string{orphanLocation}, plan.Files())
+
+	tblB, err := catB.LoadTable(ctx, table.Identifier{"db", "tbl"})
+	require.NoError(t, err)
+	_, err = maintenance.ExecuteOrphanCleanup(ctx, tblB, plan)
+	require.ErrorIs(t, err, maintenance.ErrStaleOrphanCleanupPlan)
 }
