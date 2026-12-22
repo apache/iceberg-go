@@ -250,7 +250,8 @@ func TestScanRowLineageNullBeforeV3Upgrade(t *testing.T) {
 // when it stores values for them. The v3 reader requirements keep stored
 // non-null values only when first_row_id is set; Java and PyIceberg return null
 // here. The control case reads the same file with a first_row_id to show the
-// stored values are really in the file.
+// stored values are really in the file. Each case also runs with a positional
+// delete, a pipeline stage that comes after the nulling step.
 func TestScanRowLineageNullFirstRowIDIgnoresStoredValues(t *testing.T) {
 	ctx := context.Background()
 	tbl := newV3RowLineageTestTable(t)
@@ -270,7 +271,8 @@ func TestScanRowLineageNullFirstRowIDIgnoresStoredValues(t *testing.T) {
 	}, nil)
 	data, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema, []string{
 		`[{"id": 1, "data": "a", "_row_id": 500, "_last_updated_sequence_number": 7},
-		  {"id": 2, "data": "b", "_row_id": 501, "_last_updated_sequence_number": 7}]`,
+		  {"id": 2, "data": "b", "_row_id": 501, "_last_updated_sequence_number": 7},
+		  {"id": 3, "data": "c", "_row_id": 502, "_last_updated_sequence_number": 7}]`,
 	})
 	require.NoError(t, err)
 	defer data.Release()
@@ -292,10 +294,20 @@ func TestScanRowLineageNullFirstRowIDIgnoresStoredValues(t *testing.T) {
 	require.NoError(t, err)
 	dataFile := builder.Build()
 
-	read := func(firstRowID *int64) map[int64][2]*int64 {
+	// Delete position 1 (id 2).
+	posDelPath := tbl.Location() + "/data/stored-lineage-pos-del.parquet"
+	posSc, err := table.SchemaToArrowSchema(iceberg.PositionalDeleteSchema, nil, true, false)
+	require.NoError(t, err)
+	writeParquetFile(t, posDelPath, posSc, fmt.Sprintf(`[{"file_path":%q,"pos":1}]`, path))
+	posDelBuilder, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentPosDeletes,
+		posDelPath, iceberg.ParquetFile, nil, nil, nil, 1, 256)
+	require.NoError(t, err)
+	posDel := posDelBuilder.Build()
+
+	read := func(firstRowID *int64, deletes ...iceberg.DataFile) map[int64][2]*int64 {
 		sequence := int64(3)
 		task := table.FileScanTask{
-			File: dataFile, Length: info.Size(),
+			File: dataFile, Length: info.Size(), DeleteFiles: deletes,
 			FirstRowID: firstRowID, DataSequenceNumber: &sequence,
 		}
 		_, itr, err := tbl.Scan(table.WithRowLineage()).ReadTasks(ctx, []table.FileScanTask{task})
@@ -304,12 +316,16 @@ func TestScanRowLineageNullFirstRowIDIgnoresStoredValues(t *testing.T) {
 		return lineageFromRecords(t, itr)
 	}
 
-	assert.Equal(t, map[int64][2]*int64{1: {nil, nil}, 2: {nil, nil}}, read(nil),
+	assert.Equal(t, map[int64][2]*int64{1: {nil, nil}, 2: {nil, nil}, 3: {nil, nil}}, read(nil),
 		"a null first_row_id must read null for both lineage columns, whatever the file stores")
+	assert.Equal(t, map[int64][2]*int64{1: {nil, nil}, 3: {nil, nil}}, read(nil, posDel),
+		"a positional delete drops its row and the survivors still read null")
 
 	ptr := func(v int64) *int64 { return &v }
-	assert.Equal(t, map[int64][2]*int64{1: {ptr(500), ptr(7)}, 2: {ptr(501), ptr(7)}}, read(ptr(1_000)),
-		"with a first_row_id, stored non-null values are read without modification")
+	assert.Equal(t, map[int64][2]*int64{1: {ptr(500), ptr(7)}, 2: {ptr(501), ptr(7)}, 3: {ptr(502), ptr(7)}},
+		read(ptr(1_000)), "with a first_row_id, stored non-null values are read without modification")
+	assert.Equal(t, map[int64][2]*int64{1: {ptr(500), ptr(7)}, 3: {ptr(502), ptr(7)}},
+		read(ptr(1_000), posDel), "a positional delete keeps the survivors' stored values")
 }
 
 // lineageByID scans tbl with row lineage and returns each row's _row_id and
