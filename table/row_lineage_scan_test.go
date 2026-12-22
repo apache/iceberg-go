@@ -20,12 +20,16 @@ package table_test
 import (
 	"context"
 	"fmt"
+	"iter"
+	"strconv"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/file"
+	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
@@ -241,6 +245,73 @@ func TestScanRowLineageNullBeforeV3Upgrade(t *testing.T) {
 	assert.Equal(t, *got[1][0]+1, *got[2][0], "rows of one data file get consecutive row IDs")
 }
 
+// TestScanRowLineageNullFirstRowIDIgnoresStoredValues: a data file with a null
+// first_row_id must read null for _row_id and _last_updated_sequence_number even
+// when it stores values for them. The v3 reader requirements keep stored
+// non-null values only when first_row_id is set; Java and PyIceberg return null
+// here. The control case reads the same file with a first_row_id to show the
+// stored values are really in the file.
+func TestScanRowLineageNullFirstRowIDIgnoresStoredValues(t *testing.T) {
+	ctx := context.Background()
+	tbl := newV3RowLineageTestTable(t)
+
+	field := func(name string, id int, typ arrow.DataType, nullable bool) arrow.Field {
+		return arrow.Field{
+			Name: name, Type: typ, Nullable: nullable,
+			Metadata: arrow.NewMetadata([]string{table.ArrowParquetFieldIDKey}, []string{strconv.Itoa(id)}),
+		}
+	}
+	arrowSchema := arrow.NewSchema([]arrow.Field{
+		field("id", 1, arrow.PrimitiveTypes.Int64, false),
+		field("data", 2, arrow.BinaryTypes.String, true),
+		field(iceberg.RowIDColumnName, iceberg.RowIDFieldID, arrow.PrimitiveTypes.Int64, true),
+		field(iceberg.LastUpdatedSequenceNumberColumnName, iceberg.LastUpdatedSequenceNumberFieldID,
+			arrow.PrimitiveTypes.Int64, true),
+	}, nil)
+	data, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema, []string{
+		`[{"id": 1, "data": "a", "_row_id": 500, "_last_updated_sequence_number": 7},
+		  {"id": 2, "data": "b", "_row_id": 501, "_last_updated_sequence_number": 7}]`,
+	})
+	require.NoError(t, err)
+	defer data.Release()
+
+	path := tbl.Location() + "/data/stored-lineage.parquet"
+	out, err := iceio.LocalFS{}.Create(ctx, path)
+	require.NoError(t, err)
+	require.NoError(t, pqarrow.WriteTable(data, out, data.NumRows(), parquet.NewWriterProperties(),
+		pqarrow.NewArrowWriterProperties(pqarrow.WithStoreSchema()))) // WriteTable closes out
+
+	f, err := iceio.LocalFS{}.Open(ctx, path)
+	require.NoError(t, err)
+	info, err := f.Stat()
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
+
+	builder, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData, path,
+		iceberg.ParquetFile, nil, nil, nil, data.NumRows(), info.Size())
+	require.NoError(t, err)
+	dataFile := builder.Build()
+
+	read := func(firstRowID *int64) map[int64][2]*int64 {
+		sequence := int64(3)
+		task := table.FileScanTask{
+			File: dataFile, Length: info.Size(),
+			FirstRowID: firstRowID, DataSequenceNumber: &sequence,
+		}
+		_, itr, err := tbl.Scan(table.WithRowLineage()).ReadTasks(ctx, []table.FileScanTask{task})
+		require.NoError(t, err)
+
+		return lineageFromRecords(t, itr)
+	}
+
+	assert.Equal(t, map[int64][2]*int64{1: {nil, nil}, 2: {nil, nil}}, read(nil),
+		"a null first_row_id must read null for both lineage columns, whatever the file stores")
+
+	ptr := func(v int64) *int64 { return &v }
+	assert.Equal(t, map[int64][2]*int64{1: {ptr(500), ptr(7)}, 2: {ptr(501), ptr(7)}}, read(ptr(1_000)),
+		"with a first_row_id, stored non-null values are read without modification")
+}
+
 // lineageByID scans tbl with row lineage and returns each row's _row_id and
 // _last_updated_sequence_number keyed by id, with nil for a null value.
 func lineageByID(t *testing.T, tbl *table.Table, opts ...table.ScanOption) map[int64][2]*int64 {
@@ -249,6 +320,14 @@ func lineageByID(t *testing.T, tbl *table.Table, opts ...table.ScanOption) map[i
 	opts = append(opts, table.WithRowLineage())
 	_, itr, err := tbl.Scan(opts...).ToArrowRecords(context.Background())
 	require.NoError(t, err)
+
+	return lineageFromRecords(t, itr)
+}
+
+// lineageFromRecords returns each row's _row_id and
+// _last_updated_sequence_number keyed by id, with nil for a null value.
+func lineageFromRecords(t *testing.T, itr iter.Seq2[arrow.RecordBatch, error]) map[int64][2]*int64 {
+	t.Helper()
 
 	got := map[int64][2]*int64{}
 	for rec, err := range itr {

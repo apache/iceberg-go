@@ -2651,6 +2651,53 @@ func synthesizeRowLineageColumns(
 	return array.NewRecordBatch(arrow.NewSchema(fields, &meta), newCols, nrows), nil
 }
 
+// nullRowLineageColumns replaces stored row-lineage columns with nulls for a
+// data file whose first_row_id is null. The v3 reader requirements say a reader
+// must produce null for _row_id and _last_updated_sequence_number in that case,
+// and the "read non-null values without modification" rule applies only when
+// first_row_id is set. A column absent from the batch is left to the projector,
+// which fills it with nulls.
+func nullRowLineageColumns(ctx context.Context, batch arrow.RecordBatch, rowID, seq bool) (arrow.RecordBatch, error) {
+	schema := batch.Schema()
+	var newCols []arrow.Array
+	var built []arrow.Array
+	defer func() {
+		for _, a := range built {
+			a.Release()
+		}
+	}()
+
+	for _, col := range []struct {
+		want    bool
+		fieldID int
+	}{
+		{rowID, iceberg.RowIDFieldID},
+		{seq, iceberg.LastUpdatedSequenceNumberFieldID},
+	} {
+		if !col.want {
+			continue
+		}
+		idx := fieldIndexByID(schema, col.fieldID)
+		if idx < 0 || batch.Column(idx).NullN() == batch.Column(idx).Len() {
+			continue
+		}
+		if newCols == nil {
+			newCols = append([]arrow.Array(nil), batch.Columns()...)
+		}
+		arr := array.MakeArrayOfNull(compute.GetAllocator(ctx), schema.Field(idx).Type, int(batch.NumRows()))
+		built = append(built, arr)
+		newCols[idx] = arr
+	}
+
+	if newCols == nil {
+		batch.Retain()
+
+		return batch, nil
+	}
+
+	return array.NewRecordBatch(schema, newCols, batch.NumRows()), nil
+}
+
 func (as *arrowScan) processRecords(
 	ctx context.Context,
 	task tblutils.Enumerated[FileScanTask],
@@ -3147,6 +3194,8 @@ type preparedTaskPipeline struct {
 	readSchema              *iceberg.Schema
 	synthesizeRowID         bool
 	synthesizeSeq           bool
+	nullRowID               bool
+	nullSeq                 bool
 	eqInputSchema           *iceberg.Schema
 	eqOutputSchema          *iceberg.Schema
 	equalityConstants       map[int]any
@@ -3217,6 +3266,9 @@ func (as *arrowScan) prepareTaskPipeline(
 	synthesizeRowID := rowLineageEnabled && wantRowID && task.Value.FirstRowID != nil
 	synthesizeSeq := rowLineageEnabled && wantSeqNum && task.Value.FirstRowID != nil &&
 		task.Value.DataSequenceNumber != nil
+	// Values a file stores for those columns are nulled too.
+	nullRowID := rowLineageEnabled && wantRowID && task.Value.FirstRowID == nil
+	nullSeq := rowLineageEnabled && wantSeqNum && task.Value.FirstRowID == nil
 	if synthesizeRowID || synthesizeSeq {
 		// Mirror the columns synthesize will append so ToRequestedSchema never
 		// resolves a lineage field missing from the batch.
@@ -3313,6 +3365,8 @@ func (as *arrowScan) prepareTaskPipeline(
 		readSchema:              readSchema,
 		synthesizeRowID:         synthesizeRowID,
 		synthesizeSeq:           synthesizeSeq,
+		nullRowID:               nullRowID,
+		nullSeq:                 nullSeq,
 		eqInputSchema:           eqInputSchema,
 		eqOutputSchema:          eqOutputSchema,
 		equalityConstants:       equalityConstants,
@@ -3352,6 +3406,13 @@ func (p *preparedTaskPipeline) buildPipeline(
 			defer r.Release()
 
 			return synthesizeRowLineageColumns(ctx, cursor, taskVal, r, p.synthesizeRowID, p.synthesizeSeq)
+		})
+	}
+	if p.nullRowID || p.nullSeq {
+		pipeline = append(pipeline, func(r arrow.RecordBatch) (arrow.RecordBatch, error) {
+			defer r.Release()
+
+			return nullRowLineageColumns(ctx, r, p.nullRowID, p.nullSeq)
 		})
 	}
 
