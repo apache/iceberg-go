@@ -641,12 +641,16 @@ func runCreate(ctx context.Context, output Output, cat catalog.Catalog, cmd *Cre
 		if err != nil {
 			output.Error(err)
 			osExit(1)
+
+			return
 		}
 
 		schema, err := iceberg.NewSchemaFromJSONFields(0, vw.Schema)
 		if err != nil {
 			output.Error(fmt.Errorf("failed to parse view schema: %w", err))
 			osExit(1)
+
+			return
 		}
 
 		var opts []catalog.CreateViewOpt
@@ -660,6 +664,8 @@ func runCreate(ctx context.Context, output Output, cat catalog.Catalog, cmd *Cre
 			if err != nil {
 				output.Error(fmt.Errorf("failed to parse properties: %w", err))
 				osExit(1)
+
+				return
 			}
 
 			opts = append(opts, catalog.WithViewProperties(props))
@@ -684,6 +690,8 @@ func runCreate(ctx context.Context, output Output, cat catalog.Catalog, cmd *Cre
 		if err != nil {
 			output.Error(fmt.Errorf("failed to create view version: %w", err))
 			osExit(1)
+
+			return
 		}
 
 		_, err = views.CreateView(
@@ -696,6 +704,8 @@ func runCreate(ctx context.Context, output Output, cat catalog.Catalog, cmd *Cre
 		if err != nil {
 			output.Error(fmt.Errorf("failed to create view: %w", err))
 			osExit(1)
+
+			return
 		}
 
 		output.Text("View " + vw.Identifier + " created successfully")
