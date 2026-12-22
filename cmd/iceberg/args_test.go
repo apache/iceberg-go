@@ -331,6 +331,7 @@ func TestArgsParsing(t *testing.T) {
 				"--default-namespace", "prod.db",
 				"--properties", "owner=analytics",
 				"--location-uri", "s3://warehouse/views/v",
+				"--default-catalog", "analytics",
 			},
 			check: func(t *testing.T, a Args) {
 				require.NotNil(t, a.Create)
@@ -344,6 +345,7 @@ func TestArgsParsing(t *testing.T) {
 				assert.Equal(t, "prod.db", v.DefaultNamespace)
 				assert.Equal(t, "owner=analytics", v.Properties)
 				assert.Equal(t, "s3://warehouse/views/v", v.LocationURI)
+				assert.Equal(t, "analytics", v.DefaultCatalog)
 			},
 		},
 		{

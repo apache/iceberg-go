@@ -149,6 +149,7 @@ func TestRunCreateView(t *testing.T) {
 			DefaultNamespace: "prod.db",
 			Properties:       "owner=analytics",
 			LocationURI:      "s3://warehouse/views/v",
+			DefaultCatalog:   "analytics",
 		},
 	}
 
@@ -181,5 +182,6 @@ func TestRunCreateView(t *testing.T) {
 		cat.createViewCfg.Properties)
 
 	assert.Equal(t, "View prod.db.v created successfully", out.lastText)
+	assert.Equal(t, "analytics", cat.createViewVersion.DefaultCatalog)
 	assert.NoError(t, out.lastErr)
 }
