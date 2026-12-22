@@ -121,6 +121,7 @@ type CreateViewCmd struct {
 	DefaultNamespace string `arg:"--default-namespace" help:"default namespace for the view"`
 	Properties       string `arg:"--properties" help:"view properties as key=value pairs"`
 	LocationURI      string `arg:"--location-uri" help:"location URI for the view"`
+	DefaultCatalog   string `arg:"--default-catalog" help:"default catalog for resolving references in the view SQL"`
 }
 
 type CreateCmd struct {
@@ -634,6 +635,12 @@ func runCreate(ctx context.Context, output Output, cat catalog.Catalog, cmd *Cre
 			opts = append(opts, catalog.WithViewProperties(props))
 		}
 
+		var versionOpts []view.VersionOpt
+
+		if vw.DefaultCatalog != "" {
+			versionOpts = append(versionOpts, view.WithDefaultViewCatalog(vw.DefaultCatalog))
+		}
+
 		version, err := view.NewVersionFromSQL(
 			view.InitialVersionID,
 			schema.ID,
@@ -642,6 +649,7 @@ func runCreate(ctx context.Context, output Output, cat catalog.Catalog, cmd *Cre
 				Dialect: vw.Dialect,
 			},
 			catalog.ToIdentifier(vw.DefaultNamespace),
+			versionOpts...,
 		)
 		if err != nil {
 			output.Error(fmt.Errorf("failed to create view version: %w", err))

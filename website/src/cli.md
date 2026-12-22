@@ -161,6 +161,54 @@ Drop a table or namespace with `iceberg drop table` or
 `iceberg properties get|set|remove` to work with table or namespace
 properties. Each command accepts `--help`.
 
+### Views
+
+The CLI supports creating, listing, describing, and dropping views on catalogs that implement the optional `ViewCatalog` capability.
+
+**Create a view**
+
+```sh
+iceberg create view my_db.daily_events \
+  --schema '[{"id":1,"name":"event_date","type":"date","required":false}]' \
+  --sql 'SELECT event_date FROM my_db.events' \
+  --dialect spark \
+  --default-namespace my_db
+```
+
+The following options are available:
+
+| Flag | Description |
+|---|---|
+| `--schema` | View schema as a JSON array of fields (required) |
+| `--sql` | SQL query defining the view (required) |
+| `--dialect` | SQL dialect of the view definition (required) |
+| `--default-namespace` | Default namespace for resolving references |
+| `--default-catalog` | Default catalog for resolving references; unset by default |
+| `--properties` | View properties as key=value pairs |
+| `--location-uri` | Location URI for the view |
+
+**List views**
+
+```sh
+iceberg list --views my_db
+```
+
+**Describe a view**
+
+```sh
+iceberg describe view my_db.daily_events
+```
+
+**Drop a view**
+
+```sh
+iceberg drop view my_db.daily_events
+```
+
+View descriptions support both text and JSON output through `--output text` and `--output json`.
+
+Catalogs that do not implement `ViewCatalog` return an explicit unsupported-operation error.
+
 ## Inspecting tables
 
 ### `info` — single-screen summary
