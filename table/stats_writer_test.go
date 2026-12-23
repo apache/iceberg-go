@@ -180,9 +180,11 @@ func TestWriteStatisticsNoSnapshot(t *testing.T) {
 }
 
 func TestWriteStatisticsNoColumns(t *testing.T) {
-	// The only column is of type unknown, which the default column set skips.
+	// The default column set skips unknown and list columns. The list is here
+	// because a table with only unknown columns cannot be written.
 	sc := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "v", Type: iceberg.PrimitiveTypes.Unknown},
+		iceberg.NestedField{ID: 2, Name: "l", Type: iceberg.NewListType(3, iceberg.PrimitiveTypes.Int32, false)},
 	)
 	tbl, ctx := newNDVTable(t, "stats_write_no_columns", sc, iceberg.Properties{table.PropertyFormatVersion: "3"})
 	tbl = appendNDVRows(t, ctx, tbl, []string{`{"v": null}`})
