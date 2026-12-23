@@ -38,9 +38,11 @@ import (
 type txOp = func(*Transaction) error
 
 func localFSLoader(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
+
 func setRef(name string, snap int64, typ RefType) func(*MetadataBuilder) error {
 	return func(b *MetadataBuilder) error { return b.SetSnapshotRef(name, snap, typ) }
 }
+
 func expireNoGC(t *testing.T, tx *Transaction) error {
 	return tx.ExpireSnapshots(t.Context(), WithRetainLast(5), WithPostCommit(false))
 }
@@ -61,6 +63,7 @@ func buildPeerMeta(t *testing.T, base Metadata, edit func(*MetadataBuilder) erro
 	require.NoError(t, edit(b))
 	m, err := b.Build()
 	require.NoError(t, err)
+
 	return m
 }
 
@@ -79,6 +82,7 @@ func (c *localRejectCatalog) CommitTable(_ context.Context, _ Identifier, reqs [
 	if err == nil {
 		c.metadata = meta
 	}
+
 	return meta, "", err
 }
 
@@ -98,6 +102,7 @@ func newExpiryFixture(t *testing.T, maxRefAge time.Duration) Metadata {
 	require.NoError(t, errors.Join(b.AddSnapshot(mk(100, 1, oldTs, nil)), b.SetSnapshotRef("dev", 100, BranchRef), b.AddSnapshot(mk(200, 2, freshTs, new(int64(100)))), b.SetSnapshotRef(MainBranch, 200, BranchRef), b.SetSnapshotRef("release", 100, TagRef), b.AddSnapshot(mk(300, 3, freshTs+1000, new(int64(200))))))
 	out, err := b.Build()
 	require.NoError(t, err)
+
 	return out
 }
 
@@ -108,6 +113,7 @@ func stageSnap(t *testing.T, base Metadata, tx *Transaction, branch string, id, 
 	add.rebuildManifestList = func(_ context.Context, fresh Metadata, head *Snapshot, _ iceio.WriteFileIO, _ int) (*Snapshot, error) {
 		rebuilt := *snap
 		rebuilt.ParentSnapshotID, rebuilt.SequenceNumber = &head.SnapshotID, fresh.LastSequenceNumber()+1
+
 		return &rebuilt, nil
 	}
 	require.NoError(t, tx.apply([]Update{add, tx.meta.NewRetainingSnapshotRefUpdate(branch, snap.SnapshotID, BranchRef)}, []Requirement{AssertRefSnapshotID(branch, tx.baseRefSnapshotID(branch))}))
@@ -297,7 +303,11 @@ func TestTagValidationAndLifecycle(t *testing.T) {
 			tx := rtbl.NewTransaction()
 			entered, proceed, errCh := make(chan struct{}), make(chan struct{}), make(chan error, 1)
 			var once sync.Once
-			pause := TagOption(func(*tagConfig) error { once.Do(func() { close(entered); <-proceed }); return nil })
+			pause := TagOption(func(*tagConfig) error {
+				once.Do(func() { close(entered); <-proceed })
+
+				return nil
+			})
 			go func() { errCh <- tc.paused(tx, pause) }()
 			<-entered
 			require.NoError(t, tc.winner(tx))
@@ -423,6 +433,7 @@ func TestTagHistoryReloadAndStagedPinning(t *testing.T) {
 				require.ErrorIs(t, err, tc.wantErr)
 				assert.Equal(t, tc.wantErr2 != nil, errors.Is(err, tc.wantErr2))
 				assert.ErrorContains(t, err, tc.wantMsg)
+
 				return
 			}
 			require.NoError(t, err)
@@ -449,12 +460,13 @@ func TestTagHistoryReloadAndStagedPinning(t *testing.T) {
 			tx, err := tbl.NewTransactionOnBranch(tc.branch)
 			require.NoError(t, err)
 			stageSnap(t, base, tx, tc.branch, 1001, 100)
-			if tc.mode == 1 {
+			switch tc.mode {
+			case 1:
 				stageSnap(t, base, tx, tc.branch, 1002, 1001)
-			} else if tc.mode == 2 {
+			case 2:
 				require.NoError(t, tx.RenameBranch("qa", "qa2"))
 				stageSnap(t, base, tx, "qa", 1002, 100)
-			} else if tc.mode == 3 {
+			case 3:
 				require.NoError(t, tx.ReplaceBranch("dev", 900))
 				stageSnap(t, base, tx, "dev", 1002, 900)
 			}
@@ -466,6 +478,7 @@ func TestTagHistoryReloadAndStagedPinning(t *testing.T) {
 				require.NoError(t, err)
 				assert.Equal(t, int64(900), committed.CurrentSnapshot().SnapshotID)
 				requireTagRef(t, committed.Metadata(), "v-rebased", 1002, nil)
+
 				return
 			}
 			require.ErrorIs(t, err, ErrTransactionUnusable)
@@ -523,6 +536,7 @@ func TestTagWithExpireSnapshots(t *testing.T) {
 				} else {
 					requireTagRef(t, cat.metadata, "release", 100, nil)
 				}
+
 				return
 			}
 			require.NoError(t, err)
