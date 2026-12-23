@@ -250,6 +250,9 @@
 <h3 id="unreleased-compatibility-notes"><a class="header" href="#unreleased-compatibility-notes">Unreleased compatibility notes</a></h3>
 <ul>
 <li>
+<p><strong>Table metadata validates <code>unknown</code> fields on load.</strong> Every schema, including historical schemas, must use optional <code>unknown</code> fields with null defaults. Older releases could load other definitions; these now return <code>ErrInvalidSchema</code>. To recover, back up the metadata, make the affected fields optional and their defaults null in a corrected copy, and atomically point the catalog at that copy. The original metadata file stays unchanged.</p>
+</li>
+<li>
 <p><strong>REST commits with lost responses.</strong> Transport failures after a request write now match both <code>rest.ErrCommitStateUnknown</code> and <code>rest.ErrRESTError</code> for table commits, table updates and transactions. This includes a failed retry dial after an earlier write. Pre-write authentication, signing and first-dial failures keep their original errors. A <code>200</code> response is also unknown if the body cannot be read or decoded as a single JSON value. An empty body is valid for transactions only. Table metadata parse errors keep their existing behavior.</p>
 </li>
 <li>
