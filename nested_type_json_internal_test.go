@@ -31,20 +31,15 @@ import (
 // field. It walks unexported fields too, so it keeps working after #2062.
 func TestNestedTypeJSONRoundTripsEveryField(t *testing.T) {
 	t.Run("StructType", func(t *testing.T) {
-		requireJSONRoundTripsEveryField(t, StructType{fields: []NestedField{
+		requireJSONRoundTripsEveryField(t, newStructType([]NestedField{
 			{ID: 1, Name: "a", Type: PrimitiveTypes.Int32, Required: true},
-		}})
+		}))
 	})
 	t.Run("ListType", func(t *testing.T) {
-		requireJSONRoundTripsEveryField(t, ListType{
-			elementID: 1, element: PrimitiveTypes.String, elementRequired: true,
-		})
+		requireJSONRoundTripsEveryField(t, NewListType(1, PrimitiveTypes.String, true))
 	})
 	t.Run("MapType", func(t *testing.T) {
-		requireJSONRoundTripsEveryField(t, MapType{
-			keyID: 1, keyType: PrimitiveTypes.String,
-			valueID: 2, valueType: PrimitiveTypes.Int32, valueRequired: true,
-		})
+		requireJSONRoundTripsEveryField(t, NewMapType(1, PrimitiveTypes.String, 2, PrimitiveTypes.Int32, true))
 	})
 	t.Run("NestedField", func(t *testing.T) {
 		requireJSONRoundTripsEveryField(t, NestedField{

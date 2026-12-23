@@ -208,7 +208,9 @@ type RewriteDataFilesOptions struct {
 	// their data files was committed after the groups were planned. Zero (the
 	// default) and negative values allow unlimited failures. Failures within
 	// the bound are returned in RewriteResult.FailedGroups without making the
-	// operation return an error.
+	// operation return an error. A catalog error while refreshing the table
+	// after a failed batch stops the rewrite and is returned regardless of
+	// this bound.
 	MaxFailedCommits int
 
 	// SnapshotProps are added to the rewrite snapshot's summary.
@@ -783,7 +785,8 @@ func executeCompactionGroup(ctx context.Context, tbl *Table, branch string, grou
 // file in the batch before they are removed. A later batch can fail without
 // rolling back snapshots already committed for earlier batches. Each batch is
 // also checked against every delete committed since the groups were planned,
-// since an earlier batch's retry can make those snapshots part of its base.
+// since an earlier batch's retry or post-conflict refresh can make those
+// snapshots part of its base.
 func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []CompactionTaskGroup, opts RewriteDataFilesOptions) (*RewriteResult, error) {
 	if err := t.checkNotNil(); err != nil {
 		return nil, err
@@ -852,11 +855,11 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 		}
 
 		// The groups were planned against the starting table, but an earlier
-		// batch's refresh-and-replay retry can commit on top of peer
-		// snapshots. Those snapshots then form this batch's base, so its
-		// commit-time validator never sees them, while its planned tasks lack
-		// any delete files they added. Rewriting anyway would write the deleted
-		// rows back and then drop those deletes as dead.
+		// batch's refresh-and-replay retry or post-conflict refresh can advance
+		// current past peer snapshots. Those snapshots then form this batch's
+		// base, so its commit-time validator never sees them, while its planned
+		// tasks lack any delete files they added. Rewriting anyway would write
+		// the deleted rows back and then drop those deletes as dead.
 		if err := sincePlanning.validate(ctx, current.Metadata(), fs, batchGroups); err != nil {
 			if !errors.Is(err, ErrConflictingDeleteFiles) {
 				return result, fmt.Errorf("validate partial rewrite batch %d against its planning snapshot: %w", batchNum, err)
@@ -1001,6 +1004,15 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 			if maxFailedCommits > 0 && failedCommits > maxFailedCommits {
 				return result, fmt.Errorf("commit partial rewrite batch %d: %w (maximum failed commits reached)",
 					batchNum, err)
+			}
+
+			if batchEnd < len(pendingGroups) {
+				refreshed := *current
+				if refreshErr := refreshed.Refresh(ctx); refreshErr != nil {
+					return result, fmt.Errorf("refresh table after failed partial rewrite batch %d: %w",
+						batchNum, refreshErr)
+				}
+				current = &refreshed
 			}
 
 			continue

@@ -30,7 +30,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/compute"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
-	iceberginternal "github.com/apache/iceberg-go/internal"
 )
 
 // resolveSortKeys converts an Iceberg SortOrder into Arrow compute sort keys
@@ -131,7 +130,7 @@ func structFieldPath(fields []iceberg.NestedField, sourceID int) ([]int, bool) {
 		if f.ID == sourceID {
 			return []int{i}, true
 		}
-		st, ok := f.Type.(*iceberg.StructType)
+		st, ok := f.Type.(iceberg.StructType)
 		if !ok {
 			continue
 		}
@@ -165,7 +164,7 @@ func arrowColumnPath(fields []iceberg.NestedField, schemaPath []int, sc *arrow.S
 		}
 		path[depth] = candidates[0]
 		leaf = st.Field(candidates[0])
-		if st, ok := f.Type.(*iceberg.StructType); ok {
+		if st, ok := f.Type.(iceberg.StructType); ok {
 			levelFields = st.Fields()
 		}
 	}
@@ -179,7 +178,7 @@ func columnPathName(fields []iceberg.NestedField, schemaPath []int) string {
 	for depth, idx := range schemaPath {
 		f := fields[idx]
 		names[depth] = f.Name
-		if st, ok := f.Type.(*iceberg.StructType); ok {
+		if st, ok := f.Type.(iceberg.StructType); ok {
 			fields = st.Fields()
 		}
 	}
@@ -217,7 +216,7 @@ type nestedSortKeys struct {
 // reported by the first sortRecordBatch, not here. Extension sources are
 // sorted by their storage.
 func newNestedSortKeys(order SortOrder, schema *iceberg.Schema, sc *arrow.Schema) (nestedSortKeys, error) {
-	fields := schema.FieldsRef(iceberginternal.SchemaRef{})
+	fields := schema.Fields()
 	keys := nestedSortKeys{fields: make([]nestedSortKey, 0, order.Len())}
 	hoisted := make([]arrow.Field, 0, order.Len())
 	for _, field := range order.fields {

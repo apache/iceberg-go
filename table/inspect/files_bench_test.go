@@ -61,7 +61,7 @@ func benchmarkInspectContentFiles(
 	b *testing.B,
 	fieldCount int,
 	fileCount int,
-) (*iceberg.StructType, []iceberg.DataFile) {
+) (iceberg.StructType, []iceberg.DataFile) {
 	b.Helper()
 
 	schemaFields := make([]iceberg.NestedField, fieldCount)

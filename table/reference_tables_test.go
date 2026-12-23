@@ -206,7 +206,7 @@ func expectedReferenceValue(typ iceberg.Type, v any) (any, error) {
 		}
 
 		return ts.UnixMicro(), nil
-	case *iceberg.StructType:
+	case iceberg.StructType:
 		obj, ok := v.(map[string]any)
 		if !ok {
 			return nil, fmt.Errorf("struct must be a JSON object, got %v", v)
@@ -229,7 +229,7 @@ func expectedReferenceValue(typ iceberg.Type, v any) (any, error) {
 		}
 
 		return out, nil
-	case *iceberg.ListType:
+	case iceberg.ListType:
 		elems, ok := v.([]any)
 		if !ok {
 			return nil, fmt.Errorf("list must be a JSON array, got %v", v)
@@ -244,7 +244,7 @@ func expectedReferenceValue(typ iceberg.Type, v any) (any, error) {
 		}
 
 		return out, nil
-	case *iceberg.MapType:
+	case iceberg.MapType:
 		obj, ok := v.(map[string]any)
 		if !ok {
 			return nil, fmt.Errorf("map must be a JSON object, got %v", v)
@@ -349,7 +349,7 @@ func arrowReferenceValue(typ iceberg.Type, arr arrow.Array, i int) (any, error) 
 		}
 
 		return a.Value(i).ToTime(dt.Unit).UnixMicro(), nil
-	case *iceberg.StructType:
+	case iceberg.StructType:
 		a, ok := arr.(*array.Struct)
 		if !ok || a.NumField() != typ.NumFields() {
 			return nil, fmt.Errorf("struct read as %s", arr.DataType())
@@ -364,7 +364,7 @@ func arrowReferenceValue(typ iceberg.Type, arr arrow.Array, i int) (any, error) 
 		}
 
 		return out, nil
-	case *iceberg.MapType:
+	case iceberg.MapType:
 		a, ok := arr.(*array.Map)
 		if !ok {
 			return nil, fmt.Errorf("map read as %s", arr.DataType())
@@ -384,7 +384,7 @@ func arrowReferenceValue(typ iceberg.Type, arr arrow.Array, i int) (any, error) 
 		}
 
 		return sortReferencePairs(pairs)
-	case *iceberg.ListType:
+	case iceberg.ListType:
 		a, ok := arr.(array.ListLike)
 		if !ok {
 			return nil, fmt.Errorf("list read as %s", arr.DataType())

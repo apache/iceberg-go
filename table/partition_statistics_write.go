@@ -42,7 +42,7 @@ import (
 // current spec's partition type. Optional delete metrics are omitted in v1.
 //
 // https://iceberg.apache.org/spec/#partition-statistics-file
-func PartitionStatisticsSchemaV1(partitionType *iceberg.StructType) *iceberg.Schema {
+func PartitionStatisticsSchemaV1(partitionType iceberg.StructType) *iceberg.Schema {
 	return iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "partition", Type: partitionType, Required: true},
 		iceberg.NestedField{ID: 2, Name: "spec_id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
@@ -57,11 +57,11 @@ func PartitionStatisticsSchemaV1(partitionType *iceberg.StructType) *iceberg.Sch
 // format v1, v2, or v3. partitionType is the unified type across all specs.
 // V2 includes optional delete metrics; V3 requires them and adds dv_count.
 // V2 and V3 include optional last-updated fields.
-func PartitionStatisticsSchema(partitionType *iceberg.StructType, formatVersion int) (*iceberg.Schema, error) {
+func PartitionStatisticsSchema(partitionType iceberg.StructType, formatVersion int) (*iceberg.Schema, error) {
 	if formatVersion < 1 || formatVersion > 3 {
 		return nil, fmt.Errorf("%w: partition statistics schema requires format version 1, 2, or 3", iceberg.ErrInvalidArgument)
 	}
-	if partitionType == nil || partitionType.NumFields() == 0 {
+	if partitionType.NumFields() == 0 {
 		return nil, fmt.Errorf("%w: partition statistics require a nonempty partition type", iceberg.ErrInvalidArgument)
 	}
 	base := PartitionStatisticsSchemaV1(partitionType)
@@ -176,7 +176,7 @@ func (t *Transaction) ComputePartitionStatistics(ctx context.Context) (*Partitio
 	if err != nil {
 		return nil, fmt.Errorf("partition statistics: %w", err)
 	}
-	if partitionType == nil || partitionType.NumFields() == 0 {
+	if partitionType.NumFields() == 0 {
 		return nil, fmt.Errorf("%w: partition statistics for unpartitioned tables",
 			iceberg.ErrNotImplemented)
 	}
@@ -317,7 +317,7 @@ func collectPartitionStatistics(
 	ctx context.Context,
 	fs iceio.IO,
 	snapshot Snapshot,
-	partitionType *iceberg.StructType,
+	partitionType iceberg.StructType,
 	specs []iceberg.PartitionSpec,
 	formatVersion int,
 	snapshotTimes map[int64]int64,
@@ -613,7 +613,7 @@ func validatePartitionStatisticsTuple(spec iceberg.PartitionSpec, path string, v
 // sortPartitionStatistics obeys the spec's NULL FIRST tuple ordering, not the
 // text ordering of the inspect partitions table (where "10" sorts before "2").
 // A spec ID only breaks equal tuple ties; it is not the primary sort key.
-func sortPartitionStatistics(rows []*tblutils.PartitionAggregate, partitionType *iceberg.StructType) error {
+func sortPartitionStatistics(rows []*tblutils.PartitionAggregate, partitionType iceberg.StructType) error {
 	// Collection already validates each partition value before using it as
 	// an aggregate key. Do not repeat that validation for every output row.
 	var sortErr error
@@ -790,7 +790,7 @@ func writePartitionStatisticsParquet(
 	ctx context.Context,
 	fs iceio.WriteFileIO,
 	path string,
-	partitionType *iceberg.StructType,
+	partitionType iceberg.StructType,
 	rows []*tblutils.PartitionAggregate,
 	formatVersion int,
 ) (_ int64, err error) {
