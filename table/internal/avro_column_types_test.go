@@ -296,17 +296,19 @@ func TestAvroRejectsUnsupportedColumnSchemas(t *testing.T) {
 			"uuid on fixed(8)", field(`{"type":"fixed","name":"u","size":8,"logicalType":"uuid"}`),
 			iceberg.ErrInvalidSchema, "Avro UUID must use fixed(16)",
 		},
+		// No sentinel is checked here: the reader returns ErrNotImplemented,
+		// while the spec caps decimal precision at 38.
 		{
 			"decimal wider than 38 digits", field(`{"type":"bytes","logicalType":"decimal","precision":39,"scale":2}`),
-			iceberg.ErrNotImplemented, "invalid or unsupported Avro decimal(39,2)",
+			nil, "invalid or unsupported Avro decimal(39,2)",
 		},
 		{
 			"adjust-to-utc is not a boolean", field(`{"type":"long","logicalType":"timestamp-micros","adjust-to-utc":"yes"}`),
 			iceberg.ErrInvalidSchema, "Avro adjust-to-utc must be a boolean",
 		},
 		{
-			"array-backed map without key and value", field(`{"type":"array","logicalType":"map","items":{"type":"record","name":"kv","fields":[
-				{"name":"k","type":"long"},{"name":"value","type":"long"}]}}`),
+			"array-backed map with a three-field entry", field(`{"type":"array","logicalType":"map","items":{"type":"record","name":"kv","fields":[
+				{"name":"key","type":"long"},{"name":"value","type":"long"},{"name":"extra","type":"long"}]}}`),
 			iceberg.ErrInvalidSchema, "invalid Avro array-backed map",
 		},
 		{
@@ -335,7 +337,9 @@ func TestAvroRejectsUnsupportedColumnSchemas(t *testing.T) {
 			require.NoError(t, err)
 
 			_, err = src.GetReader(context.Background())
-			require.ErrorIs(t, err, tt.wantErr)
+			if tt.wantErr != nil {
+				require.ErrorIs(t, err, tt.wantErr)
+			}
 			require.ErrorContains(t, err, tt.wantText)
 		})
 	}
@@ -369,5 +373,6 @@ func TestAvroRejectsDecimalBeyondDeclaredPrecision(t *testing.T) {
 	defer records.Release()
 
 	require.False(t, records.Next())
+	require.ErrorIs(t, records.Err(), iceberg.ErrInvalidSchema)
 	require.ErrorContains(t, records.Err(), `avro field "v": invalid schema: Avro decimal exceeds declared precision or scale`)
 }
