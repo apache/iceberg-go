@@ -29,6 +29,7 @@ import (
 	"log/slog"
 	"maps"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"runtime"
 	"slices"
@@ -632,6 +633,18 @@ func doPost[Payload, Result any](ctx context.Context, baseURI *url.URL, path []s
 		return ret, err
 	}
 
+	// A retry can fail to dial after an earlier attempt wrote the commit.
+	// Track writes across both transport retries and keyed resends.
+	var written atomic.Bool
+	if cfg.commit {
+		if err := ctx.Err(); err != nil {
+			return ret, err
+		}
+		ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+			WroteRequest: func(httptrace.WroteRequestInfo) { written.Store(true) },
+		})
+	}
+
 	ctx = withSuppressedHeadersCtx(ctx, cfg.suppressHeaders)
 	rsp, err = send(ctx, cl, kc, &cfg, override, func() (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, uri, bytes.NewReader(data))
@@ -642,6 +655,10 @@ func doPost[Payload, Result any](ctx context.Context, baseURI *url.URL, path []s
 		return req, err
 	})
 	if err != nil {
+		if written.Load() && !errors.Is(err, ErrCommitStateUnknown) {
+			return ret, fmt.Errorf("%w: %w", ErrCommitStateUnknown, err)
+		}
+
 		return ret, err
 	}
 	defer func() {
@@ -657,16 +674,13 @@ func doPost[Payload, Result any](ctx context.Context, baseURI *url.URL, path []s
 		return ret, handleNon200(rsp, override, cfg.errorTypeOverride)
 	}
 
-	if rsp.ContentLength == 0 {
-		if cfg.requireBody {
-			return ret, fmt.Errorf("%w: empty response body on %s %s", ErrRESTError, rsp.Request.Method, rsp.Request.URL.Path)
-		}
-
-		return ret, err
+	if rsp.ContentLength != 0 {
+		err = decodeJSONResponse(rsp.Body, &ret)
+	} else if cfg.requireBody {
+		err = fmt.Errorf("%w: empty response body on %s %s", ErrRESTError, rsp.Request.Method, rsp.Request.URL.Path)
 	}
-
-	if err = decodeJSONResponse(rsp.Body, &ret); err != nil {
-		return ret, err
+	if cfg.commit && err != nil {
+		return ret, fmt.Errorf("%w: %w", ErrCommitStateUnknown, err)
 	}
 
 	return ret, err
@@ -1905,7 +1919,7 @@ func (r *Catalog) CommitTable(ctx context.Context, ident table.Identifier, requi
 
 	ret, err := doPost[payload, commitTableResponse](ctx, r.baseURI, path,
 		payload{Identifier: restIdentifier, Requirements: requirements, Updates: updates}, r.cl,
-		commitStatusErrors, r.mutationHeaders(), withCommitState())
+		commitStatusErrors, r.mutationHeaders(), withCommitState(), requireBody())
 	if err != nil {
 		return nil, "", err
 	}
@@ -2135,7 +2149,7 @@ func (r *Catalog) UpdateTable(ctx context.Context, ident table.Identifier, requi
 
 	ret, err := doPost[payload, commitTableResponse](ctx, r.baseURI, path,
 		payload{Identifier: restIdentifier, Requirements: requirements, Updates: updates}, r.cl,
-		commitStatusErrors, r.mutationHeaders(), withCommitState())
+		commitStatusErrors, r.mutationHeaders(), withCommitState(), requireBody())
 	if err != nil {
 		return nil, err
 	}
