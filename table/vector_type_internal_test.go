@@ -18,6 +18,7 @@
 package table
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/apache/iceberg-go"
@@ -34,16 +35,28 @@ func vectorTypeForTest(t *testing.T) iceberg.VectorType {
 	return typ
 }
 
+// vectorTypeFormsForTest returns the vector type as a value and as a pointer.
+// Both implement iceberg.Type, and a schema keeps whichever it was given.
+func vectorTypeFormsForTest(t *testing.T) []iceberg.Type {
+	t.Helper()
+
+	typ := vectorTypeForTest(t)
+
+	return []iceberg.Type{typ, &typ}
+}
+
 func TestVectorSchemaRequiresFormatVersion4(t *testing.T) {
-	sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "emb", Type: vectorTypeForTest(t)})
+	for _, typ := range vectorTypeFormsForTest(t) {
+		sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "emb", Type: typ})
 
-	for _, version := range []int{1, 2, 3} {
-		err := checkSchemaCompatibility(sc, version)
-		require.ErrorIs(t, err, iceberg.ErrInvalidSchema, "v%d", version)
-		require.ErrorContains(t, err, "vector(float32, 4) is not supported until v4", "v%d", version)
+		for _, version := range []int{1, 2, 3} {
+			err := checkSchemaCompatibility(sc, version)
+			require.ErrorIs(t, err, iceberg.ErrInvalidSchema, "%T v%d", typ, version)
+			require.ErrorContains(t, err, "vector(float32, 4) is not supported until v4", "%T v%d", typ, version)
+		}
+
+		require.NoError(t, checkSchemaCompatibility(sc, 4), "%T", typ)
 	}
-
-	require.NoError(t, checkSchemaCompatibility(sc, 4))
 }
 
 func TestVectorSchemaRequiresFormatVersion4WhenNested(t *testing.T) {
@@ -58,15 +71,21 @@ func TestVectorSchemaRequiresFormatVersion4WhenNested(t *testing.T) {
 func TestVectorDefaultsMustBeNull(t *testing.T) {
 	def := "x"
 
-	t.Run("initial-default", func(t *testing.T) {
-		sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "emb", Type: vectorTypeForTest(t), InitialDefault: &def})
-		require.ErrorContains(t, checkSchemaCompatibility(sc, 4), "vector(float32, 4) type field 'emb' (id: 1) must have null initial-default")
-	})
+	for _, typ := range vectorTypeFormsForTest(t) {
+		t.Run(fmt.Sprintf("initial-default %T", typ), func(t *testing.T) {
+			sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "emb", Type: typ, InitialDefault: &def})
+			err := checkSchemaCompatibility(sc, 4)
+			require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+			require.ErrorContains(t, err, "vector(float32, 4) type field 'emb' (id: 1) must have null initial-default")
+		})
 
-	t.Run("write-default", func(t *testing.T) {
-		sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "emb", Type: vectorTypeForTest(t), WriteDefault: &def})
-		require.ErrorContains(t, checkSchemaCompatibility(sc, 4), "vector(float32, 4) type field 'emb' (id: 1) must have null write-default")
-	})
+		t.Run(fmt.Sprintf("write-default %T", typ), func(t *testing.T) {
+			sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "emb", Type: typ, WriteDefault: &def})
+			err := checkSchemaCompatibility(sc, 4)
+			require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+			require.ErrorContains(t, err, "vector(float32, 4) type field 'emb' (id: 1) must have null write-default")
+		})
+	}
 }
 
 func TestVectorNonNullDefaultRefusedInsideStruct(t *testing.T) {
@@ -93,7 +112,9 @@ func TestVectorColumnNotSketchable(t *testing.T) {
 }
 
 func TestVectorAddColumnRefusesDefault(t *testing.T) {
-	u := &UpdateSchema{}
-	err := u.addColumn([]string{"emb"}, vectorTypeForTest(t), "", false, iceberg.NewLiteral("x"))
-	require.ErrorContains(t, err, "default values are not supported for vector(float32, 4)")
+	for _, typ := range vectorTypeFormsForTest(t) {
+		u := &UpdateSchema{}
+		err := u.addColumn([]string{"emb"}, typ, "", false, iceberg.NewLiteral("x"))
+		require.ErrorContains(t, err, "default values are not supported for vector(float32, 4)", "%T", typ)
+	}
 }

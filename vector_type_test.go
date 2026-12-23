@@ -97,7 +97,7 @@ func TestVectorTypeUnmarshalRejectsInvalidStrings(t *testing.T) {
 		{"unknown element", `"vector(decimal, 4)"`},
 		{"field type name int", `"vector(int, 4)"`},
 		{"field type name double", `"vector(double, 4)"`},
-		{"wrong case element", `"vector(Float32, 4)"`},
+		{"trailing text", `"vector(float32, 4)x"`},
 		{"missing dimension", `"vector(float32)"`},
 		{"missing parameters", `"vector"`},
 		{"extra parameter", `"vector(float32, 4, 5)"`},
@@ -113,10 +113,34 @@ func TestVectorTypeUnmarshalRejectsInvalidStrings(t *testing.T) {
 	}
 }
 
-func TestVectorTypeUnmarshalAcceptsWhitespace(t *testing.T) {
-	var got iceberg.NestedField
-	require.NoError(t, json.Unmarshal([]byte(`{"id":1,"name":"v","required":false,"type":"vector( int8 ,  3 )"}`), &got))
-	assert.Equal(t, "vector(int8, 3)", got.Type.String())
+// The inputs are the ones Java's TestTypes.fromTypeName accepts: "vector" and
+// the element type name in any case, and whitespace around the parameters.
+// The type is always written in lower case.
+func TestVectorTypeUnmarshalAcceptsAnyCaseAndWhitespace(t *testing.T) {
+	tests := []struct {
+		json string
+		want string
+	}{
+		{`"vector( int8 ,  3 )"`, "vector(int8, 3)"},
+		{`"vector( float64 , 1536 )"`, "vector(float64, 1536)"},
+		{`"Vector(Float32, 3)"`, "vector(float32, 3)"},
+		{`"VECTOR(float32, 3)"`, "vector(float32, 3)"},
+		{`"vector(INT8, 16)"`, "vector(int8, 16)"},
+		{`"vector(Int16, 64)"`, "vector(int16, 64)"},
+		{`"vector(Float16, 32)"`, "vector(float16, 32)"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.json, func(t *testing.T) {
+			var got iceberg.NestedField
+			require.NoError(t, json.Unmarshal([]byte(`{"id":1,"name":"v","required":false,"type":`+tt.json+`}`), &got))
+			assert.Equal(t, tt.want, got.Type.String())
+
+			data, err := json.Marshal(got)
+			require.NoError(t, err)
+			assert.JSONEq(t, `{"id":1,"name":"v","required":false,"type":"`+tt.want+`"}`, string(data))
+		})
+	}
 }
 
 func TestVectorElementTypeNameIsNotAFieldType(t *testing.T) {

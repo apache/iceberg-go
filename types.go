@@ -40,7 +40,7 @@ var (
 	decimalRegex   = regexp.MustCompile(`^decimal\(\s*(\d+)\s*,\s*(\d+)\s*\)$`)
 	geometryRegex  = regexp.MustCompile(`(?i)^geometry\s*(?:\(\s*([^),]+?)\s*\))?$`)
 	geographyRegex = regexp.MustCompile(`(?i)^geography\s*(?:\(\s*([^\s,)]+)\s*(?:,\s*(\w+)\s*)?\))?$`)
-	vectorRegex    = regexp.MustCompile(`^vector\(\s*(\w+)\s*,\s*(\d+)\s*\)$`)
+	vectorRegex    = regexp.MustCompile(`(?i)^vector\(\s*(\w+)\s*,\s*(\d+)\s*\)$`)
 )
 
 type Properties map[string]string
@@ -229,7 +229,9 @@ func (t *typeIFace) UnmarshalJSON(b []byte) error {
 				}
 
 				t.Type = DecimalType{precision: prec, scale: scale}
-			case strings.HasPrefix(typename, "vector"):
+			// Java reads "vector" and the element type name in any case
+			// (Types.fromTypeName) and writes both in lower case; so does this.
+			case strings.HasPrefix(strings.ToLower(typename), "vector"):
 				matches := vectorRegex.FindStringSubmatch(typename)
 				if len(matches) != 3 {
 					return fmt.Errorf("%w: %s", ErrInvalidTypeString, typename)
@@ -240,7 +242,7 @@ func (t *typeIFace) UnmarshalJSON(b []byte) error {
 					return fmt.Errorf("%w: invalid vector dimension %q: %v", ErrInvalidTypeString, matches[2], err)
 				}
 
-				vec, err := VectorTypeOf(VectorElementType(matches[1]), dim)
+				vec, err := VectorTypeOf(VectorElementType(strings.ToLower(matches[1])), dim)
 				if err != nil {
 					return fmt.Errorf("%w: %w", ErrInvalidTypeString, err)
 				}
@@ -1718,7 +1720,8 @@ type VectorType struct {
 
 // VectorTypeOf returns vector(element, dimension). It returns
 // ErrInvalidArgument if the element type is not one of the spec's seven
-// element types or the dimension is not positive.
+// element types or the dimension is not positive. Element type names are
+// lower case here; only the type string parser accepts other cases.
 func VectorTypeOf(element VectorElementType, dimension int) (VectorType, error) {
 	if !element.IsValid() {
 		return VectorType{}, fmt.Errorf("%w: invalid vector element type %q", ErrInvalidArgument, string(element))
