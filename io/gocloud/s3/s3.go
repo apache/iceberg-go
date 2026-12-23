@@ -156,6 +156,7 @@ func configureS3HTTPClient(base aws.HTTPClient, props map[string]string) (aws.HT
 	}
 }
 
+//nolint:staticcheck // SA1019: reject deprecated Transport.Dial and DialTLS hooks explicitly
 func validateTransportForConnectTimeout(tr *http.Transport) error {
 	if tr.DialContext == nil && tr.Dial != nil {
 		return errors.New("cannot apply s3.connect-timeout to HTTP transport with deprecated Dial hook")

@@ -209,6 +209,7 @@ func TestResolveS3AWSConfigCredentialPrecedence(t *testing.T) {
 
 	// Deprecated Dial and DialTLS hooks are rejected when s3.connect-timeout is set,
 	// but remain allowed for proxy-only overrides.
+	//nolint:staticcheck // SA1019: intentionally exercise deprecated Transport.Dial and DialTLS hooks
 	t.Run("deprecated Dial and DialTLS hooks rejected with connect timeout", func(t *testing.T) {
 		t.Parallel()
 		legacyDial := func(_, _ string) (net.Conn, error) { return nil, errors.New("legacy dial") }
