@@ -381,6 +381,9 @@
 <p><strong><code>RowDelta.Commit</code> can be called once per builder.</strong> A second <code>Commit</code> on the same <code>RowDelta</code> now returns an error wrapping <code>table.ErrInvalidOperation</code> and stages nothing, even if the first call failed, as <code>RewriteFiles.Commit</code> does. Previously, calling <code>Commit</code> again after a failed first call could succeed, and calling it again after a successful one staged the builder's files a second time. Create a new builder with <code>Transaction.NewRowDelta</code> for each commit.</p>
 </li>
 <li>
+<p><strong>First v3 deletion vectors preserve earlier v2 position deletes.</strong> For merge-on-read tables upgraded from format v2 to v3, the first DV for a data file now carries over positions from its applicable legacy position-delete files. Previously, newly written DVs could hide those older files and make deleted rows reappear. Existing deletes for untouched files remain in place, and an empty delete does not force a DV rewrite. Removing a superseded DV or file-scoped position-delete file makes the commit non-replayable, so a concurrent writer may cause <code>table.ErrCommitFailed</code>; reload before retrying.</p>
+</li>
+<li>
 <p><strong>Data-file replacements now reject concurrent deletes.</strong> Commits staged through <code>ReplaceDataFiles</code>, <code>ReplaceDataFilesByPath</code>, <code>ReplaceFiles</code>, or rewrite operations can return <code>table.ErrConflictingDeleteFiles</code> when a concurrent position delete targets a replaced file or any concurrent equality delete is added. Compaction on tables with streaming equality deletes may see additional conflicts.</p>
 </li>
 <li>

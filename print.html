@@ -1811,6 +1811,25 @@ callers must handle those files before retrying with a new transaction.</p>
     nil, /* snapshot props */
 )
 </code></pre>
+<p>With <code>write.delete.mode=merge-on-read</code>, format v2 writes position-delete
+files and format v3 writes deletion vectors (DVs). After a table is upgraded
+from v2 to v3, its older position-delete files remain valid. The <strong>first</strong>
+DV written for a data file carries over positions from applicable legacy
+position-delete files for that data file. Equality deletes are not folded
+into the DV and continue to apply independently. Without those earlier
+position deletes, a reader could show rows deleted before the upgrade.
+A later delete merges into the file's existing DV, so there is never more
+than one live DV for that data file.</p>
+<p>Only a file that receives <strong>newly deleted positions</strong> gets a replacement
+DV. The old DV or file-scoped position-delete files for that data file are
+superseded after the new DV is staged. Shared position-delete files may
+still be needed by other data files, so they remain live even when one
+target has a DV. A delete matching only previously deleted rows leaves
+the existing delete files and DVs unchanged.</p>
+<p>Removing an old position-delete file or DV makes the commit
+<strong>non-replayable</strong>. If another writer commits first, the operation can
+return <code>table.ErrCommitFailed</code> rather than automatically refresh and
+retry. Reload the table and perform the delete in a new transaction.</p>
 <h3 id="add-existing-files"><a class="header" href="#add-existing-files">Add existing files</a></h3>
 <p>When you already have data files (e.g. produced by another writer), register them without rewriting:</p>
 <pre><code class="language-go">txn := tbl.NewTransaction()
@@ -3536,6 +3555,9 @@ make integration-external-rest
 </li>
 <li>
 <p><strong><code>RowDelta.Commit</code> can be called once per builder.</strong> A second <code>Commit</code> on the same <code>RowDelta</code> now returns an error wrapping <code>table.ErrInvalidOperation</code> and stages nothing, even if the first call failed, as <code>RewriteFiles.Commit</code> does. Previously, calling <code>Commit</code> again after a failed first call could succeed, and calling it again after a successful one staged the builder's files a second time. Create a new builder with <code>Transaction.NewRowDelta</code> for each commit.</p>
+</li>
+<li>
+<p><strong>First v3 deletion vectors preserve earlier v2 position deletes.</strong> For merge-on-read tables upgraded from format v2 to v3, the first DV for a data file now carries over positions from its applicable legacy position-delete files. Previously, newly written DVs could hide those older files and make deleted rows reappear. Existing deletes for untouched files remain in place, and an empty delete does not force a DV rewrite. Removing a superseded DV or file-scoped position-delete file makes the commit non-replayable, so a concurrent writer may cause <code>table.ErrCommitFailed</code>; reload before retrying.</p>
 </li>
 <li>
 <p><strong>Data-file replacements now reject concurrent deletes.</strong> Commits staged through <code>ReplaceDataFiles</code>, <code>ReplaceDataFilesByPath</code>, <code>ReplaceFiles</code>, or rewrite operations can return <code>table.ErrConflictingDeleteFiles</code> when a concurrent position delete targets a replaced file or any concurrent equality delete is added. Compaction on tables with streaming equality deletes may see additional conflicts.</p>
