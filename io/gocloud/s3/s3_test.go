@@ -152,12 +152,201 @@ func TestResolveS3AWSConfigCredentialPrecedence(t *testing.T) {
 		client, ok := cfg.HTTPClient.(*awshttp.BuildableClient)
 		require.True(t, ok)
 		assert.Equal(t, int64(1<<20), client.GetTransport().MaxResponseHeaderBytes)
-		assert.Equal(t, 7*time.Second, client.GetDialer().Timeout)
 		assertProxyURL(t, client.GetTransport(), "http://proxy.example.com:8080")
 		assert.Equal(t, origTimeout, baseClient.GetDialer().Timeout, "shared buildable client dialer must not be mutated")
 		baseProxy, err := baseClient.GetTransport().Proxy(&http.Request{URL: &url.URL{Scheme: "https", Host: "s3.amazonaws.com"}})
 		require.NoError(t, err)
 		assert.NotEqual(t, "http://proxy.example.com:8080", fmt.Sprint(baseProxy), "shared buildable client proxy must not be mutated")
+	})
+
+	// Caller-supplied BuildableClient custom DialContext is preserved and wrapped with the connect timeout.
+	t.Run("buildable client custom DialContext preserved when applying connect timeout", func(t *testing.T) {
+		t.Parallel()
+		var (
+			dialCalls int
+			hasDL     bool
+			remDL     time.Duration
+		)
+		baseClient := awshttp.NewBuildableClient().WithTransportOptions(func(tr *http.Transport) {
+			tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+				dialCalls++
+				var dl time.Time
+				dl, hasDL = ctx.Deadline()
+				if hasDL {
+					remDL = time.Until(dl)
+				}
+
+				return nil, errors.New("custom buildable dial sentinel")
+			}
+		})
+		shared := &aws.Config{Region: "ctx-region", HTTPClient: baseClient}
+		cfg, err := resolveS3AWSConfig(awsconfig.NewContext(context.Background(), shared), map[string]string{
+			io.S3ProxyURI:       "http://proxy.example.com:8080",
+			io.S3ConnectTimeout: "3s",
+		})
+		require.NoError(t, err)
+		client, ok := cfg.HTTPClient.(*awshttp.BuildableClient)
+		require.True(t, ok)
+
+		assertProxyURL(t, client.GetTransport(), "http://proxy.example.com:8080")
+		_, dialErr := client.GetTransport().DialContext(context.Background(), "tcp", "example.com:443")
+		require.ErrorContains(t, dialErr, "custom buildable dial sentinel")
+		assert.Equal(t, 1, dialCalls, "custom DialContext must be invoked")
+		assert.True(t, hasDL, "wrapped DialContext must carry a deadline")
+		assert.Greater(t, remDL, time.Duration(0))
+		assert.LessOrEqual(t, remDL, 3*time.Second)
+
+		// Original caller BuildableClient must not be mutated.
+		hasDL = false
+		_, baseErr := baseClient.GetTransport().DialContext(context.Background(), "tcp", "example.com:443")
+		require.ErrorContains(t, baseErr, "custom buildable dial sentinel")
+		assert.Equal(t, 2, dialCalls)
+		assert.False(t, hasDL, "original buildable client DialContext must not be mutated")
+		baseProxy, err := baseClient.GetTransport().Proxy(&http.Request{URL: &url.URL{Scheme: "https", Host: "s3.amazonaws.com"}})
+		require.NoError(t, err)
+		assert.NotEqual(t, "http://proxy.example.com:8080", fmt.Sprint(baseProxy), "original buildable client proxy must not be mutated")
+	})
+
+	// Deprecated Dial and DialTLS hooks are rejected when s3.connect-timeout is set,
+	// but remain allowed for proxy-only overrides.
+	t.Run("deprecated Dial and DialTLS hooks rejected with connect timeout", func(t *testing.T) {
+		t.Parallel()
+		legacyDial := func(_, _ string) (net.Conn, error) { return nil, errors.New("legacy dial") }
+
+		// *http.Client with deprecated Dial.
+		_, err := resolveS3AWSConfig(
+			awsconfig.NewContext(context.Background(), &aws.Config{
+				HTTPClient: &http.Client{Transport: &http.Transport{Dial: legacyDial}},
+			}),
+			map[string]string{io.S3ConnectTimeout: "3s"},
+		)
+		require.ErrorContains(t, err, "deprecated Dial hook")
+
+		// *http.Client with deprecated DialTLS.
+		_, err = resolveS3AWSConfig(
+			awsconfig.NewContext(context.Background(), &aws.Config{
+				HTTPClient: &http.Client{Transport: &http.Transport{DialTLS: legacyDial}},
+			}),
+			map[string]string{io.S3ConnectTimeout: "3s"},
+		)
+		require.ErrorContains(t, err, "deprecated DialTLS hook")
+
+		// *awshttp.BuildableClient with deprecated Dial (nil DialContext).
+		buildableDial := awshttp.NewBuildableClient().WithTransportOptions(func(tr *http.Transport) {
+			tr.DialContext = nil
+			tr.Dial = legacyDial
+		})
+		_, err = resolveS3AWSConfig(
+			awsconfig.NewContext(context.Background(), &aws.Config{HTTPClient: buildableDial}),
+			map[string]string{io.S3ConnectTimeout: "3s"},
+		)
+		require.ErrorContains(t, err, "deprecated Dial hook")
+
+		// *awshttp.BuildableClient with deprecated DialTLS (nil DialTLSContext).
+		buildableDialTLS := awshttp.NewBuildableClient().WithTransportOptions(func(tr *http.Transport) {
+			tr.DialTLS = legacyDial
+		})
+		_, err = resolveS3AWSConfig(
+			awsconfig.NewContext(context.Background(), &aws.Config{HTTPClient: buildableDialTLS}),
+			map[string]string{io.S3ConnectTimeout: "3s"},
+		)
+		require.ErrorContains(t, err, "deprecated DialTLS hook")
+
+		// Proxy-only succeeds without dropping deprecated Dial or DialTLS hooks.
+		cfg, err := resolveS3AWSConfig(
+			awsconfig.NewContext(context.Background(), &aws.Config{
+				HTTPClient: &http.Client{Transport: &http.Transport{Dial: legacyDial, DialTLS: legacyDial}},
+			}),
+			map[string]string{io.S3ProxyURI: "http://proxy.example.com:8080"},
+		)
+		require.NoError(t, err)
+		gotTr := cfg.HTTPClient.(*http.Client).Transport.(*http.Transport)
+		assertProxyURL(t, gotTr, "http://proxy.example.com:8080")
+		assert.Nil(t, gotTr.DialContext)
+		assert.NotNil(t, gotTr.Dial)
+		assert.NotNil(t, gotTr.DialTLS)
+
+		cfg, err = resolveS3AWSConfig(
+			awsconfig.NewContext(context.Background(), &aws.Config{HTTPClient: buildableDial}),
+			map[string]string{io.S3ProxyURI: "http://proxy.example.com:8080"},
+		)
+		require.NoError(t, err)
+		gotBuildableTr := cfg.HTTPClient.(*awshttp.BuildableClient).GetTransport()
+		assertProxyURL(t, gotBuildableTr, "http://proxy.example.com:8080")
+		assert.Nil(t, gotBuildableTr.DialContext)
+		assert.NotNil(t, gotBuildableTr.Dial)
+	})
+
+	// createS3Bucket freezes BuildableClient when s3.connect-timeout is set so
+	// s3.NewFromConfig under non-legacy DefaultsMode cannot overwrite it.
+	t.Run("createS3Bucket preserves connect timeout and custom DialContext under DefaultsModeStandard", func(t *testing.T) {
+		t.Parallel()
+		bucketURL, err := url.Parse("s3://test-bucket")
+		require.NoError(t, err)
+
+		var (
+			dialCalls int
+			dialAddr  string
+			hasDL     bool
+			remDL     time.Duration
+		)
+		baseClient := awshttp.NewBuildableClient().WithTransportOptions(func(tr *http.Transport) {
+			tr.DialContext = func(ctx context.Context, _, addr string) (net.Conn, error) {
+				dialCalls++
+				dialAddr = addr
+				var dl time.Time
+				dl, hasDL = ctx.Deadline()
+				if hasDL {
+					remDL = time.Until(dl)
+				}
+
+				return nil, errors.New("defaults-mode dial sentinel")
+			}
+		})
+		shared := &aws.Config{
+			Region:       "us-east-1",
+			DefaultsMode: aws.DefaultsModeStandard,
+			HTTPClient:   baseClient,
+		}
+		bucket, s3Client, err := createS3Bucket(
+			awsconfig.NewContext(context.Background(), shared),
+			bucketURL,
+			map[string]string{
+				io.S3ProxyURI:       "http://proxy.example.com:8080",
+				io.S3ConnectTimeout: "3s",
+			},
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = bucket.Close() })
+
+		_, isBuildable := s3Client.Options().HTTPClient.(*awshttp.BuildableClient)
+		assert.False(t, isBuildable, "HTTPClient must be frozen before s3.NewFromConfig")
+
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.com", nil)
+		require.NoError(t, err)
+		_, doErr := s3Client.Options().HTTPClient.Do(req)
+		require.ErrorContains(t, doErr, "defaults-mode dial sentinel")
+		assert.Equal(t, 1, dialCalls, "custom DialContext must be preserved under DefaultsModeStandard")
+		assert.Equal(t, "proxy.example.com:8080", dialAddr, "configured proxy must be used")
+		assert.True(t, hasDL, "wrapped DialContext must carry a deadline")
+		assert.Greater(t, remDL, time.Duration(0))
+		assert.LessOrEqual(t, remDL, 3*time.Second)
+
+		// nil HTTPClient + DefaultsModeStandard + s3.connect-timeout also freezes before s3.NewFromConfig.
+		nilClientCfg := &aws.Config{
+			Region:       "us-east-1",
+			DefaultsMode: aws.DefaultsModeStandard,
+		}
+		bucket2, s3Client2, err := createS3Bucket(
+			awsconfig.NewContext(context.Background(), nilClientCfg),
+			bucketURL,
+			map[string]string{io.S3ConnectTimeout: "7s"},
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = bucket2.Close() })
+
+		_, isBuildable2 := s3Client2.Options().HTTPClient.(*awshttp.BuildableClient)
+		assert.False(t, isBuildable2, "nil-base HTTPClient with s3.connect-timeout must be frozen before s3.NewFromConfig")
 	})
 
 	// Invalid proxy or connect timeout fails even when a context config is present.
