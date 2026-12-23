@@ -66,16 +66,21 @@ func (r *stagedReplay) missingBaseRefTarget(meta Metadata) bool {
 	if r == nil || meta == nil {
 		return false
 	}
+	var stagedSnapshots map[int64]struct{}
 	for _, u := range r.updates {
 		ref, ok := u.(*setSnapshotRefUpdate)
 		if !ok || meta.SnapshotByID(ref.SnapshotID) != nil {
 			continue
 		}
-		if !slices.ContainsFunc(r.updates, func(other Update) bool {
-			add, ok := other.(*addSnapshotUpdate)
-
-			return ok && add.Snapshot != nil && add.Snapshot.SnapshotID == ref.SnapshotID
-		}) {
+		if stagedSnapshots == nil {
+			stagedSnapshots = make(map[int64]struct{})
+			for _, other := range r.updates {
+				if add, ok := other.(*addSnapshotUpdate); ok && add.Snapshot != nil {
+					stagedSnapshots[add.Snapshot.SnapshotID] = struct{}{}
+				}
+			}
+		}
+		if _, staged := stagedSnapshots[ref.SnapshotID]; !staged {
 			return true
 		}
 	}

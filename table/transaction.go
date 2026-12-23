@@ -106,6 +106,12 @@ type Transaction struct {
 
 	expirations []expirationRecord
 
+	// isPlanning marks a private planningTransaction copy; checkedRefs records
+	// ref names asserted during planning so publishPlanning only records refs
+	// checked by the current operation in t.expirations[i].laterCheckedRefs.
+	isPlanning  bool
+	checkedRefs []string
+
 	mx        sync.Mutex
 	committed bool
 
@@ -168,22 +174,104 @@ func (t *Transaction) checkNotNil() error {
 	return nil
 }
 
-func (t *Transaction) withLockedMeta(fn func(*MetadataBuilder) error) error {
+// planningTransaction returns the base metadata builder and a private
+// transaction to plan a write against. ExpireSnapshots replaces t.tbl and
+// t.meta under t.mx, so both are copied together under one hold of the lock:
+// the private transaction gets the current table and a clone of the staged
+// metadata, with its own lock. Callers publish updates staged on the private
+// transaction with publishPlanning.
+func (t *Transaction) planningTransaction() (*MetadataBuilder, *Transaction, error) {
 	if err := t.checkNotNil(); err != nil {
-		return err
+		return nil, nil, err
 	}
 	t.mx.Lock()
 	defer t.mx.Unlock()
 
 	meta, err := t.txnMeta()
 	if err != nil {
+		return nil, nil, err
+	}
+	if err := t.checkUsable(); err != nil {
+		return nil, nil, err
+	}
+
+	return meta, &Transaction{
+		tbl:        t.tbl,
+		meta:       meta.clone(),
+		branch:     t.branch,
+		reqs:       slices.Clone(t.reqs),
+		isPlanning: true,
+	}, nil
+}
+
+var errStalePlanning = errors.New("stale planning transaction")
+
+// publishPlanning merges updates, requirements, validators and replay state
+// staged on a private planning transaction into t under t.mx, then applies the
+// producer's updates atomically.
+func (t *Transaction) publishPlanning(base *MetadataBuilder, planning *Transaction, updates []Update, reqs []Requirement) error {
+	return t.publishPlanningInternal(base, planning, updates, reqs, false)
+}
+
+// publishPlanningIfUnchanged publishes planning only if t.meta has not changed
+// since planning began, returning errStalePlanning otherwise.
+func (t *Transaction) publishPlanningIfUnchanged(base *MetadataBuilder, planning *Transaction, updates []Update, reqs []Requirement) error {
+	return t.publishPlanningInternal(base, planning, updates, reqs, true)
+}
+
+func (t *Transaction) publishPlanningInternal(base *MetadataBuilder, planning *Transaction, updates []Update, reqs []Requirement, requireUnchangedBase bool) error {
+	if err := t.checkNotNil(); err != nil {
 		return err
 	}
+	checkedRefs := appendCheckedRefNames(slices.Clone(planning.checkedRefs), reqs)
+	reqs = append(slices.Clone(planning.reqs), reqs...)
+
+	t.mx.Lock()
+	defer t.mx.Unlock()
 	if err := t.checkUsable(); err != nil {
 		return err
 	}
+	if requireUnchangedBase && t.meta != base {
+		return errStalePlanning
+	}
 
-	return fn(meta)
+	updates = slices.Concat(planning.meta.updates[len(base.updates):], updates)
+	if err := t.applyLockedWithCheckedRefs(updates, reqs, checkedRefs); err != nil {
+		return err
+	}
+	t.validators = append(t.validators, planning.validators...)
+	if len(planning.pinnedRefs) > 0 {
+		if t.pinnedRefs == nil {
+			t.pinnedRefs = make(map[string]struct{}, len(planning.pinnedRefs))
+		}
+		for ref := range planning.pinnedRefs {
+			t.pinnedRefs[ref] = struct{}{}
+		}
+	}
+	t.noReplay = t.noReplay || planning.noReplay
+
+	return nil
+}
+
+// planAndPublishRefOp plans an in-memory ref operation on a private planning
+// copy and publishes it only if t.meta has not changed since planning began,
+// retrying against the fresh state on concurrent mutations.
+func (t *Transaction) planAndPublishRefOp(fn func(planning *Transaction) error) error {
+	for {
+		base, planning, err := t.planningTransaction()
+		if err != nil {
+			return err
+		}
+		if err := fn(planning); err != nil {
+			return err
+		}
+		err = t.publishPlanningIfUnchanged(base, planning, nil, nil)
+		if errors.Is(err, errStalePlanning) {
+			continue
+		}
+
+		return err
+	}
 }
 
 func (t *Transaction) apply(updates []Update, reqs []Requirement) error {
@@ -198,6 +286,11 @@ func (t *Transaction) apply(updates []Update, reqs []Requirement) error {
 
 // The caller must hold t.mx.
 func (t *Transaction) applyLocked(updates []Update, reqs []Requirement) error {
+	return t.applyLockedWithCheckedRefs(updates, reqs, appendCheckedRefNames(nil, reqs))
+}
+
+// The caller must hold t.mx.
+func (t *Transaction) applyLockedWithCheckedRefs(updates []Update, reqs []Requirement, checkedRefs []string) error {
 	meta, err := t.txnMeta()
 	if err != nil {
 		return err
@@ -216,10 +309,11 @@ func (t *Transaction) applyLocked(updates []Update, reqs []Requirement) error {
 
 	// Deduplicate requirements by semantic key, rejecting pairs that
 	// share a key but cannot both hold (see checkRequirementConflict).
-	// Only requirements actually appended are validated against the
-	// staged metadata: a deduplicated twin re-asserts base state the
-	// staged metadata has intentionally moved past, and its kept twin
-	// was validated when first added.
+	// New assert-ref-snapshot-id requirements validate against base
+	// metadata (t.tbl.metadata) so staged ref mutations such as
+	// ExpireSnapshots do not reject valid base-state assertions; other
+	// new requirements validate against staged metadata. Deduplicated
+	// twins only check for conflicts (and optional ref-type upgrades).
 	stagedReqs := t.reqs
 	if len(reqs) > 0 {
 		existing := make(map[string]int, len(t.reqs))
@@ -293,7 +387,7 @@ func (t *Transaction) applyLocked(updates []Update, reqs []Requirement) error {
 	if stagedMeta == nil {
 		if len(updates) == 0 {
 			t.reqs = stagedReqs
-			t.recordExpirationCheckedRefs(reqs)
+			t.recordCheckedRefsLocked(checkedRefs)
 
 			return nil
 		}
@@ -315,29 +409,45 @@ func (t *Transaction) applyLocked(updates []Update, reqs []Requirement) error {
 	// changes added and thus need to update the lastupdated value.
 	if prevUpdates < len(stagedMeta.updates) {
 		if prevLastUpdated == stagedMeta.lastUpdatedMS {
-			stagedMeta.lastUpdatedMS = max(stagedMeta.lastUpdatedMS, time.Now().UnixMilli())
+			stagedMeta.lastUpdatedMS = time.Now().UnixMilli()
 		}
 	}
 
 	t.reqs = stagedReqs
 	t.meta = stagedMeta
-	t.recordExpirationCheckedRefs(reqs)
+	t.recordCheckedRefsLocked(checkedRefs)
 
 	return nil
 }
 
-func (t *Transaction) recordExpirationCheckedRefs(reqs []Requirement) {
-	if len(t.expirations) == 0 || len(reqs) == 0 {
+func appendCheckedRefNames(dst []string, reqs []Requirement) []string {
+	for _, r := range reqs {
+		if a, ok := r.(*assertRefSnapshotID); ok && !slices.Contains(dst, a.Ref) {
+			dst = append(dst, a.Ref)
+		}
+	}
+
+	return dst
+}
+
+func (t *Transaction) recordCheckedRefsLocked(refs []string) {
+	if len(refs) == 0 {
 		return
 	}
-	for _, r := range reqs {
-		a, ok := r.(*assertRefSnapshotID)
-		if !ok {
-			continue
+	if t.isPlanning {
+		for _, name := range refs {
+			if !slices.Contains(t.checkedRefs, name) {
+				t.checkedRefs = append(t.checkedRefs, name)
+			}
 		}
+	}
+	if len(t.expirations) == 0 {
+		return
+	}
+	for _, name := range refs {
 		for i := range t.expirations {
-			if !slices.Contains(t.expirations[i].laterCheckedRefs, a.Ref) {
-				t.expirations[i].laterCheckedRefs = append(t.expirations[i].laterCheckedRefs, a.Ref)
+			if !slices.Contains(t.expirations[i].laterCheckedRefs, name) {
+				t.expirations[i].laterCheckedRefs = append(t.expirations[i].laterCheckedRefs, name)
 			}
 		}
 	}
@@ -350,13 +460,11 @@ func (t *Transaction) recordExpirationCheckedRefs(reqs []Requirement) {
 // from collapsing into one another.
 //
 // assert-ref-snapshot-id is special-cased to key by requirement type + ref name
-// only, deliberately ignoring the asserted snapshot id. Within a single
-// transaction the builder mutates its own ref state across operations (e.g. the
-// first append asserts main == nil, a later append asserts main == snapshot-1),
-// which would otherwise produce multiple, mutually contradictory base-state
-// assertions for the same ref against the pre-transaction metadata. Keying by
-// ref name keeps only the first assertion for each ref while still letting
-// assertions for different refs survive dedupe.
+// only, deliberately ignoring the asserted snapshot id and expected ref type.
+// Repeated base-state assertions for the same ref collapse to one (rejecting
+// conflicting snapshot IDs or ref types in checkRequirementConflict and
+// upgrading untyped assertions to typed ones), while assertions for different
+// refs survive dedupe.
 func requirementSemanticKey(r Requirement) (string, error) {
 	if ref, ok := r.(*assertRefSnapshotID); ok {
 		return fmt.Sprintf("%s\x00%s", reqAssertRefSnapshotID, ref.Ref), nil
@@ -411,6 +519,31 @@ func formatSnapshotID(id *int64) string {
 	return strconv.FormatInt(*id, 10)
 }
 
+// baseRefLocked returns the SnapshotRef recorded for name in the transaction's
+// base table metadata. The caller must hold t.mx or own a private planning copy.
+func (t *Transaction) baseRefLocked(name string) (SnapshotRef, bool) {
+	if t == nil || t.tbl == nil || t.tbl.metadata == nil {
+		return SnapshotRef{}, false
+	}
+	for refName, ref := range t.tbl.metadata.Refs() {
+		if refName == name {
+			return ref, true
+		}
+	}
+
+	return SnapshotRef{}, false
+}
+
+func (t *Transaction) baseRef(name string) (SnapshotRef, bool) {
+	if t == nil {
+		return SnapshotRef{}, false
+	}
+	t.mx.Lock()
+	defer t.mx.Unlock()
+
+	return t.baseRefLocked(name)
+}
+
 // baseRefSnapshotID returns the snapshot id the transaction's BASE
 // table metadata records for branch, or nil when the branch does not
 // exist on the base. Ref requirements must be built from this state —
@@ -419,18 +552,23 @@ func formatSnapshotID(id *int64) string {
 // move past it as producer commits stage intermediate snapshots the
 // catalog has never seen.
 func (t *Transaction) baseRefSnapshotID(branch string) *int64 {
-	if t.tbl == nil || t.tbl.metadata == nil {
+	ref, ok := t.baseRef(branch)
+	if !ok {
 		return nil
 	}
-	for name, ref := range t.tbl.metadata.Refs() {
-		if name == branch {
-			id := ref.SnapshotID
+	id := ref.SnapshotID
 
-			return &id
-		}
+	return &id
+}
+
+func (t *Transaction) assertBaseRefSnapshotID(name string) Requirement {
+	ref, ok := t.baseRef(name)
+	if !ok {
+		return AssertRefSnapshotID(name, nil)
 	}
+	id := ref.SnapshotID
 
-	return nil
+	return assertRefTypeSnapshotID(name, &id, ref.Type)
 }
 
 // planningSnapshot must resolve the same head createSnapshotProducer parents on,
@@ -456,21 +594,7 @@ func (t *Transaction) checkRewriteParentLocked(expected *Snapshot) error {
 // rewritePlanningTransaction takes a private copy for the manifest producer
 // and records the staging state against which its output can be applied.
 func (t *Transaction) rewritePlanningTransaction() (*MetadataBuilder, *Transaction, error) {
-	if err := t.checkNotNil(); err != nil {
-		return nil, nil, err
-	}
-	t.mx.Lock()
-	defer t.mx.Unlock()
-
-	meta, err := t.txnMeta()
-	if err != nil {
-		return nil, nil, err
-	}
-	if err := t.checkUsable(); err != nil {
-		return nil, nil, err
-	}
-
-	return meta, &Transaction{tbl: t.tbl, meta: meta.clone(), branch: t.branch}, nil
+	return t.planningTransaction()
 }
 
 // Property edits append to the staged updates without changing the schema,
@@ -602,7 +726,8 @@ func (t *Transaction) SetProperties(props iceberg.Properties) error {
 // updates; a transaction with no updates never contacts the catalog,
 // so the requirement alone does not force a commit.
 func (t *Transaction) AssertRefSnapshotID(branch string) error {
-	if _, err := t.txnMeta(); err != nil {
+	_, planning, err := t.planningTransaction()
+	if err != nil {
 		return err
 	}
 	if branch == "" {
@@ -612,7 +737,7 @@ func (t *Transaction) AssertRefSnapshotID(branch string) error {
 		branch = MainBranch
 	}
 
-	id := t.baseRefSnapshotID(branch)
+	id := planning.baseRefSnapshotID(branch)
 
 	return t.applyPinned(nil, []Requirement{AssertRefSnapshotID(branch, id)}, []string{branch})
 }
@@ -629,11 +754,6 @@ func (t *Transaction) applyPinned(updates []Update, reqs []Requirement, refs []s
 	t.mx.Lock()
 	defer t.mx.Unlock()
 
-	return t.applyPinnedLocked(updates, reqs, refs)
-}
-
-// The caller must hold t.mx.
-func (t *Transaction) applyPinnedLocked(updates []Update, reqs []Requirement, refs []string) error {
 	if err := t.applyLocked(updates, reqs); err != nil {
 		return err
 	}
@@ -668,10 +788,11 @@ func (t *Transaction) applyPinnedLocked(updates []Update, reqs []Requirement, re
 // with no updates never contacts the catalog, so the fence alone does
 // not force a commit.
 func (t *Transaction) AssertDefaultShape() error {
-	if _, err := t.txnMeta(); err != nil {
+	_, planning, err := t.planningTransaction()
+	if err != nil {
 		return err
 	}
-	meta := t.tbl.Metadata()
+	meta := planning.tbl.Metadata()
 
 	return t.apply(nil, []Requirement{
 		AssertDefaultSpecID(meta.DefaultPartitionSpec()),
@@ -682,7 +803,7 @@ func (t *Transaction) AssertDefaultShape() error {
 // RemoveProperties removes the given property keys from the table. Keys that
 // are not currently set are ignored.
 func (t *Transaction) RemoveProperties(keys []string) error {
-	if _, err := t.txnMeta(); err != nil {
+	if _, _, err := t.planningTransaction(); err != nil {
 		return err
 	}
 	if len(keys) > 0 {
@@ -695,7 +816,7 @@ func (t *Transaction) RemoveProperties(keys []string) error {
 // UpgradeFormatVersion upgrades the table to the given format version. Downgrading
 // is not allowed. If the table is already at the given version, this is a no-op.
 func (t *Transaction) UpgradeFormatVersion(version int) error {
-	if _, err := t.txnMeta(); err != nil {
+	if _, _, err := t.planningTransaction(); err != nil {
 		return err
 	}
 
@@ -703,10 +824,11 @@ func (t *Transaction) UpgradeFormatVersion(version int) error {
 }
 
 func (t *Transaction) RollbackToSnapshot(snapshotID int64) error {
-	meta, err := t.txnMeta()
+	_, planning, err := t.planningTransaction()
 	if err != nil {
 		return err
 	}
+	meta := planning.meta
 
 	branch := t.branch
 	if branch == "" {
@@ -759,7 +881,7 @@ func (t *Transaction) RollbackToSnapshot(snapshotID int64) error {
 	// assertion, and the pin keeps a retry from rebasing it onto a branch a
 	// peer created.
 	var reqs []Requirement
-	if id := t.baseRefSnapshotID(branch); id != nil {
+	if id := planning.baseRefSnapshotID(branch); id != nil {
 		reqs = append(reqs, AssertRefSnapshotID(branch, id))
 	}
 
@@ -778,15 +900,16 @@ func (t *Transaction) UpdateSpec(caseSensitive bool) *UpdateSpec {
 // UpdateRequirements.forUpdateTable on SetDefaultSortOrder. Replacing
 // the default with a field-identical order is a no-op.
 func (t *Transaction) ReplaceSortOrder(order SortOrder) error {
-	meta, err := t.txnMeta()
+	_, planning, err := t.planningTransaction()
 	if err != nil {
 		return err
 	}
+	meta := planning.meta
 	if cur, err := meta.GetSortOrderByID(meta.defaultSortOrderID); err == nil && sameSortFields(*cur, order) {
 		return nil
 	}
 
-	reqs := []Requirement{AssertDefaultSortOrderID(t.tbl.Metadata().DefaultSortOrder())}
+	reqs := []Requirement{AssertDefaultSortOrderID(planning.tbl.Metadata().DefaultSortOrder())}
 	orderID := meta.reuseOrCreateNewSortOrderID(&order)
 	if previous, err := meta.GetSortOrderByID(orderID); err == nil {
 		if err := order.CheckCompatibility(meta.CurrentSchema()); err != nil {
@@ -1150,7 +1273,7 @@ func planExpiration(meta *MetadataBuilder, cfg expireSnapshotsCfg, nowMs int64) 
 }
 
 func (t *Transaction) AppendTable(ctx context.Context, tbl arrow.Table, batchSize int64, snapshotProps iceberg.Properties) error {
-	if _, err := t.txnMeta(); err != nil {
+	if _, _, err := t.planningTransaction(); err != nil {
 		return err
 	}
 	rdr := array.NewTableReader(tbl, batchSize)
@@ -1160,11 +1283,12 @@ func (t *Transaction) AppendTable(ctx context.Context, tbl arrow.Table, batchSiz
 }
 
 func (t *Transaction) Append(ctx context.Context, rdr array.RecordReader, snapshotProps iceberg.Properties) error {
-	meta, err := t.txnMeta()
+	base, planning, err := t.planningTransaction()
 	if err != nil {
 		return err
 	}
-	fs, err := t.tbl.fsF(ctx)
+	meta := planning.meta
+	fs, err := planning.tbl.fsF(ctx)
 	if err != nil {
 		return err
 	}
@@ -1172,7 +1296,7 @@ func (t *Transaction) Append(ctx context.Context, rdr array.RecordReader, snapsh
 	if err != nil {
 		return err
 	}
-	appendFiles := t.appendSnapshotProducer(meta, wfs, snapshotProps)
+	appendFiles := planning.appendSnapshotProducer(meta, wfs, snapshotProps)
 	itr := recordsToDataFiles(ctx, meta.loc, meta, recordWritingArgs{
 		sc:        rdr.Schema(),
 		itr:       array.IterFromReader(rdr),
@@ -1192,7 +1316,7 @@ func (t *Transaction) Append(ctx context.Context, rdr array.RecordReader, snapsh
 		return err
 	}
 
-	return t.apply(updates, reqs)
+	return t.publishPlanning(base, planning, updates, reqs)
 }
 
 // ReplaceDataFilesByPath replaces data files identified by their storage paths.
@@ -1203,10 +1327,11 @@ func (t *Transaction) Append(ctx context.Context, rdr array.RecordReader, snapsh
 //
 // On v3 a removed data file's live deletion vector is removed with it.
 func (t *Transaction) ReplaceDataFilesByPath(ctx context.Context, filesToDelete, filesToAdd []string, snapshotProps iceberg.Properties) error {
-	meta, err := t.txnMeta()
+	base, planning, err := t.planningTransaction()
 	if err != nil {
 		return err
 	}
+	meta := planning.meta
 	if len(filesToDelete) == 0 {
 		if len(filesToAdd) > 0 {
 			return t.AddDataFilesByPath(ctx, filesToAdd, snapshotProps, false)
@@ -1234,12 +1359,12 @@ func (t *Transaction) ReplaceDataFilesByPath(ctx context.Context, filesToDelete,
 		return errors.New("add file paths must be unique for ReplaceDataFilesByPath")
 	}
 
-	s := t.planningSnapshot(meta)
+	s := planning.planningSnapshot(meta)
 	if s == nil {
 		return fmt.Errorf("%w: cannot replace files in a table without an existing snapshot", ErrInvalidOperation)
 	}
 
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := planning.tbl.fsF(ctx)
 	if err != nil {
 		return err
 	}
@@ -1271,7 +1396,7 @@ func (t *Transaction) ReplaceDataFilesByPath(ctx context.Context, filesToDelete,
 	// DVs only exist from v3, so v2 skips the read.
 	var dvs liveDeletionVectors
 	if meta.formatVersion >= 3 && len(markedForDeletion) > 0 {
-		if dvs, err = t.readLiveDeletionVectors(ctx, fs); err != nil {
+		if dvs, err = planning.readLiveDeletionVectors(ctx, fs); err != nil {
 			return err
 		}
 	}
@@ -1281,12 +1406,12 @@ func (t *Transaction) ReplaceDataFilesByPath(ctx context.Context, filesToDelete,
 			return err
 		}
 	}
-	if err := t.ensureNameMapping(); err != nil {
+	if err := planning.ensureNameMapping(); err != nil {
 		return err
 	}
 
 	commitUUID := uuid.New()
-	updater := t.updateSnapshot(wfs, snapshotProps, OpOverwrite).mergeOverwrite(&commitUUID, nil)
+	updater := planning.updateSnapshot(wfs, snapshotProps, OpOverwrite).mergeOverwrite(&commitUUID, nil)
 	if len(setToAdd) > 0 {
 		checkedManifests, err := manifestPaths(ctx, fs, s)
 		if err != nil {
@@ -1299,12 +1424,9 @@ func (t *Transaction) ReplaceDataFilesByPath(ctx context.Context, filesToDelete,
 		dvs.removeDataFile(updater, df)
 	}
 
-	// SetProperties above may have staged a name mapping, rebuilding t.meta;
-	// re-read the current builder through the accessor before parsing files.
-	meta, err = t.txnMeta()
-	if err != nil {
-		return err
-	}
+	// ensureNameMapping above may have staged a name mapping on the planning
+	// copy, so use its current builder before parsing files.
+	meta = planning.meta
 	dataFiles, err := filesToDataFiles(ctx, fs, meta, filesToAdd, 1, nil)
 	if err != nil {
 		return err
@@ -1318,20 +1440,13 @@ func (t *Transaction) ReplaceDataFilesByPath(ctx context.Context, filesToDelete,
 		return err
 	}
 
-	// Keep validator registration atomic with staging so Commit cannot run
-	// between the two.
-	t.mx.Lock()
-	defer t.mx.Unlock()
-	if err := t.applyLocked(updates, reqs); err != nil {
-		return err
-	}
 	if len(filesToAdd) > 0 {
 		// A replacement gets a newer data sequence number, so it would stop a
 		// concurrent equality delete from applying to the old file's rows.
-		t.validators = append(t.validators, rewriteValidator(markedForDeletion))
+		planning.validators = append(planning.validators, rewriteValidator(markedForDeletion))
 	}
 
-	return nil
+	return t.publishPlanning(base, planning, updates, reqs)
 }
 
 type partitionValidationField struct {
@@ -1882,7 +1997,8 @@ func (t *Transaction) ensureNameMapping() error {
 // For v3 tables, new files inherit their first row IDs at commit time.
 // Any FirstRowID supplied on an added file is ignored.
 func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.DataFile, snapshotProps iceberg.Properties, opts ...WriteOption) error {
-	if _, err := t.txnMeta(); err != nil {
+	base, planning, err := t.planningTransaction()
+	if err != nil {
 		return err
 	}
 	if len(dataFiles) == 0 {
@@ -1894,12 +2010,12 @@ func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.Data
 		o(&cfg)
 	}
 
-	setToAdd, err := t.validateDataFilesToAdd(dataFiles, "AddDataFiles")
+	setToAdd, err := planning.validateDataFilesToAdd(dataFiles, "AddDataFiles")
 	if err != nil {
 		return err
 	}
 
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := planning.tbl.fsF(ctx)
 	if err != nil {
 		return err
 	}
@@ -1909,22 +2025,19 @@ func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.Data
 	}
 
 	if !cfg.skipAutoNameMapping {
-		if err := t.ensureNameMapping(); err != nil {
+		if err := planning.ensureNameMapping(); err != nil {
 			return err
 		}
 	}
 
-	// ensureNameMapping above may have staged a name mapping, rebuilding t.meta;
-	// read the current builder through the accessor before inspecting the
-	// snapshot and creating the producer.
-	meta, err := t.txnMeta()
-	if err != nil {
-		return err
-	}
+	// ensureNameMapping above may have staged a name mapping on the planning
+	// copy, so use its current builder before inspecting the snapshot and
+	// creating the producer.
+	meta := planning.meta
 
 	var checkedManifests map[string]struct{}
 	if !cfg.skipDuplicateCheck {
-		if s := t.planningSnapshot(meta); s != nil {
+		if s := planning.planningSnapshot(meta); s != nil {
 			referenced := make([]string, 0)
 			for df, err := range s.dataFiles(ctx, fs, nil) {
 				if err != nil {
@@ -1945,7 +2058,7 @@ func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.Data
 		}
 	}
 
-	appendFiles := t.appendSnapshotProducer(meta, wfs, snapshotProps)
+	appendFiles := planning.appendSnapshotProducer(meta, wfs, snapshotProps)
 	if !cfg.skipDuplicateCheck {
 		appendFiles.trackReplacementPaths(setToAdd, checkedManifests)
 	}
@@ -1958,7 +2071,7 @@ func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.Data
 		return err
 	}
 
-	return t.apply(updates, reqs)
+	return t.publishPlanning(base, planning, updates, reqs)
 }
 
 // ReplaceDataFiles replaces files using pre-built DataFile objects.
@@ -2687,10 +2800,11 @@ func WithAddDataFilesByPathPartitionValues(values map[string]map[int]any) AddDat
 // and the commit fails with ErrDuplicateDataFiles if a concurrent commit
 // added one of the same paths first.
 func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string, snapshotProps iceberg.Properties, ignoreDuplicates bool, opts ...AddDataFilesByPathOption) error {
-	meta, err := t.txnMeta()
+	base, planning, err := t.planningTransaction()
 	if err != nil {
 		return err
 	}
+	meta := planning.meta
 	addFilesOp := addFilesOperation{
 		concurrency: runtime.GOMAXPROCS(0),
 	}
@@ -2715,7 +2829,7 @@ func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string
 		}
 	}
 
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := planning.tbl.fsF(ctx)
 	if err != nil {
 		return err
 	}
@@ -2726,7 +2840,7 @@ func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string
 
 	var checkedManifests map[string]struct{}
 	if !ignoreDuplicates {
-		if s := t.planningSnapshot(meta); s != nil {
+		if s := planning.planningSnapshot(meta); s != nil {
 			referenced := make([]string, 0)
 			for df, err := range s.dataFiles(ctx, fs, nil) {
 				if err != nil {
@@ -2751,18 +2865,15 @@ func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string
 			return err
 		}
 	}
-	if err := t.ensureNameMapping(); err != nil {
+	if err := planning.ensureNameMapping(); err != nil {
 		return err
 	}
 
-	// SetProperties above may have staged a name mapping, rebuilding t.meta;
-	// re-read the current builder through the accessor before creating the
-	// producer or parsing files.
-	meta, err = t.txnMeta()
-	if err != nil {
-		return err
-	}
-	updater := t.appendSnapshotProducer(meta, wfs, snapshotProps)
+	// ensureNameMapping above may have staged a name mapping on the planning
+	// copy, so use its current builder before creating the producer or parsing
+	// files.
+	meta = planning.meta
+	updater := planning.appendSnapshotProducer(meta, wfs, snapshotProps)
 	if !ignoreDuplicates {
 		updater.trackReplacementPaths(set, checkedManifests)
 	}
@@ -2780,7 +2891,7 @@ func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string
 		return err
 	}
 
-	return t.apply(updates, reqs)
+	return t.publishPlanning(base, planning, updates, reqs)
 }
 
 // OverwriteTable overwrites the table data using an Arrow Table.
@@ -2879,7 +2990,8 @@ func WithOverwriteCaseInsensitive() OverwriteOption {
 // can be overridden using the WithOverwriteConcurrency option.
 // If concurrency <= 0, defaults to runtime.GOMAXPROCS(0).
 func (t *Transaction) Overwrite(ctx context.Context, rdr array.RecordReader, snapshotProps iceberg.Properties, opts ...OverwriteOption) error {
-	if _, err := t.txnMeta(); err != nil {
+	base, planning, err := t.planningTransaction()
+	if err != nil {
 		return err
 	}
 	overwrite := overwriteOperation{
@@ -2891,18 +3003,15 @@ func (t *Transaction) Overwrite(ctx context.Context, rdr array.RecordReader, sna
 		apply(&overwrite)
 	}
 
-	updater, wfs, err := t.performCopyOnWriteDeletion(ctx, OpOverwrite, snapshotProps, overwrite.filter, overwrite.caseSensitive, overwrite.concurrency)
+	updater, wfs, err := planning.performCopyOnWriteDeletion(ctx, OpOverwrite, snapshotProps, overwrite.filter, overwrite.caseSensitive, overwrite.concurrency)
 	if err != nil {
 		return err
 	}
 
-	// Re-read through the accessor: performCopyOnWriteDeletion may have staged a
-	// name mapping (which rebuilds t.meta), and the records must be written
-	// against that current builder.
-	meta, err := t.txnMeta()
-	if err != nil {
-		return err
-	}
+	// Use the planning builder: performCopyOnWriteDeletion may have staged a
+	// name mapping there, and the records must be written against that current
+	// builder.
+	meta := planning.meta
 
 	itr := recordsToDataFiles(ctx, meta.loc, meta, recordWritingArgs{
 		sc:        rdr.Schema(),
@@ -2941,7 +3050,7 @@ func (t *Transaction) Overwrite(ctx context.Context, rdr array.RecordReader, sna
 		return err
 	}
 
-	return t.apply(updates, reqs)
+	return t.publishPlanning(base, planning, updates, reqs)
 }
 
 func (t *Transaction) Scan(opts ...ScanOption) (*Scan, error) {

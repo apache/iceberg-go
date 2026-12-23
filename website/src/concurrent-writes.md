@@ -100,26 +100,24 @@ in order and runs the producer's validators against the fresh snapshot. It
 submits the commit only if it is still valid. An append staged after a rollback
 is rebuilt on the rollback target.
 
-`RollbackToSnapshot`, `AssertRefSnapshotID`, and `CherryPickSnapshot` pin the
-refs they guard. If a pinned ref moves, the commit fails instead of rewriting
-that assertion to the new head. Cherry-picks can retry table-level conflicts
-when their pinned refs stay unchanged. A divergent replay onto a new branch
-also pins main; a fast-forward onto a missing branch points directly to the
-source snapshot and does not depend on main.
+`RollbackToSnapshot`, `AssertRefSnapshotID`, `CherryPickSnapshot`,
+`FastForwardBranch`, `ReplaceBranchFromRef`, `ReplaceBranch`, `RenameBranch`,
+`CreateTag`, `ReplaceTag`, and `RemoveTag` pin the refs they guard. If a pinned
+ref moves, the commit fails instead of rewriting that assertion to the new head
+or rebasing a co-staged append. Cherry-picks can retry table-level conflicts
+when their pinned refs stay unchanged; a divergent replay onto a new branch
+also pins main, while a fast-forward onto a missing branch points directly to
+the source snapshot and does not depend on main. Promoting from a ref pins both
+the source and target. If a branch promotion, `ReplaceBranch`, `RenameBranch`,
+`CreateTag`, or `ReplaceTag` targets a snapshot staged in the same transaction,
+it also pins the commit branch, preventing retry from rebuilding that snapshot
+on a different history; if that commit branch is newly forked from main, main
+is pinned as well. `ExpireSnapshots` does not pin refs; retries replan it as
+described in [Snapshot expiration](#snapshot-expiration).
 
 Each replayed snapshot from a staged write gets the current timestamp, or one
 millisecond after its parent if that is later. Its timestamp reflects the
 attempt that commits it, not staging time.
-
-`RollbackToSnapshot`, `AssertRefSnapshotID`, `FastForwardBranch`,
-`ReplaceBranchFromRef`, and `ReplaceBranch` pin the refs they guard.
-Promoting from a ref pins both the source and target. If the source points to
-a snapshot staged in the same transaction, promotion also pins the commit
-branch, preventing retry from rebuilding that source on a different history.
-If that commit branch is newly forked from main, main is pinned as well.
-If a pinned ref moves, the commit fails instead of rebasing a co-staged append.
-`ExpireSnapshots` does not pin refs. Retries replan it as described in
-[Snapshot expiration](#snapshot-expiration).
 
 `Commit` retries a conflict up to 4 times by default (`commit.retry.num-retries`
 is `4`, as in Java and PyIceberg). Set it to `0` to fail on the first conflict;

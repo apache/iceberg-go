@@ -150,11 +150,11 @@ func TestCheckUnique(t *testing.T) {
 			wantErr: "multiple fields for id 4: p and q",
 		},
 		{
-			name: "nil struct, list and map types",
+			name: "zero-value struct, list and map types",
 			fields: []iceberg.NestedField{
-				{ID: 1, Name: "s", Type: (*iceberg.StructType)(nil)},
-				{ID: 2, Name: "l", Type: (*iceberg.ListType)(nil)},
-				{ID: 3, Name: "m", Type: (*iceberg.MapType)(nil)},
+				{ID: 1, Name: "s", Type: iceberg.StructType{}},
+				{ID: 2, Name: "l", Type: iceberg.ListType{}},
+				{ID: 3, Name: "m", Type: iceberg.MapType{}},
 			},
 		},
 	}

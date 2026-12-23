@@ -32,7 +32,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/arrow-go/v18/parquet/variant"
 	"github.com/apache/iceberg-go"
-	iceberginternal "github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	tblutils "github.com/apache/iceberg-go/table/internal"
@@ -155,11 +154,6 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		fileSchema = sanitized
 	}
 
-	fileFormat, format, err := writeFileFormat(meta.props)
-	if err != nil {
-		return nil, err
-	}
-
 	f := &writerFactory{
 		fs:               args.fs,
 		writeUUID:        args.writeUUID,
@@ -169,7 +163,6 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		tableProps:       meta.props,
 		fileSchema:       fileSchema,
 		propertySchema:   meta.CurrentSchema(),
-		format:           format,
 		nextCount:        nextCount,
 		stopCount:        stopCount,
 		recordBufferSize: args.recordBatchBufferSize,
@@ -177,6 +170,14 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 	for _, apply := range opts {
 		apply(f)
 	}
+
+	// The content may come from an option, so the format must be picked after
+	// the options are applied.
+	fileFormat, format, err := writeFileFormat(meta.props, f.content)
+	if err != nil {
+		return nil, err
+	}
+	f.format = format
 
 	invariants, err := buildDataWriterInvariants(dataWriterInvariantParams{
 		meta:       meta,
@@ -196,7 +197,7 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		if err != nil {
 			return nil, err
 		}
-		if allTopLevelSortSources(*sortOrder, f.fileSchema.FieldsRef(iceberginternal.SchemaRef{})) {
+		if allTopLevelSortSources(*sortOrder, f.fileSchema.Fields()) {
 			f.sortKeys, err = resolveSortKeys(*sortOrder, f.fileSchema)
 		} else {
 			f.nestedSortKeys, err = newNestedSortKeys(*sortOrder, f.fileSchema, f.arrowSchema)

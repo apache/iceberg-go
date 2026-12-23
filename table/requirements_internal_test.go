@@ -69,21 +69,13 @@ func TestAssertTagRefSnapshotID(t *testing.T) {
 	meta, err := ParseMetadataBytes([]byte(ExampleTableMetadataV2))
 	require.NoError(t, err)
 
-	t.Run("rejects branch without retry", func(t *testing.T) {
-		err := assertRefTypeSnapshotID(MainBranch, new(int64(3055729675574597004)), TagRef).Validate(meta)
-		require.Error(t, err)
-		assert.EqualError(t, err, `requirement failed: ref "main" is a branch, expected tag`)
-		assert.NotErrorIs(t, err, ErrCommitFailed)
-	})
+	err = assertRefTypeSnapshotID(MainBranch, new(int64(3055729675574597004)), TagRef).Validate(meta)
+	assert.EqualError(t, err, `requirement failed: ref "main" is a branch, expected tag`)
+	assert.NotErrorIs(t, err, ErrCommitFailed)
 
-	t.Run("accepts matching tag", func(t *testing.T) {
-		err := assertRefTypeSnapshotID("test", new(int64(3051729675574597004)), TagRef).Validate(meta)
-		require.NoError(t, err)
-	})
+	require.NoError(t, assertRefTypeSnapshotID("test", new(int64(3051729675574597004)), TagRef).Validate(meta))
 
-	t.Run("mismatched snapshot id precedes type mismatch", func(t *testing.T) {
-		err := assertRefTypeSnapshotID(MainBranch, new(int64(999)), TagRef).Validate(meta)
-		require.ErrorIs(t, err, ErrCommitFailed)
-		assert.ErrorContains(t, err, "has changed")
-	})
+	err = assertRefTypeSnapshotID(MainBranch, new(int64(999)), TagRef).Validate(meta)
+	require.ErrorIs(t, err, ErrCommitFailed)
+	assert.ErrorContains(t, err, "has changed")
 }

@@ -1026,7 +1026,7 @@ func (b *MetadataBuilder) addSnapshotInternal(snapshot *Snapshot, preserveUpdate
 		upd = NewAddSnapshotUpdate(snapshot)
 	}
 	b.updates = append(b.updates, upd)
-	b.lastUpdatedMS = max(b.lastUpdatedMS, snapshot.TimestampMs)
+	b.lastUpdatedMS = snapshot.TimestampMs
 	b.lastSequenceNumber = &snapshot.SequenceNumber
 	b.ensureSnapshotIndexMutable()
 	b.snapshotList = append(b.snapshotList, *snapshot)
@@ -1489,24 +1489,25 @@ func (b *MetadataBuilder) SetSnapshotRef(
 		return u.Action() == UpdateAddSnapshot && u.(*addSnapshotUpdate).Snapshot.SnapshotID == snapshotID
 	})
 	if isAddedSnapshot {
-		b.lastUpdatedMS = max(b.lastUpdatedMS, snapshot.TimestampMs)
+		b.lastUpdatedMS = snapshot.TimestampMs
 	}
 
 	b.updates = append(b.updates, NewSetSnapshotRefUpdate(name, snapshotID, refType, maxRefAgeMs, maxSnapshotAgeMs, minSnapshotsToKeep))
 	if name == MainBranch {
 		b.currentSnapshotID = &snapshotID
-		entryTS := snapshot.TimestampMs
 		if !isAddedSnapshot {
-			entryTS = time.Now().UnixMilli()
+			b.lastUpdatedMS = time.Now().Local().UnixMilli()
 		}
-		for _, entry := range b.snapshotLog {
-			entryTS = max(entryTS, entry.TimestampMs+1)
-		}
-		b.lastUpdatedMS = max(b.lastUpdatedMS, entryTS)
 		b.snapshotLog = append(b.snapshotLog, SnapshotLogEntry{
 			SnapshotID:  snapshotID,
-			TimestampMs: entryTS,
+			TimestampMs: b.lastUpdatedMS,
 		})
+	}
+
+	if slices.ContainsFunc(b.updates, func(u Update) bool {
+		return u.Action() == UpdateAddSnapshot && u.(*addSnapshotUpdate).Snapshot.SnapshotID == snapshotID
+	}) {
+		b.lastUpdatedMS = snapshot.TimestampMs
 	}
 
 	b.refs[name] = ref
@@ -1845,12 +1846,22 @@ func (b *MetadataBuilder) Build() (Metadata, error) {
 		return nil, err
 	}
 
+	schemaChanged := b.base == nil || b.base.CurrentSchema().ID != b.currentSchemaID
+
 	// Builds that keep the base's current schema and default spec are not
 	// checked. Tables written before this check may already fail it, and they
 	// must stay writable so that their default spec can be fixed.
-	if b.base == nil || b.base.CurrentSchema().ID != b.currentSchemaID ||
-		b.base.DefaultPartitionSpec() != b.defaultSpecID {
+	if schemaChanged || b.base.DefaultPartitionSpec() != b.defaultSpecID {
 		if err := common.checkDefaultSpecSources(); err != nil {
+			return nil, err
+		}
+	}
+
+	// Java checks partition names against the schema when the current schema
+	// changes. Builds that keep the base's current schema are not checked, so
+	// that tables written before this check stay writable.
+	if schemaChanged {
+		if err := b.checkPartitionNames(); err != nil {
 			return nil, err
 		}
 	}
@@ -3106,6 +3117,36 @@ func (c *commonMetadata) checkDefaultSpecSources() error {
 		}
 
 		return nil
+	}
+
+	return nil
+}
+
+// checkPartitionNames returns an error when a field of any partition spec has
+// the name of a schema column that is not its source column, as Java does when
+// it binds each spec to a new current schema. A field whose source column was
+// dropped is not checked, because older specs may still use dropped columns.
+func (b *MetadataBuilder) checkPartitionNames() error {
+	schema := b.CurrentSchema()
+	for _, spec := range b.specs {
+		for _, field := range spec.Fields() {
+			column, ok := schema.FindFieldByName(field.Name)
+			if !ok || slices.Contains(field.SourceIDs, column.ID) {
+				continue
+			}
+
+			sourceMissing := slices.ContainsFunc(field.SourceIDs, func(id int) bool {
+				_, ok := schema.FindFieldByID(id)
+
+				return !ok
+			})
+			if sourceMissing {
+				continue
+			}
+
+			return fmt.Errorf("%w: partition spec %d is not compatible with current schema: partition field %s has the same name as schema column %d",
+				ErrInvalidMetadata, spec.ID(), &field, column.ID)
+		}
 	}
 
 	return nil

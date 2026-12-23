@@ -30,6 +30,7 @@ import (
 	"testing"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/puffin"
 	"github.com/davecgh/go-spew/spew"
@@ -38,6 +39,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// The internal package keeps its own copy of the codec names, because it cannot
+// import this package.
+func TestMetadataCompressionCodecMatchesTableConstants(t *testing.T) {
+	require.Equal(t, MetadataCompressionCodecGzip, internal.MetadataCompressionCodec("x.gz.metadata.json"))
+	require.Equal(t, MetadataCompressionCodecZstd, internal.MetadataCompressionCodec("x.zstd.metadata.json"))
+}
 
 func TestSnapshotIDFromUUIDClearsSignBit(t *testing.T) {
 	for _, id := range []uuid.UUID{
@@ -277,6 +285,38 @@ func TestMetadataV2Parsing(t *testing.T) {
 	assert.Equal(t, data.SnapshotList[1], *meta.CurrentSnapshot())
 	assert.Equal(t, data.SnapshotList[0], *meta.SnapshotByName("test"))
 	assert.EqualValues(t, "134217728", meta.Properties()["read.split.target.size"])
+}
+
+func TestMetadataV3RejectsRequiredUnknownField(t *testing.T) {
+	const field = `{"id": 3, "name": "z", "required": true, "type": "long"}`
+	const requiredUnknown = `{"id": 3, "name": "z", "required": true, "type": "unknown"}`
+	data := strings.Replace(ExampleTableMetadataV3, field, requiredUnknown, 1)
+	require.NotEqual(t, ExampleTableMetadataV3, data)
+
+	_, err := ParseMetadataBytes([]byte(data))
+	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+	require.ErrorContains(t, err, `unknown type field "z"`)
+}
+
+func TestMetadataV3RejectsInvalidHistoricalUnknownField(t *testing.T) {
+	const historical = `{"id": 1, "name": "x", "required": true, "type": "long"}`
+	for _, tt := range []struct {
+		name  string
+		field string
+		want  string
+	}{
+		{"required", `{"id": 1, "name": "x", "required": true, "type": "unknown"}`, "must be optional"},
+		{"initial default", `{"id": 1, "name": "x", "required": false, "type": "unknown", "initial-default": "value"}`, "must have null initial-default"},
+		{"write default", `{"id": 1, "name": "x", "required": false, "type": "unknown", "write-default": "value"}`, "must have null write-default"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			data := strings.Replace(ExampleTableMetadataV3, historical, tt.field, 1)
+			require.NotEqual(t, ExampleTableMetadataV3, data)
+			_, err := ParseMetadataBytes([]byte(data))
+			require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+			require.ErrorContains(t, err, tt.want)
+		})
+	}
 }
 
 func TestMetadataV3Parsing(t *testing.T) {

@@ -154,7 +154,7 @@ func TestSchemaFromJSON(t *testing.T) {
 	assert.NoError(t, err)
 	assert.Len(t, nestedSchema.Fields(), 1)
 
-	structType, ok := nestedSchema.Fields()[0].Type.(*iceberg.StructType)
+	structType, ok := nestedSchema.Fields()[0].Type.(iceberg.StructType)
 	assert.True(t, ok)
 	assert.Len(t, structType.Fields(), 2)
 	assert.Equal(t, "address", structType.Fields()[0].Name)
@@ -943,7 +943,7 @@ func TestUnmarshalSchemaAllowsZeroCollectionFieldIDs(t *testing.T) {
 			}`,
 			check: func(t *testing.T, field iceberg.NestedField) {
 				t.Helper()
-				listType, ok := field.Type.(*iceberg.ListType)
+				listType, ok := field.Type.(iceberg.ListType)
 				require.True(t, ok)
 				assert.Equal(t, 0, listType.ElementID())
 			},
@@ -972,7 +972,7 @@ func TestUnmarshalSchemaAllowsZeroCollectionFieldIDs(t *testing.T) {
 			}`,
 			check: func(t *testing.T, field iceberg.NestedField) {
 				t.Helper()
-				mapType, ok := field.Type.(*iceberg.MapType)
+				mapType, ok := field.Type.(iceberg.MapType)
 				require.True(t, ok)
 				assert.Equal(t, 0, mapType.KeyID())
 			},
@@ -1001,7 +1001,7 @@ func TestUnmarshalSchemaAllowsZeroCollectionFieldIDs(t *testing.T) {
 			}`,
 			check: func(t *testing.T, field iceberg.NestedField) {
 				t.Helper()
-				mapType, ok := field.Type.(*iceberg.MapType)
+				mapType, ok := field.Type.(iceberg.MapType)
 				require.True(t, ok)
 				assert.Equal(t, 0, mapType.ValueID())
 			},
@@ -1329,7 +1329,7 @@ func TestAssignFreshSchemaIDsPreservesDefaults(t *testing.T) {
 
 	nested := out.Fields()[2]
 	assert.Equal(t, "nested", nested.Name)
-	nestedStruct, ok := nested.Type.(*iceberg.StructType)
+	nestedStruct, ok := nested.Type.(iceberg.StructType)
 	require.True(t, ok, "nested field must remain a StructType")
 	require.Len(t, nestedStruct.Fields(), 2)
 
@@ -1724,11 +1724,11 @@ func TestHighestFieldID(t *testing.T) {
 		{"nil field type", iceberg.NewSchema(0,
 			field(1, nil), field(50, iceberg.PrimitiveTypes.String)), 50},
 		{"nil struct pointer", iceberg.NewSchema(0,
-			field(1, (*iceberg.StructType)(nil)), field(50, iceberg.PrimitiveTypes.String)), 50},
+			field(1, iceberg.StructType{}), field(50, iceberg.PrimitiveTypes.String)), 50},
 		{"nil list pointer", iceberg.NewSchema(0,
-			field(1, (*iceberg.ListType)(nil)), field(50, iceberg.PrimitiveTypes.String)), 50},
+			field(1, iceberg.ListType{}), field(50, iceberg.PrimitiveTypes.String)), 50},
 		{"nil map pointer", iceberg.NewSchema(0,
-			field(1, (*iceberg.MapType)(nil)), field(50, iceberg.PrimitiveTypes.String)), 50},
+			field(1, iceberg.MapType{}), field(50, iceberg.PrimitiveTypes.String)), 50},
 		{"unsupported field type", iceberg.NewSchema(0,
 			field(1, highestFieldIDUnsupportedType{}), field(50, iceberg.PrimitiveTypes.String)), 50},
 		{"variant field type", iceberg.NewSchema(0,
@@ -1984,8 +1984,8 @@ func TestSanitizeColumnNamesScopesCollisionChecksToStruct(t *testing.T) {
 
 	sanitized, err := iceberg.SanitizeColumnNames(schema)
 	require.NoError(t, err)
-	assert.Equal(t, "_xD83D_xDE00", sanitized.Field(0).Type.(*iceberg.StructType).Field(0).Name)
-	assert.Equal(t, "_xD83D_xDE00", sanitized.Field(1).Type.(*iceberg.StructType).Field(0).Name)
+	assert.Equal(t, "_xD83D_xDE00", sanitized.Field(0).Type.(iceberg.StructType).Field(0).Name)
+	assert.Equal(t, "_xD83D_xDE00", sanitized.Field(1).Type.(iceberg.StructType).Field(0).Name)
 }
 
 func TestSanitizeColumnNamesRejectsNestedCollision(t *testing.T) {

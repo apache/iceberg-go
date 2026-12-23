@@ -71,7 +71,8 @@ func (t *Transaction) ReplaceBranchFromRef(target, source string) error {
 }
 
 func (t *Transaction) moveBranchToRef(target, source string, fastForward bool) error {
-	return t.withLockedMeta(func(meta *MetadataBuilder) error {
+	return t.planAndPublishRefOp(func(planning *Transaction) error {
+		meta := planning.meta
 		if target == "" || source == "" {
 			return fmt.Errorf("%w: target and source ref names must not be empty", iceberg.ErrInvalidArgument)
 		}
@@ -85,17 +86,17 @@ func (t *Transaction) moveBranchToRef(target, source string, fastForward bool) e
 		if exists && targetRef.Type != BranchRef {
 			return fmt.Errorf("%w: target ref %q is a %s, not a branch", iceberg.ErrInvalidArgument, target, targetRef.Type)
 		}
-		requirements := []Requirement{t.assertBaseRefSnapshotID(target)}
+		requirements := []Requirement{planning.assertBaseRefSnapshotID(target)}
 		if source != target {
-			requirements = append(requirements, AssertRefSnapshotID(source, t.baseRefSnapshotID(source)))
+			requirements = append(requirements, AssertRefSnapshotID(source, planning.baseRefSnapshotID(source)))
 		}
-		extraReqs, refsToPin := t.stagedSnapshotPins(sourceRef.SnapshotID, target, source)
+		extraReqs, refsToPin := planning.stagedSnapshotPins(sourceRef.SnapshotID, target, source)
 		requirements = append(requirements, extraReqs...)
 		if exists {
 			if targetRef.SnapshotID == sourceRef.SnapshotID {
 				// No metadata update is needed, but pin both refs so that a
 				// staged metadata-only commit cannot miss a concurrent move.
-				return t.applyPinnedLocked(nil, requirements, refsToPin)
+				return planning.applyPinned(nil, requirements, refsToPin)
 			}
 			lookup := func(id int64) *Snapshot {
 				snap, _ := meta.SnapshotByID(id)
@@ -110,7 +111,7 @@ func (t *Transaction) moveBranchToRef(target, source string, fastForward bool) e
 
 		update := meta.NewRetainingSnapshotRefUpdate(target, sourceRef.SnapshotID, BranchRef)
 
-		return t.applyPinnedLocked([]Update{update}, requirements, refsToPin)
+		return planning.applyPinned([]Update{update}, requirements, refsToPin)
 	})
 }
 
@@ -120,9 +121,19 @@ func (t *Transaction) moveBranchToRef(target, source string, fastForward bool) e
 // snapshot or an earlier staged ancestor (so replay forks from main), main is
 // also asserted and pinned.
 func (t *Transaction) stagedSnapshotPins(snapshotID int64, refs ...string) ([]Requirement, []string) {
+	if t == nil {
+		return nil, refs
+	}
+	t.mx.Lock()
+	defer t.mx.Unlock()
+	if t.meta == nil {
+		return nil, refs
+	}
+
 	branch := cmp.Or(t.branch, MainBranch)
-	hasBranch := branch == MainBranch || t.baseRefSnapshotID(branch) != nil
-	forkedFromMain := false
+	_, hasBaseBranch := t.baseRefLocked(branch)
+	hasBranch := branch == MainBranch || hasBaseBranch
+	forkedFromMain := make(map[int64]bool)
 	for _, staged := range t.meta.updates {
 		switch u := staged.(type) {
 		case *setSnapshotRefUpdate:
@@ -134,14 +145,23 @@ func (t *Transaction) stagedSnapshotPins(snapshotID int64, refs ...string) ([]Re
 				hasBranch = false
 			}
 		case *addSnapshotUpdate:
-			if branch != MainBranch && !hasBranch {
-				forkedFromMain = true
+			if u.Snapshot == nil {
+				continue
 			}
-			if u.Snapshot != nil && u.Snapshot.SnapshotID == snapshotID {
+			isForked := (branch != MainBranch && !hasBranch) ||
+				(u.Snapshot.ParentSnapshotID != nil && forkedFromMain[*u.Snapshot.ParentSnapshotID])
+			forkedFromMain[u.Snapshot.SnapshotID] = isForked
+			if u.Snapshot.SnapshotID == snapshotID {
 				pins := append(refs, branch)
-				if forkedFromMain {
+				if isForked {
+					var mainID *int64
+					if ref, ok := t.baseRefLocked(MainBranch); ok {
+						id := ref.SnapshotID
+						mainID = &id
+					}
+
 					return []Requirement{
-						AssertRefSnapshotID(MainBranch, t.baseRefSnapshotID(MainBranch)),
+						AssertRefSnapshotID(MainBranch, mainID),
 					}, append(pins, MainBranch)
 				}
 
@@ -184,29 +204,30 @@ func lookupExistingRef(meta *MetadataBuilder, name string, refType RefType) (Sna
 // snapshot-loading-mode=refs may omit a requested historical snapshot; reload
 // with snapshot-loading-mode=all.
 func (t *Transaction) ReplaceBranch(name string, snapshotID int64) error {
-	return t.withLockedMeta(func(meta *MetadataBuilder) error {
+	err := t.planAndPublishRefOp(func(planning *Transaction) error {
+		meta := planning.meta
 		existing, err := lookupExistingRef(meta, name, BranchRef)
 		if err != nil {
 			return err
 		}
-		requirements := []Requirement{t.assertBaseRefSnapshotID(name)}
-		extraReqs, refsToPin := t.stagedSnapshotPins(snapshotID, name)
+		requirements := []Requirement{planning.assertBaseRefSnapshotID(name)}
+		extraReqs, refsToPin := planning.stagedSnapshotPins(snapshotID, name)
 		requirements = append(requirements, extraReqs...)
 		if existing.SnapshotID == snapshotID {
 			// A no-op still fences a co-staged metadata update.
-			return t.applyPinnedLocked(nil, requirements, refsToPin)
+			return planning.applyPinned(nil, requirements, refsToPin)
 		}
 
 		update := meta.NewRetainingSnapshotRefUpdate(name, snapshotID, BranchRef)
 
-		err = t.applyPinnedLocked([]Update{update}, requirements, refsToPin)
-		if errors.Is(err, ErrSnapshotNotFound) {
-			return fmt.Errorf("cannot replace branch %q with snapshot %d (REST snapshot-loading-mode=refs may omit historical snapshots; reload with snapshot-loading-mode=all): %w",
-				name, snapshotID, err)
-		}
-
-		return err
+		return planning.applyPinned([]Update{update}, requirements, refsToPin)
 	})
+	if errors.Is(err, ErrSnapshotNotFound) {
+		return fmt.Errorf("cannot replace branch %q with snapshot %d (REST snapshot-loading-mode=refs may omit historical snapshots; reload with snapshot-loading-mode=all): %w",
+			name, snapshotID, err)
+	}
+
+	return err
 }
 
 // TagOption configures optional settings on a tag created or replaced
@@ -244,20 +265,6 @@ func applyTagOptions(opts []TagOption) (tagConfig, error) {
 	return cfg, nil
 }
 
-func (t *Transaction) assertBaseRefSnapshotID(name string) Requirement {
-	if t.tbl != nil && t.tbl.metadata != nil {
-		for refName, ref := range t.tbl.metadata.Refs() {
-			if refName == name {
-				id := ref.SnapshotID
-
-				return assertRefTypeSnapshotID(name, &id, ref.Type)
-			}
-		}
-	}
-
-	return AssertRefSnapshotID(name, nil)
-}
-
 // CreateTag creates a new tag pointing to the given snapshot ID. The tag name
 // must be non-empty, must not be "main" or the transaction's commit branch,
 // and must not already exist as a branch or tag. Optional retention settings
@@ -275,14 +282,15 @@ func (t *Transaction) assertBaseRefSnapshotID(name string) Requirement {
 // catalog using snapshot-loading-mode=refs may omit a requested historical
 // snapshot; reload with snapshot-loading-mode=all.
 func (t *Transaction) CreateTag(name string, snapshotID int64, opts ...TagOption) error {
-	return t.withLockedMeta(func(meta *MetadataBuilder) error {
+	err := t.planAndPublishRefOp(func(planning *Transaction) error {
+		meta := planning.meta
 		if name == "" {
 			return fmt.Errorf("%w: tag name must not be empty", iceberg.ErrInvalidArgument)
 		}
 		if name == MainBranch {
 			return fmt.Errorf("%w: main snapshot ref must be a branch", iceberg.ErrInvalidArgument)
 		}
-		if t.branch != "" && name == t.branch {
+		if planning.branch != "" && name == planning.branch {
 			return fmt.Errorf("%w: cannot create tag %q matching transaction commit branch", iceberg.ErrInvalidArgument, name)
 		}
 		cfg, err := applyTagOptions(opts)
@@ -293,24 +301,26 @@ func (t *Transaction) CreateTag(name string, snapshotID int64, opts ...TagOption
 			return fmt.Errorf("%w: ref %q already exists", iceberg.ErrInvalidArgument, name)
 		}
 
-		requirements := []Requirement{t.assertBaseRefSnapshotID(name)}
-		extraReqs, refsToPin := t.stagedSnapshotPins(snapshotID, name)
+		requirements := []Requirement{planning.assertBaseRefSnapshotID(name)}
+		extraReqs, refsToPin := planning.stagedSnapshotPins(snapshotID, name)
 		requirements = append(requirements, extraReqs...)
 		update := NewSetSnapshotRefUpdate(name, snapshotID, TagRef, cfg.maxRefAgeMs, 0, 0)
 
-		err = t.applyPinnedLocked([]Update{update}, requirements, refsToPin)
-		if errors.Is(err, ErrSnapshotNotFound) {
-			return fmt.Errorf("cannot create tag %q for snapshot %d (REST snapshot-loading-mode=refs may omit historical snapshots; reload with snapshot-loading-mode=all): %w",
-				name, snapshotID, err)
-		}
-
-		return err
+		return planning.applyPinned([]Update{update}, requirements, refsToPin)
 	})
+	if errors.Is(err, ErrSnapshotNotFound) {
+		return fmt.Errorf("cannot create tag %q for snapshot %d (REST snapshot-loading-mode=refs may omit historical snapshots; reload with snapshot-loading-mode=all): %w",
+			name, snapshotID, err)
+	}
+
+	return err
 }
 
 // ReplaceTag updates an existing tag to point to the given snapshot ID. The tag
-// must already exist and must not be a branch. Its max-ref-age-ms setting is
-// preserved unless overridden with WithTagMaxRefAgeMs.
+// must already exist and must not be a branch. Omitting WithTagMaxRefAgeMs
+// retains any existing max-ref-age-ms setting; ReplaceTag cannot clear an
+// existing max-ref-age-ms (use RemoveTag followed by CreateTag, or a raw ref
+// update, to clear it).
 //
 // Commit pins the tag's base snapshot ID, so a concurrent move or deletion
 // fails Commit and prevents retry of co-staged appends when the tag changes.
@@ -325,7 +335,8 @@ func (t *Transaction) CreateTag(name string, snapshotID int64, opts ...TagOption
 // snapshot-loading-mode=refs may omit a requested historical snapshot; reload
 // with snapshot-loading-mode=all.
 func (t *Transaction) ReplaceTag(name string, snapshotID int64, opts ...TagOption) error {
-	return t.withLockedMeta(func(meta *MetadataBuilder) error {
+	err := t.planAndPublishRefOp(func(planning *Transaction) error {
+		meta := planning.meta
 		cfg, err := applyTagOptions(opts)
 		if err != nil {
 			return err
@@ -335,12 +346,12 @@ func (t *Transaction) ReplaceTag(name string, snapshotID int64, opts ...TagOptio
 			return err
 		}
 
-		requirements := []Requirement{t.assertBaseRefSnapshotID(name)}
-		extraReqs, refsToPin := t.stagedSnapshotPins(snapshotID, name)
+		requirements := []Requirement{planning.assertBaseRefSnapshotID(name)}
+		extraReqs, refsToPin := planning.stagedSnapshotPins(snapshotID, name)
 		requirements = append(requirements, extraReqs...)
 		sameAge := cfg.maxRefAgeMs == 0 || (existing.MaxRefAgeMs != nil && *existing.MaxRefAgeMs == cfg.maxRefAgeMs)
 		if existing.SnapshotID == snapshotID && sameAge {
-			return t.applyPinnedLocked(nil, requirements, refsToPin)
+			return planning.applyPinned(nil, requirements, refsToPin)
 		}
 
 		update := meta.NewRetainingSnapshotRefUpdate(name, snapshotID, TagRef)
@@ -348,14 +359,14 @@ func (t *Transaction) ReplaceTag(name string, snapshotID int64, opts ...TagOptio
 			update.MaxRefAgeMs = cfg.maxRefAgeMs
 		}
 
-		err = t.applyPinnedLocked([]Update{update}, requirements, refsToPin)
-		if errors.Is(err, ErrSnapshotNotFound) {
-			return fmt.Errorf("cannot replace tag %q with snapshot %d (REST snapshot-loading-mode=refs may omit historical snapshots; reload with snapshot-loading-mode=all): %w",
-				name, snapshotID, err)
-		}
-
-		return err
+		return planning.applyPinned([]Update{update}, requirements, refsToPin)
 	})
+	if errors.Is(err, ErrSnapshotNotFound) {
+		return fmt.Errorf("cannot replace tag %q with snapshot %d (REST snapshot-loading-mode=refs may omit historical snapshots; reload with snapshot-loading-mode=all): %w",
+			name, snapshotID, err)
+	}
+
+	return err
 }
 
 // RemoveTag removes an existing tag from the table. The ref must exist and must
@@ -367,14 +378,14 @@ func (t *Transaction) ReplaceTag(name string, snapshotID int64, opts ...TagOptio
 // conversion to a branch with the same snapshot ID. REST catalogs only compare
 // snapshot IDs and cannot detect a ref type change with an unchanged ID.
 func (t *Transaction) RemoveTag(name string) error {
-	return t.withLockedMeta(func(meta *MetadataBuilder) error {
-		if _, err := lookupExistingRef(meta, name, TagRef); err != nil {
+	return t.planAndPublishRefOp(func(planning *Transaction) error {
+		if _, err := lookupExistingRef(planning.meta, name, TagRef); err != nil {
 			return err
 		}
 
-		requirements := []Requirement{t.assertBaseRefSnapshotID(name)}
+		requirements := []Requirement{planning.assertBaseRefSnapshotID(name)}
 		update := NewRemoveSnapshotRefUpdate(name)
 
-		return t.applyPinnedLocked([]Update{update}, requirements, []string{name})
+		return planning.applyPinned([]Update{update}, requirements, []string{name})
 	})
 }

@@ -26,7 +26,6 @@ import (
 	"testing"
 
 	"github.com/apache/iceberg-go"
-	iceinternal "github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/table"
 	"github.com/stretchr/testify/assert"
@@ -1039,23 +1038,15 @@ func TestCloneSchemaCopiesNestedValues(t *testing.T) {
 	)
 
 	cloned := cloneSchema(schema)
-	cloned.FieldsRef(iceinternal.SchemaRef{})[0].Name = "changed"
-
-	// Nested types can't be written from this package, so check that the
-	// clone holds its own nested type values instead.
-	srcFields := schema.FieldsRef(iceinternal.SchemaRef{})
-	clonedFields := cloned.FieldsRef(iceinternal.SchemaRef{})
-	assert.NotSame(t, srcFields[0].Type, clonedFields[0].Type)
-	assert.NotSame(t, srcFields[1].Type.(*iceberg.ListType).Element(), clonedFields[1].Type.(*iceberg.ListType).Element())
-	assert.NotSame(t, srcFields[2].Type.(*iceberg.MapType).ValueType(), clonedFields[2].Type.(*iceberg.MapType).ValueType())
+	cloned.Fields()[0].Name = "changed"
 
 	assert.Equal(t, "struct", schema.Field(0).Name)
-	originalStruct := schema.Field(0).Type.(*iceberg.StructType)
+	originalStruct := schema.Field(0).Type.(iceberg.StructType)
 	assert.Equal(t, "nested", originalStruct.Field(0).Name)
 	assert.Equal(t, "01", originalStruct.Field(0).InitialDefault)
 	assert.Equal(t, "02", originalStruct.Field(0).WriteDefault)
-	assert.Equal(t, "element", schema.Field(1).Type.(*iceberg.ListType).Element().(*iceberg.StructType).Field(0).Name)
-	assert.Equal(t, "value", schema.Field(2).Type.(*iceberg.MapType).ValueType().(*iceberg.StructType).Field(0).Name)
+	assert.Equal(t, "element", schema.Field(1).Type.(iceberg.ListType).Element().(iceberg.StructType).Field(0).Name)
+	assert.Equal(t, "value", schema.Field(2).Type.(iceberg.MapType).ValueType().(iceberg.StructType).Field(0).Name)
 }
 
 var exampleViewJSON = `{

@@ -1016,6 +1016,20 @@ func intBackedDecimal(descr *parquetschema.Column) bool {
 	}
 }
 
+// byteBackedDecimal reports whether a column's statistics are a decimal that
+// Parquet stores in a BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY, whose bounds are
+// big-endian bytes of any length the file declares.
+func byteBackedDecimal(descr *parquetschema.Column) bool {
+	switch descr.PhysicalType() {
+	case parquet.Types.ByteArray, parquet.Types.FixedLenByteArray:
+		_, ok := descr.LogicalType().(parquetschema.DecimalLogicalType)
+
+		return ok
+	default:
+		return false
+	}
+}
+
 // parquetStatsBounds converts a Parquet column chunk's min/max statistics into
 // Iceberg bound bytes, reporting false when the statistics carry no usable min
 // and max. Any evaluator that populates bounds from raw Parquet statistics must
@@ -1028,6 +1042,12 @@ func parquetStatsBounds(stats metadata.TypedStatistics, fieldType iceberg.Type) 
 	}
 
 	lower, upper = stats.EncodeMin(), stats.EncodeMax()
+	if byteBackedDecimal(stats.Descr()) && (!internal.IsDecimalByteLen(len(lower)) || !internal.IsDecimalByteLen(len(upper))) {
+		// An empty bound would decode as zero and a longer one can fail to
+		// decode, so keep the row group instead, as adding the file drops
+		// such bounds.
+		return nil, nil, false
+	}
 	if intBackedDecimal(stats.Descr()) {
 		// EncodeMin/EncodeMax return fresh buffers, so reversing in place is safe.
 		// The spec wants minimum-width bounds, but these stay in memory and the

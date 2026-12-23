@@ -19,6 +19,7 @@ package table
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -27,6 +28,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
@@ -2591,6 +2594,49 @@ func TestTransactionScanConcurrentWithExpireSnapshots(t *testing.T) {
 	wg.Wait()
 }
 
+// Why: ExpireSnapshots swaps t.tbl and t.meta under the transaction lock, and
+// the write paths read them (and stage on the transaction) without it.
+// Condition: Append, SetLocation and ExpireSnapshots run concurrently on one
+// transaction.
+// Assertion: all succeed and no race is reported.
+func TestTransactionWritePathsConcurrentWithExpireSnapshots(t *testing.T) {
+	txn, _ := createTestTransactionWithMemIO(t, *iceberg.UnpartitionedSpec)
+
+	arrowSchema, err := SchemaToArrowSchema(simpleSchema(), nil, false, false)
+	require.NoError(t, err)
+	data, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema,
+		[]string{`[{"id":1}]`})
+	require.NoError(t, err)
+	defer data.Release()
+
+	const n = 500
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		<-start
+		for range n {
+			assert.NoError(t, txn.ExpireSnapshots(t.Context()))
+		}
+	})
+	wg.Go(func() {
+		<-start
+		for range 20 {
+			rdr := array.NewTableReader(data, -1)
+			err := txn.Append(t.Context(), rdr, nil)
+			rdr.Release()
+			assert.NoError(t, err)
+		}
+	})
+	wg.Go(func() {
+		<-start
+		for range n {
+			assert.NoError(t, txn.SetLocation("mem://default/table-location"))
+		}
+	})
+	close(start)
+	wg.Wait()
+}
+
 // Why: with refs-only snapshot history, ExpireSnapshots loads full history and
 // replaces t.tbl with a different table, which Scan must not read unlocked.
 // Condition: Scan runs concurrently with the ExpireSnapshots call that swaps
@@ -2635,4 +2681,38 @@ func TestTransactionScanConcurrentWithRefsOnlyExpireSnapshots(t *testing.T) {
 		require.False(t, txn.tbl.snapshotHistoryRefsOnly)
 	}
 	assert.Equal(t, rounds, cat.fullLoads)
+}
+
+func TestTransactionTagOperationsConcurrentWithExpireSnapshots(t *testing.T) {
+	base := buildPeerMeta(t, manageSnapshotRefsFixture(t), func(b *MetadataBuilder) error {
+		return b.SetSnapshotRef("release", 300, TagRef, WithMaxRefAgeMs(time.Hour.Milliseconds()))
+	})
+	cat := &fullHistoryReloadCatalog{refsOnlyReloadCatalog: &refsOnlyReloadCatalog{reqValidatingCatalog: &reqValidatingCatalog{metadata: base}}, location: "metadata.json"}
+	txn := New(Identifier{"db", "tag-expire-race"}, refsOnlySnapshotMetadata(t, base, 100, 300, 900), "metadata.json", localFSLoader, cat, WithSnapshotHistoryLimitedToRefs(true)).NewTransaction()
+
+	const n = 200
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		<-start
+		for range n {
+			assert.NoError(t, txn.ExpireSnapshots(t.Context(), WithRetainLast(10), WithPostCommit(false)))
+		}
+	})
+	wg.Go(func() {
+		<-start
+		for i := range n {
+			name := fmt.Sprintf("tag-%d", i)
+			assert.NoError(t, errors.Join(txn.CreateTag(name, 100), txn.ReplaceTag(name, 300), txn.RemoveTag(name)))
+		}
+	})
+	close(start)
+	wg.Wait()
+
+	committed, err := txn.Commit(t.Context())
+	require.NoError(t, err)
+	requireTagRef(t, committed.Metadata(), "release", 300, new(time.Hour.Milliseconds()))
+	for i := range n {
+		assert.NotContains(t, maps.Collect(committed.Metadata().Refs()), fmt.Sprintf("tag-%d", i))
+	}
 }

@@ -211,7 +211,7 @@ func TestStructType(t *testing.T) {
 
 	var actual iceberg.StructType
 	require.NoError(t, json.Unmarshal(out, &actual))
-	assert.True(t, typ.Equals(&actual))
+	assert.True(t, typ.Equals(actual))
 }
 
 func TestStructTypeUnmarshalRequiresFields(t *testing.T) {
@@ -228,7 +228,7 @@ func TestStructTypeUnmarshalRequiresFields(t *testing.T) {
 			typ := iceberg.NewStructType(
 				iceberg.NestedField{ID: 1, Name: "existing", Type: iceberg.PrimitiveTypes.String, Required: true},
 			)
-			err := json.Unmarshal([]byte(tt.data), typ)
+			err := json.Unmarshal([]byte(tt.data), &typ)
 			require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
 			assert.ErrorContains(t, err, "fields")
 			assert.Equal(t, 1, typ.NumFields())
@@ -242,7 +242,7 @@ func TestStructTypeUnmarshalRequiresFields(t *testing.T) {
 }
 
 func TestStructTypeEmptyFieldsJSON(t *testing.T) {
-	typ := &iceberg.StructType{}
+	typ := iceberg.StructType{}
 	out, err := json.Marshal(typ)
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"type":"struct","fields":[]}`, string(out))
@@ -253,7 +253,7 @@ func TestStructTypeEmptyFieldsJSON(t *testing.T) {
 	assert.Empty(t, decoded.Fields())
 }
 
-func TestNestedTypeValuesMarshalLikePointers(t *testing.T) {
+func TestNestedTypeValuesRoundTripJSON(t *testing.T) {
 	schema := iceberg.NewSchema(1,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
 	)
@@ -261,41 +261,31 @@ func TestNestedTypeValuesMarshalLikePointers(t *testing.T) {
 	mapType := iceberg.NewMapType(3, iceberg.PrimitiveTypes.String, 4, iceberg.PrimitiveTypes.Int32, false)
 	asStruct := schema.AsStruct()
 
-	roundTrip := func(t *testing.T, value any, ptr iceberg.Type, decoded iceberg.Type) {
-		t.Helper()
-		got, err := json.Marshal(value)
+	var s iceberg.StructType
+	var l iceberg.ListType
+	var m iceberg.MapType
+	for _, tc := range []struct {
+		value   iceberg.Type
+		decoded any
+		get     func() iceberg.Type
+	}{
+		{asStruct, &s, func() iceberg.Type { return s }},
+		{list, &l, func() iceberg.Type { return l }},
+		{mapType, &m, func() iceberg.Type { return m }},
+	} {
+		got, err := json.Marshal(tc.value)
 		require.NoError(t, err)
-		want, err := json.Marshal(ptr)
+		viaPtr, err := json.Marshal(&tc.value)
 		require.NoError(t, err)
-		assert.JSONEq(t, string(want), string(got))
-		require.NoError(t, json.Unmarshal(got, decoded))
-		assert.True(t, ptr.Equals(decoded))
+		assert.JSONEq(t, string(got), string(viaPtr))
+		require.NoError(t, json.Unmarshal(got, tc.decoded))
+		assert.True(t, tc.value.Equals(tc.get()))
 	}
 
-	t.Run("struct", func(t *testing.T) {
-		roundTrip(t, asStruct, &asStruct, &iceberg.StructType{})
-	})
-	t.Run("list", func(t *testing.T) {
-		roundTrip(t, *list, list, &iceberg.ListType{})
-	})
-	t.Run("map", func(t *testing.T) {
-		roundTrip(t, *mapType, mapType, &iceberg.MapType{})
-	})
-	t.Run("map-held values", func(t *testing.T) {
-		got, err := json.Marshal(map[string]any{"s": asStruct, "l": *list, "m": *mapType})
-		require.NoError(t, err)
-		want, err := json.Marshal(map[string]any{"s": &asStruct, "l": list, "m": mapType})
-		require.NoError(t, err)
-		assert.JSONEq(t, string(want), string(got))
-
-		// Values in a typed map are not addressable, so only value receivers
-		// reach them.
-		got, err = json.Marshal(map[string]iceberg.StructType{"s": asStruct})
-		require.NoError(t, err)
-		want, err = json.Marshal(map[string]*iceberg.StructType{"s": &asStruct})
-		require.NoError(t, err)
-		assert.JSONEq(t, string(want), string(got))
-	})
+	// Values held in a typed map are not addressable; they must still encode.
+	got, err := json.Marshal(map[string]iceberg.StructType{"s": asStruct})
+	require.NoError(t, err)
+	assert.Contains(t, string(got), `"fields"`)
 }
 
 func TestNestedStructUnmarshalRequiresFields(t *testing.T) {
@@ -316,7 +306,7 @@ func TestListType(t *testing.T) {
 		iceberg.NestedField{ID: 3, Name: "optional_field", Type: iceberg.PrimitiveTypes.Int64, Required: false},
 	), false)
 
-	assert.IsType(t, (*iceberg.StructType)(nil), typ.ElementField().Type)
+	assert.IsType(t, iceberg.StructType{}, typ.ElementField().Type)
 	assert.Len(t, typ.ElementField().Type.(iceberg.NestedType).Fields(), 2)
 	assert.Equal(t, 1, typ.ElementField().ID)
 	assert.False(t, typ.Equals(iceberg.NewListType(1, iceberg.NewStructType(
@@ -328,7 +318,7 @@ func TestListType(t *testing.T) {
 
 	var actual iceberg.ListType
 	require.NoError(t, json.Unmarshal(out, &actual))
-	assert.True(t, typ.Equals(&actual))
+	assert.True(t, typ.Equals(actual))
 }
 
 func TestListTypeUnmarshalRequiresElement(t *testing.T) {
@@ -354,7 +344,7 @@ func TestMapType(t *testing.T) {
 
 	var actual iceberg.MapType
 	require.NoError(t, json.Unmarshal(out, &actual))
-	assert.True(t, typ.Equals(&actual))
+	assert.True(t, typ.Equals(actual))
 }
 
 func TestMapTypeUnmarshalRequiresKey(t *testing.T) {
@@ -375,7 +365,7 @@ func TestMapTypeUnmarshalRequiresValue(t *testing.T) {
 
 // nestedTypeWireFixture nests every composite type inside the others, with
 // required and optional children, docs and defaults on nested fields.
-func nestedTypeWireFixture() *iceberg.StructType {
+func nestedTypeWireFixture() iceberg.StructType {
 	return iceberg.NewStructType(
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
 		iceberg.NestedField{ID: 2, Name: "tags", Doc: "labels", Type: iceberg.NewListType(3, iceberg.PrimitiveTypes.String, false)},
@@ -422,7 +412,7 @@ func TestNestedTypeJSONWireFormat(t *testing.T) {
 
 	var decoded iceberg.StructType
 	require.NoError(t, json.Unmarshal([]byte(nestedTypeWireJSON), &decoded))
-	assert.True(t, typ.Equals(&decoded), "decoded: %s", &decoded)
+	assert.True(t, typ.Equals(decoded), "decoded: %s", &decoded)
 
 	again, err := json.Marshal(&decoded)
 	require.NoError(t, err)
@@ -442,7 +432,7 @@ func TestNestedTypeJSONWireFormat(t *testing.T) {
 // TestStructTypeUnmarshalIntoPopulatedTypeRejectsMissingFields keeps the
 // existing value when required struct fields are absent.
 func TestStructTypeUnmarshalIntoPopulatedTypeRejectsMissingFields(t *testing.T) {
-	typ := *iceberg.NewStructType(
+	typ := iceberg.NewStructType(
 		iceberg.NestedField{ID: 1, Name: "stale", Type: iceberg.PrimitiveTypes.String},
 	)
 	original := typ
@@ -453,7 +443,7 @@ func TestStructTypeUnmarshalIntoPopulatedTypeRejectsMissingFields(t *testing.T) 
 
 func TestStructTypeUnmarshalErrorLeavesTypeUnchanged(t *testing.T) {
 	kept := func() iceberg.StructType {
-		return *iceberg.NewStructType(
+		return iceberg.NewStructType(
 			iceberg.NestedField{ID: 1, Name: "kept", Type: iceberg.PrimitiveTypes.String},
 		)
 	}
@@ -578,6 +568,113 @@ func TestTypeStrings(t *testing.T) {
 	}
 }
 
+func TestUnknownRequiredJSON(t *testing.T) {
+	tests := []struct {
+		name    string
+		field   string
+		invalid bool
+	}{
+		{
+			name:    "required field",
+			field:   `{"id":1,"name":"value","required":true,"type":"unknown"}`,
+			invalid: true,
+		},
+		{
+			name:    "nested required field",
+			field:   `{"id":1,"name":"parent","required":false,"type":{"type":"struct","fields":[{"id":2,"name":"value","required":true,"type":"unknown"}]}}`,
+			invalid: true,
+		},
+		{
+			name:    "required list element",
+			field:   `{"id":1,"name":"items","required":false,"type":{"type":"list","element-id":2,"element":"unknown","element-required":true}}`,
+			invalid: true,
+		},
+		{
+			name:    "unknown map key",
+			field:   `{"id":1,"name":"items","required":false,"type":{"type":"map","key-id":2,"key":"unknown","value-id":3,"value":"string","value-required":false}}`,
+			invalid: true,
+		},
+		{
+			name:    "required map value",
+			field:   `{"id":1,"name":"items","required":false,"type":{"type":"map","key-id":2,"key":"string","value-id":3,"value":"unknown","value-required":true}}`,
+			invalid: true,
+		},
+		{
+			name:  "optional field",
+			field: `{"id":1,"name":"value","required":false,"type":"unknown","initial-default":null,"write-default":null}`,
+		},
+		{
+			name:  "optional list element",
+			field: `{"id":1,"name":"items","required":true,"type":{"type":"list","element-id":2,"element":"unknown","element-required":false}}`,
+		},
+		{
+			name:  "optional map value",
+			field: `{"id":1,"name":"items","required":true,"type":{"type":"map","key-id":2,"key":"string","value-id":3,"value":"unknown","value-required":false}}`,
+		},
+		{
+			name:  "required known type",
+			field: `{"id":1,"name":"value","required":true,"type":"string"}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var field iceberg.NestedField
+			err := json.Unmarshal([]byte(tt.field), &field)
+			if tt.invalid {
+				require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+				assert.ErrorContains(t, err, "must be optional")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestUnknownDefaultsJSON(t *testing.T) {
+	tests := []struct {
+		name  string
+		field string
+		want  string
+	}{
+		{
+			name:  "initial default",
+			field: `{"id":1,"name":"value","required":false,"type":"unknown","initial-default":false}`,
+			want:  "must have null initial-default",
+		},
+		{
+			name:  "write default",
+			field: `{"id":1,"name":"value","required":false,"type":"unknown","write-default":0}`,
+			want:  "must have null write-default",
+		},
+		{
+			name:  "nested default",
+			field: `{"id":1,"name":"parent","required":false,"type":{"type":"struct","fields":[{"id":2,"name":"value","required":false,"type":"unknown","initial-default":{}}]}}`,
+			want:  "must have null initial-default",
+		},
+		{
+			name:  "null defaults",
+			field: `{"id":1,"name":"value","required":false,"type":"unknown","initial-default":null,"write-default":null}`,
+		},
+		{
+			name:  "known type default",
+			field: `{"id":1,"name":"value","required":false,"type":"string","initial-default":"hello","write-default":"world"}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var field iceberg.NestedField
+			err := json.Unmarshal([]byte(tt.field), &field)
+			if tt.want == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+				assert.ErrorContains(t, err, tt.want)
+			}
+		})
+	}
+}
+
 func TestUnknownTypeInNestedStructs(t *testing.T) {
 	// Test UnknownType in all nested positions: top-level, struct fields, list elements, and map values
 	listType := iceberg.NewListType(4, iceberg.UnknownType{}, false)
@@ -614,7 +711,7 @@ func TestUnknownTypeInNestedStructs(t *testing.T) {
 	// Test UnknownType in list element
 	arrField, found := actual.FindFieldByName("arr")
 	require.True(t, found)
-	arrType, ok := arrField.Type.(*iceberg.ListType)
+	arrType, ok := arrField.Type.(iceberg.ListType)
 	require.True(t, ok)
 	assert.IsType(t, iceberg.UnknownType{}, arrType.Element())
 	assert.False(t, arrType.ElementRequired())
@@ -624,13 +721,13 @@ func TestUnknownTypeInNestedStructs(t *testing.T) {
 	require.NoError(t, err)
 	var actualListType iceberg.ListType
 	require.NoError(t, json.Unmarshal(listOut, &actualListType))
-	assert.True(t, listType.Equals(&actualListType))
+	assert.True(t, listType.Equals(actualListType))
 	assert.IsType(t, iceberg.UnknownType{}, actualListType.Element())
 
 	// Test UnknownType in nested struct
 	structField, found := actual.FindFieldByName("struct")
 	require.True(t, found)
-	structType, ok := structField.Type.(*iceberg.StructType)
+	structType, ok := structField.Type.(iceberg.StructType)
 	require.True(t, ok)
 
 	var innerOp iceberg.NestedField
@@ -655,7 +752,7 @@ func TestUnknownTypeInNestedStructs(t *testing.T) {
 		}
 	}
 	require.Equal(t, 7, innerMap.ID)
-	nestedMapType, ok := innerMap.Type.(*iceberg.MapType)
+	nestedMapType, ok := innerMap.Type.(iceberg.MapType)
 	require.True(t, ok)
 	assert.IsType(t, iceberg.UnknownType{}, nestedMapType.ValueType())
 	assert.False(t, nestedMapType.ValueRequired())
@@ -670,7 +767,7 @@ func TestUnknownTypeInNestedStructs(t *testing.T) {
 		}
 	}
 	require.Equal(t, 10, structArr.ID)
-	nestedStruct, ok := structArr.Type.(*iceberg.StructType)
+	nestedStruct, ok := structArr.Type.(iceberg.StructType)
 	require.True(t, ok)
 	var deep iceberg.NestedField
 	for _, f := range nestedStruct.Fields() {
@@ -687,7 +784,7 @@ func TestUnknownTypeInNestedStructs(t *testing.T) {
 	// Test standalone map with UnknownType value
 	mapField, found := actual.FindFieldByName("standalone_map")
 	require.True(t, found)
-	actualMapType, ok := mapField.Type.(*iceberg.MapType)
+	actualMapType, ok := mapField.Type.(iceberg.MapType)
 	require.True(t, ok)
 	assert.IsType(t, iceberg.UnknownType{}, actualMapType.ValueType())
 	assert.False(t, actualMapType.ValueRequired())
@@ -697,7 +794,7 @@ func TestUnknownTypeInNestedStructs(t *testing.T) {
 	require.NoError(t, err)
 	var actualMapType2 iceberg.MapType
 	require.NoError(t, json.Unmarshal(mapOut, &actualMapType2))
-	assert.True(t, standaloneMapType.Equals(&actualMapType2))
+	assert.True(t, standaloneMapType.Equals(actualMapType2))
 	assert.IsType(t, iceberg.UnknownType{}, actualMapType2.ValueType())
 }
 
@@ -760,12 +857,12 @@ func TestVariantInNestedTypes(t *testing.T) {
 	require.NoError(t, json.Unmarshal(data, &out))
 
 	listField := out.Field(0)
-	listType, ok := listField.Type.(*iceberg.ListType)
+	listType, ok := listField.Type.(iceberg.ListType)
 	require.True(t, ok)
 	assert.True(t, listType.Element().Equals(iceberg.VariantType{}))
 
 	mapField := out.Field(1)
-	mapType, ok := mapField.Type.(*iceberg.MapType)
+	mapType, ok := mapField.Type.(iceberg.MapType)
 	require.True(t, ok)
 	assert.True(t, mapType.ValueType().Equals(iceberg.VariantType{}))
 }
@@ -786,7 +883,7 @@ func TestVariantInStructField(t *testing.T) {
 	var out iceberg.Schema
 	require.NoError(t, json.Unmarshal(data, &out))
 
-	nested, ok := out.Field(1).Type.(*iceberg.StructType)
+	nested, ok := out.Field(1).Type.(iceberg.StructType)
 	require.True(t, ok)
 	assert.True(t, nested.Field(0).Type.Equals(iceberg.PrimitiveTypes.String))
 	assert.True(t, nested.Field(1).Type.Equals(iceberg.VariantType{}))

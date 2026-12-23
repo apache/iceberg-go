@@ -213,7 +213,7 @@ func TestPartitionStatisticsVersionedSchemas(t *testing.T) {
 		_, err := PartitionStatisticsSchema(statsTestPartitionType(), version)
 		require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
 	}
-	_, err := PartitionStatisticsSchema(nil, 2)
+	_, err := PartitionStatisticsSchema(iceberg.StructType{}, 2)
 	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
 	_, err = PartitionStatisticsSchema(iceberg.NewStructType(), 3)
 	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)

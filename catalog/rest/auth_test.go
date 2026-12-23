@@ -251,6 +251,40 @@ func TestNewOauth2AuthManager_RetrieveErrorIsOAuthError(t *testing.T) {
 	assert.Contains(t, err.Error(), "Token has been expired or revoked.")
 }
 
+func TestNewOauth2AuthManager_RetrieveErrorBody(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  int
+		body    string
+		wantErr string
+	}{
+		{"json without oauth fields", http.StatusForbidden, `{"message":"bad request: client_secret=hunter2"}`, "HTTP 403"},
+		{"html from a proxy", http.StatusBadGateway, "<html>client_secret=hunter2</html>", "HTTP 502"},
+		{"description only", http.StatusBadRequest, `{"error_description":"Client revoked.","message":"client_secret=hunter2"}`, "Client revoked."},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := NewOAuth2AuthManager(&sequenceTokenSource{err: &oauth2.RetrieveError{
+				Response: &http.Response{StatusCode: tc.status},
+				Body:     []byte(tc.body),
+			}})
+
+			_, _, err := manager.AuthHeader(context.Background())
+			require.ErrorIs(t, err, ErrOAuthError)
+			assert.Contains(t, err.Error(), tc.wantErr)
+			assert.NotContains(t, err.Error(), "hunter2", "errors must not include the client secret")
+		})
+	}
+}
+
+func TestNewOauth2AuthManager_RetrieveErrorWithoutResponse(t *testing.T) {
+	manager := NewOAuth2AuthManager(&sequenceTokenSource{err: &oauth2.RetrieveError{}})
+
+	_, _, err := manager.AuthHeader(context.Background())
+	require.ErrorIs(t, err, ErrOAuthError)
+	assert.Contains(t, err.Error(), "token request failed")
+}
+
 func TestNewOauth2AuthManager_CanceledContextSkipsSource(t *testing.T) {
 	source := &sequenceTokenSource{tokens: []*oauth2.Token{{AccessToken: "a"}}}
 	manager := NewOAuth2AuthManager(source)

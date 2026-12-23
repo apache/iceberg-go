@@ -54,11 +54,15 @@ func (t Table) RenameBranch(ctx context.Context, from, to string) (*Table, error
 //
 // Both refs are pinned to their values in the transaction's base metadata.
 // Concurrent source snapshot moves and destination creation fail the commit.
-// Catalogs that validate requirements locally also reject ref type changes.
-// REST requirements only compare snapshot IDs, so retention-only changes or
-// type changes with an unchanged ID cannot be detected by the REST catalog.
+// If the source points to a snapshot staged in this transaction, the commit
+// branch is pinned too (and main as well when that branch is newly forked from
+// main). Catalogs that validate requirements locally also reject ref type
+// changes. REST requirements only compare snapshot IDs, so retention-only
+// changes or type changes with an unchanged ID cannot be detected by the REST
+// catalog.
 func (t *Transaction) RenameBranch(from, to string) error {
-	return t.withLockedMeta(func(meta *MetadataBuilder) error {
+	return t.planAndPublishRefOp(func(planning *Transaction) error {
+		meta := planning.meta
 		if from == "" || to == "" {
 			return fmt.Errorf("%w: branch names must not be empty", iceberg.ErrInvalidArgument)
 		}
@@ -95,10 +99,12 @@ func (t *Transaction) RenameBranch(from, to string) error {
 			NewRemoveSnapshotRefUpdate(from),
 		}
 		requirements := []Requirement{
-			t.assertBaseRefSnapshotID(from),
-			t.assertBaseRefSnapshotID(to),
+			planning.assertBaseRefSnapshotID(from),
+			planning.assertBaseRefSnapshotID(to),
 		}
+		extraReqs, refsToPin := planning.stagedSnapshotPins(source.SnapshotID, from, to)
+		requirements = append(requirements, extraReqs...)
 
-		return t.applyPinnedLocked(updates, requirements, []string{from, to})
+		return planning.applyPinned(updates, requirements, refsToPin)
 	})
 }

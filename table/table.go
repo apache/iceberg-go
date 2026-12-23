@@ -20,7 +20,6 @@ package table
 import (
 	"bytes"
 	"cmp"
-	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -43,7 +42,6 @@ import (
 	icebergio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/metrics"
 	tblutils "github.com/apache/iceberg-go/table/internal"
-	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -848,7 +846,7 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 			// non-conflicting commit.
 			load := t.cat.LoadTable
 			usedFullHistory := false
-			if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok && (t.snapshotHistoryFull || co.replay.hasExpirationRecords()) {
+			if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok && co.replay.hasExpirationRecords() {
 				load = loader.LoadTableWithFullSnapshotHistory
 				usedFullHistory = true
 			}
@@ -856,17 +854,22 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 			if refreshErr != nil {
 				return nil, fmt.Errorf("refresh table for retry: %w", refreshErr)
 			}
+			if t.metadata != nil && fresh.metadata != nil {
+				if err := validateTableUUID(t.identifier, t.metadata.TableUUID(), fresh.metadata.TableUUID()); err != nil {
+					return nil, fmt.Errorf("%w: table was replaced: %w", ErrTransactionUnusable, err)
+				}
+			}
 			if !usedFullHistory && fresh.snapshotHistoryRefsOnly && co.replay.missingBaseRefTarget(fresh.metadata) {
 				if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok {
 					fresh, refreshErr = loader.LoadTableWithFullSnapshotHistory(retryCtx, slices.Clone(t.identifier))
 					if refreshErr != nil {
 						return nil, fmt.Errorf("refresh table with full snapshot history for retry: %w", refreshErr)
 					}
-				}
-			}
-			if t.metadata != nil && fresh.metadata != nil {
-				if err := validateTableUUID(t.identifier, t.metadata.TableUUID(), fresh.metadata.TableUUID()); err != nil {
-					return nil, fmt.Errorf("%w: table was replaced: %w", ErrTransactionUnusable, err)
+					if t.metadata != nil && fresh.metadata != nil {
+						if err := validateTableUUID(t.identifier, t.metadata.TableUUID(), fresh.metadata.TableUUID()); err != nil {
+							return nil, fmt.Errorf("%w: table was replaced: %w", ErrTransactionUnusable, err)
+						}
+					}
 				}
 			}
 			if fresh.snapshotHistoryRefsOnly && co.replay.hasExpirationRecords() {
@@ -1812,8 +1815,8 @@ func NewFromLocation(
 			return nil, err
 		}
 
-		if codec := metadataCompressionCodec(metalocation); codec != "" {
-			rc, err := newDecompressor(bytes.NewReader(data), codec)
+		if codec := internal.MetadataCompressionCodec(metalocation); codec != "" {
+			rc, err := internal.NewMetadataDecompressor(bytes.NewReader(data), codec)
 			if err != nil {
 				return nil, err
 			}
@@ -1836,8 +1839,8 @@ func NewFromLocation(
 		defer internal.CheckedClose(f, &err)
 
 		var r io.Reader = f
-		if codec := metadataCompressionCodec(metalocation); codec != "" {
-			rc, err := newDecompressor(f, codec)
+		if codec := internal.MetadataCompressionCodec(metalocation); codec != "" {
+			rc, err := internal.NewMetadataDecompressor(f, codec)
 			if err != nil {
 				return nil, err
 			}
@@ -1852,31 +1855,4 @@ func NewFromLocation(
 	}
 
 	return New(ident, meta, metalocation, fsysF, cat, opts...), nil
-}
-
-func metadataCompressionCodec(location string) string {
-	switch {
-	case strings.HasSuffix(location, ".gz.metadata.json") || strings.HasSuffix(location, "metadata.json.gz"):
-		return MetadataCompressionCodecGzip
-	case strings.HasSuffix(location, ".zstd.metadata.json") || strings.HasSuffix(location, "metadata.json.zstd"):
-		return MetadataCompressionCodecZstd
-	default:
-		return ""
-	}
-}
-
-func newDecompressor(r io.Reader, codec string) (io.ReadCloser, error) {
-	switch codec {
-	case MetadataCompressionCodecGzip:
-		return gzip.NewReader(r)
-	case MetadataCompressionCodecZstd:
-		dec, err := zstd.NewReader(r)
-		if err != nil {
-			return nil, err
-		}
-
-		return dec.IOReadCloser(), nil
-	default:
-		return nil, fmt.Errorf("unsupported metadata decompression codec: %s", codec)
-	}
 }

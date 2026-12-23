@@ -105,10 +105,11 @@ func isFloatingPointType(typ iceberg.Type) bool {
 //	rd.AddDeletes(deleteFiles...)
 //	err = rd.Commit(ctx)
 func (t *Transaction) WriteEqualityDeletes(ctx context.Context, equalityFieldIDs []int, records iter.Seq2[arrow.RecordBatch, error]) ([]iceberg.DataFile, error) {
-	meta, err := t.txnMeta()
+	_, planning, err := t.planningTransaction()
 	if err != nil {
 		return nil, err
 	}
+	meta := planning.meta
 
 	if meta.formatVersion < 2 {
 		return nil, fmt.Errorf("equality deletes require table format version >= 2, got v%d",
@@ -120,7 +121,7 @@ func (t *Transaction) WriteEqualityDeletes(ctx context.Context, equalityFieldIDs
 		return nil, err
 	}
 
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := planning.tbl.fsF(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -188,8 +189,9 @@ func (t *Transaction) WriteEqualityDeletes(ctx context.Context, equalityFieldIDs
 // CDC events that must commit deletes and appends in one snapshot, use the
 // lower-level RowDelta flow (AddRows + AddDeletes) directly.
 //
-// When records yields no rows, no delete files are produced and this is a
-// no-op that returns nil rather than staging an empty snapshot.
+// When validation succeeds and records yields no rows, no delete files are
+// produced and this is a no-op that returns nil rather than staging an empty
+// snapshot. An unsupported delete file format fails even with no rows.
 //
 // Usage:
 //
