@@ -250,6 +250,9 @@
 <h3 id="unreleased-compatibility-notes"><a class="header" href="#unreleased-compatibility-notes">Unreleased compatibility notes</a></h3>
 <ul>
 <li>
+<p><strong>REST commits with lost responses.</strong> Transport failures after a request write now match both <code>rest.ErrCommitStateUnknown</code> and <code>rest.ErrRESTError</code> for table commits, table updates and transactions. This includes a failed retry dial after an earlier write. Pre-write authentication, signing and first-dial failures keep their original errors. A <code>200</code> response is also unknown if the body cannot be read or decoded as a single JSON value. An empty body is valid for transactions only. Table metadata parse errors keep their existing behavior.</p>
+</li>
+<li>
 <p><strong>V3 imports inherit row IDs.</strong> <code>AddDataFiles</code> and replacement operations now assign row IDs at commit time. Supplied <code>FirstRowID</code> values on newly added files are ignored. Existing entries retain their IDs.</p>
 </li>
 <li>
