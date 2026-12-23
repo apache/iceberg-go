@@ -30,6 +30,7 @@ import (
 	"testing"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/puffin"
 	"github.com/davecgh/go-spew/spew"
@@ -38,6 +39,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// The internal package keeps its own copy of the codec names, because it cannot
+// import this package.
+func TestMetadataCompressionCodecMatchesTableConstants(t *testing.T) {
+	require.Equal(t, MetadataCompressionCodecGzip, internal.MetadataCompressionCodec("x.gz.metadata.json"))
+	require.Equal(t, MetadataCompressionCodecZstd, internal.MetadataCompressionCodec("x.zstd.metadata.json"))
+}
 
 func TestSnapshotIDFromUUIDClearsSignBit(t *testing.T) {
 	for _, id := range []uuid.UUID{

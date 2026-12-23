@@ -28,6 +28,7 @@ import (
 	"github.com/apache/iceberg-go/internal/iomock"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
+	"github.com/klauspost/compress/zstd"
 	"github.com/stretchr/testify/mock"
 	"github.com/stretchr/testify/require"
 	"github.com/stretchr/testify/suite"
@@ -95,27 +96,39 @@ func (t *ViewTestSuite) TestNewViewFromReadFile() {
 	t.True(t.view.Equals(*vw2))
 }
 
-func (t *ViewTestSuite) TestNewViewFromGzipMetadata() {
-	var buf bytes.Buffer
-	gw := gzip.NewWriter(&buf)
+func (t *ViewTestSuite) TestNewViewFromCompressedMetadata() {
+	var gzipped bytes.Buffer
+	gw := gzip.NewWriter(&gzipped)
 	_, err := gw.Write([]byte(exampleViewJSON))
 	t.Require().NoError(err)
 	t.Require().NoError(gw.Close())
 
+	var zstded bytes.Buffer
+	zw, err := zstd.NewWriter(&zstded)
+	t.Require().NoError(err)
+	_, err = zw.Write([]byte(exampleViewJSON))
+	t.Require().NoError(err)
+	t.Require().NoError(zw.Close())
+
 	// Java writes view metadata with gzip by default and names the file
 	// "<version>-<uuid>.gz.metadata.json". Older files may end in ".metadata.json.gz".
-	for _, location := range []string{
-		"s3://bucket/test/location/00001-uuid.gz.metadata.json",
-		"s3://bucket/test/location/00001-uuid.metadata.json.gz",
+	// Java does not write zstd, but views read it in the same way as tables.
+	for _, tt := range []struct {
+		location string
+		contents []byte
+	}{
+		{"s3://bucket/test/location/00001-uuid.gz.metadata.json", gzipped.Bytes()},
+		{"s3://bucket/test/location/00001-uuid.metadata.json.gz", gzipped.Bytes()},
+		{"s3://bucket/test/location/00001-uuid.zstd.metadata.json", zstded.Bytes()},
 	} {
-		t.Run(location, func() {
+		t.Run(tt.location, func() {
 			var mockfs iomock.MockFS
 			mockfs.Test(t.T())
-			mockfs.On("Open", location).
-				Return(&iomock.MockFile{Contents: bytes.NewReader(buf.Bytes())}, nil)
+			mockfs.On("Open", tt.location).
+				Return(&iomock.MockFile{Contents: bytes.NewReader(tt.contents)}, nil)
 			defer mockfs.AssertExpectations(t.T())
 
-			vw, err := NewFromLocation(t.T().Context(), []string{"foo"}, location,
+			vw, err := NewFromLocation(t.T().Context(), []string{"foo"}, tt.location,
 				func(ctx context.Context) (iceio.IO, error) {
 					return &mockfs, nil
 				})
@@ -124,10 +137,10 @@ func (t *ViewTestSuite) TestNewViewFromGzipMetadata() {
 
 			var mockfsReadFile iomock.MockFSReadFile
 			mockfsReadFile.Test(t.T())
-			mockfsReadFile.On("ReadFile", location).Return(buf.Bytes(), nil)
+			mockfsReadFile.On("ReadFile", tt.location).Return(tt.contents, nil)
 			defer mockfsReadFile.AssertExpectations(t.T())
 
-			vw, err = NewFromLocation(t.T().Context(), []string{"foo"}, location,
+			vw, err = NewFromLocation(t.T().Context(), []string{"foo"}, tt.location,
 				func(ctx context.Context) (iceio.IO, error) {
 					return &mockfsReadFile, nil
 				})

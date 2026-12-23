@@ -21,12 +21,13 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"io"
 	"slices"
 	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/internal"
-	"github.com/apache/iceberg-go/io"
+	icebergio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 )
 
@@ -105,7 +106,7 @@ func NewFromLocation(
 	if err != nil {
 		return nil, err
 	}
-	if rf, ok := fsys.(io.ReadFileIO); ok {
+	if rf, ok := fsys.(icebergio.ReadFileIO); ok {
 		data, err := rf.ReadFile(ctx, metalocation)
 		if err != nil {
 			return nil, err
@@ -118,10 +119,13 @@ func NewFromLocation(
 			}
 			defer rc.Close()
 
-			if meta, err = ParseMetadata(rc); err != nil {
+			data, err = io.ReadAll(rc)
+			if err != nil {
 				return nil, err
 			}
-		} else if meta, err = ParseMetadataBytes(data); err != nil {
+		}
+
+		if meta, err = ParseMetadataBytes(data); err != nil {
 			return nil, err
 		}
 	} else {
@@ -131,6 +135,7 @@ func NewFromLocation(
 		}
 		defer f.Close()
 
+		var r io.Reader = f
 		if codec := internal.MetadataCompressionCodec(metalocation); codec != "" {
 			rc, err := internal.NewMetadataDecompressor(f, codec)
 			if err != nil {
@@ -138,10 +143,10 @@ func NewFromLocation(
 			}
 			defer rc.Close()
 
-			if meta, err = ParseMetadata(rc); err != nil {
-				return nil, err
-			}
-		} else if meta, err = ParseMetadata(f); err != nil {
+			r = rc
+		}
+
+		if meta, err = ParseMetadata(r); err != nil {
 			return nil, err
 		}
 	}
