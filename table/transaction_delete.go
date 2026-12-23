@@ -918,7 +918,8 @@ func (t *Transaction) rewriteFilesWithFilter(ctx context.Context, fs io.IO, upda
 
 	var rewritten []iceberg.DataFile
 	for _, entry := range entries {
-		task, err := fileScanTaskForDataEntry(entry, deletes.positional, deletes.dvs, deletes.equality)
+		task, err := fileScanTaskForDataEntry(
+			entry, deletes.positional, deletes.dvs, deletes.equality, meta.GetSpecByID, meta.CurrentSchema())
 		if err != nil {
 			return nil, err
 		}
@@ -1430,6 +1431,67 @@ func (t *Transaction) rewriteSingleFile(ctx context.Context, args rewriteSingleF
 	return result, nil
 }
 
+// positionDeleteWriterRecords releases each scan-owned batch after the writer
+// consumes it. The v2 feeder completes before the caller reads observed paths.
+func positionDeleteWriterRecords(records iter.Seq2[arrow.RecordBatch, error], observe func(arrow.RecordBatch) error) iter.Seq2[arrow.RecordBatch, error] {
+	return func(yield func(arrow.RecordBatch, error) bool) {
+		for batch, err := range records {
+			if err == nil && observe != nil {
+				err = observe(batch)
+			}
+			if err != nil {
+				if batch != nil {
+					batch.Release()
+				}
+				yield(nil, err)
+
+				return
+			}
+			more := yield(batch, nil)
+			batch.Release()
+			if !more {
+				return
+			}
+		}
+	}
+}
+
+func collectPositionDeletePaths(ctx context.Context, batch arrow.RecordBatch, seen map[string]struct{}, paths []string) ([]string, error) {
+	column := batch.Column(0)
+	values, err := tblutils.FilePathValues(column)
+	if err != nil {
+		return nil, err
+	}
+	for i := range values.Len() {
+		if i%positionalDeleteCancellationCheckInterval == 0 {
+			if err := ctx.Err(); err != nil {
+				return nil, err
+			}
+		}
+		path, err := positionDeletePathAt(values, column, i)
+		if err != nil {
+			return nil, err
+		}
+		if _, ok := seen[path]; !ok {
+			path = strings.Clone(path)
+			seen[path] = struct{}{}
+			paths = append(paths, path)
+		}
+	}
+
+	return paths, nil
+}
+
+func positionDeletePathAt(values arrow.TypedArray[string], column arrow.Array, i int) (string, error) {
+	if !isNullPositionDeletePath(values, column, i) {
+		if path := values.Value(i); path != "" {
+			return path, nil
+		}
+	}
+
+	return "", fmt.Errorf("%w: empty file_path in position delete", iceberg.ErrInvalidSchema)
+}
+
 func isNullPositionDeletePath(values arrow.TypedArray[string], column arrow.Array, i int) bool {
 	if values.IsNull(i) {
 		return true
@@ -1451,136 +1513,94 @@ func (t *Transaction) writePositionDeletesForFiles(ctx context.Context, fs io.IO
 		return nil, err
 	}
 
-	posDeleteRecIter, err := t.makePositionDeleteRecordsForFilter(ctx, fs, files, filter, caseSensitive, concurrency)
-	if err != nil {
-		return nil, err
-	}
-	wfs, err := requireWriteFileIO(fs)
-	if err != nil {
-		return nil, err
-	}
-
 	partitionContextByFilePath := make(map[string]partitionContext, len(files))
 	for _, df := range files {
 		partitionContextByFilePath[df.FilePath()] = partitionContext{partitionData: df.Partition(), specID: df.SpecID()}
 	}
 
-	// A v2 output file can contain deletes for multiple data files and then
-	// has no referenced_data_file. Collect the paths while writing its rows.
-	// The writer consumes this iterator in one feeder and joins it before the
-	// output iterator completes, so the map is read only after that join.
-	streamedPaths := make(map[string]struct{})
-	streamedPathOrder := make([]string, 0)
-	recordsWithPaths := func(yield func(arrow.RecordBatch, error) bool) {
-		for record, err := range posDeleteRecIter {
-			if err != nil {
-				if record != nil {
-					record.Release()
-				}
-				yield(nil, err)
-
-				return
-			}
-			column := record.Column(0)
-			values, err := tblutils.FilePathValues(column)
-			if err != nil {
-				record.Release()
-				yield(nil, err)
-
-				return
-			}
-			for i := range values.Len() {
-				if i%positionalDeleteCancellationCheckInterval == 0 {
-					if err := ctx.Err(); err != nil {
-						record.Release()
-						yield(nil, err)
-
-						return
-					}
-				}
-				if isNullPositionDeletePath(values, column, i) || values.Value(i) == "" {
-					record.Release()
-					yield(nil, fmt.Errorf("%w: empty file_path in position delete", iceberg.ErrInvalidSchema))
-
-					return
-				}
-				path := values.Value(i)
-				if _, ok := streamedPaths[path]; !ok {
-					ownedPath := strings.Clone(path)
-					streamedPaths[ownedPath] = struct{}{}
-					streamedPathOrder = append(streamedPathOrder, ownedPath)
-				}
-			}
-			more := yield(record, nil)
-			record.Release()
-			if !more {
-				return
-			}
-		}
-	}
-
-	// V3 tables store deletes as deletion vectors, and the spec allows at most
-	// one DV per data file. A data file being partially deleted may already
-	// carry a DV from an earlier delete; those existing positions are folded
-	// into the new DV (the incremental deletes) and the superseded DVs are
-	// removed. Without this a second delete on the same file would write a
-	// second live DV, corrupting the table (buildDVIndex rejects it).
-	// dvs is empty on v2.
-	existingDVs := make(map[string]iceberg.DataFile)
-	existingDVBitmaps := make(map[string]*dv.RoaringPositionBitmap)
+	// Read existing DVs before starting the record scan so a failed Puffin
+	// read cannot strand scan workers or their Arrow buffers.
+	existingDeletes := make(map[string]*dv.RoaringPositionBitmap, min(len(dvs), len(files)))
 	for _, df := range files {
-		entry, ok := dvs[df.FilePath()]
+		path := df.FilePath()
+		entry, ok := dvs[path]
 		if !ok {
 			continue
 		}
 		bitmap, err := dv.ReadDV(ctx, fs, entry.DataFile())
 		if err != nil {
-			return nil, fmt.Errorf("failed to read existing deletion vector for %s: %w", df.FilePath(), err)
+			return nil, fmt.Errorf("failed to read existing deletion vector for %s: %w", path, err)
 		}
-		existingDVs[df.FilePath()] = entry.DataFile()
-		existingDVBitmaps[df.FilePath()] = bitmap
+		existingDeletes[path] = bitmap
 	}
-	// A file without a DV starts from the positions its v2 position deletes removed. maps.Copy overwrites,
-	// so this relies on foldPositionDeletes skipping files that already have a DV: their bitmap above is the
-	// live one, and a seed from a shared v2 delete file would bring back rows that DV deleted.
-	maps.Copy(existingDVBitmaps, folded.seeds)
+	wfs, err := requireWriteFileIO(fs)
+	if err != nil {
+		return nil, err
+	}
+	posDeleteRecIter, err := t.makePositionDeleteRecordsForFilter(ctx, fs, files, filter, caseSensitive, concurrency)
+	if err != nil {
+		return nil, err
+	}
+	// A file without a DV starts with the positions removed by its v2 deletes.
+	maps.Copy(existingDeletes, folded.seeds)
+
+	// A v2 output can cover multiple files and omit referenced_data_file.
+	// Collect its paths as the writer consumes the records.
+	var streamedPathOrder []string
+	var observe func(arrow.RecordBatch) error
+	if meta.formatVersion < 3 {
+		seenPaths := make(map[string]struct{})
+		observe = func(batch arrow.RecordBatch) error {
+			var err error
+			streamedPathOrder, err = collectPositionDeletePaths(ctx, batch, seenPaths, streamedPathOrder)
+
+			return err
+		}
+	}
 
 	posDeleteFiles := positionDeleteRecordsToDataFiles(ctx, meta.loc, meta, partitionContextByFilePath, recordWritingArgs{
-		sc:          PositionalDeleteArrowSchema,
-		itr:         recordsWithPaths,
-		writeUUID:   &commitUUID,
-		fs:          wfs,
-		existingDVs: existingDVBitmaps,
+		sc:              PositionalDeleteArrowSchema,
+		itr:             positionDeleteWriterRecords(posDeleteRecIter, observe),
+		writeUUID:       &commitUUID,
+		fs:              wfs,
+		existingDeletes: existingDeletes,
 	})
 
 	var referenced []string
 	seen := make(map[string]struct{})
+	written := make(map[string]struct{})
 	for f, err := range posDeleteFiles {
 		if err != nil {
 			return nil, err
 		}
 		updater.appendDeleteFile(f)
 		if ref := iceberginternal.BorrowedDataFileReferencedDataFile(f); ref != nil && *ref != "" {
+			written[*ref] = struct{}{}
 			if _, ok := seen[*ref]; !ok {
 				seen[*ref] = struct{}{}
 				referenced = append(referenced, *ref)
 			}
 		}
 	}
-	for _, ref := range streamedPathOrder {
-		if _, ok := seen[ref]; !ok {
-			seen[ref] = struct{}{}
-			referenced = append(referenced, ref)
+	if meta.formatVersion < 3 {
+		for _, ref := range streamedPathOrder {
+			if _, ok := seen[ref]; !ok {
+				seen[ref] = struct{}{}
+				referenced = append(referenced, ref)
+			}
 		}
-	}
-
-	// Supersede the old DVs only after the merged replacements are staged, so a
-	// write failure above leaves the existing DVs untouched.
-	for _, dvFile := range existingDVs {
-		updater.removeDeletionVector(dvFile)
-	}
-	for _, f := range folded.drop {
-		updater.removeDeleteFile(f)
+	} else {
+		// Only remove deletes for files that received a replacement DV.
+		for path := range written {
+			if entry, ok := dvs[path]; ok {
+				updater.removeDeletionVector(entry.DataFile())
+			}
+		}
+		for _, f := range folded.drop {
+			if _, ok := written[referencedDataFilePath(f)]; ok {
+				updater.removeDeleteFile(f)
+			}
+		}
 	}
 
 	return referenced, nil

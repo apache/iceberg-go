@@ -153,7 +153,7 @@ func parseTransformsFixtureType(s string) (iceberg.Type, error) {
 		return nil, err
 	}
 	var field iceberg.NestedField
-	fieldJSON := fmt.Sprintf(`{"id":1,"name":"f","required":true,"type":%s}`, typeJSON)
+	fieldJSON := fmt.Sprintf(`{"id":1,"name":"f","required":false,"type":%s}`, typeJSON)
 	if err := json.Unmarshal([]byte(fieldJSON), &field); err != nil {
 		return nil, fmt.Errorf("type %q: %w", s, err)
 	}
