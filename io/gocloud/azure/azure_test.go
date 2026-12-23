@@ -434,76 +434,44 @@ func TestBlobFileIOWalkDirAzureURI(t *testing.T) {
 func TestAzureStorageIdentity(t *testing.T) {
 	ctx := t.Context()
 	const loc = "abfss://container@acct.dfs.core.windows.net/table"
-
-	idOf := func(t *testing.T, location string, props map[string]string) string {
-		t.Helper()
+	idOf := func(location string, props map[string]string) string {
 		fsys, err := icebergio.LoadFS(ctx, props, location)
 		require.NoError(t, err)
-		sio, ok := fsys.(icebergio.StorageIdentityIO)
-		require.True(t, ok)
-		id, err := sio.StorageIdentity()
+		id, err := fsys.(icebergio.StorageIdentityIO).StorageIdentity()
 		require.NoError(t, err)
 		require.NotEmpty(t, id)
 
 		return id
 	}
 
-	sas1 := idOf(t, loc, map[string]string{
-		icebergio.ADLSSASTokenPrefix + "acct.dfs.core.windows.net": "sv=2023-01-01&sig=token1",
-	})
-	sas2 := idOf(t, loc, map[string]string{
-		icebergio.ADLSSASTokenPrefix + "acct.dfs.core.windows.net": "sv=2023-01-01&sig=token2",
-	})
-	assert.Equal(t, sas1, sas2, "SAS token rotation preserves identity")
+	sas1 := idOf(loc, map[string]string{icebergio.ADLSSASTokenPrefix + "acct.dfs.core.windows.net": "sv=2023-01-01&sig=token1"})
+	for _, same := range []map[string]string{
+		{icebergio.ADLSSASTokenPrefix + "acct.dfs.core.windows.net": "sv=2023-01-01&sig=token2"},
+		{icebergio.ADLSToken: "bearer-1"},
+		{icebergio.ADLSSharedKeyAccountName: "acct", icebergio.ADLSSharedKeyAccountKey: "YWJjZGVm"},
+		{icebergio.ADLSConnectionStringPrefix + "acct": "DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=YWJjZGVm;EndpointSuffix=core.windows.net"},
+		{icebergio.ADLSConnectionStringPrefix + "acct": "DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=MTIzNDU2;EndpointSuffix=core.windows.net"},
+		{icebergio.ADLSConnectionStringPrefix + "acct": "BlobEndpoint=https://acct.blob.core.windows.net;SharedAccessSignature=sv=2023&sig=abc"},
+		{icebergio.ADLSConnectionStringPrefix + "acct": "BlobEndpoint=https://custom.blob.example.com/acct;SharedAccessSignature=sv=2023&sig=abc", icebergio.ADLSSharedKeyAccountName: "acct", icebergio.ADLSSharedKeyAccountKey: "YWJjZGVm"},
+	} {
+		assert.Equal(t, sas1, idOf(loc, same))
+	}
+	for _, diff := range []struct {
+		loc   string
+		props map[string]string
+	}{
+		{loc, map[string]string{icebergio.ADLSToken: "bearer-1", icebergio.ADLSEndpoint: "blob.example.com"}},
+		{loc, map[string]string{icebergio.ADLSToken: "bearer-1", icebergio.ADLSProtocol: "http"}},
+		{loc, map[string]string{icebergio.ADLSConnectionStringPrefix + "acct": "BlobEndpoint=https://custom.blob.example.com/acct;SharedAccessSignature=sv=2023&sig=abc"}},
+		{"abfss://other@acct.dfs.core.windows.net/table", map[string]string{icebergio.ADLSToken: "bearer-1"}},
+		{"abfss://container@otheracct.dfs.core.windows.net/table", map[string]string{icebergio.ADLSToken: "bearer-1"}},
+	} {
+		assert.NotEqual(t, sas1, idOf(diff.loc, diff.props))
+	}
 
-	bearer := idOf(t, loc, map[string]string{icebergio.ADLSToken: "bearer-1"})
-	sharedKey := idOf(t, loc, map[string]string{
-		icebergio.ADLSSharedKeyAccountName: "acct",
-		icebergio.ADLSSharedKeyAccountKey:  "YWJjZGVm",
-	})
-	connStr1 := idOf(t, loc, map[string]string{
-		icebergio.ADLSConnectionStringPrefix + "acct": "DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=YWJjZGVm;EndpointSuffix=core.windows.net",
-	})
-	connStr2 := idOf(t, loc, map[string]string{
-		icebergio.ADLSConnectionStringPrefix + "acct": "DefaultEndpointsProtocol=https;AccountName=acct;AccountKey=MTIzNDU2;EndpointSuffix=core.windows.net",
-	})
-	connStrSAS := idOf(t, loc, map[string]string{
-		icebergio.ADLSConnectionStringPrefix + "acct": "BlobEndpoint=https://acct.blob.core.windows.net;SharedAccessSignature=sv=2023&sig=abc",
-	})
-	assert.Equal(t, sas1, bearer)
-	assert.Equal(t, sas1, sharedKey)
-	assert.Equal(t, sas1, connStr1)
-	assert.Equal(t, connStr1, connStr2, "connection-string AccountKey rotation preserves identity")
-	assert.Equal(t, connStr1, connStrSAS, "connection-string SAS preserves identity")
-
-	diffEndpoint := idOf(t, loc, map[string]string{
-		icebergio.ADLSToken:    "bearer-1",
-		icebergio.ADLSEndpoint: "blob.example.com",
-	})
-	diffProtocol := idOf(t, loc, map[string]string{
-		icebergio.ADLSToken:    "bearer-1",
-		icebergio.ADLSProtocol: "http",
-	})
-	customBlobEP := idOf(t, loc, map[string]string{
-		icebergio.ADLSConnectionStringPrefix + "acct": "BlobEndpoint=https://custom.blob.example.com/acct;SharedAccessSignature=sv=2023&sig=abc",
-	})
-	sharedKeyOverridesConnStr := idOf(t, loc, map[string]string{
-		icebergio.ADLSConnectionStringPrefix + "acct": "BlobEndpoint=https://custom.blob.example.com/acct;SharedAccessSignature=sv=2023&sig=abc",
-		icebergio.ADLSSharedKeyAccountName:            "acct",
-		icebergio.ADLSSharedKeyAccountKey:             "YWJjZGVm",
-	})
-	diffContainer := idOf(t, "abfss://other@acct.dfs.core.windows.net/table", map[string]string{
-		icebergio.ADLSToken: "bearer-1",
-	})
-	diffAccount := idOf(t, "abfss://container@otheracct.dfs.core.windows.net/table", map[string]string{
-		icebergio.ADLSToken: "bearer-1",
-	})
-
-	assert.NotEqual(t, sas1, diffEndpoint)
-	assert.NotEqual(t, sas1, diffProtocol)
-	assert.NotEqual(t, sas1, customBlobEP)
-	assert.NotEqual(t, customBlobEP, sharedKeyOverridesConnStr)
-	assert.Equal(t, sas1, sharedKeyOverridesConnStr)
-	assert.NotEqual(t, sas1, diffContainer)
-	assert.NotEqual(t, sas1, diffAccount)
+	const secret = "sig=super-secret-sas-token"
+	id, err := azureStorageIdentity("https://acct.blob.core.windows.net:badport/container?" + secret)
+	require.ErrorIs(t, err, errInvalidAzureStorageURL)
+	assert.Empty(t, id)
+	assert.NotContains(t, err.Error(), secret)
 }

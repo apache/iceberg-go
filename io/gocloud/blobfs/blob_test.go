@@ -1008,19 +1008,16 @@ func TestBlobFileIOStorageIdentity(t *testing.T) {
 	defer bucket.Close()
 
 	extractor := DefaultObjectLocationExtractor("test-bucket")
-	defaultFS := New(ctx, bucket, extractor)
-	id, err := defaultFS.(icebergio.StorageIdentityIO).StorageIdentity()
+	id, err := New(ctx, bucket, extractor).(icebergio.StorageIdentityIO).StorageIdentity()
 	require.NoError(t, err)
 	assert.Empty(t, id)
 
-	identifiedFS := NewWithOptions(ctx, bucket, extractor, WithStorageIdentity("s3:abc123", nil))
-	id, err = identifiedFS.(icebergio.StorageIdentityIO).StorageIdentity()
+	id, err = NewWithOptions(ctx, bucket, extractor, WithStorageIdentity("s3:abc123", nil)).(icebergio.StorageIdentityIO).StorageIdentity()
 	require.NoError(t, err)
 	assert.Equal(t, "s3:abc123", id)
 
 	wantErr := errors.New("unresolved endpoint")
-	erroredFS := NewWithOptions(ctx, bucket, extractor, WithStorageIdentity("ignored", wantErr))
-	id, err = erroredFS.(icebergio.StorageIdentityIO).StorageIdentity()
+	id, err = NewWithOptions(ctx, bucket, extractor, WithStorageIdentity("ignored", wantErr)).(icebergio.StorageIdentityIO).StorageIdentity()
 	require.ErrorIs(t, err, wantErr)
 	assert.Empty(t, id)
 }

@@ -415,43 +415,29 @@ func TestMemIO_WalkDirNestedPrefixes(t *testing.T) {
 }
 
 func TestStorageIdentityLocalAndMemFS(t *testing.T) {
-	localID, err := icebergio.LocalFS{}.StorageIdentity()
-	require.NoError(t, err)
-	assert.Equal(t, "local", localID)
-
 	idOf := func(fsys icebergio.StorageIdentityIO) string {
-		t.Helper()
 		id, err := fsys.StorageIdentity()
 		require.NoError(t, err)
+		require.NotEmpty(t, id)
 
 		return id
 	}
-
-	m1 := icebergio.NewMemFS()
-	m2 := icebergio.NewMemFS()
+	assert.Equal(t, "local", idOf(icebergio.LocalFS{}))
+	m1, m2 := icebergio.NewMemFS(), icebergio.NewMemFS()
 	var zero1, zero2 icebergio.MemFS
-
-	assert.NotEmpty(t, idOf(m1))
 	assert.Equal(t, idOf(m1), idOf(m1))
 	assert.NotEqual(t, idOf(m1), idOf(m2))
-
 	z1 := idOf(&zero1)
-	z2 := idOf(&zero2)
-	assert.NotEmpty(t, z1)
 	assert.Equal(t, z1, idOf(&zero1))
-	assert.NotEqual(t, z1, z2)
+	assert.NotEqual(t, z1, idOf(&zero2))
 	assert.NotEqual(t, idOf(m1), z1)
 
-	fsA1, err := icebergio.LoadFS(t.Context(), nil, "mem://bucket-a/path")
-	require.NoError(t, err)
-	fsA2, err := icebergio.LoadFS(t.Context(), nil, "mem://bucket-a/other")
-	require.NoError(t, err)
-	fsB, err := icebergio.LoadFS(t.Context(), nil, "mem://bucket-b/path")
-	require.NoError(t, err)
+	loadID := func(loc string) string {
+		fsys, err := icebergio.LoadFS(t.Context(), nil, loc)
+		require.NoError(t, err)
 
-	idA1 := idOf(fsA1.(icebergio.StorageIdentityIO))
-	idA2 := idOf(fsA2.(icebergio.StorageIdentityIO))
-	idB := idOf(fsB.(icebergio.StorageIdentityIO))
-	assert.Equal(t, idA1, idA2)
-	assert.NotEqual(t, idA1, idB)
+		return idOf(fsys.(icebergio.StorageIdentityIO))
+	}
+	assert.Equal(t, loadID("mem://bucket-a/path"), loadID("mem://bucket-a/other"))
+	assert.NotEqual(t, loadID("mem://bucket-a/path"), loadID("mem://bucket-b/path"))
 }

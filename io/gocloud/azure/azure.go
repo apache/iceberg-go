@@ -280,28 +280,29 @@ func createAzureBucketWithOptions(
 		}
 	}
 
-	identity := azureStorageIdentity(client.URL())
 	bucket, err := azureblob.OpenBucket(ctx, client, nil)
 	if err != nil {
 		return nil, "", err
 	}
 
-	return bucket, identity, nil
+	return bucket, client.URL(), nil
 }
 
-func azureStorageIdentity(rawURL string) string {
-	canonical := rawURL
-	if parsed, err := url.Parse(rawURL); err == nil {
-		parsed.Host = strings.ToLower(parsed.Host)
-		parsed.User = nil
-		parsed.RawQuery = ""
-		parsed.ForceQuery = false
-		parsed.Fragment = ""
-		canonical = parsed.String()
-	}
-	sum := sha256.Sum256([]byte(canonical))
+var errInvalidAzureStorageURL = errors.New("azure: invalid container URL")
 
-	return "azure:" + hex.EncodeToString(sum[:])
+func azureStorageIdentity(rawURL string) (string, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return "", errInvalidAzureStorageURL
+	}
+	parsed.Host = strings.ToLower(parsed.Host)
+	parsed.User = nil
+	parsed.RawQuery = ""
+	parsed.ForceQuery = false
+	parsed.Fragment = ""
+	sum := sha256.Sum256([]byte(parsed.String()))
+
+	return "azure:" + hex.EncodeToString(sum[:]), nil
 }
 
 func adlsAuthority(parsed *url.URL) string {

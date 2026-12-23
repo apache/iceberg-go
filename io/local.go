@@ -34,6 +34,8 @@ type LocalFS struct{}
 
 var _ StorageIdentityIO = LocalFS{}
 
+// StorageIdentity returns a constant "local" identity; it does not track
+// working-directory changes for plans listing relative paths.
 func (LocalFS) StorageIdentity() (string, error) { return "local", nil }
 
 func localPath(name string) (string, error) {

@@ -252,21 +252,14 @@ func TestSQLViewCollisionCleanupUsesViewIOProperties(t *testing.T) {
 }
 
 func TestSQLCatalogOrphanCleanupRejectsDifferentStores(t *testing.T) {
-	ctx := t.Context()
+	ctx, dbPath := t.Context(), filepath.Join(t.TempDir(), "shared.db")
 	const scheme = "sql-orphan-store-id"
-	dbPath := filepath.Join(t.TempDir(), "shared.db")
-
 	newCat := func(store *iceio.MemFS) catalog.Catalog {
 		reg := &iceio.Registry{}
-		require.NoError(t, reg.Register(scheme, func(context.Context, *url.URL, map[string]string) (iceio.IO, error) {
-			return store, nil
-		}))
+		require.NoError(t, reg.Register(scheme, func(context.Context, *url.URL, map[string]string) (iceio.IO, error) { return store, nil }))
 		cat, err := catalog.Load(ctx, "shared", iceberg.Properties{
-			"type":            "sql",
-			"uri":             dbPath,
-			"warehouse":       scheme + "://bucket/warehouse",
-			sqlcat.DriverKey:  sqliteshim.ShimName,
-			sqlcat.DialectKey: string(sqlcat.SQLite),
+			"type": "sql", "uri": dbPath, "warehouse": scheme + "://bucket/warehouse",
+			sqlcat.DriverKey: sqliteshim.ShimName, sqlcat.DialectKey: string(sqlcat.SQLite),
 		}, catalog.WithIORegistry(reg))
 		require.NoError(t, err)
 		t.Cleanup(func() { require.NoError(t, cat.Close()) })
@@ -277,15 +270,11 @@ func TestSQLCatalogOrphanCleanupRejectsDifferentStores(t *testing.T) {
 	storeA, storeB := iceio.NewMemFS(), iceio.NewMemFS()
 	catA, catB := newCat(storeA), newCat(storeB)
 	require.NoError(t, catA.CreateNamespace(ctx, []string{"db"}, nil))
-
 	ident := table.Identifier{"db", "tbl"}
-	schema := iceberg.NewSchema(1, iceberg.NestedField{
-		ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true,
-	})
-	tblA, err := catA.CreateTable(ctx, ident, schema)
+	tblA, err := catA.CreateTable(ctx, ident, iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true}))
 	require.NoError(t, err)
 
-	// Copy the metadata file to storeB so catB loads the exact same table metadata and properties.
+	// Mirror metadata into storeB so catB loads the identical table metadata and properties.
 	metaFile, err := storeA.Open(ctx, tblA.MetadataLocation())
 	require.NoError(t, err)
 	metaBytes, err := stdio.ReadAll(metaFile)
@@ -300,14 +289,11 @@ func TestSQLCatalogOrphanCleanupRejectsDifferentStores(t *testing.T) {
 	plan, err := maintenance.PlanOrphanFiles(ctx, tblA, maintenance.WithCleanupFilesOlderThan(0))
 	require.NoError(t, err)
 	require.Equal(t, []string{orphanPath}, plan.Files())
-
 	tblB, err := catB.LoadTable(ctx, ident)
 	require.NoError(t, err)
-
 	_, err = maintenance.ExecuteOrphanCleanup(ctx, tblB, plan)
 	require.ErrorIs(t, err, maintenance.ErrStaleOrphanCleanupPlan)
-
 	f, err := storeB.Open(ctx, orphanPath)
-	require.NoError(t, err, "store B's orphan must remain intact")
+	require.NoError(t, err)
 	require.NoError(t, f.Close())
 }

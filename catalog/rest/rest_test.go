@@ -2464,234 +2464,149 @@ func TestOrphanCleanupRefreshKeepsRESTFullSnapshotHistory(t *testing.T) {
 
 func TestOrphanCleanupRESTStorageIdentity(t *testing.T) {
 	const (
-		scheme           = "orphan-rest-store-id"
-		location         = scheme + "://warehouse/table"
-		metadataLocation = location + "/metadata/v1.metadata.json"
-		orphan           = location + "/data/orphan.parquet"
-		endpointA        = "https://store-a.example"
-		endpointB        = "https://store-b.example"
+		scheme, endpointA, endpointB = "orphan-rest-store-id", "https://store-a.example", "https://store-b.example"
+		location                     = scheme + "://warehouse/table"
+		metadataLocation, orphan     = location + "/metadata/v1.metadata.json", location + "/data/orphan.parquet"
 	)
 
-	writeJSON := func(t *testing.T, w http.ResponseWriter, v any) {
-		t.Helper()
-		assert.NoError(t, json.NewEncoder(w).Encode(v))
-	}
-	assertExists := func(t *testing.T, store *iceio.MemFS, path string) {
-		t.Helper()
-		f, err := store.Open(t.Context(), path)
+	writeJSON := func(w http.ResponseWriter, v any) { assert.NoError(t, json.NewEncoder(w).Encode(v)) }
+	newMeta := func(props iceberg.Properties) table.Metadata {
+		meta, err := table.NewMetadata(tableSchemaSimple, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, location, props)
 		require.NoError(t, err)
-		require.NoError(t, f.Close())
+
+		return meta
 	}
-	newCatalog := func(t *testing.T, register func(*http.ServeMux)) (*rest.Catalog, *iceio.MemFS, *iceio.MemFS) {
-		t.Helper()
+	newCatalog := func(getTable func() map[string]any, extra func(*http.ServeMux)) (*rest.Catalog, *iceio.MemFS, *iceio.MemFS) {
 		storeA, storeB := iceio.NewMemFS(), iceio.NewMemFS()
 		require.NoError(t, storeA.WriteFile(t.Context(), orphan, []byte("a")))
 		require.NoError(t, storeB.WriteFile(t.Context(), orphan, []byte("b")))
 		reg := &iceio.Registry{}
-		require.NoError(t, reg.Register(scheme, func(_ context.Context, _ *url.URL, props map[string]string) (iceio.IO, error) {
-			if props[iceio.S3EndpointURL] == endpointB {
+		require.NoError(t, reg.Register(scheme, func(_ context.Context, _ *url.URL, p map[string]string) (iceio.IO, error) {
+			if p[iceio.S3EndpointURL] == endpointB {
 				return storeB, nil
 			}
 
 			return storeA, nil
 		}))
-
 		mux := http.NewServeMux()
 		mux.HandleFunc("GET /v1/config", func(w http.ResponseWriter, _ *http.Request) {
-			writeJSON(t, w, map[string]any{"endpoints": rest.AllEndpointStrings})
+			writeJSON(w, map[string]any{"endpoints": rest.AllEndpointStrings})
 		})
-		register(mux)
+		mux.HandleFunc("GET /v1/namespaces/db/tables/tbl", func(w http.ResponseWriter, _ *http.Request) { writeJSON(w, getTable()) })
+		if extra != nil {
+			extra(mux)
+		}
 		srv := httptest.NewServer(mux)
 		t.Cleanup(srv.Close)
-
 		cat, err := rest.NewCatalog(t.Context(), "rest", srv.URL, rest.WithIORegistry(reg))
 		require.NoError(t, err)
 
 		return cat, storeA, storeB
 	}
-	registerCommit := func(t *testing.T, mux *http.ServeMux, currentMeta *table.Metadata, currentLoc *string, setProps iceberg.Properties) {
-		t.Helper()
-		mux.HandleFunc("POST /v1/namespaces/db/tables/tbl", func(w http.ResponseWriter, _ *http.Request) {
-			updated, err := table.UpdateTableMetadata(*currentMeta, []table.Update{table.NewSetPropertiesUpdate(setProps)}, *currentLoc)
-			if !assert.NoError(t, err) {
-				return
+	planAndExecute := func(tbl *table.Table, storeA, storeB *iceio.MemFS, wantReject bool) {
+		plan, err := maintenance.PlanOrphanFiles(t.Context(), tbl, maintenance.WithCleanupFilesOlderThan(0))
+		require.NoError(t, err)
+		require.Equal(t, []string{orphan}, plan.Files())
+		res, err := maintenance.ExecuteOrphanCleanup(t.Context(), tbl, plan)
+		if wantReject {
+			require.ErrorIs(t, err, maintenance.ErrStaleOrphanCleanupPlan)
+			for _, s := range []*iceio.MemFS{storeA, storeB} {
+				f, openErr := s.Open(t.Context(), orphan)
+				require.NoError(t, openErr)
+				require.NoError(t, f.Close())
 			}
-			*currentMeta = updated
-			*currentLoc = location + "/metadata/v2.metadata.json"
-			writeJSON(t, w, map[string]any{"metadata-location": *currentLoc, "metadata": *currentMeta})
-		})
+
+			return
+		}
+		require.NoError(t, err)
+		require.Equal(t, []string{orphan}, res.DeletedFiles)
+		_, err = storeA.Open(t.Context(), orphan)
+		require.Error(t, err)
 	}
 
-	t.Run("vended-cred endpoint switch rejects", func(t *testing.T) {
-		ctx := t.Context()
-		meta, err := table.NewMetadata(tableSchemaSimple, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, location, nil)
-		require.NoError(t, err)
+	// Vended-cred config changes on refresh: endpoint switch rejects; key rotation + refresh endpoint succeeds.
+	baseMeta := newMeta(nil)
+	for _, tc := range []struct {
+		secondCfg  map[string]string
+		wantReject bool
+	}{
+		{map[string]string{iceio.S3EndpointURL: endpointB}, true},
+		{map[string]string{iceio.S3EndpointURL: endpointA, iceio.S3AccessKeyID: "AKIA-2", iceio.S3SecretAccessKey: "SECRET-2", "client.refresh-credentials-endpoint": "/v1/namespaces/db/tables/tbl/credentials"}, false},
+	} {
 		var loads atomic.Int32
-		cat, storeA, storeB := newCatalog(t, func(mux *http.ServeMux) {
-			mux.HandleFunc("GET /v1/namespaces/db/tables/tbl", func(w http.ResponseWriter, _ *http.Request) {
-				ep := endpointA
-				if loads.Add(1) > 1 {
-					ep = endpointB
-				}
-				writeJSON(t, w, map[string]any{"metadata-location": metadataLocation, "metadata": meta, "config": map[string]string{iceio.S3EndpointURL: ep}})
-			})
-		})
+		cat, storeA, storeB := newCatalog(func() map[string]any {
+			cfg := map[string]string{iceio.S3EndpointURL: endpointA, iceio.S3AccessKeyID: "AKIA-1", iceio.S3SecretAccessKey: "SECRET-1"}
+			if loads.Add(1) > 1 {
+				cfg = tc.secondCfg
+			}
 
-		tbl, err := cat.LoadTable(ctx, catalog.ToIdentifier("db", "tbl"))
+			return map[string]any{"metadata-location": metadataLocation, "metadata": baseMeta, "config": cfg}
+		}, nil)
+		tbl, err := cat.LoadTable(t.Context(), catalog.ToIdentifier("db", "tbl"))
 		require.NoError(t, err)
-		plan, err := maintenance.PlanOrphanFiles(ctx, tbl, maintenance.WithCleanupFilesOlderThan(0))
-		require.NoError(t, err)
-		require.Equal(t, []string{orphan}, plan.Files())
+		planAndExecute(tbl, storeA, storeB, tc.wantReject)
+	}
 
-		_, err = maintenance.ExecuteOrphanCleanup(ctx, tbl, plan)
-		require.ErrorIs(t, err, maintenance.ErrStaleOrphanCleanupPlan)
-		assertExists(t, storeA, orphan)
-		assertExists(t, storeB, orphan)
-	})
-
-	t.Run("automatic credential renewal switching endpoint rejects", func(t *testing.T) {
-		ctx := t.Context()
-		meta, err := table.NewMetadata(tableSchemaSimple, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, location, nil)
-		require.NoError(t, err)
-		var credCalls atomic.Int32
-		credFor := func(ep string) []rest.StorageCredential {
-			return []rest.StorageCredential{{
-				Prefix: scheme + "://warehouse/",
-				Config: iceberg.Properties{iceio.S3EndpointURL: ep, "s3.session-token-expires-at-ms": "1"},
-			}}
-		}
-		cat, storeA, storeB := newCatalog(t, func(mux *http.ServeMux) {
-			mux.HandleFunc("GET /v1/namespaces/db/tables/tbl", func(w http.ResponseWriter, _ *http.Request) {
-				writeJSON(t, w, map[string]any{"metadata-location": metadataLocation, "metadata": meta, "storage-credentials": credFor(endpointA)})
-			})
+	// Automatic credential renewal switching endpoint rejects.
+	var credCalls atomic.Int32
+	credFor := func(ep string) []rest.StorageCredential {
+		return []rest.StorageCredential{{Prefix: scheme + "://warehouse/", Config: iceberg.Properties{iceio.S3EndpointURL: ep, "s3.session-token-expires-at-ms": "1"}}}
+	}
+	cat, storeA, storeB := newCatalog(
+		func() map[string]any {
+			return map[string]any{"metadata-location": metadataLocation, "metadata": baseMeta, "storage-credentials": credFor(endpointA)}
+		},
+		func(mux *http.ServeMux) {
 			mux.HandleFunc("GET /v1/namespaces/db/tables/tbl/credentials", func(w http.ResponseWriter, _ *http.Request) {
 				credCalls.Add(1)
-				writeJSON(t, w, map[string]any{"storage-credentials": credFor(endpointB)})
+				writeJSON(w, map[string]any{"storage-credentials": credFor(endpointB)})
 			})
 		})
+	tbl, err := cat.LoadTable(t.Context(), catalog.ToIdentifier("db", "tbl"))
+	require.NoError(t, err)
+	_, err = tbl.FS(t.Context())
+	require.NoError(t, err)
+	planAndExecute(tbl, storeA, storeB, true)
+	require.Equal(t, int32(1), credCalls.Load())
 
-		tbl, err := cat.LoadTable(ctx, catalog.ToIdentifier("db", "tbl"))
-		require.NoError(t, err)
-		// Prime the cached FileIO so PlanOrphanFiles triggers automatic credential renewal.
-		_, err = tbl.FS(ctx)
-		require.NoError(t, err)
+	// tx.Commit and UpdateTable property changes.
+	for _, tc := range []struct {
+		props                 iceberg.Properties
+		useUpdate, wantReject bool
+	}{
+		{iceberg.Properties{"comment": "ok", "app.team": "data"}, false, false},
+		{iceberg.Properties{iceio.S3EndpointURL: endpointB}, false, true},
+		{iceberg.Properties{"comment": "via-update"}, true, false},
+	} {
+		curMeta, curLoc := newMeta(iceberg.Properties{iceio.S3EndpointURL: endpointA}), metadataLocation
+		cat, storeA, storeB := newCatalog(func() map[string]any {
+			resp := map[string]any{"metadata-location": curLoc, "metadata": curMeta}
+			if tc.useUpdate {
+				resp["config"] = map[string]string{"s3.delete.num-threads": "4"}
+			}
 
-		plan, err := maintenance.PlanOrphanFiles(ctx, tbl, maintenance.WithCleanupFilesOlderThan(0))
-		require.NoError(t, err)
-		require.Equal(t, int32(1), credCalls.Load())
-		require.Equal(t, []string{orphan}, plan.Files())
-
-		_, err = maintenance.ExecuteOrphanCleanup(ctx, tbl, plan)
-		require.ErrorIs(t, err, maintenance.ErrStaleOrphanCleanupPlan)
-		assertExists(t, storeA, orphan)
-		assertExists(t, storeB, orphan)
-	})
-
-	t.Run("credential renewal rotating keys and adding refresh endpoint succeeds", func(t *testing.T) {
-		ctx := t.Context()
-		meta, err := table.NewMetadata(tableSchemaSimple, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, location, nil)
-		require.NoError(t, err)
-		var loads atomic.Int32
-		cat, storeA, _ := newCatalog(t, func(mux *http.ServeMux) {
-			mux.HandleFunc("GET /v1/namespaces/db/tables/tbl", func(w http.ResponseWriter, _ *http.Request) {
-				cfg := map[string]string{iceio.S3EndpointURL: endpointA, iceio.S3AccessKeyID: "AKIA-1", iceio.S3SecretAccessKey: "SECRET-1"}
-				if loads.Add(1) > 1 {
-					cfg[iceio.S3AccessKeyID] = "AKIA-2"
-					cfg[iceio.S3SecretAccessKey] = "SECRET-2"
-					cfg["client.refresh-credentials-endpoint"] = "/v1/namespaces/db/tables/tbl/credentials"
+			return resp
+		}, func(mux *http.ServeMux) {
+			mux.HandleFunc("POST /v1/namespaces/db/tables/tbl", func(w http.ResponseWriter, _ *http.Request) {
+				updated, err := table.UpdateTableMetadata(curMeta, []table.Update{table.NewSetPropertiesUpdate(tc.props)}, curLoc)
+				if assert.NoError(t, err) {
+					curMeta, curLoc = updated, location+"/metadata/v2.metadata.json"
+					writeJSON(w, map[string]any{"metadata-location": curLoc, "metadata": curMeta})
 				}
-				writeJSON(t, w, map[string]any{"metadata-location": metadataLocation, "metadata": meta, "config": cfg})
 			})
 		})
-
-		tbl, err := cat.LoadTable(ctx, catalog.ToIdentifier("db", "tbl"))
-		require.NoError(t, err)
-		plan, err := maintenance.PlanOrphanFiles(ctx, tbl, maintenance.WithCleanupFilesOlderThan(0))
-		require.NoError(t, err)
-		res, err := maintenance.ExecuteOrphanCleanup(ctx, tbl, plan)
-		require.NoError(t, err)
-		require.Equal(t, []string{orphan}, res.DeletedFiles)
-		_, err = storeA.Open(ctx, orphan)
-		require.Error(t, err)
-	})
-
-	t.Run("tx.Commit non-routing props succeed and s3.endpoint change rejects", func(t *testing.T) {
-		for _, tc := range []struct {
-			name       string
-			props      iceberg.Properties
-			wantReject bool
-		}{
-			{name: "comment and arbitrary app.team succeed", props: iceberg.Properties{"comment": "ok", "app.team": "data"}},
-			{name: "s3.endpoint change rejects", props: iceberg.Properties{iceio.S3EndpointURL: endpointB}, wantReject: true},
-		} {
-			t.Run(tc.name, func(t *testing.T) {
-				ctx := t.Context()
-				currentMeta, err := table.NewMetadata(tableSchemaSimple, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, location,
-					iceberg.Properties{iceio.S3EndpointURL: endpointA})
-				require.NoError(t, err)
-				currentLoc := metadataLocation
-
-				cat, storeA, storeB := newCatalog(t, func(mux *http.ServeMux) {
-					mux.HandleFunc("GET /v1/namespaces/db/tables/tbl", func(w http.ResponseWriter, _ *http.Request) {
-						writeJSON(t, w, map[string]any{"metadata-location": currentLoc, "metadata": currentMeta})
-					})
-					registerCommit(t, mux, &currentMeta, &currentLoc, tc.props)
-				})
-
-				tbl, err := cat.LoadTable(ctx, catalog.ToIdentifier("db", "tbl"))
-				require.NoError(t, err)
-				tx := tbl.NewTransaction()
-				require.NoError(t, tx.SetProperties(tc.props))
-				committed, err := tx.Commit(ctx)
-				require.NoError(t, err)
-
-				plan, err := maintenance.PlanOrphanFiles(ctx, committed, maintenance.WithCleanupFilesOlderThan(0))
-				require.NoError(t, err)
-				require.Equal(t, []string{orphan}, plan.Files())
-
-				res, err := maintenance.ExecuteOrphanCleanup(ctx, committed, plan)
-				if tc.wantReject {
-					require.ErrorIs(t, err, maintenance.ErrStaleOrphanCleanupPlan)
-					assertExists(t, storeA, orphan)
-					assertExists(t, storeB, orphan)
-
-					return
-				}
-				require.NoError(t, err)
-				require.Equal(t, []string{orphan}, res.DeletedFiles)
-			})
+		if tc.useUpdate {
+			tbl, err = cat.UpdateTable(t.Context(), catalog.ToIdentifier("db", "tbl"), nil, []table.Update{table.NewSetPropertiesUpdate(tc.props)})
+		} else {
+			tbl, err = cat.LoadTable(t.Context(), catalog.ToIdentifier("db", "tbl"))
+			require.NoError(t, err)
+			tx := tbl.NewTransaction()
+			require.NoError(t, tx.SetProperties(tc.props))
+			tbl, err = tx.Commit(t.Context())
 		}
-	})
-
-	t.Run("UpdateTable with LoadTable non-routing config succeeds", func(t *testing.T) {
-		ctx := t.Context()
-		currentMeta, err := table.NewMetadata(tableSchemaSimple, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, location, nil)
 		require.NoError(t, err)
-		currentLoc := metadataLocation
-
-		cat, storeA, _ := newCatalog(t, func(mux *http.ServeMux) {
-			mux.HandleFunc("GET /v1/namespaces/db/tables/tbl", func(w http.ResponseWriter, _ *http.Request) {
-				writeJSON(t, w, map[string]any{
-					"metadata-location": currentLoc,
-					"metadata":          currentMeta,
-					"config":            map[string]string{"s3.delete.num-threads": "4"},
-				})
-			})
-			registerCommit(t, mux, &currentMeta, &currentLoc, iceberg.Properties{"comment": "via-update"})
-		})
-
-		updated, err := cat.UpdateTable(ctx, catalog.ToIdentifier("db", "tbl"), nil,
-			[]table.Update{table.NewSetPropertiesUpdate(iceberg.Properties{"comment": "via-update"})})
-		require.NoError(t, err)
-
-		plan, err := maintenance.PlanOrphanFiles(ctx, updated, maintenance.WithCleanupFilesOlderThan(0))
-		require.NoError(t, err)
-		res, err := maintenance.ExecuteOrphanCleanup(ctx, updated, plan)
-		require.NoError(t, err)
-		require.Equal(t, []string{orphan}, res.DeletedFiles)
-		_, err = storeA.Open(ctx, orphan)
-		require.Error(t, err)
-	})
+		planAndExecute(tbl, storeA, storeB, tc.wantReject)
+	}
 }
 
 func (r *RestCatalogSuite) TestRenameTable409() {

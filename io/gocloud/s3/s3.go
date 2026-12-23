@@ -30,6 +30,7 @@ import (
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/apache/iceberg-go/awsconfig"
@@ -489,28 +490,62 @@ type s3Identity struct {
 	UseAccelerate                     bool                  `json:"use_accelerate,omitempty"`
 	UseARNRegion                      bool                  `json:"use_arn_region,omitempty"`
 	DisableMultiRegionAP              bool                  `json:"disable_multi_region_ap,omitempty"`
+	DisableS3ExpressSessionAuth       bool                  `json:"disable_s3_express_session_auth,omitempty"`
 	ProxyURI                          string                `json:"proxy_uri,omitempty"`
 	RemoteSigningEndpoint             string                `json:"remote_signing_endpoint,omitempty"`
 	RemoteSigningConfig               *remotesigning.Config `json:"remote_signing_config,omitempty"`
 }
 
+// normalizeS3EndpointOptions mirrors aws-sdk-go-v2 service/s3
+// finalizeClientEndpointResolverOptions so the identity probe matches the
+// effective options used during operation invocation.
+func normalizeS3EndpointOptions(opts *s3.Options) {
+	if len(opts.EndpointOptions.ResolvedRegion) == 0 {
+		if mapped := mapS3FIPSRegion(opts.Region); mapped != opts.Region {
+			opts.EndpointOptions.ResolvedRegion = mapped
+			opts.EndpointOptions.UseFIPSEndpoint = aws.FIPSEndpointStateEnabled
+		}
+	}
+
+	if opts.EndpointOptions.UseDualStackEndpoint == aws.DualStackEndpointStateUnset {
+		//nolint:staticcheck // SA1019: promote deprecated UseDualstack into EndpointOptions
+		if opts.UseDualstack {
+			opts.EndpointOptions.UseDualStackEndpoint = aws.DualStackEndpointStateEnabled
+		} else {
+			opts.EndpointOptions.UseDualStackEndpoint = aws.DualStackEndpointStateDisabled
+		}
+	}
+}
+
+func mapS3FIPSRegion(region string) string {
+	return strings.ReplaceAll(
+		strings.ReplaceAll(strings.ReplaceAll(region, "-fips-", "-"), "fips-", ""),
+		"-fips", "",
+	)
+}
+
+// s3StorageIdentity derives an opaque identity from the resolved S3 endpoint,
+// bucket, proxy, and remote-signing configuration (excluding rotating
+// credentials). Like io.StorageIdentityIO, it covers endpoint resolution rather
+// than transport-level redirection such as a caller-supplied
+// aws.Config.HTTPClient or SDK APIOptions middleware.
 func s3StorageIdentity(ctx context.Context, bucket string, opts s3.Options, props map[string]string) (string, error) {
-	//nolint:staticcheck // SA1019: promote deprecated UseDualstack into EndpointOptions
-	useDualStack := opts.EndpointOptions.UseDualStackEndpoint == aws.DualStackEndpointStateEnabled ||
-		(opts.EndpointOptions.UseDualStackEndpoint == aws.DualStackEndpointStateUnset && opts.UseDualstack)
+	normalizeS3EndpointOptions(&opts)
+	useDualStack := opts.EndpointOptions.UseDualStackEndpoint == aws.DualStackEndpointStateEnabled
 	useFIPS := opts.EndpointOptions.UseFIPSEndpoint == aws.FIPSEndpointStateEnabled
 
 	id := s3Identity{
-		Bucket:               bucket,
-		BaseEndpoint:         aws.ToString(opts.BaseEndpoint),
-		Region:               opts.Region,
-		UsePathStyle:         opts.UsePathStyle,
-		UseDualStack:         useDualStack,
-		UseFIPS:              useFIPS,
-		DisableHTTPS:         opts.EndpointOptions.DisableHTTPS,
-		UseAccelerate:        opts.UseAccelerate,
-		UseARNRegion:         opts.UseARNRegion,
-		DisableMultiRegionAP: opts.DisableMultiRegionAccessPoints,
+		Bucket:                      bucket,
+		BaseEndpoint:                aws.ToString(opts.BaseEndpoint),
+		Region:                      opts.Region,
+		UsePathStyle:                opts.UsePathStyle,
+		UseDualStack:                useDualStack,
+		UseFIPS:                     useFIPS,
+		DisableHTTPS:                opts.EndpointOptions.DisableHTTPS,
+		UseAccelerate:               opts.UseAccelerate,
+		UseARNRegion:                opts.UseARNRegion,
+		DisableMultiRegionAP:        opts.DisableMultiRegionAccessPoints,
+		DisableS3ExpressSessionAuth: aws.ToBool(opts.DisableS3ExpressSessionAuth),
 	}
 	if err := id.resolveEndpoint(ctx, opts); err != nil {
 		return "", err
@@ -561,9 +596,10 @@ func (id *s3Identity) resolveEndpoint(ctx context.Context, opts s3.Options) erro
 			Accelerate:                     aws.Bool(opts.UseAccelerate),
 			UseArnRegion:                   aws.Bool(opts.UseARNRegion),
 			DisableMultiRegionAccessPoints: aws.Bool(opts.DisableMultiRegionAccessPoints),
+			DisableS3ExpressSessionAuth:    opts.DisableS3ExpressSessionAuth,
 		}
 		if opts.Region != "" {
-			params.Region = aws.String(opts.Region)
+			params.Region = aws.String(mapS3FIPSRegion(opts.Region))
 		}
 		ep, err := opts.EndpointResolverV2.ResolveEndpoint(ctx, params)
 		if err != nil {
@@ -579,6 +615,10 @@ func (id *s3Identity) resolveEndpoint(ctx context.Context, opts s3.Options) erro
 	return errors.New("S3 client has no endpoint resolver")
 }
 
+// effectiveEndpointHeaders mirrors aws-sdk-go-v2 service/s3
+// resolveEndpointV2Middleware, which applies endpoint headers via
+// req.Header.Set(k, endpt.Headers.Get(k)); remote-signing headers instead keep
+// all values via stripAuthHeaders / remotesigning.CloneHeaders.
 func effectiveEndpointHeaders(h http.Header) http.Header {
 	if len(h) == 0 {
 		return nil

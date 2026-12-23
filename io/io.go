@@ -146,9 +146,17 @@ type BulkRemovableIO interface {
 // report an opaque identifier for the backing storage endpoint and bucket or
 // container they target, independent of rotating authentication credentials.
 // Two FileIO instances targeting the same backing store return equal identities.
-// Returning ("", nil) indicates that no identity is available. A non-nil error
+// Returning ("", nil) indicates that no identity is available. Custom FileIO
+// implementations that serve destructive maintenance (such as orphan cleanup)
+// should implement StorageIdentityIO, because ("", nil) on both sides passes
+// the orphan-cleanup check and provides no protection. A non-nil error
 // indicates that the backing store identity could not be resolved safely, and
 // callers guarding destructive operations should fail closed.
+//
+// The identity covers endpoint resolution rather than transport-level
+// redirection (such as a custom http.Client, RoundTripper rewrites, custom
+// dialers, or SDK APIOptions middleware), and assumes stable bucket-level
+// routing rather than per-key dynamic routing.
 type StorageIdentityIO interface {
 	IO
 	StorageIdentity() (string, error)
