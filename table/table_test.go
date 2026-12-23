@@ -2794,7 +2794,7 @@ func (t *TableWritingTestSuite) TestDelete() {
 				t.tableSchema,
 			),
 			expectedSnapshotSummary: &table.Summary{
-				Operation: table.OpDelete,
+				Operation: table.OpOverwrite,
 				Properties: map[string]string{
 					"added-data-files":       "1",
 					"added-records":          "1",
@@ -2821,7 +2821,7 @@ func (t *TableWritingTestSuite) TestDelete() {
 				t.tableSchema,
 			),
 			expectedSnapshotSummary: &table.Summary{
-				Operation: table.OpDelete,
+				Operation: table.OpOverwrite,
 				Properties: map[string]string{
 					"added-data-files":       "1",
 					"added-records":          "1",

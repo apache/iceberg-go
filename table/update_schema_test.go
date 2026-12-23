@@ -2086,6 +2086,105 @@ func TestDeleteDefaultPartitionSourceColumn(t *testing.T) {
 	}
 }
 
+func TestColumnNamedLikePartitionField(t *testing.T) {
+	bucketSpec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{3}, FieldID: 1000, Name: "age_bucket", Transform: iceberg.BucketTransform{NumBuckets: 4},
+	})
+	newTxn := func(t *testing.T) *Transaction {
+		meta, err := NewMetadata(originalSchema, &bucketSpec, UnsortedSortOrder, "",
+			iceberg.Properties{PropertyFormatVersion: "2"})
+		require.NoError(t, err)
+
+		return New([]string{"id"}, meta, "", nil, nil).NewTransaction()
+	}
+
+	t.Run("add column", func(t *testing.T) {
+		txn := newTxn(t)
+		require.NoError(t, txn.UpdateSchema(true, false).
+			AddColumn([]string{"age_bucket"}, iceberg.PrimitiveTypes.Int32, "", false, nil).Commit())
+
+		_, err := txn.StagedTable()
+		require.ErrorIs(t, err, ErrInvalidMetadata)
+		assert.ErrorContains(t, err, "partition field 1000: age_bucket: bucket[4](3) has the same name as schema column 12")
+	})
+
+	t.Run("rename column", func(t *testing.T) {
+		txn := newTxn(t)
+		require.NoError(t, txn.UpdateSchema(true, false).RenameColumn([]string{"name"}, "age_bucket").Commit())
+
+		_, err := txn.StagedTable()
+		require.ErrorIs(t, err, ErrInvalidMetadata)
+		assert.ErrorContains(t, err, "has the same name as schema column 2")
+	})
+
+	t.Run("field of historical spec", func(t *testing.T) {
+		txn := newTxn(t)
+		require.NoError(t, txn.UpdateSpec(true).RemoveField("age_bucket").Commit())
+		require.NoError(t, txn.UpdateSchema(true, false).
+			AddColumn([]string{"age_bucket"}, iceberg.PrimitiveTypes.Int32, "", false, nil).Commit())
+
+		_, err := txn.StagedTable()
+		require.ErrorIs(t, err, ErrInvalidMetadata)
+		assert.ErrorContains(t, err, "partition spec 0 is not compatible with current schema")
+	})
+
+	t.Run("source of historical spec dropped", func(t *testing.T) {
+		txn := newTxn(t)
+		require.NoError(t, txn.UpdateSpec(true).RemoveField("age_bucket").Commit())
+		require.NoError(t, txn.UpdateSchema(true, false).DeleteColumn([]string{"age"}).Commit())
+		require.NoError(t, txn.UpdateSchema(true, false).
+			AddColumn([]string{"age_bucket"}, iceberg.PrimitiveTypes.Int32, "", false, nil).Commit())
+
+		_, err := txn.StagedTable()
+		require.NoError(t, err)
+	})
+
+	t.Run("table written before the check", func(t *testing.T) {
+		meta, err := NewMetadata(originalSchema, &bucketSpec, UnsortedSortOrder, "mem://default/table",
+			iceberg.Properties{PropertyFormatVersion: "2"})
+		require.NoError(t, err)
+
+		// Older versions accepted a column named like the partition field.
+		fields := append(originalSchema.Fields(),
+			iceberg.NestedField{ID: 12, Name: "age_bucket", Type: iceberg.PrimitiveTypes.Int32})
+		data, err := json.Marshal(meta)
+		require.NoError(t, err)
+		var raw map[string]any
+		require.NoError(t, json.Unmarshal(data, &raw))
+		raw["schemas"] = append(raw["schemas"].([]any), iceberg.NewSchema(2, fields...))
+		raw["current-schema-id"] = 2
+		raw["last-column-id"] = 12
+		data, err = json.Marshal(raw)
+		require.NoError(t, err)
+		meta, err = ParseMetadataBytes(data)
+		require.NoError(t, err)
+		tbl := New([]string{"id"}, meta, "", nil, nil)
+
+		txn := tbl.NewTransaction()
+		require.NoError(t, txn.SetProperties(iceberg.Properties{"key": "value"}))
+		_, err = txn.StagedTable()
+		require.NoError(t, err)
+
+		txn = tbl.NewTransaction()
+		require.NoError(t, txn.UpdateSchema(true, false).
+			AddColumn([]string{"extra"}, iceberg.PrimitiveTypes.Int32, "", false, nil).Commit())
+		_, err = txn.StagedTable()
+		require.ErrorIs(t, err, ErrInvalidMetadata)
+
+		// Renaming the column fixes the table.
+		txn = tbl.NewTransaction()
+		require.NoError(t, txn.UpdateSchema(true, false).RenameColumn([]string{"age_bucket"}, "age_bucket_col").Commit())
+		staged, err := txn.StagedTable()
+		require.NoError(t, err)
+
+		txn = staged.NewTransaction()
+		require.NoError(t, txn.UpdateSchema(true, false).
+			AddColumn([]string{"extra"}, iceberg.PrimitiveTypes.Int32, "", false, nil).Commit())
+		_, err = txn.StagedTable()
+		require.NoError(t, err)
+	})
+}
+
 func TestDeleteIdentifierColumn(t *testing.T) {
 	schemaWithIdentifiers := iceberg.NewSchemaWithIdentifiers(1, []int{1},
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
