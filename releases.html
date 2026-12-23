@@ -250,6 +250,9 @@
 <h3 id="unreleased-compatibility-notes"><a class="header" href="#unreleased-compatibility-notes">Unreleased compatibility notes</a></h3>
 <ul>
 <li>
+<p><strong>Delete files follow <code>write.delete.format.default</code>.</strong> Equality deletes and v2 position deletes now read this property and fall back to <code>write.format.default</code>, as in Java. Only Parquet can be written, so with <code>orc</code> or <code>avro</code> these deletes now fail with <code>iceberg.ErrNotImplemented</code>, and an unknown or empty value also fails. The check runs before rows are read, so a delete that matches no rows can fail too. Previously the property was ignored. To keep writing Parquet deletes, set it to <code>parquet</code>. On data writes, an unknown <code>write.format.default</code> now also wraps <code>iceberg.ErrInvalidArgument</code> and names the property.</p>
+</li>
+<li>
 <p><strong>Table metadata validates <code>unknown</code> fields on load.</strong> Every schema, including historical schemas, must use optional <code>unknown</code> fields with null defaults. Older releases could load other definitions; these now return <code>ErrInvalidSchema</code>. To recover, back up the metadata, make the affected fields optional and their defaults null in a corrected copy, and atomically point the catalog at that copy. The original metadata file stays unchanged.</p>
 </li>
 <li>
