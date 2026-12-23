@@ -3656,6 +3656,10 @@ func TestClientScopeBeatsServerDefaultScope(t *testing.T) {
 		w.Header().Set("Content-Type", "application/json")
 		_, _ = w.Write([]byte(`{"defaults":{"scope":"server-scope"},"overrides":{}}`))
 	})
+	mux.HandleFunc("/v1/namespaces", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"namespaces":[]}`))
+	})
 	srv := httptest.NewServer(mux)
 	defer srv.Close()
 
@@ -3664,11 +3668,9 @@ func TestClientScopeBeatsServerDefaultScope(t *testing.T) {
 	require.NoError(t, err)
 	defer cat.Close()
 
-	require.NotEmpty(t, scopes)
-	for _, scope := range scopes {
-		assert.Contains(t, scope, "client-scope")
-		assert.NotContains(t, scope, "server-scope")
-	}
+	_, err = cat.ListNamespaces(context.Background(), nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"client-scope", "client-scope"}, scopes)
 }
 
 func TestRestCatalog(t *testing.T) {

@@ -747,6 +747,23 @@ func TestMergeConfCatalogProperties(t *testing.T) {
 			"header.x-goog-user-project": "file-project",
 		}, a.CatalogProps)
 	})
+
+	t.Run("file properties kept when file catalog type is omitted", func(t *testing.T) {
+		omitted := &config.CatalogConfig{Properties: fileCfg.Properties}
+		a := Args{Catalog: "rest"}
+		mergeConf(omitted, &a, map[string]bool{"catalog": true})
+		assert.Equal(t, map[string]string{
+			"rest.auth.type":             "google",
+			"header.x-goog-user-project": "file-project",
+		}, a.CatalogProps)
+	})
+
+	t.Run("omitted file catalog type defaults to rest and skips other types", func(t *testing.T) {
+		omitted := &config.CatalogConfig{Properties: fileCfg.Properties}
+		a := Args{Catalog: "hadoop"}
+		mergeConf(omitted, &a, map[string]bool{"catalog": true})
+		assert.Nil(t, a.CatalogProps)
+	})
 }
 
 func TestCatalogProperties(t *testing.T) {
@@ -802,8 +819,46 @@ func TestInitCatalogRESTCatalogProperties(t *testing.T) {
 	assert.Equal(t, "a,b", accept)
 }
 
+func TestInitCatalogURIFlagOverridesURIProperty(t *testing.T) {
+	var aRequests, bRequests []string
+
+	makeServer := func(requests *[]string) *httptest.Server {
+		return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			*requests = append(*requests, r.URL.Path)
+			switch r.URL.Path {
+			case "/v1/config":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"defaults":{},"overrides":{}}`))
+			case "/v1/namespaces":
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = w.Write([]byte(`{"namespaces":[]}`))
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+	}
+	serverA := makeServer(&aRequests)
+	defer serverA.Close()
+	serverB := makeServer(&bRequests)
+	defer serverB.Close()
+
+	cat := initCatalog(context.Background(), Args{
+		Catalog:      "rest",
+		URI:          serverA.URL,
+		CatalogProps: map[string]string{"uri": serverB.URL},
+	}, nil)
+	defer cat.Close()
+
+	_, err := cat.ListNamespaces(context.Background(), nil)
+	require.NoError(t, err)
+	assert.Contains(t, aRequests, "/v1/config")
+	assert.Contains(t, aRequests, "/v1/namespaces")
+	assert.Empty(t, bRequests)
+}
+
 func TestInitCatalogDedicatedFlagsOverrideProperties(t *testing.T) {
-	var warehouse, authorization, scope string
+	var warehouse, authorization string
+	var scopes []string
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
@@ -813,7 +868,7 @@ func TestInitCatalogDedicatedFlagsOverrideProperties(t *testing.T) {
 
 				return
 			}
-			scope = r.PostForm.Get("scope")
+			scopes = append(scopes, r.PostForm.Get("scope"))
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"access_token":"session-token","token_type":"Bearer","expires_in":3600}`))
 		case "/v1/config":
@@ -821,6 +876,9 @@ func TestInitCatalogDedicatedFlagsOverrideProperties(t *testing.T) {
 			authorization = r.Header.Get("Authorization")
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"defaults":{},"overrides":{}}`))
+		case "/v1/namespaces":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"namespaces":[]}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -841,9 +899,11 @@ func TestInitCatalogDedicatedFlagsOverrideProperties(t *testing.T) {
 	}, map[string]bool{"scope": true})
 	defer cat.Close()
 
+	_, err := cat.ListNamespaces(context.Background(), nil)
+	require.NoError(t, err)
 	assert.Equal(t, "s3://cli-warehouse", warehouse)
 	assert.Equal(t, "Bearer session-token", authorization)
-	assert.Equal(t, "cli-scope", scope)
+	assert.Equal(t, []string{"cli-scope", "cli-scope"}, scopes)
 }
 
 func TestInitCatalogPropertyScopeWhenFlagNotExplicit(t *testing.T) {
@@ -863,6 +923,9 @@ func TestInitCatalogPropertyScopeWhenFlagNotExplicit(t *testing.T) {
 		case "/v1/config":
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = w.Write([]byte(`{"defaults":{},"overrides":{}}`))
+		case "/v1/namespaces":
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"namespaces":[]}`))
 		default:
 			http.NotFound(w, r)
 		}
@@ -879,11 +942,9 @@ func TestInitCatalogPropertyScopeWhenFlagNotExplicit(t *testing.T) {
 	}, nil)
 	defer cat.Close()
 
-	require.NotEmpty(t, scopes)
-	for _, scope := range scopes {
-		assert.Contains(t, scope, "property-scope")
-		assert.NotContains(t, scope, "catalog")
-	}
+	_, err := cat.ListNamespaces(context.Background(), nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"property-scope", "property-scope"}, scopes)
 }
 
 func TestCLIRejectsCatalogPropertiesForNonRESTCatalog(t *testing.T) {

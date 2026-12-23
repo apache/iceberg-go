@@ -401,6 +401,11 @@ func initCatalog(ctx context.Context, args Args, explicitFlags map[string]bool) 
 	if len(props) > 0 && catalogType != catalog.REST {
 		logFatalf("catalog properties are only supported for REST catalogs (catalog type %q)", args.Catalog)
 	}
+	if catalogType == catalog.REST && args.URI != "" {
+		if _, ok := props["uri"]; ok {
+			props["uri"] = args.URI
+		}
+	}
 
 	switch catalogType {
 	case catalog.REST:
@@ -1004,8 +1009,12 @@ func mergeConf(fileConf *config.CatalogConfig, args *Args, explicitFlags map[str
 		args.SQLDialect = fileConf.SQLDialect
 	}
 
+	fileCatalogType := fileConf.CatalogType
+	if fileCatalogType == "" {
+		fileCatalogType = string(catalog.REST)
+	}
 	if fileConf.Properties != nil && len(*fileConf.Properties) > 0 &&
-		(!explicitFlags["catalog"] || strings.EqualFold(args.Catalog, fileConf.CatalogType)) {
+		(!explicitFlags["catalog"] || strings.EqualFold(args.Catalog, fileCatalogType)) {
 		if args.CatalogProps == nil {
 			args.CatalogProps = make(map[string]string, len(*fileConf.Properties))
 		}
