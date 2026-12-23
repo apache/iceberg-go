@@ -181,10 +181,11 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 	}
 	rd.committed = true
 
-	meta, err := rd.txn.txnMeta()
+	base, planning, err := rd.txn.planningTransaction()
 	if err != nil {
 		return err
 	}
+	meta := planning.meta
 
 	// A removal-only delta deliberately passes this guard: it fails
 	// later in validateRemovedDeletes with the replacement-required
@@ -261,7 +262,7 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 		return err
 	}
 
-	fs, err := rd.txn.tbl.fsF(ctx)
+	fs, err := planning.tbl.fsF(ctx)
 	if err != nil {
 		return err
 	}
@@ -275,7 +276,7 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 		return err
 	}
 
-	referenced, err := rd.txn.headDataFiles(ctx, fs, rd.referencedDataFiles(), rd.dataFiles)
+	referenced, err := planning.headDataFiles(ctx, fs, rd.referencedDataFiles(), rd.dataFiles)
 	if err != nil {
 		return err
 	}
@@ -285,7 +286,7 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 	// Find live DVs that would be superseded by added DVs, regardless of
 	// whether removals are present. If any such live DVs exist and are not
 	// being removed, the commit must fail.
-	replacedLive, err := rd.findReplacedLiveDVs(ctx, fs, meta)
+	replacedLive, err := rd.findReplacedLiveDVs(ctx, fs, planning, meta)
 	if err != nil {
 		return err
 	}
@@ -314,7 +315,7 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 		// live DVs whose referenced data file this delta adds a
 		// replacement for; validateRemovedDeletes checks each is
 		// actually removed.
-		resolvedRemovals, err := rd.resolveRemovedDeletes(ctx, fs, meta)
+		resolvedRemovals, err := rd.resolveRemovedDeletes(ctx, fs, planning, meta)
 		if err != nil {
 			return err
 		}
@@ -330,14 +331,14 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 		// serializable isolation) implements overwrite semantics, not
 		// row-delta semantics; RowDelta registers its own validator
 		// below, so suppress the default the same way rewrites do.
-		producer = newOverwriteFilesProducer(op, rd.txn, wfs, nil, rd.props)
+		producer = newOverwriteFilesProducer(op, planning, wfs, nil, rd.props)
 		producer.setSkipDefaultValidator(true)
 
 		for _, live := range resolvedRemovals {
 			producer.removeDeletionVector(live)
 		}
 	} else {
-		producer = newFastAppendFilesProducer(op, rd.txn, wfs, nil, rd.props)
+		producer = newFastAppendFilesProducer(op, planning, wfs, nil, rd.props)
 	}
 
 	for _, f := range rd.dataFiles {
@@ -362,11 +363,11 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 	// Capture the staged file lists. Builder methods append to those lists,
 	// and a later call must not change what this validator checks.
 	staged := *rd
-	rd.txn.addValidator(func(cc *conflictContext) error {
+	planning.addValidator(func(cc *conflictContext) error {
 		return staged.validate(cc, referenced)
 	})
 
-	return rd.txn.apply(updates, reqs)
+	return rd.txn.publishPlanning(base, planning, updates, reqs)
 }
 
 // referencedDataFiles returns the distinct data files that this delta's
@@ -568,8 +569,8 @@ func validateDeletesMatchDataFile(data iceberg.DataFile, dels []iceberg.DataFile
 // adds a replacement for. This is used to enforce the v3 spec invariant
 // that at most one live DV can exist per data file: if any such live DVs
 // are found and they are not being explicitly removed, the commit must fail.
-func (rd *RowDelta) findReplacedLiveDVs(ctx context.Context, fs iceio.IO, meta *MetadataBuilder) ([]iceberg.DataFile, error) {
-	snap := rd.txn.planningSnapshot(meta)
+func (rd *RowDelta) findReplacedLiveDVs(ctx context.Context, fs iceio.IO, txn *Transaction, meta *MetadataBuilder) ([]iceberg.DataFile, error) {
+	snap := txn.planningSnapshot(meta)
 	if snap == nil {
 		// No existing snapshot means no live DVs to worry about.
 		return nil, nil
@@ -634,8 +635,8 @@ func (rd *RowDelta) findReplacedLiveDVs(ctx context.Context, fs iceio.IO, meta *
 // more than one live entry at the path is rejected: the producer would
 // tombstone every matching entry while the snapshot summary counts
 // only one removal.
-func (rd *RowDelta) resolveRemovedDeletes(ctx context.Context, fs iceio.IO, meta *MetadataBuilder) (resolved []iceberg.DataFile, _ error) {
-	snap := rd.txn.planningSnapshot(meta)
+func (rd *RowDelta) resolveRemovedDeletes(ctx context.Context, fs iceio.IO, txn *Transaction, meta *MetadataBuilder) (resolved []iceberg.DataFile, _ error) {
+	snap := txn.planningSnapshot(meta)
 	if snap == nil {
 		return nil, errors.New("cannot remove delete files from a table without an existing snapshot")
 	}
@@ -665,7 +666,7 @@ func (rd *RowDelta) resolveRemovedDeletes(ctx context.Context, fs iceio.IO, meta
 		var live iceberg.DataFile
 		switch {
 		case len(candidates) == 0:
-			removed, err := rd.removedEarlierInTransaction(ctx, fs, snap, f.FilePath())
+			removed, err := rd.removedEarlierInTransaction(ctx, fs, txn, snap, f.FilePath())
 			if err != nil {
 				return nil, err
 			}
@@ -741,12 +742,12 @@ func (rd *RowDelta) resolveRemovedDeletes(ctx context.Context, fs iceio.IO, meta
 // when the transaction started it is the main branch head. Because it
 // runs only after a removal has failed, a RowDelta.Commit that
 // succeeds never pays for this scan.
-func (rd *RowDelta) removedEarlierInTransaction(ctx context.Context, fs iceio.IO, staged *Snapshot, path string) (bool, error) {
-	startMeta, err := MetadataBuilderFromBase(rd.txn.tbl.metadata, rd.txn.tbl.metadataLocation)
+func (rd *RowDelta) removedEarlierInTransaction(ctx context.Context, fs iceio.IO, txn *Transaction, staged *Snapshot, path string) (bool, error) {
+	startMeta, err := MetadataBuilderFromBase(txn.tbl.metadata, txn.tbl.metadataLocation)
 	if err != nil {
 		return false, err
 	}
-	start := rd.txn.planningSnapshot(startMeta)
+	start := txn.planningSnapshot(startMeta)
 	if start == nil || start.SnapshotID == staged.SnapshotID {
 		return false, nil
 	}

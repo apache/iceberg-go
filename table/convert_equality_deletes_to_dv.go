@@ -126,10 +126,11 @@ func (t Table) ConvertEqualityDeletesToDeletionVectors(ctx context.Context) (*Eq
 // transaction is abandoned after staging, its Puffin file may remain for
 // orphan cleanup.
 func (t *Transaction) ConvertEqualityDeletesToDeletionVectors(ctx context.Context) (*EqualityDeleteToDVResult, error) {
-	meta, err := t.txnMeta()
+	_, planning, err := t.planningTransaction()
 	if err != nil {
 		return nil, err
 	}
+	meta := planning.meta
 	if meta.formatVersion != 3 {
 		return nil, fmt.Errorf("%w: equality-delete to deletion-vector conversion requires a v3 table, got v%d",
 			iceberg.ErrNotImplemented, meta.formatVersion)
@@ -141,12 +142,12 @@ func (t *Transaction) ConvertEqualityDeletesToDeletionVectors(ctx context.Contex
 	}
 	ctx = tblutils.WithParquetReadConfig(ctx, parquetCfg)
 
-	snapshot := t.planningSnapshot(meta)
+	snapshot := planning.planningSnapshot(meta)
 	if snapshot == nil {
 		return &EqualityDeleteToDVResult{}, nil
 	}
 
-	fs, err := t.tbl.FS(ctx)
+	fs, err := planning.tbl.FS(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -207,12 +208,12 @@ func (t *Transaction) ConvertEqualityDeletesToDeletionVectors(ctx context.Contex
 		scanOpts = append(scanOpts, WithSelectedFields(selectedFields...))
 	}
 
-	scan, err := t.Scan(scanOpts...)
+	scan, err := planning.Scan(scanOpts...)
 	if err != nil {
 		return nil, err
 	}
-	if t.branch != "" && t.branch != MainBranch && scan.metadata.SnapshotByName(t.branch) != nil {
-		branchScan, err := scan.UseRef(t.branch)
+	if planning.branch != "" && planning.branch != MainBranch && scan.metadata.SnapshotByName(planning.branch) != nil {
+		branchScan, err := scan.UseRef(planning.branch)
 		_ = scan.Close()
 		if err != nil {
 			return nil, err
