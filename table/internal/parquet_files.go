@@ -1815,7 +1815,18 @@ type wrappedDecByteArrayStats struct {
 	scale int
 }
 
+// The length is not checked against the column's precision.
+func (w wrappedDecByteArrayStats) HasMinMax() bool {
+	return w.ByteArrayStatistics.HasMinMax() &&
+		IsDecimalByteLen(len(w.ByteArrayStatistics.Min())) &&
+		IsDecimalByteLen(len(w.ByteArrayStatistics.Max()))
+}
+
 func (w wrappedDecByteArrayStats) Min() iceberg.Decimal {
+	if !w.HasMinMax() {
+		return iceberg.Decimal{Scale: w.scale}
+	}
+
 	dec, err := BigEndianToDecimal(w.ByteArrayStatistics.Min())
 	if err != nil {
 		panic(err)
@@ -1825,6 +1836,10 @@ func (w wrappedDecByteArrayStats) Min() iceberg.Decimal {
 }
 
 func (w wrappedDecByteArrayStats) Max() iceberg.Decimal {
+	if !w.HasMinMax() {
+		return iceberg.Decimal{Scale: w.scale}
+	}
+
 	dec, err := BigEndianToDecimal(w.ByteArrayStatistics.Max())
 	if err != nil {
 		panic(err)
