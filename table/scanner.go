@@ -25,7 +25,6 @@ import (
 	"math"
 	"reflect"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2109,7 +2108,7 @@ func (scan *Scan) requiresLastUpdatedSequenceNumber() bool {
 // mix real values and nulls. Planning already refuses such scans (see
 // requiresLastUpdatedSequenceNumber); this covers tasks passed to ReadTasks.
 func checkTaskSequenceNumbers(projected *iceberg.Schema, options iceberg.Properties, tasks []FileScanTask) error {
-	if enabled, err := strconv.ParseBool(options.Get(ScanOptionRowLineageEnabled, "true")); err == nil && !enabled {
+	if !rowLineageEnabledOption(options) {
 		return nil
 	}
 	if _, ok := projected.FindFieldByID(iceberg.LastUpdatedSequenceNumberFieldID); !ok {

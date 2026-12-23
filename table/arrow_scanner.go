@@ -56,6 +56,14 @@ const (
 	positionalDeleteCancellationCheckInterval = 16 * 1024
 )
 
+// rowLineageEnabledOption reports whether ScanOptionRowLineageEnabled leaves
+// row lineage on. A missing or unparseable value counts as enabled.
+func rowLineageEnabledOption(options iceberg.Properties) bool {
+	enabled, err := strconv.ParseBool(options.Get(ScanOptionRowLineageEnabled, "true"))
+
+	return err != nil || enabled
+}
+
 var PositionalDeleteArrowSchema, _ = SchemaToArrowSchema(iceberg.PositionalDeleteSchema, nil, true, false)
 
 type (
@@ -3205,10 +3213,7 @@ func (as *arrowScan) prepareTaskPipeline(
 	}
 
 	readSchema := iceSchema
-	rowLineageEnabled, lerr := strconv.ParseBool(as.options.Get(ScanOptionRowLineageEnabled, "true"))
-	if lerr != nil {
-		rowLineageEnabled = true
-	}
+	rowLineageEnabled := rowLineageEnabledOption(as.options)
 	_, wantRowID := as.projectedSchema.FindFieldByID(iceberg.RowIDFieldID)
 	_, wantSeqNum := as.projectedSchema.FindFieldByID(iceberg.LastUpdatedSequenceNumberFieldID)
 	// A data file with a null first_row_id (any file of a snapshot written before
