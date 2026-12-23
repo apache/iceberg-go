@@ -58,10 +58,11 @@ func (t Table) RenameBranch(ctx context.Context, from, to string) (*Table, error
 // REST requirements only compare snapshot IDs, so retention-only changes or
 // type changes with an unchanged ID cannot be detected by the REST catalog.
 func (t *Transaction) RenameBranch(from, to string) error {
-	meta, err := t.txnMeta()
+	base, planning, err := t.planningTransaction()
 	if err != nil {
 		return err
 	}
+	meta := planning.meta
 	if from == "" || to == "" {
 		return fmt.Errorf("%w: branch names must not be empty", iceberg.ErrInvalidArgument)
 	}
@@ -101,9 +102,12 @@ func (t *Transaction) RenameBranch(from, to string) error {
 		NewRemoveSnapshotRefUpdate(from),
 	}
 	requirements := []Requirement{
-		assertBranchRefSnapshotID(from, t.baseRefSnapshotID(from)),
-		AssertRefSnapshotID(to, t.baseRefSnapshotID(to)),
+		assertBranchRefSnapshotID(from, planning.baseRefSnapshotID(from)),
+		AssertRefSnapshotID(to, planning.baseRefSnapshotID(to)),
+	}
+	if err := planning.applyPinned(updates, requirements, []string{from, to}); err != nil {
+		return err
 	}
 
-	return t.applyPinned(updates, requirements, []string{from, to})
+	return t.publishPlanning(base, planning, nil, nil)
 }
