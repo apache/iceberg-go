@@ -2321,25 +2321,15 @@ func (s *FanoutWriterTestSuite) TestPartitionTransformBindingRejectsMultipleSour
 	s.ErrorContains(err, "multiple source fields")
 }
 
-type pointerSourceTransform struct{ iceberg.IdentityTransform }
-
-func (pointerSourceTransform) CanTransform(source iceberg.Type) bool {
-	_, ok := source.(*iceberg.StringType)
-
-	return ok
-}
-
 func (s *FanoutWriterTestSuite) TestPartitionTransformBindingAcceptsPointerSource() {
 	arrSchema := arrow.NewSchema([]arrow.Field{{Name: "source", Type: arrow.BinaryTypes.String}}, nil)
 	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "source", Type: &iceberg.StringType{}})
-	for _, transform := range []iceberg.Transform{iceberg.BucketTransform{NumBuckets: 8}, pointerSourceTransform{}} {
-		spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
-			SourceIDs: []int{1}, FieldID: 1000, Name: "partition", Transform: transform,
-		})
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{1}, FieldID: 1000, Name: "partition", Transform: iceberg.BucketTransform{NumBuckets: 8},
+	})
 
-		_, err := newPartitionExtractionPlan(spec, schema, arrSchema)
-		s.Require().NoError(err)
-	}
+	_, err := newPartitionExtractionPlan(spec, schema, arrSchema)
+	s.Require().NoError(err)
 }
 
 func (s *FanoutWriterTestSuite) TestVoidTransform() {

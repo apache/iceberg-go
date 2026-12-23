@@ -2148,3 +2148,61 @@ func TestNonLongScalarDefaultKeepsExistingNumericType(t *testing.T) {
 		assert.IsType(t, float64(0), field.InitialDefault)
 	}
 }
+
+func TestSchemaStoresPrimitivePointersAsValues(t *testing.T) {
+	geometry, err := iceberg.GeometryTypeOf("EPSG:3857")
+	require.NoError(t, err)
+	geography, err := iceberg.GeographyTypeOf("EPSG:4326", "karney")
+	require.NoError(t, err)
+	fixed, err := iceberg.FixedTypeOf(16)
+	require.NoError(t, err)
+	decimal, err := iceberg.DecimalTypeOf(9, 2)
+	require.NoError(t, err)
+
+	tests := []struct{ pointer, value iceberg.Type }{
+		{&iceberg.BooleanType{}, iceberg.BooleanType{}},
+		{&iceberg.Int32Type{}, iceberg.Int32Type{}},
+		{&iceberg.Int64Type{}, iceberg.Int64Type{}},
+		{&iceberg.Float32Type{}, iceberg.Float32Type{}},
+		{&iceberg.Float64Type{}, iceberg.Float64Type{}},
+		{&iceberg.DateType{}, iceberg.DateType{}},
+		{&iceberg.TimeType{}, iceberg.TimeType{}},
+		{&iceberg.TimestampType{}, iceberg.TimestampType{}},
+		{&iceberg.TimestampTzType{}, iceberg.TimestampTzType{}},
+		{&iceberg.TimestampNsType{}, iceberg.TimestampNsType{}},
+		{&iceberg.TimestampTzNsType{}, iceberg.TimestampTzNsType{}},
+		{&iceberg.StringType{}, iceberg.StringType{}},
+		{&iceberg.UUIDType{}, iceberg.UUIDType{}},
+		{&iceberg.BinaryType{}, iceberg.BinaryType{}},
+		{&iceberg.UnknownType{}, iceberg.UnknownType{}},
+		{&fixed, fixed},
+		{&decimal, decimal},
+		{&geometry, geometry},
+		{&geography, geography},
+	}
+	for _, tt := range tests {
+		t.Run(tt.value.String(), func(t *testing.T) {
+			fields := func(typ iceberg.Type) []iceberg.NestedField {
+				return []iceberg.NestedField{
+					{ID: 1, Name: "top", Type: typ},
+					{ID: 2, Name: "struct", Type: iceberg.NewStructType(
+						iceberg.NestedField{ID: 3, Name: "nested", Type: typ})},
+					{ID: 4, Name: "list", Type: iceberg.NewListType(5, typ, false)},
+					{ID: 6, Name: "map", Type: iceberg.NewMapType(7, typ, 8, typ, false)},
+				}
+			}
+			fromPointers := iceberg.NewSchema(0, fields(tt.pointer)...)
+			fromValues := iceberg.NewSchema(0, fields(tt.value)...)
+
+			assert.Equal(t, tt.value, fromPointers.Field(0).Type)
+			assert.True(t, fromPointers.Equals(fromValues))
+		})
+	}
+}
+
+func TestSchemaKeepsNilPrimitivePointers(t *testing.T) {
+	typ := (*iceberg.DecimalType)(nil)
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "invalid", Type: typ})
+
+	assert.Same(t, typ, schema.Field(0).Type)
+}

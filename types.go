@@ -720,8 +720,10 @@ func (m *MapType) deref() Type {
 	return *m
 }
 
-// normalizeType stores composite types and variants as values. Their visitors
-// match value types, so retaining a pointer would break schema traversal.
+// normalizeType stores composite types, variants and primitive types as values.
+// Visitors and type switches match value types, so retaining a pointer would
+// break schema traversal. A nil primitive pointer has no value to store, so it is
+// kept for validation to reject.
 func normalizeType(t Type) Type {
 	if p, ok := t.(compositePointer); ok {
 		return p.deref()
@@ -734,7 +736,7 @@ func normalizeType(t Type) Type {
 		return *v
 	}
 
-	return t
+	return primitiveTypeValue(t)
 }
 
 // StructType is a struct type. It is an immutable value: build one with
