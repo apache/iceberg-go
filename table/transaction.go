@@ -167,6 +167,23 @@ func (t *Transaction) checkNotNil() error {
 	return nil
 }
 
+// checkPlanning verifies the transaction can still accept a write under
+// t.mx without cloning its metadata builder. Use it for paths that stage all
+// updates through apply() and never read the planning copy.
+func (t *Transaction) checkPlanning() error {
+	if err := t.checkNotNil(); err != nil {
+		return err
+	}
+	t.mx.Lock()
+	defer t.mx.Unlock()
+
+	if _, err := t.txnMeta(); err != nil {
+		return err
+	}
+
+	return t.checkUsable()
+}
+
 // planningTransaction returns the base metadata builder and a private
 // transaction to plan a write against. ExpireSnapshots replaces t.tbl and
 // t.meta under t.mx, so both are copied together under one hold of the lock:
@@ -663,7 +680,7 @@ func (t *Transaction) AssertDefaultShape() error {
 // RemoveProperties removes the given property keys from the table. Keys that
 // are not currently set are ignored.
 func (t *Transaction) RemoveProperties(keys []string) error {
-	if _, _, err := t.planningTransaction(); err != nil {
+	if err := t.checkPlanning(); err != nil {
 		return err
 	}
 	if len(keys) > 0 {
@@ -676,7 +693,7 @@ func (t *Transaction) RemoveProperties(keys []string) error {
 // UpgradeFormatVersion upgrades the table to the given format version. Downgrading
 // is not allowed. If the table is already at the given version, this is a no-op.
 func (t *Transaction) UpgradeFormatVersion(version int) error {
-	if _, _, err := t.planningTransaction(); err != nil {
+	if err := t.checkPlanning(); err != nil {
 		return err
 	}
 
@@ -1131,7 +1148,7 @@ func planExpiration(meta *MetadataBuilder, cfg expireSnapshotsCfg, nowMs int64) 
 }
 
 func (t *Transaction) AppendTable(ctx context.Context, tbl arrow.Table, batchSize int64, snapshotProps iceberg.Properties) error {
-	if _, _, err := t.planningTransaction(); err != nil {
+	if err := t.checkPlanning(); err != nil {
 		return err
 	}
 	rdr := array.NewTableReader(tbl, batchSize)

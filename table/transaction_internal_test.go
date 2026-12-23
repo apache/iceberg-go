@@ -2633,6 +2633,128 @@ func TestTransactionWritePathsConcurrentWithExpireSnapshots(t *testing.T) {
 	wg.Wait()
 }
 
+// Why: an expiration that actually removes snapshots replaces t.meta, so a
+// write path that read t.tbl or t.meta unlocked while ExpireSnapshots swapped
+// them would race. The earlier expiry test used snapshots milliseconds old, so
+// expiry staged no update.
+// Condition: RowDelta.Commit or Overwrite runs concurrently with
+// ExpireSnapshots on one transaction whose base has an old unreferenced
+// snapshot.
+// Assertion: both succeed with no race reported, the unreferenced snapshot is
+// removed, and the branch head plus the write's snapshot are staged.
+func TestTransactionWritesConcurrentWithActualExpiry(t *testing.T) {
+	tests := []struct {
+		name     string
+		rounds   int
+		runWrite func(t *testing.T, ctx context.Context, txn *Transaction, spec iceberg.PartitionSpec, i int)
+	}{
+		{
+			name:   "row delta",
+			rounds: 80,
+			runWrite: func(t *testing.T, ctx context.Context, txn *Transaction, spec iceberg.PartitionSpec, i int) {
+				t.Helper()
+				df := newTestDataFile(t, spec,
+					fmt.Sprintf("mem://default/table-location/data/rd-%d.parquet", i), nil)
+				assert.NoError(t, txn.NewRowDelta(nil).AddRows(df).Commit(ctx))
+			},
+		},
+		{
+			name:   "overwrite",
+			rounds: 25,
+			runWrite: func(t *testing.T, ctx context.Context, txn *Transaction, spec iceberg.PartitionSpec, i int) {
+				t.Helper()
+				arrowSchema, err := SchemaToArrowSchema(simpleSchema(), nil, false, false)
+				require.NoError(t, err)
+				data, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema,
+					[]string{fmt.Sprintf(`[{"id":%d}]`, i)})
+				require.NoError(t, err)
+				rdr := array.NewTableReader(data, -1)
+				defer func() {
+					rdr.Release()
+					data.Release()
+				}()
+				assert.NoError(t, txn.Overwrite(ctx, rdr, nil))
+			},
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			spec := iceberg.NewPartitionSpec()
+			oldBase := time.Now().UnixMilli() - 2*24*60*60*1000
+			for i := range tc.rounds {
+				fs, err := iceio.LoadFS(ctx, nil, "mem://default/table-location")
+				require.NoError(t, err)
+				wfs, ok := fs.(iceio.WriteFileIO)
+				require.True(t, ok)
+				rawMeta, err := NewMetadata(simpleSchema(), &spec, UnsortedSortOrder,
+					"mem://default/table-location", nil)
+				require.NoError(t, err)
+				switch m := rawMeta.(type) {
+				case *metadataV1:
+					m.LastUpdatedMS = oldBase - 1
+				case *metadataV2:
+					m.LastUpdatedMS = oldBase - 1
+				case *metadataV3:
+					m.LastUpdatedMS = oldBase - 1
+				}
+				baseBuilder, err := MetadataBuilderFromBase(rawMeta, "")
+				require.NoError(t, err)
+				list10 := fmt.Sprintf("mem://default/table-location/metadata/manifest-10-%d.avro", i)
+				_, err = writeManifestListFile(ctx, wfs, list10, rawMeta.FormatVersion(),
+					10, 1, 0, nil, nil)
+				require.NoError(t, err)
+				require.NoError(t, baseBuilder.AddSnapshot(&Snapshot{
+					SnapshotID:     10,
+					SequenceNumber: 1,
+					ManifestList:   list10,
+					Summary:        &Summary{Operation: OpAppend},
+					TimestampMs:    oldBase,
+				}))
+				list20 := fmt.Sprintf("mem://default/table-location/metadata/manifest-20-%d.avro", i)
+				_, err = writeManifestListFile(ctx, wfs, list20, rawMeta.FormatVersion(),
+					20, 2, 0, new(int64(10)), nil)
+				require.NoError(t, err)
+				require.NoError(t, baseBuilder.AddSnapshot(&Snapshot{
+					SnapshotID:       20,
+					ParentSnapshotID: new(int64(10)),
+					SequenceNumber:   2,
+					ManifestList:     list20,
+					Summary:          &Summary{Operation: OpAppend},
+					TimestampMs:      oldBase + 1,
+				}))
+				require.NoError(t, baseBuilder.SetSnapshotRef(MainBranch, 10, BranchRef))
+				base, err := baseBuilder.Build()
+				require.NoError(t, err)
+
+				txn := New(Identifier{"db", "tbl"}, base, "metadata.json",
+					func(context.Context) (iceio.IO, error) { return fs, nil }, nil).NewTransaction()
+
+				start := make(chan struct{})
+				var wg sync.WaitGroup
+				wg.Go(func() {
+					<-start
+					assert.NoError(t, txn.ExpireSnapshots(ctx,
+						WithOlderThan(0), WithRetainLast(2), WithPostCommit(false)))
+				})
+				wg.Go(func() {
+					<-start
+					tc.runWrite(t, ctx, txn, spec, i)
+				})
+				close(start)
+				wg.Wait()
+
+				staged, err := txn.StagedTable()
+				require.NoError(t, err)
+				sm := staged.Metadata()
+				assert.Nil(t, sm.SnapshotByID(20), "unreferenced old snapshot must be removed")
+				assert.NotNil(t, sm.SnapshotByID(10), "retained branch ancestor must remain")
+				assert.Len(t, sm.Snapshots(), 2, "branch head ancestry plus the write snapshot must remain")
+			}
+		})
+	}
+}
+
 // Why: with refs-only snapshot history, ExpireSnapshots loads full history and
 // replaces t.tbl with a different table, which Scan must not read unlocked.
 // Condition: Scan runs concurrently with the ExpireSnapshots call that swaps
