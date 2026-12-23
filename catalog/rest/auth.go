@@ -19,6 +19,7 @@ package rest
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 
@@ -98,11 +99,7 @@ func (o *OAuth2AuthManager) fetchToken() (any, error) {
 func (o *OAuth2AuthManager) authHeader(tok any, err error) (string, string, error) {
 	if err != nil {
 		if re, ok := errors.AsType[*oauth2.RetrieveError](err); ok {
-			return "", "", oauthError{
-				code: re.ErrorCode,
-				desc: re.ErrorDescription,
-				uri:  re.ErrorURI,
-			}
+			return "", "", newOAuthError(re)
 		}
 
 		return "", "", fmt.Errorf("%w: %s", ErrOAuthError, err)
@@ -111,6 +108,34 @@ func (o *OAuth2AuthManager) authHeader(tok any, err error) (string, string, erro
 	token := tok.(*oauth2.Token)
 
 	return "Authorization", token.Type() + " " + token.AccessToken, nil
+}
+
+// newOAuthError reports the OAuth error in re. oauth2/jwt leaves the error
+// fields unset, so they are then read from the body. Any other body is left
+// out, as it can echo the credentials in the request.
+func newOAuthError(re *oauth2.RetrieveError) error {
+	fields := oauthError{code: re.ErrorCode, desc: re.ErrorDescription, uri: re.ErrorURI}
+	if fields != (oauthError{}) {
+		return fields
+	}
+
+	var body struct {
+		Code string `json:"error"`
+		Desc string `json:"error_description"`
+		URI  string `json:"error_uri"`
+	}
+	if err := json.Unmarshal(re.Body, &body); err == nil {
+		fields = oauthError{code: body.Code, desc: body.Desc, uri: body.URI}
+	}
+	if fields != (oauthError{}) {
+		return fields
+	}
+
+	if re.Response == nil {
+		return fmt.Errorf("%w: token request failed", ErrOAuthError)
+	}
+
+	return fmt.Errorf("%w: token request failed: HTTP %d", ErrOAuthError, re.Response.StatusCode)
 }
 
 // oauthError wraps OAuth2 error details and implements the error chain

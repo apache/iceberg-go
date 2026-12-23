@@ -45,16 +45,33 @@ type partialProgressCatalog struct {
 	failOn    int
 	unknownOn int
 	calls     int
+	loadCalls int
+	loadErr   error
 }
 
-func (c *partialProgressCatalog) LoadTable(context.Context, table.Identifier) (*table.Table, error) {
-	return nil, nil
+func (c *partialProgressCatalog) LoadTable(_ context.Context, ident table.Identifier) (*table.Table, error) {
+	c.loadCalls++
+	if c.loadErr != nil {
+		return nil, c.loadErr
+	}
+
+	return table.New(
+		ident,
+		c.metadata, c.metadata.Location()+"/metadata/v1.metadata.json",
+		func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil },
+		c,
+	), nil
 }
 
-func (c *partialProgressCatalog) CommitTable(_ context.Context, _ table.Identifier, _ []table.Requirement, updates []table.Update) (table.Metadata, string, error) {
+func (c *partialProgressCatalog) CommitTable(_ context.Context, _ table.Identifier, reqs []table.Requirement, updates []table.Update) (table.Metadata, string, error) {
 	c.calls++
 	if c.failOn > 0 && c.calls == c.failOn {
 		return nil, "", fmt.Errorf("%w: injected partial progress commit failure", table.ErrCommitFailed)
+	}
+	for _, req := range reqs {
+		if err := req.Validate(c.metadata); err != nil {
+			return nil, "", fmt.Errorf("%w: %w", table.ErrCommitFailed, err)
+		}
 	}
 
 	meta, err := table.UpdateTableMetadata(c.metadata, updates, "")
@@ -1586,4 +1603,161 @@ func appendEqualityDelete(t *testing.T, tbl *table.Table, equalityFieldIDs []int
 	require.NoError(t, err)
 
 	return out
+}
+
+func setupTwoGroupPartialProgressTable(t *testing.T) (*table.Table, *partialProgressCatalog, []table.CompactionTaskGroup) {
+	t.Helper()
+
+	tbl, cat := newPartialProgressTestTable(t)
+	arrowSc, err := table.SchemaToArrowSchema(tbl.Schema(), nil, false, false)
+	require.NoError(t, err)
+
+	paths := make([]string, 2)
+	for i := range 2 {
+		paths[i] = tbl.Location() + fmt.Sprintf("/data/batch-%d.parquet", i)
+		writeParquetFile(t, paths[i], arrowSc,
+			fmt.Sprintf(`[{"id": %d, "data": "row"}, {"id": %d, "data": "row"}]`, i*2+1, i*2+2))
+	}
+
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.SetProperties(iceberg.Properties{
+		table.CommitNumRetriesKey: "0",
+	}))
+	require.NoError(t, tx.AddDataFilesByPath(t.Context(), paths, nil, false))
+	tbl, err = tx.Commit(t.Context())
+	require.NoError(t, err)
+
+	tasks, err := tbl.Scan().PlanFiles(t.Context())
+	require.NoError(t, err)
+	require.Len(t, tasks, 2)
+	groups := []table.CompactionTaskGroup{
+		{PartitionKey: "group-0", Tasks: []table.FileScanTask{tasks[0]}, TotalSizeBytes: tasks[0].File.FileSizeBytes()},
+		{PartitionKey: "group-1", Tasks: []table.FileScanTask{tasks[1]}, TotalSizeBytes: tasks[1].File.FileSizeBytes()},
+	}
+
+	return tbl, cat, groups
+}
+
+func TestRewriteDataFiles_PartialProgressRefreshesAfterConflict(t *testing.T) {
+	tbl, cat, groups := setupTwoGroupPartialProgressTable(t)
+
+	arrowSc, err := table.SchemaToArrowSchema(tbl.Schema(), nil, false, false)
+	require.NoError(t, err)
+	peerPath := tbl.Location() + "/data/peer.parquet"
+	writeParquetFile(t, peerPath, arrowSc, `[{"id": 99, "data": "peer"}]`)
+
+	peerTx := tbl.NewTransaction()
+	require.NoError(t, peerTx.AddDataFilesByPath(t.Context(), []string{peerPath}, nil, false))
+	peerTbl, err := peerTx.Commit(t.Context())
+	require.NoError(t, err)
+	peerSnapID := peerTbl.CurrentSnapshot().SnapshotID
+
+	callsBefore := cat.calls
+	tx := tbl.NewTransaction()
+	result, err := tx.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
+		PartialProgress:  true,
+		MaxCommits:       2,
+		MaxFailedCommits: 1,
+	})
+	require.NoError(t, err)
+	require.Len(t, result.FailedGroups, 1)
+	assert.Equal(t, "group-0", result.FailedGroups[0].PartitionKey)
+	require.Len(t, result.CompletedGroups, 1)
+	assert.Equal(t, "group-1", result.CompletedGroups[0].PartitionKey)
+	assert.Equal(t, 1, cat.loadCalls, "must refresh once after batch 1 conflict before batch 2")
+	assert.Equal(t, callsBefore+2, cat.calls, "batch 2 must commit cleanly on its first attempt")
+	require.NotNil(t, result.Table.CurrentSnapshot().ParentSnapshotID)
+	assert.Equal(t, peerSnapID, *result.Table.CurrentSnapshot().ParentSnapshotID,
+		"batch 2 must build on the peer snapshot loaded by Refresh")
+}
+
+func TestRewriteDataFiles_PartialProgressStopsOnRefreshErrorAfterConflict(t *testing.T) {
+	tbl, cat, groups := setupTwoGroupPartialProgressTable(t)
+	origSnapID := tbl.CurrentSnapshot().SnapshotID
+
+	callsBefore := cat.calls
+	cat.failOn = callsBefore + 1
+	refreshErr := errors.New("catalog unavailable")
+	cat.loadErr = refreshErr
+
+	tx := tbl.NewTransaction()
+	result, err := tx.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
+		PartialProgress:  true,
+		MaxCommits:       2,
+		MaxFailedCommits: 1,
+	})
+	require.ErrorIs(t, err, refreshErr)
+	require.ErrorContains(t, err, "refresh table after failed partial rewrite batch 1")
+	require.NotNil(t, result)
+	assert.Equal(t, origSnapID, result.Table.CurrentSnapshot().SnapshotID)
+	require.Len(t, result.FailedGroups, 1)
+	assert.Equal(t, "group-0", result.FailedGroups[0].PartitionKey)
+	assert.Empty(t, result.CompletedGroups)
+	assert.Equal(t, 1, cat.loadCalls)
+	assert.Equal(t, callsBefore+1, cat.calls, "must stop before executing batch 2 after refresh error")
+}
+
+func TestRewriteDataFiles_PartialProgressSkipsRefreshAfterFinalBatchConflict(t *testing.T) {
+	tbl, cat, groups := setupTwoGroupPartialProgressTable(t)
+
+	callsBefore := cat.calls
+	cat.failOn = callsBefore + 2
+
+	tx := tbl.NewTransaction()
+	result, err := tx.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
+		PartialProgress:  true,
+		MaxCommits:       2,
+		MaxFailedCommits: 1,
+	})
+	require.NoError(t, err)
+	require.Len(t, result.CompletedGroups, 1)
+	assert.Equal(t, "group-0", result.CompletedGroups[0].PartitionKey)
+	require.Len(t, result.FailedGroups, 1)
+	assert.Equal(t, "group-1", result.FailedGroups[0].PartitionKey)
+	assert.Zero(t, cat.loadCalls, "must not refresh after the final batch fails")
+}
+
+func TestRewriteDataFiles_PartialProgressRefreshCatchesPeerDeleteForLaterBatch(t *testing.T) {
+	tbl, cat, groups := setupTwoGroupPartialProgressTable(t)
+
+	targetPath := groups[1].Tasks[0].File.FilePath()
+	deletePath := tbl.Location() + "/data/peer-pos-delete.parquet"
+	writeParquetFile(t, deletePath, table.PositionalDeleteArrowSchema,
+		fmt.Sprintf(`[{"file_path": "%s", "pos": 0}]`, targetPath))
+	builder, err := iceberg.NewDataFileBuilder(
+		*iceberg.UnpartitionedSpec, iceberg.EntryContentPosDeletes,
+		deletePath, iceberg.ParquetFile, nil, nil, nil, 1, 128)
+	require.NoError(t, err)
+	bound := map[int][]byte{iceberg.DeleteFilePathFieldID: []byte(targetPath)}
+
+	peerTx := tbl.NewTransaction()
+	delta := peerTx.NewRowDelta(nil).AddDeletes(builder.LowerBoundValues(bound).UpperBoundValues(bound).Build())
+	require.NoError(t, delta.Commit(t.Context()))
+	_, err = peerTx.Commit(t.Context())
+	require.NoError(t, err)
+
+	beforeFiles := parquetFiles(t, tbl.Location())
+	callsBefore := cat.calls
+
+	tx := tbl.NewTransaction()
+	result, err := tx.RewriteDataFiles(t.Context(), groups, table.RewriteDataFilesOptions{
+		PartialProgress: true,
+		MaxCommits:      2,
+	})
+	require.NoError(t, err)
+	assert.Empty(t, result.CompletedGroups)
+	require.Len(t, result.FailedGroups, 2)
+	assert.Equal(t, "group-0", result.FailedGroups[0].PartitionKey)
+	assert.ErrorIs(t, result.FailedGroups[0].Err, table.ErrCommitFailed)
+	assert.Equal(t, "group-1", result.FailedGroups[1].PartitionKey)
+	assert.ErrorIs(t, result.FailedGroups[1].Err, table.ErrConflictingDeleteFiles)
+	assert.Equal(t, 1, cat.loadCalls, "must refresh once after batch 1 conflict")
+	assert.Equal(t, callsBefore+1, cat.calls, "must not attempt a catalog commit for batch 2")
+	assert.Equal(t, tbl.CurrentSnapshot().SnapshotID, result.Table.CurrentSnapshot().SnapshotID)
+	assert.ElementsMatch(t, beforeFiles, parquetFiles(t, tbl.Location()),
+		"batch 2 must be rejected before writing new output files")
+
+	final, err := cat.LoadTable(t.Context(), tbl.Identifier())
+	require.NoError(t, err)
+	assertRowCount(t, final, 3)
 }

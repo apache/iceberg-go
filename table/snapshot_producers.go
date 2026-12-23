@@ -1456,8 +1456,15 @@ func (sp *snapshotProducer) accumulateSummaryDelta(countDeleteRemoval func(icebe
 func (sp *snapshotProducer) rebaseSummary(delta, previousSummary, props iceberg.Properties) (Summary, error) {
 	maps.Copy(delta, props)
 
+	// A copy-on-write delete that writes the kept rows into new data files is an overwrite, as in Java's
+	// BaseOverwriteFiles. sp.op stays OpDelete so that validation still reads the delete isolation level.
+	op := sp.op
+	if op == OpDelete && len(sp.addedFiles) > 0 {
+		op = OpOverwrite
+	}
+
 	summary, err := updateSnapshotSummaries(Summary{
-		Operation:  sp.op,
+		Operation:  op,
 		Properties: delta,
 	}, previousSummary)
 	if err != nil {
