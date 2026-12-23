@@ -21,7 +21,6 @@ import (
 	"slices"
 
 	"github.com/apache/iceberg-go"
-	iceberginternal "github.com/apache/iceberg-go/internal"
 )
 
 // supportsAutomaticRemotePlanning is deliberately more conservative than
@@ -53,7 +52,7 @@ func remotePlanningSelectedFields(scan *Scan, schema *iceberg.Schema) ([]string,
 	}
 
 	ids := make([]int, 0, schema.NumFields())
-	for _, field := range schema.FieldsRef(iceberginternal.SchemaRef{}) {
+	for _, field := range schema.All() {
 		appendRemoteProjectedFieldIDs(&ids, field)
 	}
 	slices.Sort(ids)
@@ -74,20 +73,20 @@ func appendRemoteProjectedFieldIDs(ids *[]int, field iceberg.NestedField) {
 
 func appendRemoteProjectedTypeIDs(ids *[]int, typ iceberg.Type, fieldID int, includeFieldID bool) {
 	switch typ := typ.(type) {
-	case *iceberg.StructType:
+	case iceberg.StructType:
 		if includeFieldID {
 			*ids = append(*ids, fieldID)
 		}
 		for _, field := range typ.Fields() {
 			appendRemoteProjectedFieldIDs(ids, field)
 		}
-	case *iceberg.ListType:
+	case iceberg.ListType:
 		if remoteProjectedLeaf(typ.Element()) {
 			*ids = append(*ids, typ.ElementID())
 		} else {
 			appendRemoteProjectedTypeIDs(ids, typ.Element(), typ.ElementID(), false)
 		}
-	case *iceberg.MapType:
+	case iceberg.MapType:
 		if remoteProjectedLeaf(typ.ValueType()) {
 			*ids = append(*ids, typ.KeyID(), typ.ValueID())
 		} else {
@@ -103,7 +102,7 @@ func appendRemoteProjectedTypeIDs(ids *[]int, typ iceberg.Type, fieldID int, inc
 
 func remoteProjectedLeaf(typ iceberg.Type) bool {
 	switch typ.(type) {
-	case *iceberg.StructType, *iceberg.ListType, *iceberg.MapType:
+	case iceberg.StructType, iceberg.ListType, iceberg.MapType:
 		return false
 	default:
 		// Variant types are leaves for TypeUtil.getProjectedIds as well.

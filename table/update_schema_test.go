@@ -22,6 +22,7 @@ import (
 	"encoding/json"
 	"maps"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -979,7 +980,7 @@ func TestApplyChanges(t *testing.T) {
 			{ID: 7, Name: "tags", Type: iceberg.NewListType(8, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
 			{ID: 9, Name: "properties", Type: iceberg.NewMapType(10, iceberg.PrimitiveTypes.String, 11, iceberg.PrimitiveTypes.String, false), Required: false, Doc: ""},
 			{ID: 12, Name: "gender", Type: iceberg.PrimitiveTypes.String, Required: false, Doc: ""},
-		}, st.(*iceberg.StructType).Fields())
+		}, st.(iceberg.StructType).Fields())
 	})
 
 	t.Run("test apply changes on add field that delete in same time", func(t *testing.T) {
@@ -1008,7 +1009,7 @@ func TestApplyChanges(t *testing.T) {
 			{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true, Doc: ""},
 			{ID: 3, Name: "age", Type: iceberg.PrimitiveTypes.Int32, Required: false, Doc: ""},
 			{ID: 4, Name: "name", Type: iceberg.PrimitiveTypes.UUID, Required: false, Doc: ""},
-		}, st.(*iceberg.StructType).Fields())
+		}, st.(iceberg.StructType).Fields())
 	})
 
 	t.Run("test move with missing target fails", func(t *testing.T) {
@@ -1055,7 +1056,7 @@ func TestDeleteColumn(t *testing.T) {
 		addressField, ok := newSchema.FindFieldByName("address")
 		assert.True(t, ok)
 
-		structType, ok := addressField.Type.(*iceberg.StructType)
+		structType, ok := addressField.Type.(iceberg.StructType)
 		assert.True(t, ok)
 		assert.Len(t, structType.Fields(), 1)
 		assert.Equal(t, "zip", structType.Fields()[0].Name)
@@ -1419,7 +1420,7 @@ func TestRenameColumn(t *testing.T) {
 		addressField, ok := newSchema.FindFieldByName("address")
 		assert.True(t, ok)
 
-		structType, ok := addressField.Type.(*iceberg.StructType)
+		structType, ok := addressField.Type.(iceberg.StructType)
 		assert.True(t, ok)
 
 		fieldNames := make([]string, len(structType.Fields()))
@@ -1524,7 +1525,7 @@ func TestMoveColumn(t *testing.T) {
 			t.Helper()
 			address, ok := sc.FindFieldByName("address")
 			require.True(t, ok)
-			fields := address.Type.(*iceberg.StructType).Fields()
+			fields := address.Type.(iceberg.StructType).Fields()
 			names := make([]string, len(fields))
 			for i, f := range fields {
 				names[i] = f.Name
@@ -1657,7 +1658,7 @@ func TestMoveColumn(t *testing.T) {
 				parent, ok := newSchema.FindFieldByName(tt.parent)
 				require.True(t, ok)
 				var names []string
-				for _, f := range parent.Type.(*iceberg.StructType).Fields() {
+				for _, f := range parent.Type.(iceberg.StructType).Fields() {
 					names = append(names, f.Name)
 				}
 				assert.Equal(t, tt.want, names)
@@ -1979,6 +1980,110 @@ func TestSetIdentifierField(t *testing.T) {
 		require.Error(t, err)
 		require.ErrorContains(t, err, "cannot delete identifier field name")
 	})
+}
+
+func TestDeleteDefaultPartitionSourceColumn(t *testing.T) {
+	ageSpec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{3}, FieldID: 1000, Name: "age", Transform: iceberg.IdentityTransform{},
+	})
+	newTxn := func(t *testing.T, formatVersion string) *Transaction {
+		meta, err := NewMetadata(originalSchema, &ageSpec, UnsortedSortOrder, "",
+			iceberg.Properties{PropertyFormatVersion: formatVersion})
+		require.NoError(t, err)
+
+		return New([]string{"id"}, meta, "", nil, nil).NewTransaction()
+	}
+
+	t.Run("source of default spec", func(t *testing.T) {
+		txn := newTxn(t, "2")
+		require.NoError(t, txn.UpdateSchema(true, false).DeleteColumn([]string{"age"}).Commit())
+
+		_, err := txn.StagedTable()
+		require.ErrorIs(t, err, ErrInvalidMetadata)
+		assert.ErrorContains(t, err, "cannot find source column for partition field: 1000: age: identity(3)")
+	})
+
+	t.Run("source of historical spec only", func(t *testing.T) {
+		txn := newTxn(t, "2")
+		require.NoError(t, txn.UpdateSpec(true).RemoveField("age").Commit())
+		require.NoError(t, txn.UpdateSchema(true, false).DeleteColumn([]string{"age"}).Commit())
+
+		staged, err := txn.StagedTable()
+		require.NoError(t, err)
+		_, ok := staged.Schema().FindFieldByName("age")
+		assert.False(t, ok)
+	})
+
+	t.Run("source of v1 void field", func(t *testing.T) {
+		txn := newTxn(t, "1")
+		require.NoError(t, txn.UpdateSpec(true).RemoveField("age").Commit())
+		require.NoError(t, txn.UpdateSchema(true, false).DeleteColumn([]string{"age"}).Commit())
+
+		staged, err := txn.StagedTable()
+		require.NoError(t, err)
+		spec := staged.Spec()
+		field := spec.Field(0)
+		assert.Equal(t, iceberg.VoidTransform{}, field.Transform)
+		assert.Equal(t, 3, field.FirstSourceID())
+
+		// The spec can still change after the source column is gone.
+		txn = staged.NewTransaction()
+		require.NoError(t, txn.UpdateSpec(true).AddIdentity("name").Commit())
+		_, err = txn.StagedTable()
+		require.NoError(t, err)
+	})
+
+	for _, formatVersion := range []string{"1", "2"} {
+		t.Run("table written before the check v"+formatVersion, func(t *testing.T) {
+			meta, err := NewMetadata(originalSchema, &ageSpec, UnsortedSortOrder, "mem://default/table",
+				iceberg.Properties{PropertyFormatVersion: formatVersion})
+			require.NoError(t, err)
+
+			// Older versions accepted the drop and wrote a current schema without
+			// age, while the default spec still used it.
+			fields := slices.DeleteFunc(originalSchema.Fields(), func(f iceberg.NestedField) bool { return f.ID == 3 })
+			data, err := json.Marshal(meta)
+			require.NoError(t, err)
+			var raw map[string]any
+			require.NoError(t, json.Unmarshal(data, &raw))
+			raw["schemas"] = append(raw["schemas"].([]any), iceberg.NewSchema(2, fields...))
+			raw["current-schema-id"] = 2
+			data, err = json.Marshal(raw)
+			require.NoError(t, err)
+			meta, err = ParseMetadataBytes(data)
+			require.NoError(t, err)
+			tbl := New([]string{"id"}, meta, "", nil, nil)
+
+			_, err = tbl.NewTransaction().Scan()
+			require.NoError(t, err)
+
+			txn := tbl.NewTransaction()
+			require.NoError(t, txn.SetProperties(iceberg.Properties{"key": "value"}))
+			_, err = txn.StagedTable()
+			require.NoError(t, err)
+
+			txn = tbl.NewTransaction()
+			require.NoError(t, txn.UpdateSpec(true).RemoveField("age").Commit())
+			staged, err := txn.StagedTable()
+			require.NoError(t, err)
+			if formatVersion == "1" {
+				// v1 keeps the removed field as void with its old source ID.
+				spec := staged.Spec()
+				field := spec.Field(0)
+				assert.Equal(t, iceberg.VoidTransform{}, field.Transform)
+				assert.Equal(t, 3, field.FirstSourceID())
+			} else {
+				assert.True(t, staged.Spec().IsUnpartitioned())
+			}
+
+			// After the repair, the schema can change again.
+			txn = staged.NewTransaction()
+			require.NoError(t, txn.UpdateSchema(true, false).
+				AddColumn([]string{"extra"}, iceberg.PrimitiveTypes.Int32, "", false, nil).Commit())
+			_, err = txn.StagedTable()
+			require.NoError(t, err)
+		})
+	}
 }
 
 func TestDeleteIdentifierColumn(t *testing.T) {
@@ -2339,7 +2444,7 @@ func TestApplyChangesListElementOptionalityUpdates(t *testing.T) {
 
 		tags, ok := newSchema.FindFieldByName("tags")
 		require.True(t, ok, "tags field must be present in the applied schema")
-		listType, ok := tags.Type.(*iceberg.ListType)
+		listType, ok := tags.Type.(iceberg.ListType)
 		require.True(t, ok, "tags must remain a ListType after apply")
 		assert.False(t, listType.ElementRequired(),
 			"list element optionality update must be reflected in the applied schema")
@@ -2358,7 +2463,7 @@ func TestApplyChangesListElementOptionalityUpdates(t *testing.T) {
 
 		tags, ok := newSchema.FindFieldByName("tags")
 		require.True(t, ok, "tags field must be present in the applied schema")
-		listType, ok := tags.Type.(*iceberg.ListType)
+		listType, ok := tags.Type.(iceberg.ListType)
 		require.True(t, ok, "tags must remain a ListType after apply")
 		assert.True(t, listType.ElementRequired(),
 			"list element optionality update must be reflected in the applied schema")
@@ -2391,7 +2496,7 @@ func TestApplyChangesListElementOptionalityUpdates(t *testing.T) {
 
 		tags, ok := newSchema.FindFieldByName("tags")
 		require.True(t, ok, "tags field must be present in the applied schema")
-		listType, ok := tags.Type.(*iceberg.ListType)
+		listType, ok := tags.Type.(iceberg.ListType)
 		require.True(t, ok, "tags must remain a ListType after apply")
 		assert.True(t, iceberg.PrimitiveTypes.Int64.Equals(listType.Element()),
 			"type promotion must still be applied alongside optionality change")
@@ -2412,7 +2517,7 @@ func TestApplyChangesListElementOptionalityUpdates(t *testing.T) {
 
 		tags, ok := newSchema.FindFieldByName("tags")
 		require.True(t, ok, "tags field must be present in the applied schema")
-		listType, ok := tags.Type.(*iceberg.ListType)
+		listType, ok := tags.Type.(iceberg.ListType)
 		require.True(t, ok, "tags must remain a ListType after apply")
 		assert.True(t, listType.ElementRequired(),
 			"ElementRequired must be preserved from the original schema when no Required update is registered")
@@ -2431,7 +2536,7 @@ func TestApplyChangesListElementOptionalityUpdates(t *testing.T) {
 
 		tags, ok := newSchema.FindFieldByName("tags")
 		require.True(t, ok, "tags field must be present in the applied schema")
-		listType, ok := tags.Type.(*iceberg.ListType)
+		listType, ok := tags.Type.(iceberg.ListType)
 		require.True(t, ok, "tags must remain a ListType after apply")
 		assert.True(t, listType.ElementRequired(),
 			"ElementRequired must be preserved when the registered update leaves Required unset")
@@ -2459,7 +2564,7 @@ func TestApplyChangesMapValueOptionalityUpdates(t *testing.T) {
 
 		props, ok := newSchema.FindFieldByName("properties")
 		require.True(t, ok, "properties field must be present in the applied schema")
-		mapType, ok := props.Type.(*iceberg.MapType)
+		mapType, ok := props.Type.(iceberg.MapType)
 		require.True(t, ok, "properties must remain a MapType after apply")
 		assert.False(t, mapType.ValueRequired(),
 			"map value optionality update must be reflected in the applied schema")
@@ -2478,7 +2583,7 @@ func TestApplyChangesMapValueOptionalityUpdates(t *testing.T) {
 
 		props, ok := newSchema.FindFieldByName("properties")
 		require.True(t, ok, "properties field must be present in the applied schema")
-		mapType, ok := props.Type.(*iceberg.MapType)
+		mapType, ok := props.Type.(iceberg.MapType)
 		require.True(t, ok, "properties must remain a MapType after apply")
 		assert.True(t, mapType.ValueRequired(),
 			"map value optionality update must be reflected in the applied schema")
@@ -2511,7 +2616,7 @@ func TestApplyChangesMapValueOptionalityUpdates(t *testing.T) {
 
 		props, ok := newSchema.FindFieldByName("properties")
 		require.True(t, ok, "properties field must be present in the applied schema")
-		mapType, ok := props.Type.(*iceberg.MapType)
+		mapType, ok := props.Type.(iceberg.MapType)
 		require.True(t, ok, "properties must remain a MapType after apply")
 		assert.True(t, iceberg.PrimitiveTypes.Int64.Equals(mapType.ValueType()),
 			"type promotion must still be applied alongside optionality change")
@@ -2532,7 +2637,7 @@ func TestApplyChangesMapValueOptionalityUpdates(t *testing.T) {
 
 		props, ok := newSchema.FindFieldByName("properties")
 		require.True(t, ok, "properties field must be present in the applied schema")
-		mapType, ok := props.Type.(*iceberg.MapType)
+		mapType, ok := props.Type.(iceberg.MapType)
 		require.True(t, ok, "properties must remain a MapType after apply")
 		assert.True(t, mapType.ValueRequired(),
 			"ValueRequired must be preserved from the original schema when no Required update is registered")
@@ -2551,7 +2656,7 @@ func TestApplyChangesMapValueOptionalityUpdates(t *testing.T) {
 
 		props, ok := newSchema.FindFieldByName("properties")
 		require.True(t, ok, "properties field must be present in the applied schema")
-		mapType, ok := props.Type.(*iceberg.MapType)
+		mapType, ok := props.Type.(iceberg.MapType)
 		require.True(t, ok, "properties must remain a MapType after apply")
 		assert.True(t, mapType.ValueRequired(),
 			"ValueRequired must be preserved when the registered update leaves Required unset")
@@ -3559,7 +3664,7 @@ func TestUnionByNameAddedComplexColumnDefault(t *testing.T) {
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
 	)
 
-	structType := func() *iceberg.StructType {
+	structType := func() iceberg.StructType {
 		return iceberg.NewStructType(
 			iceberg.NestedField{ID: 3, Name: "zip", Type: iceberg.PrimitiveTypes.String, Required: false, InitialDefault: "00000"},
 		)

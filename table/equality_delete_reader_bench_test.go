@@ -728,8 +728,8 @@ func benchmarkEqualityDeleteFieldIDs(fieldCount, keySize int, position string) [
 func benchmarkNestedEqualityDeleteSchema(width, depth int) (*iceberg.Schema, int) {
 	nextID := 1
 	lastLeafID := 0
-	var buildStruct func(int) *iceberg.StructType
-	buildStruct = func(level int) *iceberg.StructType {
+	var buildStruct func(int) iceberg.StructType
+	buildStruct = func(level int) iceberg.StructType {
 		fields := make([]iceberg.NestedField, width)
 		for i := range fields {
 			fieldID := nextID

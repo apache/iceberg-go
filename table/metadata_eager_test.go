@@ -40,6 +40,7 @@ func TestEagerMetadataV2Parity(t *testing.T) {
 		fast bool
 	}{
 		{name: "canonical", fast: true},
+		{name: "legacy empty manifests", old: `"manifest-list":"s3://bucket/manifests/1.avro"`, new: `"manifests":[]`, fast: true},
 		{name: "escaped field", old: `"snapshots":`, new: `"snap\u0073hots":`},
 		{name: "case folded field", old: `"snapshots":`, new: `"Snapshots":`},
 		{name: "duplicate history", old: `"snapshots":`, new: `"snapshots":[], "snapshots":`},
@@ -89,6 +90,45 @@ func TestEagerMetadataV2Parity(t *testing.T) {
 			}
 			clear(input)
 			checkEagerMetadataEqual(t, got, want)
+		})
+	}
+}
+
+func TestEagerMetadataV2RejectsMissingManifestSource(t *testing.T) {
+	fixture := benchmarkMetadataJSON(1, 1, 64, 16, 0)
+	manifestList := []byte(`"manifest-list":"s3://bucket/manifests/1.avro",`)
+	if !bytes.Contains(fixture, manifestList) {
+		t.Fatal("fixture lacks the first snapshot's manifest list")
+	}
+	if _, fast := parseEagerMetadataV2(fixture); !fast {
+		t.Fatal("valid history did not take the fast path")
+	}
+	for _, tc := range []struct {
+		name        string
+		replacement string
+	}{
+		{name: "missing"},
+		{name: "empty", replacement: `"manifest-list":"",`},
+		{name: "null", replacement: `"manifest-list":null,`},
+		{name: "null manifests", replacement: `"manifests":null,`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Snapshot 1 is historical; only the last snapshot is referenced.
+			input := replaceSnapshotJSON(fixture, manifestList, []byte(tc.replacement))
+			if len(input) < 4096 || bytes.Equal(input, fixture) {
+				t.Fatal("expected a modified history above the fast-path size threshold")
+			}
+			if _, fast := parseEagerMetadataV2(input); fast {
+				t.Fatal("fast path accepted a snapshot without a manifest source")
+			}
+			_, err := ParseMetadataBytes(input)
+			if !errors.Is(err, ErrInvalidMetadata) || !strings.Contains(err.Error(), "snapshot 1 requires manifest-list or manifests") {
+				t.Fatalf("got error %v, want invalid metadata for snapshot 1", err)
+			}
+			_, wantErr := parseMetadataBytes(input)
+			if wantErr == nil || err.Error() != wantErr.Error() {
+				t.Fatalf("got error %v, expected %v from general decoder", err, wantErr)
+			}
 		})
 	}
 }
