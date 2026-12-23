@@ -34,7 +34,6 @@ import (
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/io/gocloud/blobfs"
-	"github.com/apache/iceberg-go/table"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gocloud.dev/blob/memblob"
@@ -1777,8 +1776,8 @@ func TestPrefixScopedIOWithMinimalFilesystem(t *testing.T) {
 	assert.Equal(t, int64(3), info.Size())
 
 	_, err = p.Create(ctx, location)
-	require.ErrorIs(t, err, table.ErrWriteIORequired)
-	require.ErrorIs(t, p.WriteFile(ctx, location, nil), table.ErrWriteIORequired)
+	require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+	require.ErrorIs(t, p.WriteFile(ctx, location, nil), iceberg.ErrNotImplemented)
 	require.ErrorIs(t, p.WalkDir(ctx, location, nil), iceberg.ErrNotImplemented)
 }
 
@@ -1843,7 +1842,11 @@ func TestVendedCredsRenewsAllScopedCredentials(t *testing.T) {
 	now = now.Add(56 * time.Minute)
 	assert.Equal(t, "data-1", keyFor(data), "a response without credentials keeps the ones in use")
 	assert.Equal(t, 1, fetches)
+	assert.Equal(t, "data-1", keyFor(data))
+	assert.Equal(t, 1, fetches, "a response without credentials must not cause a fetch on every load")
 
+	// Half of the four minutes left on the data credential.
+	now = now.Add(2*time.Minute + time.Second)
 	fetched = vend("2", 3*time.Hour, 3*time.Hour)
 	assert.Equal(t, "data-2", keyFor(data))
 	assert.Equal(t, "meta-2", keyFor(metadata))
@@ -1874,4 +1877,63 @@ func TestVendedCredsScopedCredentialsWithoutExpiryUseDefaultTTL(t *testing.T) {
 	_, err := r.loadFS(context.Background())
 	require.NoError(t, err)
 	assert.Equal(t, now.Add(defaultVendedCredentialsTTL), r.expiresAt)
+}
+
+func TestVendedCredsBacksOffWhileScopedCredentialsAreExpired(t *testing.T) {
+	const scheme = "vended-scoped-backoff-test"
+	registerScopedFSScheme(t, scheme, true)
+
+	now := time.Now()
+	vend := func(expiresAt time.Time) []StorageCredential {
+		return []StorageCredential{
+			{Prefix: scheme + "://meta/", Config: iceberg.Properties{}},
+			{Prefix: scheme + "://data/", Config: iceberg.Properties{
+				keyS3TokenExpiresAtMs: strconv.FormatInt(expiresAt.UnixMilli(), 10),
+			}},
+		}
+	}
+	stale := vend(now.Add(-time.Minute))
+
+	for _, tt := range []struct {
+		name    string
+		fetched []StorageCredential
+	}{
+		{"response without credentials", nil},
+		{"response with an expired credential", stale},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			now, fetched, fetches := now, tt.fetched, 0
+			r := &vendedCredentialRefresher{
+				mu:          semaphore.NewWeighted(1),
+				location:    scheme + "://meta/v1.metadata.json",
+				credentials: stale,
+				fetchCreds: func(context.Context, []string) ([]StorageCredential, error) {
+					fetches++
+
+					return fetched, nil
+				},
+				nowFunc: func() time.Time { return now },
+			}
+			load := func() {
+				t.Helper()
+				_, err := r.loadFS(context.Background())
+				require.NoError(t, err)
+			}
+
+			load()
+			assert.Equal(t, 0, fetches)
+			load()
+			assert.Equal(t, 1, fetches, "credentials that were expired at table load are renewed on the next load")
+			load()
+			assert.Equal(t, 1, fetches, "no second fetch at the same time")
+
+			now = now.Add(vendedCredentialsRetryTTL/2 + time.Second)
+			fetched = vend(now.Add(time.Hour))
+			load()
+			assert.Equal(t, 2, fetches)
+			load()
+			assert.Equal(t, 2, fetches)
+			assert.Equal(t, now.Add(time.Hour).UnixMilli(), r.expiresAt.UnixMilli())
+		})
+	}
 }

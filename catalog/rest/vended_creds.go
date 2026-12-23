@@ -36,7 +36,6 @@ import (
 	"github.com/apache/iceberg-go/internal/adlsauth"
 	"github.com/apache/iceberg-go/internal/remotesigning"
 	iceio "github.com/apache/iceberg-go/io"
-	"github.com/apache/iceberg-go/table"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -53,6 +52,11 @@ const (
 
 	defaultVendedCredentialsTTL          = 60 * time.Minute
 	defaultVendedCredentialsExpiryBuffer = 5 * time.Minute
+
+	// vendedCredentialsRetryTTL is the lifetime assumed after a renewal that
+	// left an expired credential in use. The next renewal then happens after
+	// half of it, instead of on every load.
+	vendedCredentialsRetryTTL = time.Minute
 )
 
 // resolveStorageCredentials finds the best-matching credential for the given
@@ -207,6 +211,9 @@ func (v *vendedCredentialRefresher) loadFS(ctx context.Context) (iceio.IO, error
 		// Without fresh credentials the ones in use stay in place, and each of
 		// them is still rejected once it is past its own expiry.
 		if len(freshCreds) == 0 && len(v.credentials) > 0 {
+			v.expiresAt = v.renewedExpiry(v.credentials)
+			v.issuedAt = v.now()
+
 			return v.cachedIO, nil
 		}
 
@@ -249,6 +256,9 @@ func (v *vendedCredentialRefresher) loadFS(ctx context.Context) (iceio.IO, error
 		// as a whole before the first of its credentials expires.
 		if v.fetchCreds != nil {
 			expiresAt = v.earliestExpiry(credentials)
+			if v.cachedIO != nil {
+				expiresAt = v.renewedExpiry(credentials)
+			}
 			issuedAt = v.now()
 		}
 	} else {
@@ -364,6 +374,18 @@ func (v *vendedCredentialRefresher) earliestExpiry(credentials []StorageCredenti
 	return earliest
 }
 
+// renewedExpiry returns the expiry to use after a renewal that leaves
+// credentials in use. When one of them has already expired, renewing again
+// right away would send a request on every load, so it is delayed instead.
+func (v *vendedCredentialRefresher) renewedExpiry(credentials []StorageCredential) time.Time {
+	expiresAt := v.earliestExpiry(credentials)
+	if !expiresAt.After(v.now()) {
+		return v.now().Add(vendedCredentialsRetryTTL)
+	}
+
+	return expiresAt
+}
+
 // close releases the cached IO. The refresher is unusable afterwards.
 func (v *vendedCredentialRefresher) close() error {
 	if err := v.mu.Acquire(context.Background(), 1); err != nil {
@@ -390,6 +412,9 @@ func (v *vendedCredentialRefresher) close() error {
 // location passed to each operation. A single plan or table may cover metadata,
 // data, and delete files in different storage prefixes, so resolving credentials
 // once at plan creation or table load would be incorrect.
+//
+// It does not implement RenameIO, RenameNoReplaceIO, RemoveAllIO or MkdirAllIO,
+// also when the filesystems it selects do.
 type prefixScopedIO struct {
 	ioRegistry  *iceio.Registry
 	ctx         context.Context
@@ -496,7 +521,7 @@ func (p *prefixScopedIO) writeFilesystemFor(name string) (iceio.WriteFileIO, err
 
 	writable, ok := fs.(iceio.WriteFileIO)
 	if !ok {
-		return nil, fmt.Errorf("%w: %s", table.ErrWriteIORequired, name)
+		return nil, fmt.Errorf("%w: filesystem %T does not implement WriteFileIO", iceberg.ErrNotImplemented, fs)
 	}
 
 	return writable, nil
