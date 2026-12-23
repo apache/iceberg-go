@@ -21,6 +21,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	stdfs "io/fs"
 	"maps"
 	"net/url"
 	"slices"
@@ -30,9 +32,11 @@ import (
 	"time"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/internal/adlsauth"
 	"github.com/apache/iceberg-go/internal/remotesigning"
 	iceio "github.com/apache/iceberg-go/io"
+	"github.com/apache/iceberg-go/table"
 	"golang.org/x/sync/semaphore"
 )
 
@@ -74,6 +78,14 @@ func matchingStorageCredentialIndex(creds []StorageCredential, location string) 
 	}
 
 	return best
+}
+
+// needsPrefixScopedIO reports whether the credentials must be selected for
+// every file path. A single credential that covers the metadata location is
+// used for the whole table instead.
+func needsPrefixScopedIO(creds []StorageCredential, metadataLocation string) bool {
+	return len(creds) > 1 ||
+		(len(creds) == 1 && matchingStorageCredentialIndex(creds, metadataLocation) < 0)
 }
 
 var credentialExpiryKeys = []string{
@@ -133,12 +145,17 @@ type vendedCredentialRefresher struct {
 	// credential that renewal fetched. props also carries catalog and table
 	// config, whose expiries belong to other credentials or to an earlier vend.
 	vended iceberg.Properties
-	// credentials is populated only for scan-plan IO. Unlike table-load
-	// credentials, which are already resolved against the metadata location,
-	// plan credentials must be selected against every file path opened later.
+	// credentials is populated for scan-plan IO, and for table IO when
+	// needsPrefixScopedIO reports true. Unlike a table-load credential, which is
+	// already resolved against the metadata location, these credentials must be
+	// selected against every file path opened later.
 	credentials []StorageCredential
+	// baseProps are the properties without any vended credential. They are the
+	// base for credentials selected per path, so a path that no credential
+	// covers does not get the credential of the metadata location.
+	baseProps iceberg.Properties
 
-	fetchCreds func(ctx context.Context, ident []string) (iceberg.Properties, error)
+	fetchCreds func(ctx context.Context, ident []string) ([]StorageCredential, error)
 
 	nowFunc func() time.Time // for testing
 }
@@ -163,6 +180,7 @@ func (v *vendedCredentialRefresher) loadFS(ctx context.Context) (iceio.IO, error
 
 	var config iceberg.Properties
 	vended := v.vended
+	credentials := v.credentials
 	switch {
 	case v.cachedIO == nil:
 		config = v.props
@@ -186,9 +204,20 @@ func (v *vendedCredentialRefresher) loadFS(ctx context.Context) (iceio.IO, error
 			return nil, fmt.Errorf("refresh vended credentials for %s: %w", v.location, err)
 		}
 
+		// Without fresh credentials the ones in use stay in place, and each of
+		// them is still rejected once it is past its own expiry.
+		if len(freshCreds) == 0 && len(v.credentials) > 0 {
+			return v.cachedIO, nil
+		}
+
+		credentials = nil
+		if needsPrefixScopedIO(freshCreds, v.location) {
+			credentials = freshCreds
+		}
+
+		vended = resolveStorageCredentials(freshCreds, v.location)
 		config = maps.Clone(v.props)
-		mergeVendedCredentials(config, freshCreds, v.location)
-		vended = freshCreds
+		mergeVendedCredentials(config, vended, v.location)
 	}
 
 	// The IO is cached and shared by every later caller, so it must not
@@ -210,13 +239,18 @@ func (v *vendedCredentialRefresher) loadFS(ctx context.Context) (iceio.IO, error
 		issuedAt  = v.issuedAt
 	)
 
-	if len(v.credentials) > 0 {
-		prefixIO := newPrefixScopedIO(ioCtx, v.props, v.credentials)
+	if len(credentials) > 0 {
+		prefixIO := newPrefixScopedIO(ioCtx, v.baseProps, credentials)
 		prefixIO.nowFunc = v.now
 		prefixIO.ioRegistry = v.ioRegistry
 		newIO = prefixIO
 		// Expiry is enforced by prefixScopedIO against only the credential
-		// selected for each object location.
+		// selected for each object location. A refreshable IO is also renewed
+		// as a whole before the first of its credentials expires.
+		if v.fetchCreds != nil {
+			expiresAt = v.earliestExpiry(credentials)
+			issuedAt = v.now()
+		}
 	} else {
 		loaded, err := loadRegistryFS(ioCtx, v.ioRegistry, config, v.location)
 		if err != nil {
@@ -235,6 +269,7 @@ func (v *vendedCredentialRefresher) loadFS(ctx context.Context) (iceio.IO, error
 	}
 
 	v.replaceIO(newIO, ioCancel)
+	v.credentials = credentials
 	v.expiresAt = expiresAt
 	v.issuedAt = issuedAt
 
@@ -297,10 +332,6 @@ func (v *vendedCredentialRefresher) refreshBuffer() time.Duration {
 // default TTL without one: config's other expiries belong to other credentials
 // or an earlier vend, and an already-passed one would refetch on every load.
 func (v *vendedCredentialRefresher) expiresAtFrom(config, vended iceberg.Properties) time.Time {
-	if len(v.credentials) > 0 {
-		return time.Time{}
-	}
-
 	// No re-fetch to trigger, so the fallback TTL doesn't apply: without an
 	// expiry in config, never expires.
 	if v.fetchCreds == nil {
@@ -314,6 +345,23 @@ func (v *vendedCredentialRefresher) expiresAtFrom(config, vended iceberg.Propert
 	}
 
 	return v.now().Add(defaultVendedCredentialsTTL)
+}
+
+// earliestExpiry returns when the first of the credentials expires, or the
+// default TTL when none of them has an expiry.
+func (v *vendedCredentialRefresher) earliestExpiry(credentials []StorageCredential) time.Time {
+	var earliest time.Time
+	for _, credential := range credentials {
+		exp, ok := parseCredentialExpiry(credential.Config)
+		if ok && (earliest.IsZero() || exp.Before(earliest)) {
+			earliest = exp
+		}
+	}
+	if earliest.IsZero() {
+		return v.now().Add(defaultVendedCredentialsTTL)
+	}
+
+	return earliest
 }
 
 // close releases the cached IO. The refresher is unusable afterwards.
@@ -338,10 +386,10 @@ func (v *vendedCredentialRefresher) close() error {
 	return err
 }
 
-// prefixScopedIO selects a plan credential using the actual object location
-// passed to Open/Remove. A single plan may cover metadata, data, and delete
-// files in different storage prefixes, so resolving credentials once at plan
-// creation would be incorrect.
+// prefixScopedIO selects a plan or table credential using the actual object
+// location passed to each operation. A single plan or table may cover metadata,
+// data, and delete files in different storage prefixes, so resolving credentials
+// once at plan creation or table load would be incorrect.
 type prefixScopedIO struct {
 	ioRegistry  *iceio.Registry
 	ctx         context.Context
@@ -382,6 +430,144 @@ func (p *prefixScopedIO) Remove(ctx context.Context, name string) error {
 	}
 
 	return fs.Remove(ctx, name)
+}
+
+func (p *prefixScopedIO) ReadFile(ctx context.Context, name string) (_ []byte, err error) {
+	fs, err := p.filesystemFor(name)
+	if err != nil {
+		return nil, err
+	}
+
+	if readable, ok := fs.(iceio.ReadFileIO); ok {
+		return readable.ReadFile(ctx, name)
+	}
+
+	f, err := fs.Open(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	defer internal.CheckedClose(f, &err)
+
+	return io.ReadAll(f)
+}
+
+func (p *prefixScopedIO) Stat(ctx context.Context, name string) (_ stdfs.FileInfo, err error) {
+	fs, err := p.filesystemFor(name)
+	if err != nil {
+		return nil, err
+	}
+
+	if statIO, ok := fs.(iceio.StatIO); ok {
+		return statIO.Stat(ctx, name)
+	}
+
+	f, err := fs.Open(ctx, name)
+	if err != nil {
+		return nil, err
+	}
+	defer internal.CheckedClose(f, &err)
+
+	return f.Stat()
+}
+
+func (p *prefixScopedIO) Create(ctx context.Context, name string) (iceio.FileWriter, error) {
+	fs, err := p.writeFilesystemFor(name)
+	if err != nil {
+		return nil, err
+	}
+
+	return fs.Create(ctx, name)
+}
+
+func (p *prefixScopedIO) WriteFile(ctx context.Context, name string, content []byte) error {
+	fs, err := p.writeFilesystemFor(name)
+	if err != nil {
+		return err
+	}
+
+	return fs.WriteFile(ctx, name, content)
+}
+
+func (p *prefixScopedIO) writeFilesystemFor(name string) (iceio.WriteFileIO, error) {
+	fs, err := p.filesystemFor(name)
+	if err != nil {
+		return nil, err
+	}
+
+	writable, ok := fs.(iceio.WriteFileIO)
+	if !ok {
+		return nil, fmt.Errorf("%w: %s", table.ErrWriteIORequired, name)
+	}
+
+	return writable, nil
+}
+
+// WalkDir lists everything under root with the credential selected for root,
+// also when a longer credential prefix covers a part of the tree.
+func (p *prefixScopedIO) WalkDir(ctx context.Context, root string, fn stdfs.WalkDirFunc) error {
+	fs, err := p.filesystemFor(root)
+	if err != nil {
+		return err
+	}
+
+	listable, ok := fs.(iceio.ListableIO)
+	if !ok {
+		return fmt.Errorf("%w: filesystem %T does not implement ListableIO", iceberg.ErrNotImplemented, fs)
+	}
+
+	return listable.WalkDir(ctx, root, fn)
+}
+
+// DeleteFiles groups the paths by the filesystem that serves them, because one
+// bulk request can use only one credential and one bucket.
+func (p *prefixScopedIO) DeleteFiles(ctx context.Context, paths []string) ([]string, error) {
+	groups := make(map[string][]string)
+	for _, path := range paths {
+		key := scopedFilesystemKey(matchingStorageCredentialIndex(p.credentials, path), path)
+		groups[key] = append(groups[key], path)
+	}
+
+	var (
+		deleted []string
+		errs    error
+	)
+	for _, group := range groups {
+		groupDeleted, err := p.deleteGroup(ctx, group)
+		deleted = append(deleted, groupDeleted...)
+		errs = errors.Join(errs, err)
+	}
+
+	return deleted, errs
+}
+
+// deleteGroup deletes paths that are all served by the same filesystem.
+func (p *prefixScopedIO) deleteGroup(ctx context.Context, paths []string) ([]string, error) {
+	fs, err := p.filesystemFor(paths[0])
+	if err != nil {
+		return nil, fmt.Errorf("failed to delete %d files such as %s: %w", len(paths), paths[0], err)
+	}
+
+	if bulk, ok := fs.(iceio.BulkRemovableIO); ok {
+		return bulk.DeleteFiles(ctx, paths)
+	}
+
+	var (
+		deleted []string
+		errs    error
+	)
+	for _, path := range paths {
+		if err := ctx.Err(); err != nil {
+			return deleted, errors.Join(errs, err)
+		}
+		if err := fs.Remove(ctx, path); err != nil && !errors.Is(err, stdfs.ErrNotExist) {
+			errs = errors.Join(errs, fmt.Errorf("failed to delete %s: %w", path, err))
+
+			continue
+		}
+		deleted = append(deleted, path)
+	}
+
+	return deleted, errs
 }
 
 func (p *prefixScopedIO) filesystemFor(name string) (iceio.IO, error) {

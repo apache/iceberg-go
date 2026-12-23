@@ -1406,7 +1406,7 @@ func (r *Catalog) tableFromResponse(
 	config iceberg.Properties,
 	scanPlanningConfig iceberg.Properties,
 	credsVended bool,
-	vended iceberg.Properties,
+	credentials []StorageCredential,
 	labels *iceberg.Labels,
 	opts ...table.Option,
 ) (*table.Table, error) {
@@ -1422,10 +1422,12 @@ func (r *Catalog) tableFromResponse(
 			ioRegistry: r.ioRegistry,
 			location:   loc,
 			props:      config,
-			vended:     vended,
-			fetchCreds: func(ctx context.Context, ident []string) (iceberg.Properties, error) {
-				return r.fetchTableCreds(ctx, ident, loc)
-			},
+			vended:     resolveStorageCredentials(credentials, loc),
+			baseProps:  scanPlanningConfig,
+			fetchCreds: r.fetchTableCreds,
+		}
+		if needsPrefixScopedIO(credentials, loc) {
+			refresher.credentials = credentials
 		}
 		fsF = refresher.loadFS
 	} else {
@@ -1513,7 +1515,7 @@ func (r *Catalog) scanPlanningDirective(ctx context.Context, identifier []string
 	return server, true
 }
 
-func (r *Catalog) fetchTableCreds(ctx context.Context, ident []string, location string) (iceberg.Properties, error) {
+func (r *Catalog) fetchTableCreds(ctx context.Context, ident []string) ([]StorageCredential, error) {
 	if err := r.endpoints.check(endpointTableCredentials); err != nil {
 		return nil, err
 	}
@@ -1534,7 +1536,7 @@ func (r *Catalog) fetchTableCreds(ctx context.Context, ident []string, location 
 		return nil, err
 	}
 
-	return resolveStorageCredentials(ret.StorageCredentials, location), nil
+	return ret.StorageCredentials, nil
 }
 
 // RefreshTableCredentials updates a *table.Table with newly-vended credentials from the catalog
@@ -1548,11 +1550,12 @@ func (r *Catalog) fetchTableCreds(ctx context.Context, ident []string, location 
 // metadata.Properties() into table.WithSavedConfig().
 func (r *Catalog) RefreshTableCredentials(ctx context.Context, tbl *table.Table) (*table.Table, error) {
 	metadataLoc := tbl.MetadataLocation()
-	resp, err := r.fetchTableCreds(ctx, tbl.Identifier(), metadataLoc)
+	creds, err := r.fetchTableCreds(ctx, tbl.Identifier())
 	if err != nil {
 		return nil, err
 	}
-	if len(resp) == 0 {
+	resp := resolveStorageCredentials(creds, metadataLoc)
+	if len(resp) == 0 && !needsPrefixScopedIO(creds, metadataLoc) {
 		// No new credentials vended. Return as-is.
 		return tbl, nil
 	}
@@ -1577,7 +1580,7 @@ func (r *Catalog) RefreshTableCredentials(ctx context.Context, tbl *table.Table)
 		opts = append(opts, table.WithMetricsReporter(reporter))
 	}
 
-	return r.tableFromResponse(ctx, tbl.Identifier(), tbl.Metadata(), metadataLoc, config, scanCfg, true, resp, tbl.Labels(), opts...)
+	return r.tableFromResponse(ctx, tbl.Identifier(), tbl.Metadata(), metadataLoc, config, scanCfg, true, creds, tbl.Labels(), opts...)
 }
 
 type identifierPageFetcher func(pageToken string) ([]table.Identifier, string, error)
@@ -1825,7 +1828,7 @@ func (r *Catalog) CreateTable(ctx context.Context, identifier table.Identifier, 
 	vended := resolveStorageCredentials(ret.StorageCredentials, ret.MetadataLoc)
 	mergeVendedCredentials(config, vended, ret.MetadataLoc)
 
-	return r.tableFromResponse(ctx, identifier, ret.Metadata, ret.MetadataLoc, config, scanPlanningConfig, credsVended, vended, ret.Labels, table.WithSavedConfig(saved), table.WithScanPlanningDirective(r.scanPlanningDirective(ctx, identifier, ret.Config)))
+	return r.tableFromResponse(ctx, identifier, ret.Metadata, ret.MetadataLoc, config, scanPlanningConfig, credsVended, ret.StorageCredentials, ret.Labels, table.WithSavedConfig(saved), table.WithScanPlanningDirective(r.scanPlanningDirective(ctx, identifier, ret.Config)))
 }
 
 // commitStagedCreate performs the second phase of a staged table
@@ -2036,7 +2039,7 @@ func (r *Catalog) RegisterTable(ctx context.Context, identifier table.Identifier
 	vended := resolveStorageCredentials(ret.StorageCredentials, ret.MetadataLoc)
 	mergeVendedCredentials(config, vended, ret.MetadataLoc)
 
-	return r.tableFromResponse(ctx, identifier, ret.Metadata, ret.MetadataLoc, config, scanPlanningConfig, credsVended, vended, ret.Labels, table.WithSavedConfig(saved), table.WithScanPlanningDirective(r.scanPlanningDirective(ctx, identifier, ret.Config)))
+	return r.tableFromResponse(ctx, identifier, ret.Metadata, ret.MetadataLoc, config, scanPlanningConfig, credsVended, ret.StorageCredentials, ret.Labels, table.WithSavedConfig(saved), table.WithScanPlanningDirective(r.scanPlanningDirective(ctx, identifier, ret.Config)))
 }
 
 // LoadTable loads a table from the catalog. It implements [catalog.Catalog].
@@ -2104,7 +2107,7 @@ func (r *Catalog) loadTableWithMode(ctx context.Context, identifier table.Identi
 	vended := resolveStorageCredentials(ret.StorageCredentials, ret.MetadataLoc)
 	mergeVendedCredentials(config, vended, ret.MetadataLoc)
 
-	return r.tableFromResponse(ctx, identifier, ret.Metadata, ret.MetadataLoc, config, scanPlanningConfig, credsVended, vended, ret.Labels, table.WithSavedConfig(saved),
+	return r.tableFromResponse(ctx, identifier, ret.Metadata, ret.MetadataLoc, config, scanPlanningConfig, credsVended, ret.StorageCredentials, ret.Labels, table.WithSavedConfig(saved),
 		table.WithScanPlanningDirective(r.scanPlanningDirective(ctx, identifier, ret.Config)),
 		table.WithSnapshotHistoryLimitedToRefs(mode == SnapshotModeRefs))
 }
