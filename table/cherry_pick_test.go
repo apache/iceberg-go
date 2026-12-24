@@ -661,3 +661,106 @@ func TestCherryPickSnapshotExistingBranchReplaySurvivesMainAdvance(t *testing.T)
 	assert.ElementsMatch(t, []int64{1, 2, 3}, idsOnRef(t, result, branchPlanningRef))
 	assert.ElementsMatch(t, []int64{1, 4}, idsOnRef(t, result, table.MainBranch))
 }
+
+// Divergent replay must pin main whenever the target branch's staged lineage
+// forks from main, including when the branch existed in base metadata but was
+// removed earlier in the transaction or when an earlier staged append forked
+// from main.
+func TestCherryPickSnapshotRejectsConcurrentMainMoveWhenTargetForksFromMain(t *testing.T) {
+	t.Run("removed by rename", func(t *testing.T) {
+		tbl := appendRowsOnRef(t, newBranchPlanningTable(t, cherryPickRetryProps()), table.MainBranch, 1)
+		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 2)
+		source := tbl.SnapshotByName(branchPlanningRef)
+		require.NotNil(t, source)
+		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 3)
+		tbl = appendRowsOnRef(t, tbl, "dev", 4)
+
+		stale, err := tbl.NewTransactionOnBranch("dev")
+		require.NoError(t, err)
+		require.NoError(t, stale.RenameBranch("dev", "dev2"))
+		require.NoError(t, stale.CherryPickSnapshot(t.Context(), source.SnapshotID, nil))
+
+		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 5)
+		_, err = stale.Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrCommitFailed)
+		require.ErrorIs(t, err, table.ErrTransactionUnusable)
+		assert.Nil(t, tbl.SnapshotByName("dev2"))
+		assert.ElementsMatch(t, []int64{1, 3, 4}, idsOnRef(t, tbl, "dev"))
+		assert.ElementsMatch(t, []int64{1, 3, 5}, idsOnRef(t, tbl, table.MainBranch))
+	})
+
+	t.Run("removed by rename then empty append replay", func(t *testing.T) {
+		tbl := appendRowsOnRef(t, newBranchPlanningTable(t, cherryPickRetryProps()), table.MainBranch, 1)
+		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 4)
+		emptyBranch, err := tbl.NewTransactionOnBranch(branchPlanningRef)
+		require.NoError(t, err)
+		require.NoError(t, emptyBranch.AddDataFilesByPath(t.Context(), nil, nil, false))
+		tbl, err = emptyBranch.Commit(t.Context())
+		require.NoError(t, err)
+		divergentEmpty := tbl.SnapshotByName(branchPlanningRef)
+		require.NotNil(t, divergentEmpty)
+		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 2)
+		tbl = appendRowsOnRef(t, tbl, "dev", 3)
+
+		stale, err := tbl.NewTransactionOnBranch("dev")
+		require.NoError(t, err)
+		require.NoError(t, stale.RenameBranch("dev", "dev2"))
+		require.NoError(t, stale.CherryPickSnapshot(t.Context(), divergentEmpty.SnapshotID, nil))
+
+		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 5)
+		_, err = stale.Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrCommitFailed)
+		require.ErrorIs(t, err, table.ErrTransactionUnusable)
+		assert.Nil(t, tbl.SnapshotByName("dev2"))
+		assert.ElementsMatch(t, []int64{1, 2, 3}, idsOnRef(t, tbl, "dev"))
+	})
+
+	t.Run("removed by rename then append", func(t *testing.T) {
+		tbl := appendRowsOnRef(t, newBranchPlanningTable(t, cherryPickRetryProps()), table.MainBranch, 1)
+		tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 2)
+		source := tbl.SnapshotByName(branchPlanningRef)
+		require.NotNil(t, source)
+		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 3)
+		tbl = appendRowsOnRef(t, tbl, "dev", 4)
+
+		stale, err := tbl.NewTransactionOnBranch("dev")
+		require.NoError(t, err)
+		require.NoError(t, stale.RenameBranch("dev", "dev2"))
+		rdr := idRecordReader(t, tbl, 6)
+		require.NoError(t, stale.Append(t.Context(), rdr, nil))
+		rdr.Release()
+		require.NoError(t, stale.CherryPickSnapshot(t.Context(), source.SnapshotID, nil))
+
+		tbl = appendRowsOnRef(t, tbl, table.MainBranch, 5)
+		_, err = stale.Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrCommitFailed)
+		require.ErrorIs(t, err, table.ErrTransactionUnusable)
+		assert.Nil(t, tbl.SnapshotByName("dev2"))
+		assert.ElementsMatch(t, []int64{1, 3, 4}, idsOnRef(t, tbl, "dev"))
+	})
+}
+
+// Removing the target branch and repointing it to another existing branch
+// before a divergent replay does not fork from main, so main is not pinned.
+func TestCherryPickSnapshotRepointedBranchReplaySurvivesMainAdvance(t *testing.T) {
+	tbl := appendRowsOnRef(t, newBranchPlanningTable(t, cherryPickRetryProps()), table.MainBranch, 1)
+	tbl = appendRowsOnRef(t, tbl, branchPlanningRef, 2)
+	source := tbl.SnapshotByName(branchPlanningRef)
+	require.NotNil(t, source)
+	tbl = appendRowsOnRef(t, tbl, "other", 3)
+	tbl = appendRowsOnRef(t, tbl, "dev", 4)
+
+	stale, err := tbl.NewTransactionOnBranch("dev")
+	require.NoError(t, err)
+	require.NoError(t, stale.RenameBranch("dev", "dev2"))
+	require.NoError(t, stale.FastForwardBranch("dev", "other"))
+	require.NoError(t, stale.CherryPickSnapshot(t.Context(), source.SnapshotID, nil))
+
+	mainAdvanced := appendRowsOnRef(t, tbl, table.MainBranch, 5)
+	result, err := stale.Commit(t.Context())
+	require.NoError(t, err)
+	require.Equal(t, mainAdvanced.CurrentSnapshot().SnapshotID, result.CurrentSnapshot().SnapshotID)
+	assert.ElementsMatch(t, []int64{1, 5}, idsOnRef(t, result, table.MainBranch))
+	assert.ElementsMatch(t, []int64{1, 2, 3}, idsOnRef(t, result, "dev"))
+	assert.ElementsMatch(t, []int64{1, 4}, idsOnRef(t, result, "dev2"))
+}
