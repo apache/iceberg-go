@@ -67,6 +67,18 @@ func buildPeerMeta(t *testing.T, base Metadata, edit func(*MetadataBuilder) erro
 	return m
 }
 
+type replacedFullHistoryCatalog struct {
+	*refsOnlyReloadCatalog
+	fullMeta  Metadata
+	fullLoads int
+}
+
+func (c *replacedFullHistoryCatalog) LoadTableWithFullSnapshotHistory(_ context.Context, ident Identifier) (*Table, error) {
+	c.fullLoads++
+
+	return New(ident, c.fullMeta, "metadata.json", localFSLoader, c, WithSnapshotHistoryLimitedToRefs(false)), nil
+}
+
 type localRejectCatalog struct{ headTrackingCatalog }
 
 func (c *localRejectCatalog) CommitTable(_ context.Context, _ Identifier, reqs []Requirement, updates []Update) (Metadata, string, error) {
@@ -441,6 +453,24 @@ func TestTagHistoryReloadAndStagedPinning(t *testing.T) {
 		})
 	}
 
+	t.Run("refs-only replaced between initial refresh and full-history fallback fails unusable", func(t *testing.T) {
+		cur := buildPeerMeta(t, refsBase, main300)
+		replaced := buildPeerMeta(t, manageSnapshotRefsRetryFixture(t), main300)
+		refsCat := &refsOnlyReloadCatalog{
+			reqValidatingCatalog: &reqValidatingCatalog{metadata: cur},
+			partial:              refsOnlySnapshotMetadata(t, cur, 300, 900),
+		}
+		cat := &replacedFullHistoryCatalog{refsOnlyReloadCatalog: refsCat, fullMeta: replaced}
+		tx := New(Identifier{"db", "reload-replaced"}, refsOnlySnapshotMetadata(t, refsBase, 100, 300, 900), "metadata.json", localFSLoader, cat, WithSnapshotHistoryLimitedToRefs(true)).NewTransaction()
+		require.NoError(t, tx.CreateTag("v-main", 100))
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrTransactionUnusable)
+		assert.ErrorContains(t, err, "table was replaced")
+		assert.Equal(t, int32(1), refsCat.attempts.Load())
+		assert.Equal(t, 1, refsCat.loads)
+		assert.Equal(t, 1, cat.fullLoads)
+	})
+
 	current := buildPeerMeta(t, base, setRef(MainBranch, 900, BranchRef))
 	for _, tc := range []struct {
 		name, branch string
@@ -451,6 +481,7 @@ func TestTagHistoryReloadAndStagedPinning(t *testing.T) {
 		{"pin replace on main", MainBranch, 0, func(tx *Transaction) error { return tx.ReplaceTag("release", 1001) }},
 		{"pin second of multiple staged snapshots", MainBranch, 1, func(tx *Transaction) error { return tx.CreateTag("v2", 1002) }},
 		{"pin newly created non-main branch pins main", "dev", 0, func(tx *Transaction) error { return tx.CreateTag("v-dev", 1001) }},
+		{"pin second snapshot on newly created non-main branch pins main", "dev", 1, func(tx *Transaction) error { return tx.CreateTag("v-dev2", 1002) }},
 		{"pin rename newly created non-main branch pins main", "dev", 0, func(tx *Transaction) error { return tx.RenameBranch("dev", "dev2") }},
 		{"pin rename-away refork pins main", "qa", 2, func(tx *Transaction) error { return tx.CreateTag("v-refork", 1002) }},
 		{"rebased branch after fork does not pin main", "dev", 3, func(tx *Transaction) error { return tx.CreateTag("v-rebased", 1002) }},
