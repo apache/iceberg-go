@@ -1632,7 +1632,9 @@ func fileScanTaskForDataEntry(
 // list of FileScanTasks that match the current Scan criteria. When planning
 // happens locally it times the whole operation and emits a ScanReport to the
 // scan's reporter on success; remote (server-side) planning reports its own
-// metrics and does not emit here.
+// metrics and does not emit here. Tasks identify their planning snapshot in
+// [FileScanTask.PlanningSnapshotID]. A loaded table without a snapshot has no
+// tasks to plan, even if a remote planner could see a newer snapshot.
 func (scan *Scan) PlanFiles(ctx context.Context) ([]FileScanTask, error) {
 	return scan.planFiles(ctx, false)
 }
@@ -1666,14 +1668,14 @@ func (scan *Scan) planFiles(ctx context.Context, projectScanColumns bool) ([]Fil
 
 	switch mode {
 	case ScanPlanningRemote:
-		return scan.planFilesRemote(ctx)
+		return scan.planFilesRemote(ctx, !projectScanColumns)
 	case ScanPlanningAuto:
 		if !supportsAutomaticRemotePlanning(scan.planner) {
 			scanmetrics.Fallback(ctx, "capability")
 		} else if scan.requiresLastUpdatedSequenceNumber() {
 			scanmetrics.Fallback(ctx, "row-lineage")
 		} else {
-			return scan.planFilesRemote(ctx)
+			return scan.planFilesRemote(ctx, !projectScanColumns)
 		}
 	case ScanPlanningLocal:
 	default:
@@ -1822,7 +1824,15 @@ func (scan *Scan) planFilesLocal(
 		eqDeleteIndex = nil
 	}
 
-	return scan.finalizePlannedTasks(plannedTasks, schema, acc)
+	results, err = scan.finalizePlannedTasks(plannedTasks, schema, acc)
+	if err == nil && !projectScanColumns {
+		snapshotID := snap.SnapshotID
+		for i := range results {
+			results[i].PlanningSnapshotID = &snapshotID
+		}
+	}
+
+	return results, err
 }
 
 func dataFilesWithoutColumnStats(
@@ -1950,7 +1960,7 @@ func limitDataManifestsAboveDeletes(manifestList []iceberg.ManifestFile, limit i
 	return manifestList, false
 }
 
-func (scan *Scan) planFilesRemote(ctx context.Context) ([]FileScanTask, error) {
+func (scan *Scan) planFilesRemote(ctx context.Context, recordPlanningSnapshot bool) ([]FileScanTask, error) {
 	if scan.requiresLastUpdatedSequenceNumber() {
 		return nil, fmt.Errorf(
 			"%w: remote scan planning cannot populate %s",
@@ -1988,13 +1998,22 @@ func (scan *Scan) planFilesRemote(ctx context.Context) ([]FileScanTask, error) {
 		minRowsRequested = &minRows
 	}
 
+	snapshotID := scan.snapshotID
+	if snapshotID == nil && scan.metadata != nil {
+		// Pin both plan-only and projected reads to the loaded snapshot.
+		snap := scan.metadata.CurrentSnapshot()
+		if snap == nil {
+			return nil, scan.closePlanIO()
+		}
+		snapshotID = &snap.SnapshotID
+	}
 	result, err := scan.planner.PlanFiles(ctx, ScanPlanningRequest{
 		Identifier:        slices.Clone(scan.identifier),
 		Metadata:          scan.metadata,
 		Schema:            schema,
 		MetadataLocation:  scan.metadataLocation,
 		FileIOProperties:  maps.Clone(scan.scanPlanningIOProps),
-		SnapshotID:        scan.snapshotID,
+		SnapshotID:        snapshotID,
 		SelectedFields:    selectedFields,
 		RowFilter:         scan.rowFilter,
 		MinRowsRequested:  minRowsRequested,
@@ -2012,6 +2031,13 @@ func (scan *Scan) planFilesRemote(ctx context.Context) ([]FileScanTask, error) {
 	targetSize := int64(ReadSplitTargetSizeDefault)
 	if scan.metadata != nil {
 		targetSize = scan.metadata.Properties().GetInt64(ReadSplitTargetSizeKey, targetSize)
+	}
+	if recordPlanningSnapshot && snapshotID != nil && len(result.Tasks) > 0 {
+		id := *snapshotID
+		result.Tasks = slices.Clone(result.Tasks)
+		for i := range result.Tasks {
+			result.Tasks[i].PlanningSnapshotID = &id
+		}
 	}
 	result.Tasks = splitRemoteScanTasks(result.Tasks, targetSize)
 
@@ -2057,6 +2083,34 @@ func (scan *Scan) requiresLastUpdatedSequenceNumber() bool {
 	}
 
 	return false
+}
+
+// checkTaskSequenceNumbers rejects a read that needs
+// _last_updated_sequence_number when a task has a first_row_id but no data
+// sequence number, as tasks from remote planning do. The reader keeps a stored
+// non-null value but cannot fill in a null one, so the column would silently
+// mix real values and nulls. Planning already refuses such scans (see
+// requiresLastUpdatedSequenceNumber); this covers tasks passed to ReadTasks.
+func checkTaskSequenceNumbers(projected *iceberg.Schema, options iceberg.Properties, tasks []FileScanTask) error {
+	if !rowLineageEnabledOption(options) {
+		return nil
+	}
+	if _, ok := projected.FindFieldByID(iceberg.LastUpdatedSequenceNumberFieldID); !ok {
+		return nil
+	}
+	for i, task := range tasks {
+		if task.FirstRowID != nil && task.DataSequenceNumber == nil {
+			path := "<nil>"
+			if task.File != nil {
+				path = task.File.FilePath()
+			}
+
+			return fmt.Errorf("%w: cannot populate %s: task %d (%s) has a first_row_id but no data sequence number",
+				ErrInvalidOperation, iceberg.LastUpdatedSequenceNumberColumnName, i, path)
+		}
+	}
+
+	return nil
 }
 
 func (scan *Scan) remoteSelectedFields(schema *iceberg.Schema) []string {
@@ -2187,6 +2241,10 @@ type FileScanTask struct {
 	// DataSequenceNumber is the data sequence number of the file's manifest entry.
 	FirstRowID         *int64
 	DataSequenceNumber *int64
+
+	// PlanningSnapshotID identifies the snapshot used by [Scan.PlanFiles].
+	// Nil indicates unknown provenance. Treat the pointer as read-only.
+	PlanningSnapshotID *int64
 }
 
 // ToArrowRecords returns the arrow schema of the expected records and an interator
@@ -2254,6 +2312,10 @@ func bindReadTasksResiduals(
 // read errors are delivered through the iterator when a task referencing that file is
 // reached; if no such task is processed, the file is not read and its error is not
 // returned. The returned iterator is single-use.
+//
+// When the projection includes _last_updated_sequence_number, every task with a
+// FirstRowID must also carry a DataSequenceNumber; otherwise ReadTasks fails during
+// setup with [ErrInvalidOperation]. Tasks from remote scan planning do not carry one.
 //
 // On success, callers must not modify tasks or its elements until
 // the range over the returned iterator has finished, including an early break.
@@ -2456,6 +2518,10 @@ func (scan *Scan) arrowScanForTasks(ctx context.Context, tasks []FileScanTask) (
 
 	dictionaryFieldIDs, err := scan.dictionaryFieldIDs(schema)
 	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	if err := checkTaskSequenceNumbers(schema, scan.options, tasks); err != nil {
 		return nil, nil, nil, err
 	}
 

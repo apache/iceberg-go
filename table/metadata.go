@@ -2559,6 +2559,15 @@ func partitionStatisticsFileEqual(left, right PartitionStatisticsFile) bool {
 		left.FileSizeInBytes == right.FileSizeInBytes
 }
 
+func (c *commonMetadata) snapshotsEqual(other *commonMetadata) bool {
+	if c.snapshotOverlay == nil && other.snapshotOverlay == nil &&
+		c.deferredSnapshots != nil && c.deferredSnapshots.rawEqual(other.deferredSnapshots) {
+		return true
+	}
+
+	return iceinternal.SliceEqualHelper(c.allSnapshots(), other.allSnapshots())
+}
+
 func (c *commonMetadata) Equals(other *commonMetadata) bool {
 	if other == nil {
 		return false
@@ -2568,43 +2577,38 @@ func (c *commonMetadata) Equals(other *commonMetadata) bool {
 		return true
 	}
 
-	switch {
-	case c.LastPartitionID == nil && other.LastPartitionID != nil:
-		fallthrough
-	case c.LastPartitionID != nil && other.LastPartitionID == nil:
-		fallthrough
-	case c.CurrentSnapshotID == nil && other.CurrentSnapshotID != nil:
-		fallthrough
-	case c.CurrentSnapshotID != nil && other.CurrentSnapshotID == nil:
+	if c.FormatVersion != other.FormatVersion ||
+		c.UUID != other.UUID ||
+		c.Loc != other.Loc ||
+		c.LastUpdatedMS != other.LastUpdatedMS ||
+		c.LastColumnId != other.LastColumnId ||
+		c.CurrentSchemaID != other.CurrentSchemaID ||
+		c.DefaultSpecID != other.DefaultSpecID ||
+		c.DefaultSortOrderID != other.DefaultSortOrderID {
 		return false
 	}
 
-	switch {
-	case !iceinternal.SliceEqualHelper(c.SchemaList, other.SchemaList):
-		fallthrough
-	case !iceinternal.SliceEqualHelper(c.allSnapshots(), other.allSnapshots()):
-		fallthrough
-	case !iceinternal.SliceEqualHelper(c.Specs, other.Specs):
-		fallthrough
-	case !slices.EqualFunc(c.StatisticsList, other.StatisticsList, statisticsFileEqual):
-		fallthrough
-	case !slices.EqualFunc(c.PartitionStatsList, other.PartitionStatsList, partitionStatisticsFileEqual):
-		fallthrough
-	case !maps.Equal(c.Props, other.Props):
-		fallthrough
-	case !maps.EqualFunc(c.SnapshotRefs, other.SnapshotRefs, func(sr1, sr2 SnapshotRef) bool { return sr1.Equals(sr2) }):
+	if (c.LastPartitionID == nil) != (other.LastPartitionID == nil) ||
+		(c.LastPartitionID != nil && *c.LastPartitionID != *other.LastPartitionID) {
 		return false
 	}
 
-	return c.FormatVersion == other.FormatVersion && c.UUID == other.UUID &&
-		((c.LastPartitionID == other.LastPartitionID) || (*c.LastPartitionID == *other.LastPartitionID)) &&
-		((c.CurrentSnapshotID == other.CurrentSnapshotID) || (*c.CurrentSnapshotID == *other.CurrentSnapshotID)) &&
-		c.Loc == other.Loc && c.LastUpdatedMS == other.LastUpdatedMS &&
-		c.LastColumnId == other.LastColumnId && c.CurrentSchemaID == other.CurrentSchemaID &&
-		c.DefaultSpecID == other.DefaultSpecID && c.DefaultSortOrderID == other.DefaultSortOrderID &&
-		slices.Equal(c.SnapshotLog, other.SnapshotLog) && slices.Equal(c.MetadataLog, other.MetadataLog) &&
+	if (c.CurrentSnapshotID == nil) != (other.CurrentSnapshotID == nil) ||
+		(c.CurrentSnapshotID != nil && *c.CurrentSnapshotID != *other.CurrentSnapshotID) {
+		return false
+	}
+
+	return iceinternal.SliceEqualHelper(c.SchemaList, other.SchemaList) &&
+		iceinternal.SliceEqualHelper(c.Specs, other.Specs) &&
+		slices.EqualFunc(c.StatisticsList, other.StatisticsList, statisticsFileEqual) &&
+		slices.EqualFunc(c.PartitionStatsList, other.PartitionStatsList, partitionStatisticsFileEqual) &&
+		maps.Equal(c.Props, other.Props) &&
+		maps.EqualFunc(c.SnapshotRefs, other.SnapshotRefs, func(sr1, sr2 SnapshotRef) bool { return sr1.Equals(sr2) }) &&
+		slices.Equal(c.SnapshotLog, other.SnapshotLog) &&
+		slices.Equal(c.MetadataLog, other.MetadataLog) &&
 		iceinternal.SliceEqualHelper(c.SortOrderList, other.SortOrderList) &&
-		iceinternal.SliceEqualHelper(c.EncryptionKeyList, other.EncryptionKeyList)
+		iceinternal.SliceEqualHelper(c.EncryptionKeyList, other.EncryptionKeyList) &&
+		c.snapshotsEqual(other)
 }
 
 func (c *commonMetadata) TableUUID() uuid.UUID       { return c.UUID }
@@ -3365,7 +3369,13 @@ func (m *metadataV1) Equals(other Metadata) bool {
 		return true
 	}
 
-	return m.Schema.Equals(rhs.Schema) && slices.EqualFunc(m.Partition, rhs.Partition, func(a, b iceberg.PartitionField) bool {
+	if m == nil || rhs == nil {
+		return false
+	}
+
+	schemaEqual := m.Schema == rhs.Schema || (m.Schema != nil && m.Schema.Equals(rhs.Schema))
+
+	return schemaEqual && slices.EqualFunc(m.Partition, rhs.Partition, func(a, b iceberg.PartitionField) bool {
 		return a.Equals(b)
 	}) && m.commonMetadata.Equals(&rhs.commonMetadata)
 }
@@ -3512,6 +3522,10 @@ func (m *metadataV2) Equals(other Metadata) bool {
 		return true
 	}
 
+	if m == nil || rhs == nil {
+		return false
+	}
+
 	return m.LastSeqNum == rhs.LastSeqNum &&
 		m.commonMetadata.Equals(&rhs.commonMetadata)
 }
@@ -3627,6 +3641,10 @@ func (m *metadataV3) Equals(other Metadata) bool {
 
 	if m == rhs {
 		return true
+	}
+
+	if m == nil || rhs == nil {
+		return false
 	}
 
 	return m.LastSeqNum == rhs.LastSeqNum &&
