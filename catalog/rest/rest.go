@@ -40,6 +40,7 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
+	"github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/internal/remotesigning"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/metrics"
@@ -1428,7 +1429,11 @@ func (r *Catalog) tableFromResponse(
 	if err != nil {
 		return nil, err
 	}
-	var fsF func(context.Context) (iceio.IO, error)
+	routingFP := internal.StorageRoutingFingerprint(loc, config)
+	var (
+		fsF        func(context.Context) (iceio.IO, error)
+		loadWithFP func(context.Context) (iceio.IO, [32]byte, error)
+	)
 	if credsVended {
 		refresher := &vendedCredentialRefresher{
 			mu:         semaphore.NewWeighted(1),
@@ -1437,18 +1442,24 @@ func (r *Catalog) tableFromResponse(
 			location:   loc,
 			props:      config,
 			vended:     vended,
+			cachedFP:   routingFP,
 			fetchCreds: func(ctx context.Context, ident []string) (iceberg.Properties, error) {
 				return r.fetchTableCreds(ctx, ident, loc)
 			},
 		}
-		fsF = refresher.loadFS
-	} else {
-		fsF = loadRegistryFSFunc(r.ioRegistry, config, loc)
-	}
+		loadWithFP = func(ctx context.Context) (iceio.IO, [32]byte, error) {
+			return refresher.loadFSWithRoutingFingerprint(remotesigning.WithSession(ctx, signingSession))
+		}
+		fsF = func(ctx context.Context) (iceio.IO, error) {
+			loaded, _, err := loadWithFP(ctx)
 
-	loadFS := fsF
-	fsF = func(ctx context.Context) (iceio.IO, error) {
-		return loadFS(remotesigning.WithSession(ctx, signingSession))
+			return loaded, err
+		}
+	} else {
+		loadFS := loadRegistryFSFunc(r.ioRegistry, config, loc)
+		fsF = func(ctx context.Context) (iceio.IO, error) {
+			return loadFS(remotesigning.WithSession(ctx, signingSession))
+		}
 	}
 
 	// Resolve the reporter from the client-supplied properties only (see the
@@ -1495,6 +1506,7 @@ func (r *Catalog) tableFromResponse(
 		append([]table.Option{
 			table.WithMetricsReporter(reporter),
 			table.WithScanPlanningIOProperties(scanPlanningConfig),
+			table.WithStorageRouting(routingFP, loadWithFP),
 			table.WithLabels(labels),
 		}, opts...)...,
 	), nil

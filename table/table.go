@@ -164,11 +164,14 @@ type Table struct {
 	// scanPlanningDirective is the raw `scan-planning-mode` value from the
 	// catalog load response's config block; hasScanPlanningDirective records
 	// whether the key was present.
-	scanPlanningDirective    string
-	hasScanPlanningDirective bool
-	savedConfig              iceberg.Properties
-	snapshotHistoryRefsOnly  bool
-	reporter                 metrics.Reporter
+	scanPlanningDirective        string
+	hasScanPlanningDirective     bool
+	savedConfig                  iceberg.Properties
+	storageRoutingFingerprint    [32]byte
+	hasStorageRoutingFingerprint bool
+	fsWithRoutingFP              func(context.Context) (icebergio.IO, [32]byte, error)
+	snapshotHistoryRefsOnly      bool
+	reporter                     metrics.Reporter
 	// reporterSet records whether a caller injected a reporter via
 	// WithMetricsReporter. It distinguishes an explicit reporter (including an
 	// explicit NopReporter opt-out) from the construction-time default, so
@@ -197,6 +200,33 @@ func (t Table) Spec() iceberg.PartitionSpec                  { return t.metadata
 func (t Table) SortOrder() SortOrder                         { return t.metadata.SortOrder() }
 func (t Table) Properties() iceberg.Properties               { return t.metadata.Properties() }
 func (t Table) SavedConfig() iceberg.Properties              { return maps.Clone(t.savedConfig) }
+
+// StorageRoutingFingerprint returns the opaque SHA-256 storage-routing digest
+// associated with the table's initial FileIO configuration when supplied by the
+// catalog.
+func (t Table) StorageRoutingFingerprint() ([32]byte, bool) {
+	return t.storageRoutingFingerprint, t.hasStorageRoutingFingerprint
+}
+
+// FSWithStorageRoutingFingerprint acquires the table's FileIO together with the
+// opaque SHA-256 storage-routing digest of that exact FileIO instance.
+func (t Table) FSWithStorageRoutingFingerprint(ctx context.Context) (icebergio.IO, [32]byte, bool, error) {
+	if t.fsWithRoutingFP != nil {
+		fs, fp, err := t.fsWithRoutingFP(ctx)
+		if err != nil {
+			return nil, [32]byte{}, false, err
+		}
+
+		return fs, fp, true, nil
+	}
+
+	fs, err := t.fsF(ctx)
+	if err != nil {
+		return nil, [32]byte{}, false, err
+	}
+
+	return fs, t.storageRoutingFingerprint, t.hasStorageRoutingFingerprint, nil
+}
 
 // Labels returns the catalog-provided labels from the load response, or nil if
 // the catalog returned none. Labels are transient enrichment, not table state.
@@ -321,6 +351,9 @@ func (t *Table) Refresh(ctx context.Context) error {
 	t.hasScanPlanningDirective = fresh.hasScanPlanningDirective
 	t.labels = fresh.labels
 	t.savedConfig = maps.Clone(fresh.savedConfig)
+	t.storageRoutingFingerprint = fresh.storageRoutingFingerprint
+	t.hasStorageRoutingFingerprint = fresh.hasStorageRoutingFingerprint
+	t.fsWithRoutingFP = fresh.fsWithRoutingFP
 	t.snapshotHistoryRefsOnly = fresh.snapshotHistoryRefsOnly
 	t.snapshotHistoryFull = fresh.snapshotHistoryFull
 	// Only inherit the catalog-derived reporter when the caller hasn't set one
@@ -1044,6 +1077,22 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 	return t.withMetadata(newMeta, newLoc), nil
 }
 
+func (t Table) derivedTableOptions() []Option {
+	opts := []Option{
+		withReporterState(t.reporter, t.reporterSet),
+		WithScanPlanningIOProperties(t.scanPlanningIOProps),
+		WithScanPlanningDirective(t.scanPlanningDirective, t.hasScanPlanningDirective),
+		WithLabels(t.labels),
+		WithSavedConfig(t.savedConfig),
+		WithSnapshotHistoryLimitedToRefsFrom(&t),
+	}
+	if t.hasStorageRoutingFingerprint || t.fsWithRoutingFP != nil {
+		opts = append(opts, WithStorageRouting(t.storageRoutingFingerprint, t.fsWithRoutingFP))
+	}
+
+	return opts
+}
+
 func (t Table) withMetadata(meta Metadata, loc string) *Table {
 	next := New(
 		t.identifier,
@@ -1051,12 +1100,7 @@ func (t Table) withMetadata(meta Metadata, loc string) *Table {
 		loc,
 		t.fsF,
 		t.cat,
-		withReporterState(t.reporter, t.reporterSet),
-		WithScanPlanningIOProperties(t.scanPlanningIOProps),
-		WithScanPlanningDirective(t.scanPlanningDirective, t.hasScanPlanningDirective),
-		WithLabels(t.labels),
-		WithSavedConfig(t.savedConfig),
-		WithSnapshotHistoryLimitedToRefsFrom(&t),
+		t.derivedTableOptions()...,
 	)
 	next.manifestContentCache = reuseManifestContentCache(t.manifestContentCache, next.manifestContentCache)
 
@@ -1723,6 +1767,17 @@ func WithSavedConfig(config iceberg.Properties) Option {
 
 	return func(t *Table) {
 		t.savedConfig = maps.Clone(config)
+	}
+}
+
+// WithStorageRouting records an opaque SHA-256 digest of the table's initial
+// resolved FileIO storage-routing properties and an optional atomic loader
+// returning (IO, fingerprint) when credentials may renew dynamically.
+func WithStorageRouting(fp [32]byte, loadFS func(context.Context) (icebergio.IO, [32]byte, error)) Option {
+	return func(t *Table) {
+		t.storageRoutingFingerprint = fp
+		t.hasStorageRoutingFingerprint = true
+		t.fsWithRoutingFP = loadFS
 	}
 }
 
