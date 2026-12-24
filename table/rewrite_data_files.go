@@ -330,8 +330,9 @@ type RewriteDataFilesOptions struct {
 	// default) and negative values allow unlimited failures. Failures within
 	// the bound are returned in RewriteResult.FailedGroups without making the
 	// operation return an error. A catalog error while refreshing the table
-	// after a failed batch stops the rewrite and is returned regardless of
-	// this bound.
+	// after a failed batch, or a concurrent target-branch creation, deletion,
+	// or branch-to-tag change detected during that refresh, stops the rewrite
+	// and is returned regardless of this bound.
 	MaxFailedCommits int
 
 	// SnapshotProps are added to the rewrite snapshot's summary.

@@ -1645,6 +1645,46 @@ func TestCompactionOnImplicitNewBranchRetriesOnMainAppend(t *testing.T) {
 			require.Nil(t, after.SnapshotByName("compaction"))
 			require.NotNil(t, after.SnapshotByName("compaction-archived"))
 		})
+
+		t.Run("peer replaces existing branch with tag during preflight failure", func(t *testing.T) {
+			ctx := t.Context()
+			planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2)
+			cat.beforeCommit = nil
+			cat.advanceMetadataLocation = true
+			latest := appendRows(t, planned, `[{"id": 5, "data": "c"}]`)
+			latest = appendRows(t, latest, `[{"id": 6, "data": "d"}]`)
+
+			createTx := latest.NewTransaction()
+			require.NoError(t, createTx.ReplaceBranchFromRef("compaction", table.MainBranch))
+			withBranch, err := createTx.Commit(ctx)
+			require.NoError(t, err)
+
+			catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+			limited, err := catalog.LoadTable(ctx, planned.Identifier())
+			require.NoError(t, err)
+
+			snapID := withBranch.CurrentSnapshot().SnapshotID
+			_, _, err = cat.CommitTable(ctx, planned.Identifier(), nil, []table.Update{
+				table.NewRemoveSnapshotRefUpdate("compaction"),
+				table.NewSetSnapshotRefUpdate("compaction", snapID, table.TagRef, 0, 0, 0),
+			})
+			require.NoError(t, err)
+
+			tx, err := limited.NewTransactionOnBranch("compaction")
+			require.NoError(t, err)
+			result, err := tx.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+				PartialProgress: true,
+				MaxCommits:      2,
+			})
+			require.ErrorIs(t, err, table.ErrTransactionUnusable)
+			require.NotErrorIs(t, err, table.ErrCommitFailed)
+			require.ErrorContains(t, err, "tags cannot be transaction targets")
+			require.Len(t, result.FailedGroups, 1)
+			require.Empty(t, result.CompletedGroups)
+
+			_, commitErr := tx.Commit(ctx)
+			require.ErrorIs(t, commitErr, table.ErrTransactionUnusable)
+		})
 	})
 
 	t.Run("end-to-end noReplay compaction resume rejects main advance", func(t *testing.T) {

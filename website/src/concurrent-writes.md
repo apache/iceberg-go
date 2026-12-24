@@ -115,7 +115,8 @@ attempt that commits it, not staging time.
 `ReplaceBranchFromRef`, and `ReplaceBranch` pin the refs they guard.
 Promoting from a ref pins both the source and target. If the source points to
 a snapshot staged in the same transaction, promotion also pins the commit
-branch, preventing retry from rebuilding that source on a different history.
+branch (and `main` when the commit branch is created implicitly from `main`),
+preventing retry from rebuilding that source on a different history.
 If a pinned ref moves, the commit fails instead of rebasing a co-staged append.
 `ExpireSnapshots` does not pin refs. Retries replan it as described in
 [Snapshot expiration](#snapshot-expiration).
@@ -144,15 +145,16 @@ Snapshot-ID assertions cannot detect concurrent retention-only edits.
 REST catalogs also cannot detect a ref type change that leaves its snapshot ID
 unchanged. Avoid editing ref retention concurrently with branch promotion.
 
-Only the implicit assertion on the commit branch's head is rebased after a
-refresh. Other requirements, including the schema, spec, sort order, and pinned
+Only the implicit assertion on the commit branch's head (and, for an implicit
+new-branch write, an unpinned inherited `main` head assertion) is rebased after
+a refresh. Other requirements, including the schema, spec, sort order, and pinned
 refs, must still hold. Otherwise, the commit fails without another attempt and
 the transaction is unusable.
 
 After a conflict, calling `Commit` again refreshes the table and replays staged
 changes even with retries disabled. Each call gets the configured retry
 budget. A commit that removes delete files and cannot be replayed resubmits
-only if its branch has not moved.
+only if its branch (and any inherited `main` parent) has not moved.
 
 A staged change that cannot apply to the refreshed table makes the transaction
 unusable. For example, a staged format upgrade cannot apply if a peer has
