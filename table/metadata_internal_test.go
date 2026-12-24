@@ -3226,3 +3226,22 @@ func TestPropertiesRoundTripToEmptyMap(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, parsed.Properties(), "omitted properties must parse back to an empty map, not nil")
 }
+
+func TestV4TableLocation(t *testing.T) {
+	m := commonMetadata{FormatVersion: 4, UUID: uuid.New()}
+	require.NoError(t, m.checkRequiredFields())
+	data, err := json.Marshal(m)
+	require.NoError(t, err)
+	var fields map[string]json.RawMessage
+	require.NoError(t, json.Unmarshal(data, &fields))
+	require.NotContains(t, fields, "location")
+
+	for _, loc := range []string{"s3://bucket/table", "file:///warehouse/table"} {
+		m.Loc = loc
+		require.NoError(t, m.checkRequiredFields(), loc)
+	}
+	for _, loc := range []string{"warehouse/table", "/warehouse/table", "s3://bucket/%zz"} {
+		m.Loc = loc
+		require.ErrorIs(t, m.checkRequiredFields(), ErrInvalidMetadata, loc)
+	}
+}

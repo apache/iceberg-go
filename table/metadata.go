@@ -27,6 +27,7 @@ import (
 	"iter"
 	"maps"
 	"math"
+	"net/url"
 	"slices"
 	"strconv"
 	"time"
@@ -2433,7 +2434,7 @@ func assignMissingPartitionFieldIDsFromMetadata(b []byte, metadata map[string]js
 type commonMetadata struct {
 	FormatVersion      int                       `json:"format-version"`
 	UUID               uuid.UUID                 `json:"table-uuid"`
-	Loc                string                    `json:"location"`
+	Loc                string                    `json:"location,omitempty"`
 	LastUpdatedMS      int64                     `json:"last-updated-ms"`
 	LastColumnId       int                       `json:"last-column-id"`
 	SchemaList         []*iceberg.Schema         `json:"schemas"`
@@ -2490,14 +2491,19 @@ func requireLastUpdatedMS(fields map[string]json.RawMessage) error {
 
 // checkRequiredFields validates fields required when reading persisted table
 // metadata. Keep this at the JSON boundary: catalog create-via-commit paths use
-// builders with an empty staging location. Location becomes optional in format
-// v4, so the location check must be version-gated when v4 support is added.
+// builders with an empty staging location.
 func (c *commonMetadata) checkRequiredFields() error {
 	if c.UUID == (uuid.UUID{}) && c.FormatVersion > 1 {
 		return fmt.Errorf("%w: table-uuid is required for format version %d", ErrInvalidMetadata, c.FormatVersion)
 	}
-	if c.Loc == "" {
+	if c.FormatVersion < 4 && c.Loc == "" {
 		return fmt.Errorf("%w: location is required", ErrInvalidMetadata)
+	}
+	if c.FormatVersion >= 4 && c.Loc != "" {
+		loc, err := url.Parse(c.Loc)
+		if err != nil || !loc.IsAbs() {
+			return fmt.Errorf("%w: location must be absolute", ErrInvalidMetadata)
+		}
 	}
 
 	return nil
