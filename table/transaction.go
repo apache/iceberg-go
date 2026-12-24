@@ -617,14 +617,21 @@ func (t *Transaction) applyPinned(updates []Update, reqs []Requirement, refs []s
 	if err := t.applyLocked(updates, reqs); err != nil {
 		return err
 	}
+	t.recordPinnedRefsLocked(refs)
+
+	return nil
+}
+
+func (t *Transaction) recordPinnedRefsLocked(refs []string) {
+	if len(refs) == 0 {
+		return
+	}
 	if t.pinnedRefs == nil {
 		t.pinnedRefs = make(map[string]struct{}, len(refs))
 	}
 	for _, ref := range refs {
 		t.pinnedRefs[ref] = struct{}{}
 	}
-
-	return nil
 }
 
 // AssertDefaultShape registers requirements pinning the table's default
@@ -969,7 +976,7 @@ func (t *Transaction) ExpireSnapshots(ctx context.Context, opts ...ExpireSnapsho
 	}
 	base := t.tbl
 	if base.snapshotHistoryRefsOnly {
-		base, meta, err = loadExpirationHistory(ctx, base, meta)
+		base, meta, err = loadStagedSnapshotHistory(ctx, base, meta, errSnapshotHistoryIncompleteForExpiration)
 		if err != nil {
 			return err
 		}
@@ -1702,6 +1709,7 @@ type dataFileCfg struct {
 	skipDuplicateCheck           bool
 	skipReplacementPathTracking  bool
 	rewriteSemantics             bool
+	rewriteFromSnapshotID        *int64
 	equalityDeleteToDVConversion bool
 	dataSequenceNumber           *int64
 	// Keep dataFileCfg comparable because it is part of WriteOption's signature.
@@ -1981,6 +1989,9 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 	if s == nil {
 		return fmt.Errorf("%w: cannot replace files in a table without an existing snapshot", ErrInvalidOperation)
 	}
+	if err := planning.validateRewriteFromSnapshot(ctx, meta, s, cfg.rewriteFromSnapshotID, filesToDelete); err != nil {
+		return err
+	}
 
 	fs, err := planning.tbl.fsF(ctx)
 	if err != nil {
@@ -2061,7 +2072,7 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 		updater.appendDataFile(df)
 	}
 
-	updates, reqs, err := updater.commit(ctx)
+	updates, reqs, pins, err := planning.prepareRewriteCommit(ctx, updater, cfg.rewriteSemantics)
 	if err != nil {
 		return err
 	}
@@ -2095,6 +2106,7 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 	if err := t.applyLocked(updates, reqs); err != nil {
 		return err
 	}
+	t.recordPinnedRefsLocked(pins)
 	t.validators = append(t.validators, planning.validators...)
 	t.noReplay = t.noReplay || planning.noReplay
 	if len(filesToAdd) > 0 || cfg.rewriteSemantics {
@@ -2246,6 +2258,9 @@ func (t *Transaction) replaceFiles(
 	s := planning.planningSnapshot(meta)
 	if s == nil {
 		return fmt.Errorf("%w: cannot replace files in a table without an existing snapshot", ErrInvalidOperation)
+	}
+	if err := planning.validateRewriteFromSnapshot(ctx, meta, s, cfg.rewriteFromSnapshotID, dataFilesToDelete); err != nil {
+		return err
 	}
 
 	fs, err := planning.tbl.fsF(ctx)
@@ -2540,7 +2555,7 @@ func (t *Transaction) replaceFiles(
 		updater.removeDeletionVector(df)
 	}
 
-	updates, reqs, err := updater.commit(ctx)
+	updates, reqs, pins, err := planning.prepareRewriteCommit(ctx, updater, cfg.rewriteSemantics && len(markedDataForDeletion) > 0)
 	if err != nil {
 		return err
 	}
@@ -2581,6 +2596,7 @@ func (t *Transaction) replaceFiles(
 	if err := t.applyLocked(updates, reqs); err != nil {
 		return err
 	}
+	t.recordPinnedRefsLocked(pins)
 	t.validators = append(t.validators, planning.validators...)
 	if validator != nil {
 		t.validators = append(t.validators, validator)

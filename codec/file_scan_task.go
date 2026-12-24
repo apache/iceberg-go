@@ -34,6 +34,8 @@ import (
 // Each carried DataFile is encoded with [EncodeDataFile] and wrapped in
 // a small record that also carries the scan range and v3 row lineage. A task
 // residual, when present, is appended as a framed JSON extension.
+// The planning snapshot ID is not encoded, so ordinary scans remain compatible
+// with older workers. Use [EncodeCompactionFileScanTask] to preserve the ID.
 // The (spec, schema, version) triple must match what [DecodeFileScanTask]
 // is given on the receiver.
 //
@@ -47,6 +49,27 @@ import (
 // The scan range is checked against the DataFile's recorded file size, which
 // is manifest metadata rather than a filesystem stat.
 func EncodeFileScanTask(task table.FileScanTask, spec iceberg.PartitionSpec, schema *iceberg.Schema, version int) ([]byte, error) {
+	task.PlanningSnapshotID = nil
+
+	return encodeFileScanTask(task, spec, schema, version)
+}
+
+// EncodeCompactionFileScanTask encodes a task with its planning snapshot ID
+// for distributed compaction. The task must have a known planning snapshot.
+// Upgrade workers to a decoder that supports the snapshot extension before
+// using this function. To use the ordinary codec with older workers, retain
+// the planning snapshot on the coordinator and call
+// [table.RewriteFiles.ValidateFromSnapshot] before committing worker results.
+// The remaining encoding requirements are the same as [EncodeFileScanTask].
+func EncodeCompactionFileScanTask(task table.FileScanTask, spec iceberg.PartitionSpec, schema *iceberg.Schema, version int) ([]byte, error) {
+	if task.PlanningSnapshotID == nil {
+		return nil, fmt.Errorf("%w: codec: EncodeCompactionFileScanTask: missing planning snapshot ID", iceberg.ErrInvalidArgument)
+	}
+
+	return encodeFileScanTask(task, spec, schema, version)
+}
+
+func encodeFileScanTask(task table.FileScanTask, spec iceberg.PartitionSpec, schema *iceberg.Schema, version int) ([]byte, error) {
 	if version < 1 || version > 3 {
 		return nil, fmt.Errorf("codec: EncodeFileScanTask: unsupported format version %d", version)
 	}
@@ -94,6 +117,10 @@ func EncodeFileScanTask(task table.FileScanTask, spec iceberg.PartitionSpec, sch
 	if err != nil {
 		return nil, err
 	}
+	if task.PlanningSnapshotID != nil {
+		encodedTask = append(encodedTask, fileScanTaskSnapshotMagic...)
+		encodedTask = binary.AppendVarint(encodedTask, *task.PlanningSnapshotID)
+	}
 	if task.Residual == nil {
 		return encodedTask, nil
 	}
@@ -117,7 +144,8 @@ func EncodeFileScanTask(task table.FileScanTask, spec iceberg.PartitionSpec, sch
 	return encodedTask, nil
 }
 
-// DecodeFileScanTask reverses [EncodeFileScanTask]. The triple
+// DecodeFileScanTask reverses [EncodeFileScanTask] and
+// [EncodeCompactionFileScanTask]. The triple
 // (spec, schema, version) must match the encoder.
 // Decode accepts non-negative ranges beyond the recorded file size for
 // interoperability with foreign encoders; callers that re-encode the task
@@ -153,6 +181,14 @@ func DecodeFileScanTask(data []byte, spec iceberg.PartitionSpec, schema *iceberg
 	if err != nil {
 		return table.FileScanTask{}, fmt.Errorf("codec: DecodeFileScanTask: deletion vector files: %w", err)
 	}
+	var snapshotID *int64
+	if afterMagic, ok := bytes.CutPrefix(rest, fileScanTaskSnapshotMagic); ok {
+		id, n := binary.Varint(afterMagic)
+		if n <= 0 {
+			return table.FileScanTask{}, errors.New("codec: DecodeFileScanTask: invalid planning snapshot ID")
+		}
+		snapshotID, rest = &id, afterMagic[n:]
+	}
 	residual, err := decodeFileScanTaskResidual(rest, schema)
 	if err != nil {
 		return table.FileScanTask{}, fmt.Errorf("codec: DecodeFileScanTask: residual: %w", err)
@@ -168,6 +204,7 @@ func DecodeFileScanTask(data []byte, spec iceberg.PartitionSpec, schema *iceberg
 		Residual:            residual,
 		FirstRowID:          envelope.FirstRowID,
 		DataSequenceNumber:  envelope.DataSequenceNumber,
+		PlanningSnapshotID:  snapshotID,
 	}, nil
 }
 
@@ -201,6 +238,7 @@ type fileScanTaskShape struct {
 	Residual            iceberg.BooleanExpression
 	FirstRowID          *int64
 	DataSequenceNumber  *int64
+	PlanningSnapshotID  *int64
 }
 
 var _ = table.FileScanTask(fileScanTaskShape{})
@@ -237,10 +275,10 @@ const fileScanTaskSchemaJSON = `{
 
 var fileScanTaskSchema *avro.Schema
 
-// Residuals are framed as an optional extension after the original Avro
-// envelope. Keeping the envelope schema byte-for-byte stable lets the new
-// decoder read legacy payloads and lets legacy decoders continue reading the
-// known prefix (they already ignored the bytes returned by Schema.Decode).
+// The optional snapshot ID precedes the optional residual. The Avro
+// envelope and residual framing stay stable for tasks without a snapshot ID.
+var fileScanTaskSnapshotMagic = []byte{0xf5, 's', 'n', 'p', 1}
+
 var fileScanTaskResidualMagic = []byte{0xf5, 'r', 'e', 's', 1}
 
 func init() {
