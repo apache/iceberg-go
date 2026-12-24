@@ -99,13 +99,20 @@ type Transaction struct {
 	// pinnedRefs names refs whose AssertRefSnapshotID requirement guards
 	// the commit. These include refs from AssertRefSnapshotID,
 	// RollbackToSnapshot, CherryPickSnapshot, FastForwardBranch,
-	// ReplaceBranchFromRef, and ReplaceBranch. A promotion of a staged source
-	// snapshot also pins the commit branch. On retry, these assertions are not
-	// rewritten, so a changed ref fails the commit. ExpireSnapshots instead
-	// replans against refreshed metadata.
+	// ReplaceBranchFromRef, ReplaceBranch, RenameBranch, CreateTag,
+	// ReplaceTag, and RemoveTag. A promotion or tag targeting a staged
+	// snapshot also pins the commit branch (and main when newly forked).
+	// On retry, these assertions are not rewritten, so a changed ref fails
+	// the commit. ExpireSnapshots instead replans against refreshed metadata.
 	pinnedRefs map[string]struct{}
 
 	expirations []expirationRecord
+
+	// isPlanning marks a private planningTransaction copy; checkedRefs records
+	// ref names asserted during planning so publishPlanning only records refs
+	// checked by the current operation in t.expirations[i].laterCheckedRefs.
+	isPlanning  bool
+	checkedRefs []string
 
 	mx        sync.Mutex
 	committed bool
@@ -191,20 +198,34 @@ func (t *Transaction) planningTransaction() (*MetadataBuilder, *Transaction, err
 	}
 
 	return meta, &Transaction{
-		tbl:    t.tbl,
-		meta:   meta.clone(),
-		branch: t.branch,
-		reqs:   slices.Clone(t.reqs),
+		tbl:        t.tbl,
+		meta:       meta.clone(),
+		branch:     t.branch,
+		reqs:       slices.Clone(t.reqs),
+		isPlanning: true,
 	}, nil
 }
+
+var errStalePlanning = errors.New("stale planning transaction")
 
 // publishPlanning merges updates, requirements, validators and replay state
 // staged on a private planning transaction into t under t.mx, then applies the
 // producer's updates atomically.
 func (t *Transaction) publishPlanning(base *MetadataBuilder, planning *Transaction, updates []Update, reqs []Requirement) error {
+	return t.publishPlanningInternal(base, planning, updates, reqs, false)
+}
+
+// publishPlanningIfUnchanged publishes planning only if t.meta has not changed
+// since planning began, returning errStalePlanning otherwise.
+func (t *Transaction) publishPlanningIfUnchanged(base *MetadataBuilder, planning *Transaction, updates []Update, reqs []Requirement) error {
+	return t.publishPlanningInternal(base, planning, updates, reqs, true)
+}
+
+func (t *Transaction) publishPlanningInternal(base *MetadataBuilder, planning *Transaction, updates []Update, reqs []Requirement, requireUnchangedBase bool) error {
 	if err := t.checkNotNil(); err != nil {
 		return err
 	}
+	checkedRefs := appendCheckedRefNames(slices.Clone(planning.checkedRefs), reqs)
 	reqs = append(slices.Clone(planning.reqs), reqs...)
 
 	t.mx.Lock()
@@ -212,9 +233,12 @@ func (t *Transaction) publishPlanning(base *MetadataBuilder, planning *Transacti
 	if err := t.checkUsable(); err != nil {
 		return err
 	}
+	if requireUnchangedBase && t.meta != base {
+		return errStalePlanning
+	}
 
 	updates = slices.Concat(planning.meta.updates[len(base.updates):], updates)
-	if err := t.applyLocked(updates, reqs); err != nil {
+	if err := t.applyLockedWithCheckedRefs(updates, reqs, checkedRefs); err != nil {
 		return err
 	}
 	t.validators = append(t.validators, planning.validators...)
@@ -232,6 +256,27 @@ func (t *Transaction) publishPlanning(base *MetadataBuilder, planning *Transacti
 	return nil
 }
 
+// planAndPublishRefOp plans an in-memory ref operation on a private planning
+// copy and publishes it only if t.meta has not changed since planning began,
+// retrying against the fresh state on concurrent mutations.
+func (t *Transaction) planAndPublishRefOp(fn func(planning *Transaction) error) error {
+	for {
+		base, planning, err := t.planningTransaction()
+		if err != nil {
+			return err
+		}
+		if err := fn(planning); err != nil {
+			return err
+		}
+		err = t.publishPlanningIfUnchanged(base, planning, nil, nil)
+		if errors.Is(err, errStalePlanning) {
+			continue
+		}
+
+		return err
+	}
+}
+
 func (t *Transaction) apply(updates []Update, reqs []Requirement) error {
 	if err := t.checkNotNil(); err != nil {
 		return err
@@ -244,6 +289,11 @@ func (t *Transaction) apply(updates []Update, reqs []Requirement) error {
 
 // The caller must hold t.mx.
 func (t *Transaction) applyLocked(updates []Update, reqs []Requirement) error {
+	return t.applyLockedWithCheckedRefs(updates, reqs, appendCheckedRefNames(nil, reqs))
+}
+
+// The caller must hold t.mx.
+func (t *Transaction) applyLockedWithCheckedRefs(updates []Update, reqs []Requirement, checkedRefs []string) error {
 	meta, err := t.txnMeta()
 	if err != nil {
 		return err
@@ -262,63 +312,86 @@ func (t *Transaction) applyLocked(updates []Update, reqs []Requirement) error {
 
 	// Deduplicate requirements by semantic key, rejecting pairs that
 	// share a key but cannot both hold (see checkRequirementConflict).
-	// Only requirements actually appended are validated against the
-	// staged metadata: a deduplicated twin re-asserts base state the
-	// staged metadata has intentionally moved past, and its kept twin
-	// was validated when first added.
+	// New assert-ref-snapshot-id requirements validate against base
+	// metadata (t.tbl.metadata) so staged ref mutations such as
+	// ExpireSnapshots do not reject valid base-state assertions; other
+	// new requirements validate against staged metadata. Deduplicated
+	// twins only check for conflicts (and optional ref-type upgrades).
 	stagedReqs := t.reqs
 	if len(reqs) > 0 {
-		existing := make(map[string]Requirement, len(t.reqs))
-		for _, r := range t.reqs {
+		existing := make(map[string]int, len(t.reqs))
+		for i, r := range t.reqs {
 			key, err := requirementSemanticKey(r)
 			if err != nil {
 				return err
 			}
 
-			existing[key] = r
+			existing[key] = i
 		}
 
 		copiedReqs := false
+		copyReqs := func() {
+			if !copiedReqs {
+				stagedReqs = make([]Requirement, len(t.reqs), len(t.reqs)+len(reqs))
+				copy(stagedReqs, t.reqs)
+				copiedReqs = true
+			}
+		}
 		for _, r := range reqs {
 			key, err := requirementSemanticKey(r)
 			if err != nil {
 				return err
 			}
 
-			if prev, ok := existing[key]; ok {
+			if idx, ok := existing[key]; ok {
+				prev := stagedReqs[idx]
 				if err := checkRequirementConflict(prev, r); err != nil {
 					return err
+				}
+				if shouldUpgradeRefRequirement(prev, r) {
+					if t.tbl != nil && t.tbl.metadata != nil {
+						if err := r.Validate(t.tbl.metadata); err != nil {
+							return err
+						}
+					}
+					copyReqs()
+					stagedReqs[idx] = r
 				}
 
 				continue
 			}
-			if stagedMeta == nil {
-				stagedMeta = meta.clone()
-				if stagedMeta == nil {
-					return errors.New("cannot apply updates to nil metadata")
-				}
-			}
-			if current == nil {
-				built, err := stagedMeta.Build()
-				if err != nil {
+			if _, isRefReq := r.(*assertRefSnapshotID); isRefReq && t.tbl != nil && t.tbl.metadata != nil {
+				if err := r.Validate(t.tbl.metadata); err != nil {
 					return err
 				}
-				current = built
+			} else {
+				if stagedMeta == nil {
+					stagedMeta = meta.clone()
+					if stagedMeta == nil {
+						return errors.New("cannot apply updates to nil metadata")
+					}
+				}
+				if current == nil {
+					built, err := stagedMeta.Build()
+					if err != nil {
+						return err
+					}
+					current = built
+				}
+				if err := r.Validate(current); err != nil {
+					return err
+				}
 			}
-			if err := r.Validate(current); err != nil {
-				return err
-			}
-			if !copiedReqs {
-				stagedReqs = make([]Requirement, len(t.reqs), len(t.reqs)+len(reqs))
-				copy(stagedReqs, t.reqs)
-				copiedReqs = true
-			}
-			existing[key] = r
+			copyReqs()
+			existing[key] = len(stagedReqs)
 			stagedReqs = append(stagedReqs, r)
 		}
 	}
 	if stagedMeta == nil {
 		if len(updates) == 0 {
+			t.reqs = stagedReqs
+			t.recordCheckedRefsLocked(checkedRefs)
+
 			return nil
 		}
 		stagedMeta = meta.clone()
@@ -345,8 +418,42 @@ func (t *Transaction) applyLocked(updates []Update, reqs []Requirement) error {
 
 	t.reqs = stagedReqs
 	t.meta = stagedMeta
+	t.recordCheckedRefsLocked(checkedRefs)
 
 	return nil
+}
+
+func appendCheckedRefNames(dst []string, reqs []Requirement) []string {
+	for _, r := range reqs {
+		if a, ok := r.(*assertRefSnapshotID); ok && !slices.Contains(dst, a.Ref) {
+			dst = append(dst, a.Ref)
+		}
+	}
+
+	return dst
+}
+
+func (t *Transaction) recordCheckedRefsLocked(refs []string) {
+	if len(refs) == 0 {
+		return
+	}
+	if t.isPlanning {
+		for _, name := range refs {
+			if !slices.Contains(t.checkedRefs, name) {
+				t.checkedRefs = append(t.checkedRefs, name)
+			}
+		}
+	}
+	if len(t.expirations) == 0 {
+		return
+	}
+	for _, name := range refs {
+		for i := range t.expirations {
+			if !slices.Contains(t.expirations[i].laterCheckedRefs, name) {
+				t.expirations[i].laterCheckedRefs = append(t.expirations[i].laterCheckedRefs, name)
+			}
+		}
+	}
 }
 
 // requirementSemanticKey computes the dedupe key for a requirement.
@@ -356,13 +463,11 @@ func (t *Transaction) applyLocked(updates []Update, reqs []Requirement) error {
 // from collapsing into one another.
 //
 // assert-ref-snapshot-id is special-cased to key by requirement type + ref name
-// only, deliberately ignoring the asserted snapshot id. Within a single
-// transaction the builder mutates its own ref state across operations (e.g. the
-// first append asserts main == nil, a later append asserts main == snapshot-1),
-// which would otherwise produce multiple, mutually contradictory base-state
-// assertions for the same ref against the pre-transaction metadata. Keying by
-// ref name keeps only the first assertion for each ref while still letting
-// assertions for different refs survive dedupe.
+// only, deliberately ignoring the asserted snapshot id and expected ref type.
+// Repeated base-state assertions for the same ref collapse to one (rejecting
+// conflicting snapshot IDs or ref types in checkRequirementConflict and
+// upgrading untyped assertions to typed ones), while assertions for different
+// refs survive dedupe.
 func requirementSemanticKey(r Requirement) (string, error) {
 	if ref, ok := r.(*assertRefSnapshotID); ok {
 		return fmt.Sprintf("%s\x00%s", reqAssertRefSnapshotID, ref.Ref), nil
@@ -393,8 +498,18 @@ func checkRequirementConflict(prev, next Requirement) error {
 		return fmt.Errorf("conflicting snapshot-id assertions for ref %q: %s vs %s",
 			a.Ref, formatSnapshotID(a.SnapshotID), formatSnapshotID(b.SnapshotID))
 	}
+	if a.expectedType != "" && b.expectedType != "" && a.expectedType != b.expectedType {
+		return fmt.Errorf("conflicting ref type assertions for ref %q", a.Ref)
+	}
 
 	return nil
+}
+
+func shouldUpgradeRefRequirement(prev, next Requirement) bool {
+	a, aok := prev.(*assertRefSnapshotID)
+	b, bok := next.(*assertRefSnapshotID)
+
+	return aok && bok && a.expectedType == "" && b.expectedType != ""
 }
 
 // formatSnapshotID renders a required snapshot id for error messages; a
@@ -407,6 +522,31 @@ func formatSnapshotID(id *int64) string {
 	return strconv.FormatInt(*id, 10)
 }
 
+// baseRefLocked returns the SnapshotRef recorded for name in the transaction's
+// base table metadata. The caller must hold t.mx or own a private planning copy.
+func (t *Transaction) baseRefLocked(name string) (SnapshotRef, bool) {
+	if t == nil || t.tbl == nil || t.tbl.metadata == nil {
+		return SnapshotRef{}, false
+	}
+	for refName, ref := range t.tbl.metadata.Refs() {
+		if refName == name {
+			return ref, true
+		}
+	}
+
+	return SnapshotRef{}, false
+}
+
+func (t *Transaction) baseRef(name string) (SnapshotRef, bool) {
+	if t == nil {
+		return SnapshotRef{}, false
+	}
+	t.mx.Lock()
+	defer t.mx.Unlock()
+
+	return t.baseRefLocked(name)
+}
+
 // baseRefSnapshotID returns the snapshot id the transaction's BASE
 // table metadata records for branch, or nil when the branch does not
 // exist on the base. Ref requirements must be built from this state —
@@ -415,23 +555,23 @@ func formatSnapshotID(id *int64) string {
 // move past it as producer commits stage intermediate snapshots the
 // catalog has never seen.
 func (t *Transaction) baseRefSnapshotID(branch string) *int64 {
-	if t == nil {
+	ref, ok := t.baseRef(branch)
+	if !ok {
 		return nil
 	}
-	t.mx.Lock()
-	defer t.mx.Unlock()
-	if t.tbl == nil || t.tbl.metadata == nil {
-		return nil
-	}
-	for name, ref := range t.tbl.metadata.Refs() {
-		if name == branch {
-			id := ref.SnapshotID
+	id := ref.SnapshotID
 
-			return &id
-		}
-	}
+	return &id
+}
 
-	return nil
+func (t *Transaction) assertBaseRefSnapshotID(name string) Requirement {
+	ref, ok := t.baseRef(name)
+	if !ok {
+		return AssertRefSnapshotID(name, nil)
+	}
+	id := ref.SnapshotID
+
+	return assertRefTypeSnapshotID(name, &id, ref.Type)
 }
 
 // planningSnapshot must resolve the same head createSnapshotProducer parents on,
@@ -535,9 +675,10 @@ func (t *Transaction) commitRewrite(ctx context.Context, base *MetadataBuilder, 
 		return fmt.Errorf("%w: transaction metadata changed while staging the rewrite; replan the replacement", ErrCommitFailed)
 	}
 
+	checkedRefs := appendCheckedRefNames(slices.Clone(planning.checkedRefs), reqs)
 	reqs = append(slices.Clone(planning.reqs), reqs...)
 	updates = slices.Concat(planning.meta.updates[len(base.updates):], updates)
-	if err := t.applyLocked(updates, reqs); err != nil {
+	if err := t.applyLockedWithCheckedRefs(updates, reqs, checkedRefs); err != nil {
 		return err
 	}
 	t.recordPinnedRefsLocked(pins)
@@ -606,7 +747,7 @@ func transactionRequirements(reqs []Requirement, branch string, base Metadata) [
 	out := slices.Clone(reqs)
 	for i, req := range out {
 		if ref, ok := req.(*assertRefSnapshotID); ok && ref.Ref == branch {
-			if ref.requireBranch {
+			if ref.expectedType == BranchRef {
 				return out
 			}
 
@@ -945,7 +1086,7 @@ type expirationRecord struct {
 
 	walked []string
 
-	removedBranch bool
+	laterCheckedRefs []string
 }
 
 type ExpireSnapshotsOpt func(*expireSnapshotsCfg)
@@ -1095,10 +1236,9 @@ func (t *Transaction) ExpireSnapshots(ctx context.Context, opts ...ExpireSnapsho
 	}
 
 	rec := expirationRecord{
-		cfg:           cfg,
-		nowMs:         nowMs,
-		walked:        walked,
-		removedBranch: removesRef(updates, cmp.Or(t.branch, MainBranch)),
+		cfg:    cfg,
+		nowMs:  nowMs,
+		walked: walked,
 	}
 	rec.pos = len(meta.updates)
 	original := t.meta
@@ -1115,12 +1255,15 @@ func (t *Transaction) ExpireSnapshots(ctx context.Context, opts ...ExpireSnapsho
 	return nil
 }
 
-func removesRef(updates []Update, name string) bool {
-	return slices.ContainsFunc(updates, func(u Update) bool {
-		r, ok := u.(*removeSnapshotRefUpdate)
+func removedRefs(updates []Update) []string {
+	var refs []string
+	for _, u := range updates {
+		if r, ok := u.(*removeSnapshotRefUpdate); ok {
+			refs = append(refs, r.RefName)
+		}
+	}
 
-		return ok && r.RefName == name
-	})
+	return refs
 }
 
 func planExpiration(meta *MetadataBuilder, cfg expireSnapshotsCfg, nowMs int64) ([]Update, []string, error) {

@@ -704,10 +704,50 @@ and [manifest specification](https://iceberg.apache.org/spec/#manifests).
 
 ### Branches and tags
 
-To create a branch or tag at an existing snapshot, use `branch create` or
-`tag create` in the [CLI](./cli.md). In Go, call `Catalog.CommitTable` with
-`table.NewSetSnapshotRefUpdate` to choose the starting snapshot and any retention
-settings. This example uses the table's current snapshot:
+To manage tags in Go, use `CreateTag`, `ReplaceTag`, and `RemoveTag` on a
+`Transaction` (or `tag create` in the [CLI](./cli.md)):
+
+```go
+snap := tbl.CurrentSnapshot()
+if snap == nil {
+    return errors.New("table has no snapshots")
+}
+
+// Create a tag with a 7-day max ref age:
+txn := tbl.NewTransaction()
+if err := txn.CreateTag("v1", snap.SnapshotID, table.WithTagMaxRefAgeMs(7*24*3600*1000)); err != nil {
+    return err
+}
+updated, err := txn.Commit(ctx)
+if err != nil {
+    return err
+}
+
+// Move an existing tag (omitting WithTagMaxRefAgeMs retains its current max-ref-age-ms):
+txn = updated.NewTransaction()
+if err := txn.ReplaceTag("v1", otherSnapshotID); err != nil {
+    return err
+}
+updated, err = txn.Commit(ctx)
+if err != nil {
+    return err
+}
+
+// Remove an existing tag:
+txn = updated.NewTransaction()
+if err := txn.RemoveTag("v1"); err != nil {
+    return err
+}
+updated, err = txn.Commit(ctx)
+if err != nil {
+    return err
+}
+```
+
+To create a branch at an existing snapshot, use `branch create` in the
+[CLI](./cli.md) or call `Catalog.CommitTable` with
+`table.NewSetSnapshotRefUpdate` to choose the starting snapshot and any
+retention settings. This example uses the table's current snapshot:
 
 ```go
 import "github.com/apache/iceberg-go/table"
@@ -716,7 +756,7 @@ snap := tbl.CurrentSnapshot()
 update := table.NewSetSnapshotRefUpdate(
     "audit",                  // ref name
     snap.SnapshotID,
-    table.BranchRef,          // or table.TagRef
+    table.BranchRef,
     0,                        // maxRefAgeMs (0 = unset)
     0,                        // maxSnapshotAgeMs (0 = unset)
     0,                        // minSnapshotsToKeep (0 = unset)
@@ -772,6 +812,7 @@ Existing branch retention settings are preserved. Both the target and source
 snapshot IDs are pinned when promoting from a ref, and the target is pinned
 when replacing by ID. If the source snapshot was staged in the same transaction,
 the commit branch is pinned too, preventing retry from changing its ancestry.
+If that commit branch is newly forked from `main`, `main` is pinned as well.
 A pinned ref that moves prevents the normal retry of a co-staged append. A retention-only change with the same snapshot ID cannot
 be detected by snapshot-ID requirements in any catalog. REST catalogs also
 cannot detect ref type changes with the same ID.

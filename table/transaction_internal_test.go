@@ -19,6 +19,7 @@ package table
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io/fs"
 	"maps"
@@ -1859,7 +1860,10 @@ func newTransactionWithSnapshotRefs(t *testing.T) *Transaction {
 	require.NoError(t, txn.meta.SetSnapshotRef(MainBranch, 10, BranchRef))
 	require.NoError(t, txn.meta.SetSnapshotRef("feature", 20, BranchRef))
 
-	return txn
+	meta, err := txn.meta.Build()
+	require.NoError(t, err)
+
+	return txn.tbl.withMetadata(meta, txn.tbl.metadataLocation).NewTransaction()
 }
 
 func requireContainsRefSnapshotRequirement(t *testing.T, requirements []Requirement, ref string, snapshotID *int64) {
@@ -2265,7 +2269,7 @@ func TestTableCommitFencesTargetBranch(t *testing.T) {
 		req := soleRefRequirement(t, tc.Requirements, MainBranch)
 		require.NotNil(t, req.SnapshotID)
 		assert.Equal(t, head, *req.SnapshotID)
-		assert.True(t, req.requireBranch, "the target ref must be asserted as a branch")
+		assert.Equal(t, BranchRef, req.expectedType, "the target ref must be asserted as a branch")
 
 		assert.NoError(t, req.Validate(base))
 		err = req.Validate(graftSnapshotOnto(t, base, MainBranch, 200))
@@ -2321,7 +2325,7 @@ func TestTableCommitFencesTargetBranch(t *testing.T) {
 		assert.ErrorContains(t, err, "created concurrently")
 	})
 
-	// The branch-typed assertion is client-side only: requireBranch has no wire form, so a REST catalog
+	// The branch-typed assertion is client-side only: expectedType has no wire form, so a REST catalog
 	// enforces snapshot-id equality alone.
 	t.Run("target name created as a tag is rejected locally", func(t *testing.T) {
 		base := newConflictTestMetadata(t, &head)
@@ -2345,7 +2349,7 @@ func TestTableCommitFencesTargetBranch(t *testing.T) {
 		require.NoError(t, tx.SetProperties(iceberg.Properties{"offsets": "42"}))
 
 		staged := soleRefRequirement(t, tx.reqs, MainBranch)
-		require.False(t, staged.requireBranch,
+		require.Empty(t, staged.expectedType,
 			"the staged requirement starts untyped; the payload upgrade must not happen in place")
 
 		first, err := tx.TableCommit()
@@ -2355,7 +2359,7 @@ func TestTableCommitFencesTargetBranch(t *testing.T) {
 
 		assert.Equal(t, first.Requirements, second.Requirements)
 		assert.Len(t, tx.reqs, 1)
-		assert.False(t, staged.requireBranch,
+		assert.Empty(t, staged.expectedType,
 			"building the payload must not mutate the transaction's own requirements")
 	})
 }
@@ -2419,7 +2423,7 @@ func TestTableCommitWithSnapshotProducerPinsBaseHead(t *testing.T) {
 	req := soleRefRequirement(t, tc.Requirements, MainBranch)
 	require.NotNil(t, req.SnapshotID)
 	assert.Equal(t, baseHead.SnapshotID, *req.SnapshotID)
-	assert.True(t, req.requireBranch, "the target ref must be asserted as a branch")
+	assert.Equal(t, BranchRef, req.expectedType, "the target ref must be asserted as a branch")
 
 	staged, err := tx.StagedTable()
 	require.NoError(t, err)
@@ -2677,4 +2681,38 @@ func TestTransactionScanConcurrentWithRefsOnlyExpireSnapshots(t *testing.T) {
 		require.False(t, txn.tbl.snapshotHistoryRefsOnly)
 	}
 	assert.Equal(t, rounds, cat.fullLoads)
+}
+
+func TestTransactionTagOperationsConcurrentWithExpireSnapshots(t *testing.T) {
+	base := buildPeerMeta(t, manageSnapshotRefsFixture(t), func(b *MetadataBuilder) error {
+		return b.SetSnapshotRef("release", 300, TagRef, WithMaxRefAgeMs(time.Hour.Milliseconds()))
+	})
+	cat := &fullHistoryReloadCatalog{refsOnlyReloadCatalog: &refsOnlyReloadCatalog{reqValidatingCatalog: &reqValidatingCatalog{metadata: base}}, location: "metadata.json"}
+	txn := New(Identifier{"db", "tag-expire-race"}, refsOnlySnapshotMetadata(t, base, 100, 300, 900), "metadata.json", localFSLoader, cat, WithSnapshotHistoryLimitedToRefs(true)).NewTransaction()
+
+	const n = 200
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		<-start
+		for range n {
+			assert.NoError(t, txn.ExpireSnapshots(t.Context(), WithRetainLast(10), WithPostCommit(false)))
+		}
+	})
+	wg.Go(func() {
+		<-start
+		for i := range n {
+			name := fmt.Sprintf("tag-%d", i)
+			assert.NoError(t, errors.Join(txn.CreateTag(name, 100), txn.ReplaceTag(name, 300), txn.RemoveTag(name)))
+		}
+	})
+	close(start)
+	wg.Wait()
+
+	committed, err := txn.Commit(t.Context())
+	require.NoError(t, err)
+	requireTagRef(t, committed.Metadata(), "release", 300, new(time.Hour.Milliseconds()))
+	for i := range n {
+		assert.NotContains(t, maps.Collect(committed.Metadata().Refs()), fmt.Sprintf("tag-%d", i))
+	}
 }
