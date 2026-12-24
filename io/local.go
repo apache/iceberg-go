@@ -34,9 +34,16 @@ type LocalFS struct{}
 
 var _ StorageIdentityIO = LocalFS{}
 
-// StorageIdentity returns a constant "local" identity; it does not track
-// working-directory changes for plans listing relative paths.
-func (LocalFS) StorageIdentity() (string, error) { return "local", nil }
+// StorageIdentity returns an identity scoped to the local filesystem and the
+// process working directory so relative-path plans fail closed across chdir.
+func (LocalFS) StorageIdentity() (string, error) {
+	wd, err := os.Getwd()
+	if err != nil {
+		return "", fmt.Errorf("failed to resolve local working directory: %w", err)
+	}
+
+	return "local:" + wd, nil
+}
 
 func localPath(name string) (string, error) {
 	if filepath.VolumeName(name) != "" {

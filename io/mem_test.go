@@ -422,7 +422,16 @@ func TestStorageIdentityLocalAndMemFS(t *testing.T) {
 
 		return id
 	}
-	assert.Equal(t, "local", idOf(icebergio.LocalFS{}))
+	localID := idOf(icebergio.LocalFS{})
+	assert.Equal(t, localID, idOf(icebergio.LocalFS{}))
+	t.Run("local identity changes across chdir", func(t *testing.T) {
+		dirA, dirB := t.TempDir(), t.TempDir()
+		t.Chdir(dirA)
+		idA := idOf(icebergio.LocalFS{})
+		assert.Equal(t, idA, idOf(icebergio.LocalFS{}))
+		t.Chdir(dirB)
+		assert.NotEqual(t, idA, idOf(icebergio.LocalFS{}))
+	})
 	m1, m2 := icebergio.NewMemFS(), icebergio.NewMemFS()
 	var zero1, zero2 icebergio.MemFS
 	assert.Equal(t, idOf(m1), idOf(m1))
