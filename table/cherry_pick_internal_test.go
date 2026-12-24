@@ -20,7 +20,10 @@ import (
 	"context"
 	"errors"
 	"testing"
+	"testing/synctest"
+	"time"
 
+	"github.com/apache/iceberg-go"
 	"github.com/stretchr/testify/require"
 )
 
@@ -145,4 +148,32 @@ func TestCherryPickSnapshotFastForwardPreservesBranchRetention(t *testing.T) {
 	require.Equal(t, minSnapshots, *got.MinSnapshotsToKeep)
 	require.Equal(t, maxSnapshotAge, *got.MaxSnapshotAgeMs)
 	require.Equal(t, maxRefAge, *got.MaxRefAgeMs)
+}
+
+func TestCherryPickSnapshotPinsMainAfterTargetBranchRemoved(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		fs, cat, tbl := newExpireReplayTable(t, iceberg.Properties{MaxRefAgeMsKey: "3600000"})
+		tbl, _ = appendOnBranch(t, tbl, MainBranch, "m1")
+		tbl, devHead := appendOnBranch(t, tbl, "dev", "d1")
+		time.Sleep(2 * time.Hour)
+		tbl, sourceID := appendOnBranch(t, tbl, "feature", "f1")
+		tbl, mainHead := appendOnBranch(t, tbl, MainBranch, "m2")
+
+		txn, err := tbl.NewTransactionOnBranch("dev")
+		require.NoError(t, err)
+		// Pre-register dev's base requirement before ExpireSnapshots removes it; main stays unpinned.
+		require.NoError(t, txn.AssertRefSnapshotID("dev"))
+		require.NoError(t, txn.ExpireSnapshots(t.Context(), WithPostCommit(false)))
+		require.NoError(t, txn.CherryPickSnapshot(t.Context(), sourceID, nil))
+
+		require.Contains(t, txn.pinnedRefs, MainBranch)
+		require.Contains(t, txn.pinnedRefs, "dev")
+		requireContainsRefSnapshotRequirement(t, txn.reqs, MainBranch, &mainHead)
+
+		peerAppend(t, fs, cat, MainBranch, "m3")
+		_, err = txn.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitFailed)
+		require.ErrorIs(t, err, ErrTransactionUnusable)
+		require.Equal(t, devHead, refHead(t, cat.metadata, "dev"))
+	})
 }
