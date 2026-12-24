@@ -3226,3 +3226,123 @@ func TestPropertiesRoundTripToEmptyMap(t *testing.T) {
 	require.NoError(t, err)
 	assert.NotNil(t, parsed.Properties(), "omitted properties must parse back to an empty map, not nil")
 }
+
+const exampleTableMetadataV4 = `{
+    "format-version": 4,
+    "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c1",
+    "location": "s3://bucket/test/location",
+    "last-sequence-number": 34,
+    "last-updated-ms": 1602638573590,
+    "last-column-id": 1,
+    "next-row-id": 1000,
+    "current-schema-id": 0,
+    "schemas": [{"type": "struct", "schema-id": 0, "fields": [{"id": 1, "name": "x", "required": true, "type": "long"}]}],
+    "default-spec-id": 0,
+    "partition-specs": [{"spec-id": 0, "fields": []}],
+    "last-partition-id": 999,
+    "default-sort-order-id": 0,
+    "sort-orders": [{"order-id": 0, "fields": []}],
+    "current-snapshot-id": null,
+    "snapshots": [],
+    "refs": {}
+}`
+
+func TestMetadataV4ReadOnly(t *testing.T) {
+	parsers := map[string]func([]byte) (Metadata, error){
+		"eager":    ParseMetadataBytes,
+		"deferred": ParseMetadataBytesDeferredSnapshots,
+	}
+
+	for name, parse := range parsers {
+		t.Run(name+" parses and round-trips", func(t *testing.T) {
+			meta, err := parse([]byte(exampleTableMetadataV4))
+			require.NoError(t, err)
+			assert.Equal(t, 4, meta.FormatVersion())
+			assert.EqualValues(t, 34, meta.LastSequenceNumber())
+			assert.EqualValues(t, 1000, meta.NextRowID())
+
+			raw, err := json.Marshal(meta)
+			require.NoError(t, err)
+			assert.Contains(t, string(raw), `"current-snapshot-id":null`)
+			again, err := ParseMetadataBytes(raw)
+			require.NoError(t, err)
+			assert.True(t, meta.Equals(again))
+		})
+
+		for _, location := range []string{``, `"location": null,`, `"location": "",`, `"location": "s3://a", "Location": "",`} {
+			t.Run(name+" refuses a missing location "+location, func(t *testing.T) {
+				_, err := parse([]byte(strings.Replace(exampleTableMetadataV4, `"location": "s3://bucket/test/location",`, location, 1)))
+				require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+				require.NotErrorIs(t, err, ErrInvalidMetadata)
+			})
+		}
+
+		t.Run(name+" reads a cased location key", func(t *testing.T) {
+			meta, err := parse([]byte(strings.Replace(exampleTableMetadataV4, `"location":`, `"Location":`, 1)))
+			require.NoError(t, err)
+			assert.Equal(t, "s3://bucket/test/location", meta.Location())
+		})
+
+		t.Run(name+" rejects a non-string location", func(t *testing.T) {
+			_, err := parse([]byte(strings.Replace(exampleTableMetadataV4, `"location": "s3://bucket/test/location",`, `"location": 5,`, 1)))
+			require.ErrorIs(t, err, ErrInvalidMetadata)
+		})
+	}
+
+	t.Run("v3 requires next-row-id", func(t *testing.T) {
+		_, err := ParseMetadataBytes([]byte(strings.Replace(ExampleTableMetadataV3, `"next-row-id": 1000,`, "", 1)))
+		require.ErrorIs(t, err, ErrInvalidMetadata)
+	})
+
+	for name, field := range map[string]string{
+		"next-row-id":          `"next-row-id": 1000,`,
+		"last-sequence-number": `"last-sequence-number": 34,`,
+	} {
+		t.Run("requires "+name, func(t *testing.T) {
+			_, err := ParseMetadataBytes([]byte(strings.Replace(exampleTableMetadataV4, field, "", 1)))
+			require.ErrorIs(t, err, ErrInvalidMetadata)
+		})
+	}
+
+	t.Run("rejects a negative next-row-id", func(t *testing.T) {
+		_, err := ParseMetadataBytes([]byte(strings.Replace(exampleTableMetadataV4, `"next-row-id": 1000,`, `"next-row-id": -5,`, 1)))
+		require.ErrorIs(t, err, ErrInvalidMetadata)
+	})
+
+	t.Run("format version 5 is invalid", func(t *testing.T) {
+		_, err := ParseMetadataBytes([]byte(strings.Replace(exampleTableMetadataV4, `"format-version": 4`, `"format-version": 5`, 1)))
+		require.ErrorIs(t, err, ErrInvalidMetadataFormatVersion)
+
+		v5 := strings.Replace(exampleTableMetadataV4, `"format-version": 4`, `"format-version": 5`, 1)
+		_, err = ParseMetadataBytes([]byte(strings.Replace(v5, `"snapshots": []`,
+			`"snapshots": [{"snapshot-id": 1, "timestamp-ms": 1, "sequence-number": 1}]`, 1)))
+		require.ErrorIs(t, err, ErrInvalidMetadataFormatVersion)
+
+		_, err = NewMetadataBuilder(5)
+		require.ErrorIs(t, err, iceberg.ErrInvalidFormatVersion)
+	})
+
+	t.Run("cannot create v4", func(t *testing.T) {
+		_, err := NewMetadataBuilder(4)
+		require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+	})
+
+	t.Run("cannot upgrade to v4", func(t *testing.T) {
+		v3, err := ParseMetadataBytes([]byte(ExampleTableMetadataV3))
+		require.NoError(t, err)
+		builder, err := MetadataBuilderFromBase(v3, "")
+		require.NoError(t, err)
+		require.ErrorIs(t, builder.SetFormatVersion(4), iceberg.ErrNotImplemented)
+	})
+
+	t.Run("cannot commit v4", func(t *testing.T) {
+		meta, err := ParseMetadataBytes([]byte(exampleTableMetadataV4))
+		require.NoError(t, err)
+		tbl := New(Identifier{"db", "t"}, meta, "", nil, nil)
+
+		tx := tbl.NewTransaction()
+		require.ErrorIs(t, tx.SetProperties(iceberg.Properties{"k": "v"}), iceberg.ErrNotImplemented)
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+	})
+}
