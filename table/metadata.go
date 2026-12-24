@@ -29,7 +29,6 @@ import (
 	"math"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	"github.com/apache/iceberg-go"
@@ -986,6 +985,9 @@ func (b *MetadataBuilder) addSnapshotInternal(snapshot *Snapshot, preserveUpdate
 		return nil
 	}
 
+	if err := snapshot.checkNoV4Fields(b.formatVersion); err != nil {
+		return err
+	}
 	if err := validateSnapshotManifestList(b.formatVersion, snapshot.SnapshotID, snapshot.ManifestList, snapshot.ManifestLocations != nil); err != nil {
 		return err
 	}
@@ -2327,15 +2329,6 @@ func preflightMetadataBytes(b []byte) (map[string]json.RawMessage, int, error) {
 		}
 	}
 
-	if formatVersion == 4 {
-		for key, raw := range metadata {
-			var snapshots []json.RawMessage
-			if strings.EqualFold(key, "snapshots") && json.Unmarshal(raw, &snapshots) == nil && len(snapshots) > 0 {
-				return nil, 0, fmt.Errorf("%w: reading snapshots of format version 4 tables", iceberg.ErrNotImplemented)
-			}
-		}
-	}
-
 	return metadata, formatVersion, nil
 }
 
@@ -2555,6 +2548,14 @@ func stringPointerEqual(left, right *string) bool {
 	}
 	if left == nil || right == nil {
 		return false
+	}
+
+	return *left == *right
+}
+
+func int64PointerEqual(left, right *int64) bool {
+	if left == nil || right == nil {
+		return left == right
 	}
 
 	return *left == *right
@@ -2930,6 +2931,19 @@ func cloneSnapshot(snapshot Snapshot) Snapshot {
 		value := *snapshot.KeyID
 		clone.KeyID = &value
 	}
+	if snapshot.RootSizeInBytes != nil {
+		value := *snapshot.RootSizeInBytes
+		clone.RootSizeInBytes = &value
+	}
+	if snapshot.EncryptedKeyMetadata != nil {
+		value := *snapshot.EncryptedKeyMetadata
+		clone.EncryptedKeyMetadata = &value
+	}
+	if snapshot.EncryptedByID != nil {
+		value := *snapshot.EncryptedByID
+		clone.EncryptedByID = &value
+	}
+	clone.ConstraintStatuses = snapshot.ConstraintStatuses.clone()
 	if snapshot.Summary != nil {
 		clone.Summary = &Summary{
 			Operation:  snapshot.Summary.Operation,
@@ -3279,6 +3293,9 @@ func (c *commonMetadata) checkSnapshots() error {
 			return fmt.Errorf("%w: duplicate snapshot ID %d", ErrInvalidMetadata, snapshot.SnapshotID)
 		}
 		seen[snapshot.SnapshotID] = struct{}{}
+		if err := snapshot.checkNoV4Fields(c.FormatVersion); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -3772,7 +3789,11 @@ func (m *metadataV3) checkNextRowID() error {
 		return err
 	}
 
-	for _, snap := range m.SnapshotList {
+	return checkSnapshotFirstRowIDs(m.SnapshotList)
+}
+
+func checkSnapshotFirstRowIDs(snapshots []Snapshot) error {
+	for _, snap := range snapshots {
 		if snap.FirstRowID != nil && *snap.FirstRowID < 0 {
 			return fmt.Errorf("%w: snapshot %d has invalid first-row-id %d",
 				ErrInvalidMetadata, snap.SnapshotID, *snap.FirstRowID)
@@ -3858,14 +3879,21 @@ func (m *metadataV4) finishUnmarshal() error {
 
 // MarshalJSON emits current-snapshot-id as null when unset, as v3 does.
 func (m metadataV4) MarshalJSON() ([]byte, error) {
+	snapshots, err := m.snapshotsForMarshal()
+	if err != nil {
+		return nil, err
+	}
+
 	type Alias metadataV4
 
 	return json.Marshal(&struct {
 		*Alias
-		CurrentSnapshotID *int64 `json:"current-snapshot-id"`
+		CurrentSnapshotID *int64     `json:"current-snapshot-id"`
+		SnapshotList      []Snapshot `json:"snapshots,omitempty"`
 	}{
 		Alias:             (*Alias)(&m),
 		CurrentSnapshotID: m.CurrentSnapshotID,
+		SnapshotList:      snapshots,
 	})
 }
 
@@ -3875,6 +3903,9 @@ func (m *metadataV4) validate() error {
 	}
 
 	if err := checkNextRowIDValue(4, m.NextRowIDValue); err != nil {
+		return err
+	}
+	if err := checkSnapshotFirstRowIDs(m.SnapshotList); err != nil {
 		return err
 	}
 

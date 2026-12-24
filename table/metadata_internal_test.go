@@ -3269,16 +3269,6 @@ func TestMetadataV4ReadOnly(t *testing.T) {
 			assert.True(t, meta.Equals(again))
 		})
 
-		for _, keys := range []string{`"snapshots": `, `"Snapshots": `, `"snapshots": [], "Snapshots": `} {
-			t.Run(name+" rejects "+keys, func(t *testing.T) {
-				withSnapshot := strings.Replace(exampleTableMetadataV4, `"snapshots": []`,
-					keys+`[{"snapshot-id": 1, "timestamp-ms": 1, "sequence-number": 1, "root-manifest": "s3://a/b/root.parquet"}]`, 1)
-				_, err := parse([]byte(withSnapshot))
-				require.ErrorIs(t, err, iceberg.ErrNotImplemented)
-				require.NotErrorIs(t, err, ErrInvalidMetadata)
-			})
-		}
-
 		for _, location := range []string{``, `"location": null,`, `"location": "",`, `"location": "s3://a", "Location": "",`} {
 			t.Run(name+" refuses a missing location "+location, func(t *testing.T) {
 				_, err := parse([]byte(strings.Replace(exampleTableMetadataV4, `"location": "s3://bucket/test/location",`, location, 1)))

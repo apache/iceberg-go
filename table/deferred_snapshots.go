@@ -243,6 +243,47 @@ type deferredSnapshotFields struct {
 	FirstRowID        *int64          `json:"first-row-id,omitempty"`
 	AddedRows         *int64          `json:"added-rows,omitempty"`
 	KeyID             *string         `json:"key-id,omitempty"`
+
+	RootManifest         string              `json:"root-manifest,omitempty"`
+	RootSizeInBytes      *int64              `json:"root-size-in-bytes,omitempty"`
+	EncryptedKeyMetadata *string             `json:"encrypted-key-metadata,omitempty"`
+	EncryptedByID        *string             `json:"encrypted-by-id,omitempty"`
+	ConstraintStatuses   *ConstraintStatuses `json:"constraint-statuses,omitempty"`
+}
+
+// checkManifestSource applies the rules of the eager decoder. Manifests and
+// summary stay undecoded, so only their presence is passed on.
+func (s deferredSnapshotFields) checkManifestSource(formatVersion int) error {
+	snapshot := Snapshot{
+		SnapshotID:           *s.SnapshotID,
+		SequenceNumber:       s.SequenceNumber,
+		ManifestList:         s.ManifestList,
+		FirstRowID:           s.FirstRowID,
+		AddedRows:            s.AddedRows,
+		RootManifest:         s.RootManifest,
+		RootSizeInBytes:      s.RootSizeInBytes,
+		EncryptedKeyMetadata: s.EncryptedKeyMetadata,
+		EncryptedByID:        s.EncryptedByID,
+		ConstraintStatuses:   s.ConstraintStatuses,
+	}
+	// A present, non-null manifests array is valid even when it is empty.
+	if rawJSONPresent(s.ManifestLocations) {
+		snapshot.ManifestLocations = []string{}
+	}
+	if rawJSONPresent(s.Summary) {
+		snapshot.Summary = &Summary{}
+	}
+	if err := snapshot.checkManifestSource(); err != nil {
+		return err
+	}
+
+	return snapshot.checkNoV4Fields(formatVersion)
+}
+
+func rawJSONPresent(raw json.RawMessage) bool {
+	raw = bytes.TrimSpace(raw)
+
+	return len(raw) > 0 && !bytes.Equal(raw, []byte("null"))
 }
 
 func (s deferredSnapshotFields) validateHeavyFields() error {
@@ -643,10 +684,7 @@ func prepareDeferredSnapshots(rawSnapshots json.RawMessage, common *commonMetada
 		if err := fields.validateHeavyFields(); err != nil {
 			return nil, nil, fmt.Errorf("%w: snapshot %d: %w", ErrInvalidMetadata, *fields.SnapshotID, err)
 		}
-		// A present, non-null manifests array is valid even when it is empty.
-		manifests := bytes.TrimSpace(fields.ManifestLocations)
-		hasEmbeddedManifests := len(manifests) > 0 && !bytes.Equal(manifests, []byte("null"))
-		if err := requireSnapshotManifestSource(*fields.SnapshotID, fields.ManifestList, hasEmbeddedManifests); err != nil {
+		if err := fields.checkManifestSource(metadata.FormatVersion()); err != nil {
 			return nil, nil, err
 		}
 		if metadata.FormatVersion() > 1 && fields.SequenceNumber > metadata.LastSequenceNumber() {
