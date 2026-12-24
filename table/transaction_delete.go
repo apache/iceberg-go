@@ -135,7 +135,7 @@ func (t *Transaction) performCopyOnWriteDeletion(ctx context.Context, operation 
 		if err != nil {
 			return nil, nil, fmt.Errorf("failed to build metadata: %w", err)
 		}
-		deletes, err = t.readPlanningDeletes(ctx, fs, builtMeta, filesToDelete, entriesToRewrite)
+		deletes, err = t.readPlanningDeletes(ctx, fs, builtMeta, filesToDelete, entriesToRewrite, concurrency)
 		if err != nil {
 			return nil, nil, err
 		}
@@ -589,7 +589,7 @@ type planningDeletes struct {
 //
 // Known limitation (#2160): every live delete manifest of the snapshot is read on each call, with
 // no partition pruning, so a narrow merge-on-read delete on a delete-heavy table pays for all of
-// them. Copy-on-write prunes them instead; see readPlanningDeletes.
+// them. Copy-on-write reads them too, but keeps only the deletes its files need; see readPlanningDeletes.
 func (t *Transaction) classifyLiveDeletes(ctx context.Context, fs io.IO) (classifiedManifestEntries, error) {
 	meta, err := t.txnMeta()
 	if err != nil {
@@ -615,9 +615,9 @@ func (t *Transaction) classifyLiveDeletes(ctx context.Context, fs io.IO) (classi
 // files a copy-on-write removes or rewrites. Copy-on-write uses it because a rewrite must apply every kind of
 // delete to the rows it keeps, and a removed file must take its deletion vector with it.
 //
-// Delete manifests are not pruned by the row filter: with filter id=2 the rewrite keeps id=1,
+// Deletes are not pruned by the row filter: with filter id=2 the rewrite keeps id=1,
 // so a delete on id=1 must still be applied. They are pruned by the affected files instead; see liveDeletesForFiles.
-func (t *Transaction) readPlanningDeletes(ctx context.Context, fs io.IO, builtMeta Metadata, removed []iceberg.DataFile, rewritten []iceberg.ManifestEntry) (planningDeletes, error) {
+func (t *Transaction) readPlanningDeletes(ctx context.Context, fs io.IO, builtMeta Metadata, removed []iceberg.DataFile, rewritten []iceberg.ManifestEntry, concurrency int) (planningDeletes, error) {
 	meta, err := t.txnMeta()
 	if err != nil {
 		return planningDeletes{}, err
@@ -635,7 +635,7 @@ func (t *Transaction) readPlanningDeletes(ctx context.Context, fs io.IO, builtMe
 			files = append(files, entry.DataFile())
 			minSeq = min(minSeq, entry.DataSequenceNumber())
 		}
-		if liveDeletes, err = liveDeletesForFiles(ctx, fs, s, builtMeta, files, minSeq); err != nil {
+		if liveDeletes, err = liveDeletesForFiles(ctx, fs, s, builtMeta, files, minSeq, concurrency); err != nil {
 			return planningDeletes{}, err
 		}
 	}
@@ -660,16 +660,15 @@ func (t *Transaction) readPlanningDeletes(ctx context.Context, fs io.IO, builtMe
 	return planningDeletes{positional: positional, dvs: dvs, equality: equality}, nil
 }
 
-// liveDeletesForFiles returns the live entries of the delete manifests of snap that can hold a delete for one
-// of files. A delete file applies to a data file only when both have the same spec and partition, or the delete
-// file's spec is unpartitioned (spec "Scan Planning"), so a manifest is skipped when its spec is partitioned and
-// its partition summaries rule out every affected partition of that spec. Every entry of a manifest has a
-// sequence number at most the manifest's, and no delete applies to a data file with a higher sequence number,
-// so a manifest older than minSeq is skipped too. Entries are not filtered: the delete indexes match them to
-// data files.
-func liveDeletesForFiles(ctx context.Context, fs io.IO, snap *Snapshot, meta Metadata, files []iceberg.DataFile, minSeq int64) ([]iceberg.ManifestEntry, error) {
+// liveDeletesForFiles returns the live deletes of snap that might apply to one of files, whose data sequence numbers
+// are at least minSeq. A delete applies to the files of its spec and partition, to every file if its spec is
+// unpartitioned, or to the one file it names. The last kind can sit under another spec or partition (#2849) and the
+// manifest list does not show it, so partitions can rule out single deletes but never a whole manifest.
+func liveDeletesForFiles(ctx context.Context, fs io.IO, snap *Snapshot, meta Metadata, files []iceberg.DataFile, minSeq int64, concurrency int) ([]iceberg.ManifestEntry, error) {
+	paths := make(map[string]struct{}, len(files))
 	partitionsBySpec := make(map[int][]map[int]any)
 	for _, f := range files {
+		paths[f.FilePath()] = struct{}{}
 		specID := int(f.SpecID())
 		partitionsBySpec[specID] = append(partitionsBySpec[specID], dataFilePartition(f))
 	}
@@ -680,42 +679,53 @@ func liveDeletesForFiles(ctx context.Context, fs io.IO, snap *Snapshot, meta Met
 	}
 
 	evaluators := make(map[int]func(iceberg.ManifestFile) (bool, error))
-	var liveDeletes []iceberg.ManifestEntry
-	for _, m := range manifests {
+	liveDeletes := make([][]iceberg.ManifestEntry, len(manifests))
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(min(concurrency, len(manifests)))
+	for i, m := range manifests {
+		// No delete applies to a data file with a higher sequence number, and no entry has a higher one than its manifest.
 		// A manifest with neither added nor existing files holds only DELETED entries, which are skipped below.
 		if m.ManifestContent() != iceberg.ManifestContentDeletes || m.SequenceNumber() < minSeq ||
 			(!m.HasAddedFiles() && !m.HasExistingFiles()) {
 			continue
 		}
 
+		ruledOut := false
 		specID := int(m.PartitionSpecID())
 		spec := meta.PartitionSpecByID(specID)
 		if spec != nil && !spec.IsUnpartitioned() {
-			partitions, ok := partitionsBySpec[specID]
-			if !ok {
-				continue
-			}
 			eval, ok := evaluators[specID]
 			if !ok {
-				eval = deleteManifestEvaluator(*spec, meta.CurrentSchema(), partitions)
+				eval = deleteManifestEvaluator(*spec, meta.CurrentSchema(), partitionsBySpec[specID])
 				evaluators[specID] = eval
 			}
-			if mightMatch, err := eval(m); err == nil && !mightMatch {
-				continue
-			}
+			mightMatch, err := eval(m)
+			ruledOut = err == nil && !mightMatch
 		}
 
-		// Skip DELETED entries: a replaced DV stays behind as one, and merging it
-		// into a new DV would bring back deleted rows. See #1372.
-		for entry, err := range m.Entries(ctx, fs, true) {
-			if err != nil {
-				return nil, fmt.Errorf("failed to read delete manifests: %w", err)
+		g.Go(func() error {
+			// Skip DELETED entries: a replaced DV stays behind as one, and merging it
+			// into a new DV would bring back deleted rows. See #1372.
+			for entry, err := range m.Entries(gctx, fs, true) {
+				if err != nil {
+					return fmt.Errorf("failed to read delete manifests: %w", err)
+				}
+				if ruledOut {
+					if _, named := paths[referencedDataFilePath(entry.DataFile())]; !named {
+						continue
+					}
+				}
+				liveDeletes[i] = append(liveDeletes[i], entry)
 			}
-			liveDeletes = append(liveDeletes, entry)
-		}
+
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return nil, err
 	}
 
-	return liveDeletes, nil
+	return slices.Concat(liveDeletes...), nil
 }
 
 // deleteManifestEvaluator returns a manifest evaluator over the partition summaries of spec that matches the given
