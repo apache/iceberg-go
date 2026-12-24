@@ -787,9 +787,7 @@ func (d DateLiteral) Type() Type                 { return PrimitiveTypes.Date }
 func (d DateLiteral) Value() Date                { return Date(d) }
 func (d DateLiteral) Any() any                   { return d.Value() }
 func (d DateLiteral) String() string {
-	t := Date(d).ToTime()
-
-	return t.Format("2006-01-02")
+	return formatISODate(Date(d))
 }
 
 func (d DateLiteral) To(t Type) (Literal, error) {
@@ -1046,13 +1044,13 @@ func (s StringLiteral) To(typ Type) (Literal, error) {
 
 		return Float64Literal(n), nil
 	case DateType:
-		tm, err := time.Parse("2006-01-02", string(s))
+		d, err := parseISODate(string(s))
 		if err != nil {
 			return nil, fmt.Errorf("%w: casting '%s' to %s - %s",
 				ErrBadCast, s, typ, err.Error())
 		}
 
-		return DateLiteral(tm.Truncate(24*time.Hour).Unix() / int64((time.Hour * 24).Seconds())), nil
+		return DateLiteral(d), nil
 	case TimeType:
 		val, err := arrow.Time64FromString(string(s), arrow.Microsecond)
 		if err != nil {

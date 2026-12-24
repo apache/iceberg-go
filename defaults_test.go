@@ -19,6 +19,7 @@ package iceberg_test
 
 import (
 	"encoding/json"
+	"math"
 	"testing"
 
 	iceberg "github.com/apache/iceberg-go"
@@ -176,14 +177,13 @@ func TestNewSchemaStoresTemporalDefaultsAsStrings(t *testing.T) {
 	assert.True(t, sc.Equals(&decoded), "built: %v, decoded: %v", sc.Fields(), decoded.Fields())
 }
 
-// A date with no string form that reads back is kept as it is, so writing
-// the schema reports it instead of writing a value that cannot be parsed.
+// An out-of-range date is kept as-is so writing the schema reports it.
 func TestNewSchemaKeepsUnrepresentableTemporalDefault(t *testing.T) {
 	sc := iceberg.NewSchema(0, iceberg.NestedField{
-		ID: 1, Name: "d", Type: iceberg.PrimitiveTypes.Date, InitialDefault: iceberg.Date(3000000),
+		ID: 1, Name: "d", Type: iceberg.PrimitiveTypes.Date, InitialDefault: int64(math.MaxInt32) + 1,
 	})
 
-	assert.Equal(t, iceberg.Date(3000000), sc.Field(0).InitialDefault)
+	assert.Equal(t, int64(math.MaxInt32)+1, sc.Field(0).InitialDefault)
 	_, err := json.Marshal(sc)
 	assert.ErrorIs(t, err, iceberg.ErrInvalidArgument)
 }
@@ -255,19 +255,15 @@ func TestNewSchemaNormalizesStringTemporalDefaults(t *testing.T) {
 	assert.Equal(t, "2017-11-16T23:31:08.123456+01:00", inner.Field(0).InitialDefault)
 }
 
-// Per issue 2839 and Iceberg Java's DateTimeUtil (which uses ISO_LOCAL_DATE and
-// formats years outside 0000 to 9999 with an explicit sign such as "+10000-01-01"
-// or "-0001-01-01"), a string temporal default that StringLiteral.To cannot parse
-// or whose UTC instant falls outside 0000 to 9999 is kept as written across
-// NewSchema, MarshalJSON, and UnmarshalJSON so existing tables remain writable.
+// A string temporal default that StringLiteral.To cannot parse, or whose UTC
+// instant falls outside the supported timestamp years, is kept as written
+// across NewSchema, MarshalJSON, and UnmarshalJSON.
 func TestNewSchemaKeepsUnparseableStringTemporalDefault(t *testing.T) {
 	tests := []struct {
 		name  string
 		typ   iceberg.Type
 		value string
 	}{
-		{"java date after 9999", iceberg.PrimitiveTypes.Date, "+10000-01-01"},
-		{"java negative year date", iceberg.PrimitiveTypes.Date, "-0001-01-01"},
 		{"java timestamptz after 9999", iceberg.PrimitiveTypes.TimestampTz, "+10000-01-01T00:00:00+00:00"},
 		{"invalid timestamptz", iceberg.PrimitiveTypes.TimestampTz, "not-a-timestamp"},
 		{"timestamptz missing offset", iceberg.PrimitiveTypes.TimestampTz, "2017-11-16T22:31:08"},

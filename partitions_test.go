@@ -593,6 +593,19 @@ func (p partitionRecord) Size() int            { return len(p) }
 func (p partitionRecord) Get(pos int) any      { return p[pos] }
 func (p partitionRecord) Set(pos int, val any) { p[pos] = val }
 
+func TestPartitionToPathExpandedDates(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "future", Type: iceberg.PrimitiveTypes.Date},
+		iceberg.NestedField{ID: 2, Name: "past", Type: iceberg.PrimitiveTypes.Date},
+	)
+	spec := iceberg.NewPartitionSpecID(0,
+		iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Transform: iceberg.IdentityTransform{}, Name: "future"},
+		iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1001, Transform: iceberg.DayTransform{}, Name: "past"},
+	)
+	require.Equal(t, "future=%2B10000-01-01/past=-0001-01-01",
+		spec.PartitionToPath(partitionRecord{iceberg.Date(2932897), int32(-719893)}, schema))
+}
+
 func TestPartitionSpecToPath(t *testing.T) {
 	schema := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "str", Type: iceberg.PrimitiveTypes.String},

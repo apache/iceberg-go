@@ -423,14 +423,10 @@ func defaultValueToJSON(typ Type, value any) (any, error) {
 // (microseconds for timestamp/timestamptz, nanoseconds for
 // timestamp_ns/timestamptz_ns), whereas time strings with more than 6
 // fractional digits fail to parse. For any string that [StringLiteral.To]
-// cannot parse (such as those over-precision times or Java's "+10000-01-01"
-// for years after 9999) or whose UTC value falls outside the years 0000 to
-// 9999, it reports false with a nil error so callers keep the string as
-// written. It returns an error for a typed or legacy numeric value that has
-// no string form that reads back: a date or timestamp outside the years 0000
-// to 9999, which Go formats without the sign Java writes (such as
-// "+10183-09-21") and [StringLiteral.To] cannot parse, or a time outside a
-// single day.
+// cannot parse, or whose UTC value falls outside the years 0000 to 9999 for
+// timestamps, it reports false with a nil error so callers keep the string as
+// written. It returns an error for a typed timestamp outside those years or a
+// time outside a single day. Dates support the full int32 day range.
 func temporalDefaultString(typ Type, value any) (string, bool, error) {
 	raw := value
 	s, isStr := value.(string)
@@ -449,9 +445,15 @@ func temporalDefaultString(typ Type, value any) (string, bool, error) {
 	)
 	switch typ.(type) {
 	case DateType:
-		var v Date
-		v, ok = temporalDefaultValue[Date](raw)
-		tm, layout = v.ToTime(), "2006-01-02"
+		if days, isInt64 := raw.(int64); isInt64 && (days < math.MinInt32 || days > math.MaxInt32) {
+			return "", true, fmt.Errorf("%w: date default %d is outside the int32 day range", ErrInvalidArgument, days)
+		}
+		v, ok := temporalDefaultValue[Date](raw)
+		if !ok {
+			return "", false, nil
+		}
+
+		return formatISODate(v), true, nil
 	case TimeType:
 		var v Time
 		v, ok = temporalDefaultValue[Time](raw)
@@ -571,8 +573,8 @@ func decodeNestedFieldDefault(raw json.RawMessage, typ Type, allowExpression boo
 	}
 	// Normalize string temporal defaults to the canonical ISO-8601 form that
 	// NewSchema stores, so equivalent offsets or fractional digits compare
-	// equal. An unparseable or out-of-range string (such as Java's "+10000-01-01")
-	// stays as written across decode and marshal.
+	// equal. An unparseable or out-of-range string stays as written across
+	// decode and marshal.
 	if s, ok, err := temporalDefaultString(typ, value); ok && err == nil {
 		return s, nil
 	}
@@ -1326,7 +1328,7 @@ func (Float64Type) String() string { return "double" }
 type Date int32
 
 func (d Date) ToTime() time.Time {
-	return epochTM.AddDate(0, 0, int(d))
+	return time.Unix(int64(d)*86400, 0).UTC()
 }
 
 // DateType represents a calendar date without a timezone or time,
