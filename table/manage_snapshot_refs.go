@@ -33,8 +33,9 @@ import (
 // Both refs are pinned to their snapshot IDs in the transaction's base
 // metadata. A concurrent change to either ID fails Commit. This also stops
 // the normal retry of a co-staged append if a pinned ref moves. When the
-// source names a snapshot staged in this transaction, the commit branch is
-// pinned too, so retry cannot change the source snapshot's ancestry. No catalog's
+// source names a snapshot staged in this transaction, the commit branch (and
+// inherited main parent on an implicit new branch) is pinned too, so retry
+// cannot change the source snapshot's ancestry. No catalog's
 // snapshot-ID requirement detects retention-only changes, and REST catalogs
 // also cannot detect a ref type change with the same snapshot ID.
 // Fast-forward needs the full ancestor chain. With a REST catalog configured
@@ -59,8 +60,9 @@ func (t *Transaction) FastForwardBranch(target, source string) error {
 //
 // Both ref heads are pinned to their base snapshot IDs, so concurrent head
 // moves fail the commit and prevent the normal retry of a co-staged append.
-// A source snapshot staged in this transaction also pins the commit branch,
-// preventing retry from rebuilding that snapshot on a different lineage.
+// A source snapshot staged in this transaction also pins the commit branch
+// (and inherited main parent on an implicit new branch), preventing retry
+// from rebuilding that snapshot on a different lineage.
 // No catalog's snapshot-ID requirement detects retention-only changes, and
 // REST catalogs also cannot detect ref type changes with the same snapshot ID.
 func (t *Transaction) ReplaceBranchFromRef(target, source string) error {
@@ -120,10 +122,11 @@ func (t *Transaction) moveBranchToRef(target, source string, fastForward bool) e
 	return t.publishPlanning(base, planning, nil, nil)
 }
 
-// refsToPinForSnapshot also pins the commit branch when a promotion uses a
-// snapshot staged in this transaction. Retrying on a different commit-branch
-// head could rebuild the snapshot with different ancestry. For an existing
-// snapshot, keep normal retries of unrelated branch moves available.
+// refsToPinForSnapshot also pins the commit branch (and inherited main parent
+// when creating a branch from main) when a promotion uses a snapshot staged in
+// this transaction. Retrying on a different head could rebuild the snapshot
+// with different ancestry. For an existing snapshot, keep normal retries of
+// unrelated branch moves available.
 func (t *Transaction) refsToPinForSnapshot(snapshotID int64, refs ...string) []string {
 	if t == nil {
 		return refs
@@ -133,7 +136,12 @@ func (t *Transaction) refsToPinForSnapshot(snapshotID int64, refs ...string) []s
 	for _, staged := range t.meta.updates {
 		if added, ok := staged.(*addSnapshotUpdate); ok && added.Snapshot != nil &&
 			added.Snapshot.SnapshotID == snapshotID {
-			return append(refs, t.branch)
+			pins := append(refs, t.branch)
+			if t.tbl != nil && t.tbl.metadata != nil && createsBranchFromMain(t.tbl.metadata, t.branch, t.meta.updates) {
+				pins = append(pins, MainBranch)
+			}
+
+			return pins
 		}
 	}
 
@@ -149,7 +157,8 @@ func (t *Transaction) refsToPinForSnapshot(snapshotID int64, refs ...string) []s
 //
 // Commit pins the target's snapshot ID, preventing the normal retry of a
 // co-staged append when the branch moves. A snapshot staged in this transaction
-// also pins the commit branch, preventing a retry from changing its ancestry.
+// also pins the commit branch (and inherited main parent on an implicit new
+// branch), preventing a retry from changing its ancestry.
 // No catalog's snapshot-ID requirement detects retention-only changes, and REST
 // catalogs also miss ref type changes with the same ID. A REST catalog using
 // snapshot-loading-mode=refs may omit a requested historical snapshot; reload

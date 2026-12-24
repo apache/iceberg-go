@@ -93,7 +93,8 @@ var ErrCommitRejected = errors.New("commit rejected")
 // deleted, a replaced table, or a staged update that cannot apply after
 // refresh. With snapshot expiry, they also include disabled GC and replanning
 // that changes whether a commit branch other than main is removed. Only the
-// commit branch's head assertion is rebased. A staged update that cannot
+// commit branch's head assertion (and, for an implicit new-branch write, an
+// unpinned inherited main head assertion) is rebased. A staged update that cannot
 // apply keeps the builder's error as its cause. Transaction.Commit also
 // returns it, on any attempt, when a delete references data files that are
 // missing (ErrDataFilesMissing), or when a RowDelta, AddDataFiles or
@@ -320,15 +321,21 @@ func (t Table) NewTransactionOnBranch(branch string) (*Transaction, error) {
 }
 
 func (t *Table) Refresh(ctx context.Context) error {
+	return t.refresh(ctx, t.snapshotHistoryFull)
+}
+
+func (t *Table) refresh(ctx context.Context, fullHistory bool) error {
 	if t.cat == nil {
 		return fmt.Errorf("%w: table is not associated with a catalog", ErrInvalidOperation)
 	}
 
 	// Keep a full snapshot history load full; a refs-only reload could omit
-	// snapshots that callers such as orphan cleanup rely on.
+	// snapshots that callers such as orphan cleanup or compaction rely on.
 	load := t.cat.LoadTable
-	if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok && t.snapshotHistoryFull {
+	usedFullHistoryLoader := false
+	if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok && fullHistory {
 		load = loader.LoadTableWithFullSnapshotHistory
+		usedFullHistoryLoader = true
 	}
 	fresh, err := load(ctx, slices.Clone(t.identifier))
 	if err != nil {
@@ -352,7 +359,7 @@ func (t *Table) Refresh(ctx context.Context) error {
 	t.labels = fresh.labels
 	t.savedConfig = maps.Clone(fresh.savedConfig)
 	t.snapshotHistoryRefsOnly = fresh.snapshotHistoryRefsOnly
-	t.snapshotHistoryFull = fresh.snapshotHistoryFull
+	t.snapshotHistoryFull = fresh.snapshotHistoryFull || (usedFullHistoryLoader && !fresh.snapshotHistoryRefsOnly)
 	// Only inherit the catalog-derived reporter when the caller hasn't set one
 	// of their own. Refresh runs inside commit retry loops, so unconditionally
 	// copying fresh.reporter would silently revert a WithMetricsReporter-injected
@@ -836,14 +843,18 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 	attemptBase := co.resumes * int(totalAttempts)
 
 	// A non-replayable commit never rebases its branch, so a resume
-	// fails unless the branch head is still the one it was built on.
+	// fails unless the branch head (and any inherited main parent) is
+	// still the one it was built on.
 	pinned := co.pinnedRefs
 	if co.noReplay && co.resumes > 0 {
 		pinned = maps.Clone(pinned)
 		if pinned == nil {
-			pinned = make(map[string]struct{}, 1)
+			pinned = make(map[string]struct{}, 2)
 		}
 		pinned[co.branch] = struct{}{}
+		if createsBranchFromMain(t.metadata, co.branch, co.replay.updates) {
+			pinned[MainBranch] = struct{}{}
+		}
 	}
 
 	// commitStart brackets the commit loop itself (not FS resolution above or
@@ -879,7 +890,7 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 			// just because a peer advanced the head with a
 			// non-conflicting commit.
 			load := t.cat.LoadTable
-			needsHistory := co.replay.hasExpirationRecords() || (t.snapshotHistoryRefsOnly && co.rewriteNeedsFullHistory)
+			needsHistory := co.replay.hasExpirationRecords() || ((t.snapshotHistoryRefsOnly || t.snapshotHistoryFull) && co.rewriteNeedsFullHistory)
 			if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok && needsHistory {
 				load = loader.LoadTableWithFullSnapshotHistory
 			}
@@ -897,6 +908,9 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 			}
 			current, currentLoc = fresh.metadata, fresh.metadataLocation
 			reqs = rewriteRefSnapshotRequirements(reqs, co.branch, current, pinned)
+			if createsBranchFromMain(current, co.branch, co.replay.updates) {
+				reqs = rewriteRefSnapshotRequirements(reqs, MainBranch, current, pinned)
+			}
 
 			if err := validateNonRebasedRequirements(reqs, co.branch, pinned, current); err != nil {
 				if co.noReplay {
@@ -1150,8 +1164,10 @@ func rewriteRefSnapshotRequirements(reqs []Requirement, branch string, fresh Met
 }
 
 // validateNonRebasedRequirements checks the requirements a retry does not
-// rebase. Only unpinned commit-branch assertions are rebased, so any other
-// requirement that fails against refreshed metadata cannot succeed on retry.
+// rebase. Only unpinned commit-branch assertions (and an unpinned inherited
+// main assertion already rewritten for an implicit new-branch write) pass
+// rebase, so any other requirement that fails against refreshed metadata cannot
+// succeed on retry.
 func validateNonRebasedRequirements(reqs []Requirement, branch string, pinned map[string]struct{}, fresh Metadata) error {
 	for _, r := range reqs {
 		if a, ok := r.(*assertRefSnapshotID); ok && a.Ref == branch {
