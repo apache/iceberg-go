@@ -135,19 +135,19 @@ func (c *orcColumn) addSecondary(value uint64) {
 func newORCColumn(field iceberg.NestedField, arrowField arrow.Field) (orcColumn, error) {
 	c := orcColumn{field: field}
 	switch typ := field.Type.(type) {
-	case *iceberg.StructType:
+	case iceberg.StructType:
 		c.kind = 12
 		if _, ok := arrowField.Type.(*arrow.StructType); !ok {
 			return c, fmt.Errorf("%w: ORC %s expects an Arrow struct", iceberg.ErrInvalidArgument, field.Name)
 		}
-	case *iceberg.ListType:
+	case iceberg.ListType:
 		c.kind = 10
 		switch arrowField.Type.(type) {
 		case *arrow.ListType, *arrow.LargeListType, *arrow.FixedSizeListType:
 		default:
 			return c, fmt.Errorf("%w: ORC %s expects an Arrow list", iceberg.ErrInvalidArgument, field.Name)
 		}
-	case *iceberg.MapType:
+	case iceberg.MapType:
 		c.kind = 11
 		if _, ok := arrowField.Type.(*arrow.MapType); !ok {
 			return c, fmt.Errorf("%w: ORC %s expects an Arrow map", iceberg.ErrInvalidArgument, field.Name)
@@ -270,7 +270,7 @@ func appendORCColumn(columns *[]orcColumn, field iceberg.NestedField, af arrow.F
 	}
 
 	switch typ := field.Type.(type) {
-	case *iceberg.StructType:
+	case iceberg.StructType:
 		arrowType := af.Type.(*arrow.StructType)
 		fields := typ.Fields()
 		if len(fields) != arrowType.NumFields() {
@@ -285,12 +285,12 @@ func appendORCColumn(columns *[]orcColumn, field iceberg.NestedField, af arrow.F
 			}
 			(*columns)[index].childNames = append((*columns)[index].childNames, child.Name)
 		}
-	case *iceberg.ListType:
+	case iceberg.ListType:
 		arrowType := af.Type.(arrow.ListLikeType)
 		if err := appendChild(typ.ElementField(), arrowType.ElemField()); err != nil {
 			return 0, err
 		}
-	case *iceberg.MapType:
+	case iceberg.MapType:
 		arrowType := af.Type.(*arrow.MapType)
 		if err := appendChild(typ.KeyField(), arrowType.KeyField()); err != nil {
 			return 0, err
@@ -333,7 +333,7 @@ func orcEqualityFieldIsRepeated(schema *iceberg.Schema, id int) bool {
 			if nested, ok := field.Type.(iceberg.NestedType); ok {
 				childRepeated := repeated
 				switch field.Type.(type) {
-				case *iceberg.ListType, *iceberg.MapType:
+				case iceberg.ListType, iceberg.MapType:
 					childRepeated = true
 				}
 				if visit(nested.Fields(), childRepeated) {

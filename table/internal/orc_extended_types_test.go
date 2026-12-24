@@ -179,11 +179,11 @@ func TestORCWriterNegativeFractionalTimestamps(t *testing.T) {
 
 func TestORCWriterExtendedTypesNestedAndEqualityDeletes(t *testing.T) {
 	t.Run("nested", func(t *testing.T) {
-		schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "record", Type: &iceberg.StructType{FieldList: []iceberg.NestedField{
+		schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "record", Type: iceberg.NewStructType([]iceberg.NestedField{
 			{ID: 2, Name: "amount", Type: iceberg.MustDecimalTypeOf(19, 2)},
 			{ID: 3, Name: "id", Type: iceberg.UUIDType{}},
 			{ID: 4, Name: "token", Type: iceberg.MustFixedTypeOf(1)},
-		}}})
+		}...)})
 		as := arrow.NewSchema([]arrow.Field{{Name: "record", Nullable: true, Type: arrow.StructOf(
 			arrow.Field{Name: "amount", Type: &arrow.Decimal128Type{Precision: 19, Scale: 2}, Nullable: true},
 			arrow.Field{Name: "id", Type: extensions.NewUUIDType(), Nullable: true},

@@ -379,15 +379,11 @@ func TestORCWriterDoesNotPublishAfterPartialBatchFailure(t *testing.T) {
 
 func TestORCNestedStructListAndMap(t *testing.T) {
 	schema := iceberg.NewSchema(0,
-		iceberg.NestedField{ID: 1, Name: "record", Type: &iceberg.StructType{FieldList: []iceberg.NestedField{
+		iceberg.NestedField{ID: 1, Name: "record", Type: iceberg.NewStructType([]iceberg.NestedField{
 			{ID: 2, Name: "inner", Type: iceberg.Int32Type{}},
-		}}},
-		iceberg.NestedField{ID: 3, Name: "nums", Type: &iceberg.ListType{
-			ElementID: 4, Element: iceberg.Int64Type{},
-		}},
-		iceberg.NestedField{ID: 5, Name: "labels", Type: &iceberg.MapType{
-			KeyID: 6, KeyType: iceberg.StringType{}, ValueID: 7, ValueType: iceberg.Int64Type{},
-		}},
+		}...)},
+		iceberg.NestedField{ID: 3, Name: "nums", Type: iceberg.NewListType(4, iceberg.Int64Type{}, false)},
+		iceberg.NestedField{ID: 5, Name: "labels", Type: iceberg.NewMapType(6, iceberg.StringType{}, 7, iceberg.Int64Type{}, false)},
 	)
 	as := arrow.NewSchema([]arrow.Field{
 		{Name: "record", Type: arrow.StructOf(arrow.Field{Name: "inner", Type: arrow.PrimitiveTypes.Int32, Nullable: true}), Nullable: true},
@@ -592,9 +588,7 @@ func TestORCEqualityDeletesRejectInvalidKeyTypes(t *testing.T) {
 		{
 			name: "list element",
 			schema: iceberg.NewSchema(0,
-				iceberg.NestedField{ID: 1, Name: "numbers", Type: &iceberg.ListType{
-					ElementID: 2, Element: iceberg.Int32Type{},
-				}}),
+				iceberg.NestedField{ID: 1, Name: "numbers", Type: iceberg.NewListType(2, iceberg.Int32Type{}, false)}),
 			arrow: arrow.NewSchema([]arrow.Field{
 				{Name: "numbers", Type: arrow.ListOf(arrow.PrimitiveTypes.Int32)},
 			}, nil),
@@ -603,9 +597,7 @@ func TestORCEqualityDeletesRejectInvalidKeyTypes(t *testing.T) {
 		{
 			name: "map value",
 			schema: iceberg.NewSchema(0,
-				iceberg.NestedField{ID: 1, Name: "lookup", Type: &iceberg.MapType{
-					KeyID: 2, KeyType: iceberg.StringType{}, ValueID: 3, ValueType: iceberg.Int32Type{},
-				}}),
+				iceberg.NestedField{ID: 1, Name: "lookup", Type: iceberg.NewMapType(2, iceberg.StringType{}, 3, iceberg.Int32Type{}, false)}),
 			arrow: arrow.NewSchema([]arrow.Field{
 				{Name: "lookup", Type: arrow.MapOf(arrow.BinaryTypes.String, arrow.PrimitiveTypes.Int32)},
 			}, nil),
@@ -650,9 +642,9 @@ func TestORCPositionDeletesRejectOutOfOrder(t *testing.T) {
 
 func TestORCStructNullsPropagateIntoChildMetrics(t *testing.T) {
 	schema := iceberg.NewSchema(0, iceberg.NestedField{
-		ID: 1, Name: "record", Type: &iceberg.StructType{FieldList: []iceberg.NestedField{
+		ID: 1, Name: "record", Type: iceberg.NewStructType([]iceberg.NestedField{
 			{ID: 2, Name: "inner", Type: iceberg.Int32Type{}},
-		}},
+		}...),
 	})
 	as := arrow.NewSchema([]arrow.Field{
 		{Name: "record", Type: arrow.StructOf(arrow.Field{Name: "inner", Type: arrow.PrimitiveTypes.Int32, Nullable: true}), Nullable: true},
