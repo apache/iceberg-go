@@ -235,7 +235,7 @@ func validateAvroArrowType(t iceberg.Type, dt arrow.DataType) error {
 				valid = true
 			}
 		}
-	case *iceberg.StructType:
+	case iceberg.StructType:
 		st, ok := dt.(*arrow.StructType)
 		if !ok || st.NumFields() != len(typ.Fields()) {
 			break
@@ -249,23 +249,23 @@ func validateAvroArrowType(t iceberg.Type, dt arrow.DataType) error {
 			}
 		}
 		valid = true
-	case *iceberg.ListType:
+	case iceberg.ListType:
 		switch dt.(type) {
 		case *arrow.ListType, *arrow.LargeListType, *arrow.FixedSizeListType:
-			if err := validateAvroArrowType(typ.Element, dt.(arrow.ListLikeType).Elem()); err != nil {
+			if err := validateAvroArrowType(typ.Element(), dt.(arrow.ListLikeType).Elem()); err != nil {
 				return fmt.Errorf("list element: %w", err)
 			}
 			valid = true
 		}
-	case *iceberg.MapType:
+	case iceberg.MapType:
 		mt, ok := dt.(*arrow.MapType)
 		if !ok {
 			break
 		}
-		if err := validateAvroArrowType(typ.KeyType, mt.KeyType()); err != nil {
+		if err := validateAvroArrowType(typ.KeyType(), mt.KeyType()); err != nil {
 			return fmt.Errorf("map key: %w", err)
 		}
-		if err := validateAvroArrowType(typ.ValueType, mt.ItemType()); err != nil {
+		if err := validateAvroArrowType(typ.ValueType(), mt.ItemType()); err != nil {
 			return fmt.Errorf("map value: %w", err)
 		}
 		valid = true
@@ -507,39 +507,39 @@ func icebergAvroType(t iceberg.Type, id int) (any, error) {
 			"size":        iceberginternal.DecimalRequiredBytes(typ.Precision()),
 			"logicalType": "decimal", "precision": typ.Precision(), "scale": typ.Scale(),
 		}, nil
-	case *iceberg.StructType:
+	case iceberg.StructType:
 		return avroRecordSchema(typ.Fields(), "r_"+strconv.Itoa(id))
-	case *iceberg.ListType:
-		elem, err := icebergAvroType(typ.Element, typ.ElementID)
+	case iceberg.ListType:
+		elem, err := icebergAvroType(typ.Element(), typ.ElementID())
 		if err != nil {
 			return nil, err
 		}
-		if !typ.ElementRequired {
+		if !typ.ElementRequired() {
 			elem = []any{"null", elem}
 		}
 
-		return map[string]any{"type": "array", "items": elem, "element-id": typ.ElementID}, nil
-	case *iceberg.MapType:
-		value, err := icebergAvroType(typ.ValueType, typ.ValueID)
+		return map[string]any{"type": "array", "items": elem, "element-id": typ.ElementID()}, nil
+	case iceberg.MapType:
+		value, err := icebergAvroType(typ.ValueType(), typ.ValueID())
 		if err != nil {
 			return nil, err
 		}
-		if !typ.ValueRequired {
+		if !typ.ValueRequired() {
 			value = []any{"null", value}
 		}
-		if _, ok := typ.KeyType.(iceberg.StringType); ok {
-			return map[string]any{"type": "map", "values": value, "key-id": typ.KeyID, "value-id": typ.ValueID}, nil
+		if _, ok := typ.KeyType().(iceberg.StringType); ok {
+			return map[string]any{"type": "map", "values": value, "key-id": typ.KeyID(), "value-id": typ.ValueID()}, nil
 		}
-		key, err := icebergAvroType(typ.KeyType, typ.KeyID)
+		key, err := icebergAvroType(typ.KeyType(), typ.KeyID())
 		if err != nil {
 			return nil, err
 		}
 
 		return map[string]any{"type": "array", "logicalType": "map", "items": map[string]any{
-			"type": "record", "name": "k" + strconv.Itoa(typ.KeyID) + "_v" + strconv.Itoa(typ.ValueID),
+			"type": "record", "name": "k" + strconv.Itoa(typ.KeyID()) + "_v" + strconv.Itoa(typ.ValueID()),
 			"fields": []any{
-				map[string]any{"name": "key", "type": key, "field-id": typ.KeyID},
-				map[string]any{"name": "value", "type": value, "field-id": typ.ValueID},
+				map[string]any{"name": "key", "type": key, "field-id": typ.KeyID()},
+				map[string]any{"name": "value", "type": value, "field-id": typ.ValueID()},
 			},
 		}}, nil
 	default:
@@ -576,7 +576,7 @@ func avroValue(col arrow.Array, row int, typ iceberg.Type) (any, error) {
 		}
 
 		return avroSignedFixed(value.BigInt(), iceberginternal.DecimalRequiredBytes(t.Precision()))
-	case *iceberg.StructType:
+	case iceberg.StructType:
 		a, ok := col.(*array.Struct)
 		if !ok {
 			return nil, fmt.Errorf("expected struct, got %T", col)
@@ -598,7 +598,7 @@ func avroValue(col arrow.Array, row int, typ iceberg.Type) (any, error) {
 		}
 
 		return out, nil
-	case *iceberg.ListType:
+	case iceberg.ListType:
 		a, ok := col.(array.ListLike)
 		if !ok {
 			return nil, fmt.Errorf("expected list, got %T", col)
@@ -607,35 +607,35 @@ func avroValue(col arrow.Array, row int, typ iceberg.Type) (any, error) {
 		vals := a.ListValues()
 		out := make([]any, 0, int(end-start))
 		for i := start; i < end; i++ {
-			v, err := avroValue(vals, int(i), t.Element)
+			v, err := avroValue(vals, int(i), t.Element())
 			if err != nil {
 				return nil, err
 			}
-			if v == nil && t.ElementRequired {
+			if v == nil && t.ElementRequired() {
 				return nil, errors.New("null required list element")
 			}
 			out = append(out, v)
 		}
 
 		return out, nil
-	case *iceberg.MapType:
+	case iceberg.MapType:
 		a, ok := col.(*array.Map)
 		if !ok {
 			return nil, fmt.Errorf("expected map, got %T", col)
 		}
 		start, end := a.ValueOffsets(row)
-		if _, ok := t.KeyType.(iceberg.StringType); ok {
+		if _, ok := t.KeyType().(iceberg.StringType); ok {
 			out := make(map[string]any, int(end-start))
 			for i := start; i < end; i++ {
-				key, err := avroValue(a.Keys(), int(i), t.KeyType)
+				key, err := avroValue(a.Keys(), int(i), t.KeyType())
 				if err != nil {
 					return nil, err
 				}
-				value, err := avroValue(a.Items(), int(i), t.ValueType)
+				value, err := avroValue(a.Items(), int(i), t.ValueType())
 				if err != nil {
 					return nil, err
 				}
-				if value == nil && t.ValueRequired {
+				if value == nil && t.ValueRequired() {
 					return nil, errors.New("null required map value")
 				}
 				keyString, ok := key.(string)
@@ -652,18 +652,18 @@ func avroValue(col arrow.Array, row int, typ iceberg.Type) (any, error) {
 		}
 		out := make([]any, 0, int(end-start))
 		for i := start; i < end; i++ {
-			key, err := avroValue(a.Keys(), int(i), t.KeyType)
+			key, err := avroValue(a.Keys(), int(i), t.KeyType())
 			if err != nil {
 				return nil, err
 			}
 			if key == nil {
 				return nil, fmt.Errorf("%w: null Avro map key", iceberg.ErrInvalidArgument)
 			}
-			value, err := avroValue(a.Items(), int(i), t.ValueType)
+			value, err := avroValue(a.Items(), int(i), t.ValueType())
 			if err != nil {
 				return nil, err
 			}
-			if value == nil && t.ValueRequired {
+			if value == nil && t.ValueRequired() {
 				return nil, errors.New("null required map value")
 			}
 			out = append(out, map[string]any{"key": key, "value": value})

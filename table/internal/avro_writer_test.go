@@ -76,11 +76,9 @@ func TestAvroSchemaRejectsSanitizedNameCollisions(t *testing.T) {
 func TestAvroWriterSanitizesTopLevelAndNestedFields(t *testing.T) {
 	sc := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "1st-value", Type: iceberg.Int64Type{}, Required: true},
-		iceberg.NestedField{ID: 2, Name: "person", Type: &iceberg.StructType{
-			FieldList: []iceberg.NestedField{
-				{ID: 3, Name: "first name", Type: iceberg.StringType{}, Required: true},
-			},
-		}, Required: true},
+		iceberg.NestedField{ID: 2, Name: "person", Type: iceberg.NewStructType([]iceberg.NestedField{
+			{ID: 3, Name: "first name", Type: iceberg.StringType{}, Required: true},
+		}...), Required: true},
 	)
 	as := arrow.NewSchema([]arrow.Field{
 		{Name: "1st-value", Type: arrow.PrimitiveTypes.Int64, Nullable: false},
@@ -131,7 +129,7 @@ func TestAvroWriterSanitizesTopLevelAndNestedFields(t *testing.T) {
 func TestAvroSchemaPreservesIcebergIDs(t *testing.T) {
 	sc := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 7, Name: "before_rename", Type: iceberg.Int64Type{}, Required: true},
-		iceberg.NestedField{ID: 12, Name: "tags", Type: &iceberg.ListType{ElementID: 13, Element: iceberg.StringType{}, ElementRequired: false}},
+		iceberg.NestedField{ID: 12, Name: "tags", Type: iceberg.NewListType(13, iceberg.StringType{}, false)},
 	)
 	value, err := avroRecordSchema(sc.Fields(), "iceberg_record")
 	require.NoError(t, err)
@@ -490,12 +488,10 @@ func TestAvroWriterRejectsIncompatibleArrowTypesBeforeCreate(t *testing.T) {
 }
 
 func TestAvroWriterRejectsReorderedNestedFields(t *testing.T) {
-	sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "record", Type: &iceberg.StructType{
-		FieldList: []iceberg.NestedField{
-			{ID: 2, Name: "first", Type: iceberg.Int32Type{}},
-			{ID: 3, Name: "second", Type: iceberg.Int32Type{}},
-		},
-	}})
+	sc := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "record", Type: iceberg.NewStructType([]iceberg.NestedField{
+		{ID: 2, Name: "first", Type: iceberg.Int32Type{}},
+		{ID: 3, Name: "second", Type: iceberg.Int32Type{}},
+	}...)})
 	as := arrow.NewSchema([]arrow.Field{{
 		Name: "record",
 		Type: arrow.StructOf(
@@ -596,10 +592,7 @@ func TestAvroWriterRejectsDuplicateStringMapKeys(t *testing.T) {
 	values := builder.NewMapArray()
 	defer values.Release()
 
-	_, err := avroValue(values, 0, &iceberg.MapType{
-		KeyID: 2, KeyType: iceberg.StringType{},
-		ValueID: 3, ValueType: iceberg.Int32Type{}, ValueRequired: true,
-	})
+	_, err := avroValue(values, 0, iceberg.NewMapType(2, iceberg.StringType{}, 3, iceberg.Int32Type{}, true))
 	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
 	require.ErrorContains(t, err, "duplicate Avro map key")
 }

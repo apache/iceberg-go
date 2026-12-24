@@ -27,7 +27,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestTableAvroWritesRejectedBeforeReaderAvailable(t *testing.T) {
+func TestTableAvroWritesRemainGated(t *testing.T) {
 	location := t.TempDir()
 	schema := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.Int64Type{}, Required: true},
@@ -43,7 +43,7 @@ func TestTableAvroWritesRejectedBeforeReaderAvailable(t *testing.T) {
 		writer, err := newDataFileWriter(location, iceio.LocalFS{}, builder, props)
 		require.Nil(t, writer)
 		require.ErrorIs(t, err, iceberg.ErrNotImplemented)
-		require.ErrorContains(t, err, "AVRO")
+		require.ErrorContains(t, err, "avro")
 	})
 
 	t.Run("streaming writer", func(t *testing.T) {
@@ -56,7 +56,7 @@ func TestTableAvroWritesRejectedBeforeReaderAvailable(t *testing.T) {
 		factory, err := newWriterFactory(location, args, builder, schema, 1024)
 		require.Nil(t, factory)
 		require.ErrorIs(t, err, iceberg.ErrNotImplemented)
-		require.ErrorContains(t, err, "AVRO")
+		require.ErrorContains(t, err, "avro")
 	})
 
 	files, err := os.ReadDir(location)
