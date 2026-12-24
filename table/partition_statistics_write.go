@@ -42,7 +42,7 @@ import (
 // current spec's partition type. Optional delete metrics are omitted in v1.
 //
 // https://iceberg.apache.org/spec/#partition-statistics-file
-func PartitionStatisticsSchemaV1(partitionType *iceberg.StructType) *iceberg.Schema {
+func PartitionStatisticsSchemaV1(partitionType iceberg.StructType) *iceberg.Schema {
 	return iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "partition", Type: partitionType, Required: true},
 		iceberg.NestedField{ID: 2, Name: "spec_id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
@@ -57,11 +57,11 @@ func PartitionStatisticsSchemaV1(partitionType *iceberg.StructType) *iceberg.Sch
 // format v1, v2, or v3. partitionType is the unified type across all specs.
 // V2 includes optional delete metrics; V3 requires them and adds dv_count.
 // V2 and V3 include optional last-updated fields.
-func PartitionStatisticsSchema(partitionType *iceberg.StructType, formatVersion int) (*iceberg.Schema, error) {
+func PartitionStatisticsSchema(partitionType iceberg.StructType, formatVersion int) (*iceberg.Schema, error) {
 	if formatVersion < 1 || formatVersion > 3 {
 		return nil, fmt.Errorf("%w: partition statistics schema requires format version 1, 2, or 3", iceberg.ErrInvalidArgument)
 	}
-	if partitionType == nil || partitionType.NumFields() == 0 {
+	if partitionType.NumFields() == 0 {
 		return nil, fmt.Errorf("%w: partition statistics require a nonempty partition type", iceberg.ErrInvalidArgument)
 	}
 	base := PartitionStatisticsSchemaV1(partitionType)
@@ -96,10 +96,11 @@ func PartitionStatisticsSchema(partitionType *iceberg.StructType, formatVersion 
 // file spec. This stages a metadata update; Commit publishes the reference.
 // Re-registering a snapshot replaces its existing statistics file reference.
 func (t *Transaction) SetPartitionStatistics(stats PartitionStatisticsFile) error {
-	meta, err := t.txnMeta()
+	_, planning, err := t.planningTransaction()
 	if err != nil {
 		return err
 	}
+	meta := planning.meta
 	if stats.StatisticsPath == "" || stats.FileSizeInBytes <= 0 {
 		return fmt.Errorf("%w: partition statistics path must be nonempty and file size must be positive",
 			iceberg.ErrInvalidArgument)
@@ -148,11 +149,12 @@ func (t *Transaction) ComputePartitionStatistics(ctx context.Context) (*Partitio
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	meta, err := t.txnMeta()
+	base, planning, err := t.planningTransaction()
 	if err != nil {
 		return nil, err
 	}
-	if t.tbl == nil || t.tbl.Metadata() == nil {
+	meta := planning.meta
+	if planning.tbl == nil || planning.tbl.Metadata() == nil {
 		return nil, fmt.Errorf("%w: partition statistics require a table", iceberg.ErrInvalidArgument)
 	}
 	if meta.formatVersion < 1 || meta.formatVersion > 3 {
@@ -164,37 +166,37 @@ func (t *Transaction) ComputePartitionStatistics(ctx context.Context) (*Partitio
 			iceberg.ErrInvalidArgument)
 	}
 
-	snapshot := t.planningSnapshot(meta)
+	snapshot := planning.planningSnapshot(meta)
 	if snapshot == nil {
 		return nil, fmt.Errorf("%w: cannot compute partition statistics without a snapshot",
 			iceberg.ErrInvalidArgument)
 	}
-	if err := validatePartitionStatisticsSourceTypes(t.tbl.Metadata()); err != nil {
+	if err := validatePartitionStatisticsSourceTypes(planning.tbl.Metadata()); err != nil {
 		return nil, err
 	}
-	partitionType, err := tblutils.UnifiedPartitionType(t.tbl.Metadata().PartitionSpecs(), t.tbl.Schema())
+	partitionType, err := tblutils.UnifiedPartitionType(planning.tbl.Metadata().PartitionSpecs(), planning.tbl.Schema())
 	if err != nil {
 		return nil, fmt.Errorf("partition statistics: %w", err)
 	}
-	if partitionType == nil || partitionType.NumFields() == 0 {
+	if partitionType.NumFields() == 0 {
 		return nil, fmt.Errorf("%w: partition statistics for unpartitioned tables",
 			iceberg.ErrNotImplemented)
 	}
 	// This fences the snapshot whose manifests are about to be read. A
 	// concurrent append/overwrite on this branch must not silently rebase the
 	// stats registration to that newer head.
-	if err := t.AssertRefSnapshotID(""); err != nil {
+	if err := planning.AssertRefSnapshotID(""); err != nil {
 		return nil, err
 	}
-	if err := t.apply(nil, []Requirement{
-		AssertCurrentSchemaID(t.tbl.Metadata().CurrentSchema().ID),
-		AssertDefaultSpecID(t.tbl.Metadata().DefaultPartitionSpec()),
-		AssertLastAssignedPartitionID(lastAssignedPartitionID(t.tbl.Metadata())),
+	if err := planning.apply(nil, []Requirement{
+		AssertCurrentSchemaID(planning.tbl.Metadata().CurrentSchema().ID),
+		AssertDefaultSpecID(planning.tbl.Metadata().DefaultPartitionSpec()),
+		AssertLastAssignedPartitionID(lastAssignedPartitionID(planning.tbl.Metadata())),
 	}); err != nil {
 		return nil, err
 	}
 
-	fs, err := t.tbl.FS(ctx)
+	fs, err := planning.tbl.FS(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -203,10 +205,10 @@ func (t *Transaction) ComputePartitionStatistics(ctx context.Context) (*Partitio
 		return nil, err
 	}
 	snapshotTimes := make(map[int64]int64)
-	for _, s := range t.tbl.Metadata().Snapshots() {
+	for _, s := range planning.tbl.Metadata().Snapshots() {
 		snapshotTimes[s.SnapshotID] = s.TimestampMs
 	}
-	rows, err := collectPartitionStatistics(ctx, fs, *snapshot, partitionType, t.tbl.Metadata().PartitionSpecs(), meta.formatVersion, snapshotTimes)
+	rows, err := collectPartitionStatistics(ctx, fs, *snapshot, partitionType, planning.tbl.Metadata().PartitionSpecs(), meta.formatVersion, snapshotTimes)
 	if err != nil {
 		return nil, fmt.Errorf("partition statistics: %w", err)
 	}
@@ -214,7 +216,7 @@ func (t *Transaction) ComputePartitionStatistics(ctx context.Context) (*Partitio
 		return nil, fmt.Errorf("partition statistics: %w", err)
 	}
 
-	locationProvider, err := t.tbl.LocationProvider()
+	locationProvider, err := planning.tbl.LocationProvider()
 	if err != nil {
 		return nil, err
 	}
@@ -229,7 +231,12 @@ func (t *Transaction) ComputePartitionStatistics(ctx context.Context) (*Partitio
 		StatisticsPath:  path,
 		FileSizeInBytes: size,
 	}
-	if err := t.SetPartitionStatistics(stats); err != nil {
+	if err := planning.SetPartitionStatistics(stats); err != nil {
+		_ = wfs.Remove(context.WithoutCancel(ctx), path)
+
+		return nil, err
+	}
+	if err := t.publishPlanning(base, planning, nil, nil); err != nil {
 		_ = wfs.Remove(context.WithoutCancel(ctx), path)
 
 		return nil, err
@@ -317,7 +324,7 @@ func collectPartitionStatistics(
 	ctx context.Context,
 	fs iceio.IO,
 	snapshot Snapshot,
-	partitionType *iceberg.StructType,
+	partitionType iceberg.StructType,
 	specs []iceberg.PartitionSpec,
 	formatVersion int,
 	snapshotTimes map[int64]int64,
@@ -613,7 +620,7 @@ func validatePartitionStatisticsTuple(spec iceberg.PartitionSpec, path string, v
 // sortPartitionStatistics obeys the spec's NULL FIRST tuple ordering, not the
 // text ordering of the inspect partitions table (where "10" sorts before "2").
 // A spec ID only breaks equal tuple ties; it is not the primary sort key.
-func sortPartitionStatistics(rows []*tblutils.PartitionAggregate, partitionType *iceberg.StructType) error {
+func sortPartitionStatistics(rows []*tblutils.PartitionAggregate, partitionType iceberg.StructType) error {
 	// Collection already validates each partition value before using it as
 	// an aggregate key. Do not repeat that validation for every output row.
 	var sortErr error
@@ -790,7 +797,7 @@ func writePartitionStatisticsParquet(
 	ctx context.Context,
 	fs iceio.WriteFileIO,
 	path string,
-	partitionType *iceberg.StructType,
+	partitionType iceberg.StructType,
 	rows []*tblutils.PartitionAggregate,
 	formatVersion int,
 ) (_ int64, err error) {

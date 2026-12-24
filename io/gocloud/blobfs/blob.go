@@ -219,15 +219,46 @@ type FileIO interface {
 	io.Closer
 }
 
+// Option configures a FileIO created by NewWithOptions.
+type Option func(*fileIO)
+
+// BatchDeleter deletes normalized object keys from the underlying bucket in
+// batches. Implementations must make a best-effort attempt to delete all keys,
+// treat missing keys as deleted, and return the keys confirmed deleted along
+// with any joined error for failed keys.
+type BatchDeleter func(ctx context.Context, keys []string) (deleted []string, err error)
+
+// WithBatchDeleter configures DeleteFiles to delegate key deletion to fn
+// instead of issuing per-key Bucket.Delete calls. A nil fn leaves the default
+// behavior unchanged.
+func WithBatchDeleter(fn BatchDeleter) Option {
+	return func(bfs *fileIO) {
+		bfs.batchDeleter = fn
+	}
+}
+
 type fileIO struct {
 	*blob.Bucket
 
 	extractObject ObjectLocationExtractor
 	ctx           context.Context
+	batchDeleter  BatchDeleter
+
+	closeMu sync.RWMutex
+	closed  bool
 
 	// newRangeReader is an optional hook for testing.
 	// It allows injecting a mock reader to verify Close calls.
 	newRangeReader func(ctx context.Context, key string, offset, length int64) (io.ReadCloser, error)
+}
+
+func (bfs *fileIO) Close() error {
+	bfs.closeMu.Lock()
+	bfs.closed = true
+	err := bfs.Bucket.Close()
+	bfs.closeMu.Unlock()
+
+	return err
 }
 
 var _ FileIO = (*fileIO)(nil)
@@ -382,7 +413,20 @@ func (bfs *fileIO) Create(ctx context.Context, name string) (icebergio.FileWrite
 // New returns a FileIO backed by bucket,
 // using extractObject to map input paths to object keys within it.
 func New(ctx context.Context, bucket *blob.Bucket, extractObject ObjectLocationExtractor) FileIO {
-	return &fileIO{Bucket: bucket, extractObject: extractObject, ctx: ctx}
+	return NewWithOptions(ctx, bucket, extractObject)
+}
+
+// NewWithOptions returns a FileIO backed by bucket, applying opts to customize
+// backend-specific behavior such as batched deletions.
+func NewWithOptions(ctx context.Context, bucket *blob.Bucket, extractObject ObjectLocationExtractor, opts ...Option) FileIO {
+	bfs := &fileIO{Bucket: bucket, extractObject: extractObject, ctx: ctx}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(bfs)
+		}
+	}
+
+	return bfs
 }
 
 func (bfs *fileIO) resolveLocation(root string) (ObjectLocation, error) {
@@ -451,6 +495,8 @@ func (w walkFS) Stat(name string) (fs.FileInfo, error) {
 	}, nil
 }
 
+// ReadDir lists the children of name. A directory with nothing under it reads as empty:
+// an ADLS hierarchical namespace lists a directory after its last object is deleted.
 func (w walkFS) ReadDir(name string) ([]fs.DirEntry, error) {
 	if !fs.ValidPath(name) {
 		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrInvalid}
@@ -463,7 +509,6 @@ func (w walkFS) ReadDir(name string) ([]fs.DirEntry, error) {
 
 	var files []*blob.ListObject
 	dirs := map[string]bool{}
-	hasMarker := false
 	iter := w.bfs.List(&blob.ListOptions{Prefix: prefix, Delimiter: "/"})
 	for {
 		obj, err := iter.Next(w.ctx)
@@ -476,8 +521,6 @@ func (w walkFS) ReadDir(name string) ([]fs.DirEntry, error) {
 
 		if obj.Key == prefix {
 			// The "name/" marker of the directory being read, not a child of it.
-			hasMarker = true
-
 			continue
 		}
 
@@ -507,11 +550,6 @@ func (w walkFS) ReadDir(name string) ([]fs.DirEntry, error) {
 			modTime: obj.ModTime,
 			sys:     obj,
 		}})
-	}
-
-	// A directory holding only its marker is empty, not missing.
-	if len(entries) == 0 && name != "." && !hasMarker {
-		return nil, &fs.PathError{Op: "readdir", Path: name, Err: fs.ErrNotExist}
 	}
 
 	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
@@ -597,6 +635,10 @@ func (bfs *fileIO) DeleteFiles(ctx context.Context, paths []string) ([]string, e
 		return nil, nil
 	}
 
+	if bfs.batchDeleter != nil {
+		return bfs.deleteFilesBatch(ctx, paths)
+	}
+
 	type result struct {
 		deleted bool
 		err     error
@@ -634,6 +676,62 @@ func (bfs *fileIO) DeleteFiles(ctx context.Context, paths []string) ([]string, e
 
 		if result.err != nil {
 			errs = errors.Join(errs, result.err)
+		}
+	}
+
+	return deleted, errs
+}
+
+func (bfs *fileIO) deleteFilesBatch(ctx context.Context, paths []string) ([]string, error) {
+	bfs.closeMu.RLock()
+	defer bfs.closeMu.RUnlock()
+	if bfs.closed {
+		return nil, bfs.Delete(ctx, "")
+	}
+
+	type validPath struct {
+		path string
+		key  string
+	}
+
+	valid := make([]validPath, 0, len(paths))
+	uniqueKeys := make([]string, 0, len(paths))
+	seen := make(map[string]struct{}, len(paths))
+	var errs error
+
+	for _, p := range paths {
+		key, err := bfs.preprocess(p)
+		if err != nil {
+			errs = errors.Join(errs, fmt.Errorf("failed to delete %s: %w", p, err))
+
+			continue
+		}
+
+		valid = append(valid, validPath{path: p, key: key})
+		if _, ok := seen[key]; !ok {
+			seen[key] = struct{}{}
+			uniqueKeys = append(uniqueKeys, key)
+		}
+	}
+
+	if len(uniqueKeys) == 0 {
+		return nil, errs
+	}
+
+	deletedKeys, batchErr := bfs.batchDeleter(ctx, uniqueKeys)
+	if batchErr != nil {
+		errs = errors.Join(errs, batchErr)
+	}
+
+	deletedSet := make(map[string]struct{}, len(deletedKeys))
+	for _, key := range deletedKeys {
+		deletedSet[key] = struct{}{}
+	}
+
+	deleted := make([]string, 0, len(valid))
+	for _, vp := range valid {
+		if _, ok := deletedSet[vp.key]; ok {
+			deleted = append(deleted, vp.path)
 		}
 	}
 

@@ -22,6 +22,7 @@ import (
 	"iter"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -78,6 +79,23 @@ func newRowDeltaFloatingPointTestTable(t *testing.T) *table.Table {
 		table.Identifier{"db", "floating_key_test"},
 		meta, "s3://bucket/test/metadata/v1.metadata.json",
 		nil, nil,
+	)
+}
+
+func newRowDeltaEqualityKeyValidationTable(t *testing.T) *table.Table {
+	t.Helper()
+
+	location := filepath.ToSlash(t.TempDir())
+	meta, err := table.NewMetadata(equalityDeleteKeyValidationSchema(), iceberg.UnpartitionedSpec,
+		table.UnsortedSortOrder, location,
+		iceberg.Properties{table.PropertyFormatVersion: "2"})
+	require.NoError(t, err)
+
+	return table.New(
+		table.Identifier{"db", "equality_key_validation_test"},
+		meta, location+"/metadata/v1.metadata.json",
+		func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil },
+		&rowDeltaCatalog{metadata: meta},
 	)
 }
 
@@ -290,6 +308,37 @@ func TestRowDeltaRejectsEqDeleteWithFloatAndDoubleFieldIDs(t *testing.T) {
 			assert.ErrorContains(t, err, tt.fieldType)
 		})
 	}
+}
+
+func TestRowDeltaValidatesEqualityKeyShape(t *testing.T) {
+	tbl := newRowDeltaEqualityKeyValidationTable(t)
+	schema := tbl.Schema()
+
+	for _, tt := range []struct {
+		name     string
+		fieldIDs []int
+		want     string
+	}{
+		{name: "struct", fieldIDs: []int{equalityDeleteValidationFieldID(t, schema, "struct_key")}, want: "must be primitive"},
+		{name: "list element", fieldIDs: []int{equalityDeleteValidationFieldID(t, schema, "items.element")}, want: "cannot be nested in items"},
+		{name: "map key", fieldIDs: []int{equalityDeleteValidationFieldID(t, schema, "lookup.key")}, want: "cannot be nested in lookup"},
+		{name: "map value", fieldIDs: []int{equalityDeleteValidationFieldID(t, schema, "lookup.value")}, want: "cannot be nested in lookup"},
+		{name: "duplicate IDs", fieldIDs: []int{equalityDeleteValidationFieldID(t, schema, "id"), equalityDeleteValidationFieldID(t, schema, "id")}, want: "duplicate equality field ID"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rd := tbl.NewTransaction().NewRowDelta(nil)
+			rd.AddDeletes(buildEqDeleteFile(t, tbl.Location()+"/data/eq-del.parquet", tt.fieldIDs))
+
+			err := rd.Commit(t.Context())
+			require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+			assert.ErrorContains(t, err, tt.want)
+		})
+	}
+
+	rd := tbl.NewTransaction().NewRowDelta(nil)
+	optionalKeyID := equalityDeleteValidationFieldID(t, schema, "optional_record.key")
+	rd.AddDeletes(buildEqDeleteFile(t, tbl.Location()+"/data/optional-key.parquet", []int{optionalKeyID}))
+	require.NoError(t, rd.Commit(t.Context()), "optional keys under optional structs are valid")
 }
 
 // rowDeltaCatalog simulates catalog behavior for RowDelta commit tests.
@@ -1068,6 +1117,125 @@ func TestRowDeltaDVSupersessionSingleSnapshot(t *testing.T) {
 	assert.Equal(t, []uint64{1, 3}, hidden)
 
 	assertRowCount(t, tbl, 3)
+}
+
+// Why: a deletion vector replaces the data file's previous one, so a writer
+// that does not carry the old positions forward resurrects deleted rows.
+// Condition: a data file has a live DV hiding position 0; a second DV hiding
+// position 1 is written with the transaction's previous-deletes loader and
+// committed with the writer's rewritten deletes removed.
+// Assertion: the replacement DV holds positions 0 and 1, and both rows stay
+// hidden.
+func TestRowDeltaDVWriterMergesPreviousDeletionVector(t *testing.T) {
+	tbl, location, dataPath, dv1 := newTableWithLiveDV(t)
+	assertRowCount(t, tbl, 1)
+
+	tx := tbl.NewTransaction()
+	dv2, rewritten := writeDVWithPreviousDeletes(t, tx, location+"/data/dv-002.puffin", dataPath, 1)
+	require.Len(t, rewritten, 1)
+	assert.Equal(t, dv1.FilePath(), rewritten[0].FilePath())
+
+	require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dv2...).RemoveDeletes(rewritten...).Commit(t.Context()))
+	tbl, err := tx.Commit(t.Context())
+	require.NoError(t, err)
+
+	bm, err := dv.ReadDV(t.Context(), iceio.LocalFS{}, dv2[0])
+	require.NoError(t, err)
+	assert.Equal(t, []uint64{0, 1}, slices.Collect(bm.Positions()))
+	assertRowCount(t, tbl, 0)
+}
+
+// writeDVWithPreviousDeletes writes a deletion vector hiding position pos of dataPath through a
+// writer loaded with tx's previous deletes, and returns it with the deletes it replaces.
+func writeDVWithPreviousDeletes(t *testing.T, tx *table.Transaction, location, dataPath string, pos int64) ([]iceberg.DataFile, []iceberg.DataFile) {
+	t.Helper()
+
+	loader, err := tx.PreviousDeletesLoader(t.Context())
+	require.NoError(t, err)
+
+	w := dv.NewDVWriterWithPreviousDeletes(iceio.LocalFS{}, func(int32) *iceberg.PartitionSpec {
+		return iceberg.UnpartitionedSpec
+	}, loader)
+	require.NoError(t, w.AddPosition(dataPath, pos, 0, nil))
+	dvs, err := w.Flush(t.Context(), location)
+	require.NoError(t, err)
+	require.Len(t, dvs, 1)
+
+	return dvs, w.RewrittenDeletes()
+}
+
+// dataFilePathWithCount returns the path of the table's only data file holding count rows.
+func dataFilePathWithCount(t *testing.T, tbl *table.Table, count int64) string {
+	t.Helper()
+
+	tasks, err := tbl.Scan().PlanFiles(t.Context())
+	require.NoError(t, err)
+	var paths []string
+	for _, task := range tasks {
+		if task.File.Count() == count {
+			paths = append(paths, task.File.FilePath())
+		}
+	}
+	require.Len(t, paths, 1)
+
+	return paths[0]
+}
+
+// Why: readers ignore v2 position deletes once a data file has a deletion vector, so on a table
+// upgraded from v2 the file's first DV must carry their positions forward.
+// Condition: a v2 position delete hides id=1 (position 0); after the upgrade a DV hiding id=2
+// (position 1) is written with the transaction's previous-deletes loader.
+// Assertion: the DV holds positions 0 and 1, id=1 stays deleted, and no delete file is returned for
+// removal, since RowDelta only removes deletion vectors.
+func TestRowDeltaDVWriterMergesUpgradedPositionDeletes(t *testing.T) {
+	tbl := appendRows(t, newMergeOnReadTestTableVersion(t, "2"), abcde)
+	tbl = deleteID(t, tbl, 1)
+	tbl = upgradeToV3(t, tbl)
+	dataPath := dataFilePathWithCount(t, tbl, 5)
+
+	tx := tbl.NewTransaction()
+	dvs, rewritten := writeDVWithPreviousDeletes(t, tx, tbl.Location()+"/data/dv-001.puffin", dataPath, 1)
+	assert.Empty(t, rewritten)
+
+	require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dvs...).Commit(t.Context()))
+	tbl, err := tx.Commit(t.Context())
+	require.NoError(t, err)
+
+	bm, err := dv.ReadDV(t.Context(), iceio.LocalFS{}, dvs[0])
+	require.NoError(t, err)
+	assert.Equal(t, []uint64{0, 1}, slices.Collect(bm.Positions()))
+	assert.Equal(t, []int64{3, 4, 5}, idsInTable(t, tbl), "the pre-upgrade delete of id=1 must survive")
+}
+
+// Why: a partition-scoped position delete file can cover several data files, so a DV for one of
+// them must take over its positions for that file only and leave the file live for the others.
+// Condition: one v2 position delete file hides id=1 in the first data file and id=4 in the second;
+// after the upgrade a DV hiding id=2 in the first file is written with the loader.
+// Assertion: the DV holds positions 0 and 1, the shared delete file stays live, and id=4 stays
+// deleted.
+func TestRowDeltaDVWriterKeepsSharedPositionDeleteFile(t *testing.T) {
+	tbl := newMergeOnReadTestTableVersion(t, "2")
+	tbl = appendRows(t, tbl, `[{"id":1,"data":"a"},{"id":2,"data":"b"},{"id":3,"data":"c"}]`)
+	tbl = appendRows(t, tbl, `[{"id":4,"data":"d"},{"id":5,"data":"e"}]`)
+	tbl, err := tbl.Delete(t.Context(), iceberg.IsIn(iceberg.Reference("id"), int64(1), int64(4)), nil)
+	require.NoError(t, err)
+	require.Equal(t, 1, livePositionDeleteFiles(t, tbl), "one delete file must cover both data files")
+	tbl = upgradeToV3(t, tbl)
+	dataPath := dataFilePathWithCount(t, tbl, 3)
+
+	tx := tbl.NewTransaction()
+	dvs, rewritten := writeDVWithPreviousDeletes(t, tx, tbl.Location()+"/data/dv-001.puffin", dataPath, 1)
+	assert.Empty(t, rewritten)
+
+	require.NoError(t, tx.NewRowDelta(nil).AddDeletes(dvs...).Commit(t.Context()))
+	tbl, err = tx.Commit(t.Context())
+	require.NoError(t, err)
+
+	bm, err := dv.ReadDV(t.Context(), iceio.LocalFS{}, dvs[0])
+	require.NoError(t, err)
+	assert.Equal(t, []uint64{0, 1}, slices.Collect(bm.Positions()))
+	assert.Equal(t, 1, livePositionDeleteFiles(t, tbl), "the second data file still needs the shared delete file")
+	assert.Equal(t, []int64{3, 5}, idsInTable(t, tbl))
 }
 
 // Why: removing a DV without publishing a superseding DV for the same

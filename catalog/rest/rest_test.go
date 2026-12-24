@@ -23,6 +23,7 @@ import (
 	"crypto/x509"
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -2412,6 +2413,56 @@ func TestOrphanCleanupHonorsEffectiveRESTSnapshotMode(t *testing.T) {
 	}
 }
 
+func TestOrphanCleanupRefreshKeepsRESTFullSnapshotHistory(t *testing.T) {
+	const scheme = "orphan-cleanup-full-test"
+	const location = scheme + "://warehouse/table"
+	const orphan = location + "/data/orphan.parquet"
+
+	metadata, err := table.NewMetadata(tableSchemaSimple, iceberg.UnpartitionedSpec,
+		table.UnsortedSortOrder, location, nil)
+	require.NoError(t, err)
+	response, err := json.Marshal(map[string]any{
+		"metadata-location": location + "/metadata/v1.metadata.json",
+		"metadata":          metadata,
+	})
+	require.NoError(t, err)
+
+	ctx := t.Context()
+	fs := iceio.NewMemFS()
+	require.NoError(t, fs.WriteFile(ctx, orphan, []byte("orphan")))
+	registry := &iceio.Registry{}
+	require.NoError(t, registry.Register(scheme, func(context.Context, *url.URL, map[string]string) (iceio.IO, error) {
+		return fs, nil
+	}))
+
+	loads := 0
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /v1/config", func(w http.ResponseWriter, _ *http.Request) {
+		assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+			"defaults":  iceberg.Properties{"snapshot-loading-mode": "refs"},
+			"endpoints": rest.AllEndpointStrings,
+		}))
+	})
+	mux.HandleFunc("GET /v1/namespaces/db/tables/tbl", func(w http.ResponseWriter, req *http.Request) {
+		loads++
+		assert.Equal(t, "all", req.URL.Query().Get("snapshots"))
+		_, err := w.Write(response)
+		assert.NoError(t, err)
+	})
+	srv := httptest.NewServer(mux)
+	t.Cleanup(srv.Close)
+
+	cat, err := rest.NewCatalog(ctx, "rest", srv.URL, rest.WithIORegistry(registry))
+	require.NoError(t, err)
+	tbl, err := cat.LoadTableWithFullSnapshotHistory(ctx, catalog.ToIdentifier("db", "tbl"))
+	require.NoError(t, err)
+
+	result, err := maintenance.DeleteOrphanFiles(ctx, tbl, maintenance.WithCleanupFilesOlderThan(0))
+	require.NoError(t, err)
+	require.Equal(t, []string{orphan}, result.DeletedFiles)
+	require.Equal(t, 3, loads, "the initial load and both cleanup refreshes request full history")
+}
+
 func (r *RestCatalogSuite) TestRenameTable409() {
 	r.mux.HandleFunc("/v1/tables/rename", func(w http.ResponseWriter, req *http.Request) {
 		if !r.Equal(http.MethodPost, req.Method) {
@@ -4660,6 +4711,179 @@ func (r *RestCatalogSuite) TestCommitTableErrCommitStateUnknown() {
 	}
 }
 
+func lostCommitResponseHandler(mux *http.ServeMux, path string) chan struct{} {
+	applied := make(chan struct{}, 2)
+	mux.HandleFunc(path, func(w http.ResponseWriter, req *http.Request) {
+		_, _ = io.Copy(io.Discard, req.Body)
+		applied <- struct{}{}
+
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			return
+		}
+		conn, _, err := hijacker.Hijack()
+		if err == nil {
+			_ = conn.Close()
+		}
+	})
+
+	return applied
+}
+
+func (r *RestCatalogSuite) TestPreCanceledCommitIsNotUnknown() {
+	cat, err := rest.NewCatalog(context.Background(), "rest", r.srv.URL,
+		rest.WithOAuthToken(TestToken))
+	r.Require().NoError(err)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+
+	r.Run("commit table", func() {
+		_, _, err := cat.CommitTable(ctx, table.Identifier{"db", "tbl"},
+			[]table.Requirement{}, []table.Update{})
+		r.ErrorIs(err, context.Canceled)
+		r.NotErrorIs(err, rest.ErrCommitStateUnknown)
+	})
+	r.Run("update table", func() {
+		_, err := cat.UpdateTable(ctx, table.Identifier{"db", "tbl"},
+			[]table.Requirement{}, []table.Update{})
+		r.ErrorIs(err, context.Canceled)
+		r.NotErrorIs(err, rest.ErrCommitStateUnknown)
+	})
+	r.Run("commit transaction", func() {
+		err := cat.CommitTransaction(ctx, []table.TableCommit{{
+			Identifier:   table.Identifier{"db", "tbl"},
+			Requirements: []table.Requirement{},
+			Updates:      []table.Update{},
+		}})
+		r.ErrorIs(err, context.Canceled)
+		r.NotErrorIs(err, rest.ErrCommitStateUnknown)
+	})
+}
+
+func (r *RestCatalogSuite) TestCommitTableLostResponseIsUnknown() {
+	applied := lostCommitResponseHandler(r.mux, "/v1/namespaces/db/tables/tbl")
+	cat, err := rest.NewCatalog(context.Background(), "rest", r.srv.URL,
+		rest.WithOAuthToken(TestToken))
+	r.Require().NoError(err)
+
+	_, _, err = cat.CommitTable(context.Background(), table.Identifier{"db", "tbl"},
+		[]table.Requirement{}, []table.Update{})
+	r.ErrorIs(err, rest.ErrCommitStateUnknown)
+	r.Equal(1, len(applied), "the client must not resend a commit with an unknown outcome")
+}
+
+func (r *RestCatalogSuite) TestUpdateTableLostResponseIsUnknown() {
+	applied := lostCommitResponseHandler(r.mux, "/v1/namespaces/db/tables/tbl")
+	cat, err := rest.NewCatalog(context.Background(), "rest", r.srv.URL,
+		rest.WithOAuthToken(TestToken))
+	r.Require().NoError(err)
+
+	_, err = cat.UpdateTable(context.Background(), table.Identifier{"db", "tbl"},
+		[]table.Requirement{}, []table.Update{})
+	r.ErrorIs(err, rest.ErrCommitStateUnknown)
+	r.Equal(1, len(applied), "the client must not resend a commit with an unknown outcome")
+}
+
+func (r *RestCatalogSuite) TestCommitTransactionLostResponseIsUnknown() {
+	applied := lostCommitResponseHandler(r.mux, "/v1/transactions/commit")
+	cat, err := rest.NewCatalog(context.Background(), "rest", r.srv.URL,
+		rest.WithOAuthToken(TestToken))
+	r.Require().NoError(err)
+
+	err = cat.CommitTransaction(context.Background(), []table.TableCommit{{
+		Identifier:   table.Identifier{"db", "tbl"},
+		Requirements: []table.Requirement{},
+		Updates:      []table.Update{},
+	}})
+	r.ErrorIs(err, rest.ErrCommitStateUnknown)
+	r.Equal(1, len(applied), "the client must not resend a transaction with an unknown outcome")
+}
+
+func (r *RestCatalogSuite) TestCommitEndpointsClassifyUnreadable200Bodies() {
+	var responseBody []byte
+	requests := make(chan struct{}, 6)
+	writeResponse := func(w http.ResponseWriter, req *http.Request) {
+		requests <- struct{}{}
+		r.Equal(http.MethodPost, req.Method)
+		_, err := io.Copy(io.Discard, req.Body)
+		r.NoError(err)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Content-Length", strconv.Itoa(len(responseBody)))
+		if len(responseBody) > 0 {
+			_, err = w.Write(responseBody)
+			r.NoError(err)
+		}
+	}
+	r.mux.HandleFunc("/v1/namespaces/db/tables/tbl", writeResponse)
+	r.mux.HandleFunc("/v1/transactions/commit", writeResponse)
+
+	cat, err := rest.NewCatalog(context.Background(), "rest", r.srv.URL,
+		rest.WithOAuthToken(TestToken))
+	r.Require().NoError(err)
+	defer cat.Close()
+
+	operations := []struct {
+		name              string
+		allowEmptySuccess bool
+		call              func() error
+	}{
+		{
+			name: "commit table",
+			call: func() error {
+				_, _, err := cat.CommitTable(context.Background(), table.Identifier{"db", "tbl"},
+					[]table.Requirement{}, []table.Update{})
+
+				return err
+			},
+		},
+		{
+			name: "update table",
+			call: func() error {
+				_, err := cat.UpdateTable(context.Background(), table.Identifier{"db", "tbl"},
+					[]table.Requirement{}, []table.Update{})
+
+				return err
+			},
+		},
+		{
+			name:              "commit transaction",
+			allowEmptySuccess: true,
+			call: func() error {
+				return cat.CommitTransaction(context.Background(), []table.TableCommit{{
+					Identifier:   table.Identifier{"db", "tbl"},
+					Requirements: []table.Requirement{},
+					Updates:      []table.Update{},
+				}})
+			},
+		},
+	}
+	responses := []struct {
+		name string
+		body []byte
+	}{
+		{name: "truncated JSON", body: []byte(`{"metadata":`)},
+		{name: "empty body"},
+	}
+
+	for _, operation := range operations {
+		for _, response := range responses {
+			r.Run(operation.name+"/"+response.name, func() {
+				responseBody = response.body
+				err := operation.call()
+				if response.name == "empty body" && operation.allowEmptySuccess {
+					r.NoError(err)
+
+					return
+				}
+				r.ErrorIs(err, rest.ErrCommitStateUnknown)
+			})
+		}
+	}
+
+	r.Len(requests, len(operations)*len(responses))
+}
+
 func (r *RestCatalogSuite) TestCommitTableErrorBodyKeepsCommitStateUnknown() {
 	// A 5xx commit with a well-formed Iceberg error envelope and one whose
 	// body a proxy replaced with invalid JSON must classify the same:
@@ -4843,6 +5067,68 @@ func (r *RestCatalogSuite) TestUpdateTableErrCommitStateUnknown() {
 	}
 }
 
+func (r *RestCatalogSuite) TestUpdateTableClassifiesRejections() {
+	var statusCode int
+	var errType string
+
+	r.mux.HandleFunc("/v1/oauth/tokens", func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"access_token": TestToken, "token_type": "Bearer", "expires_in": 3600,
+		})
+	})
+
+	r.mux.HandleFunc("/v1/namespaces/db/tables/tbl", func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(statusCode)
+		json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]any{
+				"message": http.StatusText(statusCode),
+				"type":    errType,
+				"code":    statusCode,
+			},
+		})
+	})
+
+	cat, err := rest.NewCatalog(context.Background(), "rest", r.srv.URL,
+		rest.WithCredential(TestCreds))
+	r.Require().NoError(err)
+
+	for _, tc := range []struct {
+		status   int
+		errType  string
+		want     []error
+		rejected bool
+	}{
+		{http.StatusBadRequest, "BadRequestException", []error{rest.ErrBadRequest, rest.ErrRESTError}, true},
+		{http.StatusUnauthorized, "NotAuthorizedException", []error{rest.ErrUnauthorized, rest.ErrRESTError}, true},
+		{http.StatusForbidden, "ForbiddenException", []error{rest.ErrForbidden, rest.ErrRESTError}, true},
+		{http.StatusNotFound, "NoSuchTableException", []error{catalog.ErrNoSuchTable}, true},
+		{http.StatusConflict, "CommitFailedException", []error{table.ErrCommitFailed, rest.ErrRESTError}, false},
+		{http.StatusInternalServerError, "CommitStateUnknownException", []error{rest.ErrCommitStateUnknown}, false},
+	} {
+		statusCode, errType = tc.status, tc.errType
+		r.Run(strconv.Itoa(tc.status), func() {
+			_, err := cat.UpdateTable(context.Background(),
+				table.Identifier{"db", "tbl"},
+				[]table.Requirement{},
+				[]table.Update{},
+			)
+			r.Require().Error(err)
+			for _, want := range tc.want {
+				r.ErrorIs(err, want)
+			}
+			if tc.rejected {
+				r.ErrorIs(err, table.ErrCommitRejected,
+					"%d should map to ErrCommitRejected, got: %v", tc.status, err)
+				r.NotErrorIs(err, rest.ErrCommitStateUnknown)
+			} else {
+				r.NotErrorIs(err, table.ErrCommitRejected)
+			}
+		})
+	}
+}
+
 func (r *RestCatalogSuite) TestCommitTransactionSuccess() {
 	r.mux.HandleFunc("/v1/oauth/tokens", func(w http.ResponseWriter, req *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -4984,6 +5270,56 @@ func (r *RestCatalogSuite) TestCommitTransactionNotFound() {
 		{Identifier: table.Identifier{"db", "missing"}, Requirements: []table.Requirement{}, Updates: []table.Update{}},
 	})
 	r.ErrorIs(err, catalog.ErrNoSuchTable)
+}
+
+func (r *RestCatalogSuite) TestCommitTransactionRejectedStatuses() {
+	var statusCode int
+	var errType string
+
+	r.mux.HandleFunc("/v1/oauth/tokens", func(w http.ResponseWriter, req *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"access_token": TestToken, "token_type": "Bearer", "expires_in": 3600,
+		})
+	})
+
+	r.mux.HandleFunc("/v1/transactions/commit", func(w http.ResponseWriter, req *http.Request) {
+		w.WriteHeader(statusCode)
+		json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]any{
+				"message": http.StatusText(statusCode),
+				"type":    errType,
+				"code":    statusCode,
+			},
+		})
+	})
+
+	cat, err := rest.NewCatalog(context.Background(), "rest", r.srv.URL,
+		rest.WithCredential(TestCreds))
+	r.Require().NoError(err)
+
+	for _, tc := range []struct {
+		status  int
+		errType string
+		want    error
+	}{
+		{http.StatusBadRequest, "BadRequestException", rest.ErrBadRequest},
+		{http.StatusUnauthorized, "NotAuthorizedException", rest.ErrUnauthorized},
+		{http.StatusForbidden, "ForbiddenException", rest.ErrForbidden},
+		{http.StatusNotFound, "NoSuchTableException", catalog.ErrNoSuchTable},
+	} {
+		statusCode, errType = tc.status, tc.errType
+		r.Run(strconv.Itoa(tc.status), func() {
+			err := cat.CommitTransaction(context.Background(), []table.TableCommit{
+				{Identifier: table.Identifier{"db", "t1"}, Requirements: []table.Requirement{}, Updates: []table.Update{}},
+			})
+			r.Require().Error(err)
+			r.ErrorIs(err, tc.want)
+			r.ErrorIs(err, table.ErrCommitRejected,
+				"%d should map to ErrCommitRejected, got: %v", tc.status, err)
+			r.NotErrorIs(err, rest.ErrCommitStateUnknown)
+		})
+	}
 }
 
 func (r *RestCatalogSuite) TestCommitTransactionErrCommitStateUnknown() {

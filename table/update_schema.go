@@ -162,20 +162,23 @@ func NewUpdateSchema(txn *Transaction, caseSensitive bool, allowIncompatibleChan
 
 		return u
 	}
+	txn.mx.Lock()
 	meta, err := txn.txnMeta()
+	if err == nil {
+		// Seed from the larger of metadata's last-column-id and the highest
+		// field id in any schema, including historical ones. Per the Iceberg
+		// spec, last-column-id is a monotonic counter that preserves ids across
+		// schema evolution (including deletions), but it may be stale in
+		// metadata written by other tools. Taking the max ensures newly-allocated
+		// ids never collide with ids in the current or historical schemas.
+		u.lastColumnID = columnIDFloor(meta.LastColumnID(), meta.schemaList)
+	}
+	txn.mx.Unlock()
 	if err != nil {
 		u.err = err
 
 		return u
 	}
-
-	// Seed from the larger of metadata's last-column-id and the highest
-	// field id in any schema, including historical ones. Per the Iceberg
-	// spec, last-column-id is a monotonic counter that preserves ids across
-	// schema evolution (including deletions), but it may be stale in
-	// metadata written by other tools. Taking the max ensures newly-allocated
-	// ids never collide with ids in the current or historical schemas.
-	u.lastColumnID = columnIDFloor(meta.LastColumnID(), meta.schemaList)
 
 	for _, opt := range opts {
 		opt(u)
@@ -188,12 +191,15 @@ func (u *UpdateSchema) init() error {
 	if u.err != nil {
 		return u.err
 	}
+	u.txn.mx.Lock()
 	meta, err := u.txn.txnMeta()
+	if err == nil {
+		u.schema = meta.CurrentSchema()
+	}
+	u.txn.mx.Unlock()
 	if err != nil {
 		return err
 	}
-
-	u.schema = meta.CurrentSchema()
 	if u.schema == nil {
 		return errors.New("current schema is nil")
 	}
@@ -315,6 +321,18 @@ func (u *UpdateSchema) findParentID(fieldID int) int {
 	return parentID
 }
 
+// isInside reports whether the field with ID fieldID is ancestorID itself or
+// is nested anywhere inside it.
+func (u *UpdateSchema) isInside(fieldID, ancestorID int) bool {
+	for id := fieldID; id != TableRootID; id = u.findParentID(id) {
+		if id == ancestorID {
+			return true
+		}
+	}
+
+	return false
+}
+
 // nameTaken reports whether the struct with the given parent ID already has a
 // column called name, or will have one after this update. selfID is the column
 // being renamed, which may keep its own name with different case, or
@@ -363,6 +381,16 @@ func (u *UpdateSchema) sameName(a, b string) bool {
 	return strings.EqualFold(a, b)
 }
 
+// recordAddedField stages field as a new column under parentID and records its
+// name and parent, so later operations in the same update can find it.
+func (u *UpdateSchema) recordAddedField(parentID int, fullName string, field iceberg.NestedField) {
+	u.adds[parentID] = append(u.adds[parentID], field)
+	u.addedNameToID[u.addedNameKey(fullName)] = field.ID
+	if parentID != TableRootID {
+		u.parentID[field.ID] = parentID
+	}
+}
+
 func (u *UpdateSchema) AddColumn(path []string, fieldType iceberg.Type, doc string, required bool, defaultValue iceberg.Literal) *UpdateSchema {
 	u.ops = append(u.ops, func() error {
 		return u.addColumn(path, fieldType, doc, required, defaultValue)
@@ -379,19 +407,20 @@ func (u *UpdateSchema) addColumn(path []string, fieldType iceberg.Type, doc stri
 	fullName := strings.Join(path, ".")
 
 	switch t := fieldType.(type) {
-	case *iceberg.ListType, *iceberg.MapType, *iceberg.StructType:
+	case iceberg.ListType, iceberg.MapType, iceberg.StructType, iceberg.VariantType, *iceberg.VariantType:
 		if defaultValue != nil {
-			return fmt.Errorf("default values are not supported for %s", t.String())
+			return fmt.Errorf("default values are not supported for %s", t)
 		}
 	case iceberg.PrimitiveType:
-		if required && defaultValue == nil && !u.allowIncompatibleChanges {
-			return fmt.Errorf("required field %s has no default value", fullName)
-		}
 		if defaultValue != nil && !defaultTypeMatches(defaultValue.Type(), t) {
 			return fmt.Errorf("default value type mismatch: %s != %s", defaultValue.Type(), t)
 		}
 	default:
 		return fmt.Errorf("invalid field type: %T", t)
+	}
+
+	if required && defaultValue == nil && !u.allowIncompatibleChanges {
+		return fmt.Errorf("required field %s has no default value", fullName)
 	}
 
 	parent := path[:len(path)-1]
@@ -405,15 +434,15 @@ func (u *UpdateSchema) addColumn(path []string, fieldType iceberg.Type, doc stri
 		}
 
 		switch parentType := parentField.Type.(type) {
-		case *iceberg.ListType:
+		case iceberg.ListType:
 			f := parentType.ElementField()
 			parentField = f
-		case *iceberg.MapType:
+		case iceberg.MapType:
 			f := parentType.ValueField()
 			parentField = f
 		}
 
-		if _, ok := parentField.Type.(*iceberg.StructType); !ok {
+		if _, ok := parentField.Type.(iceberg.StructType); !ok {
 			return fmt.Errorf("cannot add field to non-struct type: %s", parentFullPath)
 		}
 
@@ -444,8 +473,7 @@ func (u *UpdateSchema) addColumn(path []string, fieldType iceberg.Type, doc stri
 	if err != nil {
 		return fmt.Errorf("failed to assign field id: %w", err)
 	}
-	u.adds[parentID] = append(u.adds[parentID], sch.Field(0))
-	u.addedNameToID[u.addedNameKey(fullName)] = sch.Field(0).ID
+	u.recordAddedField(parentID, fullName, sch.Field(0))
 
 	return nil
 }
@@ -465,8 +493,10 @@ func (u *UpdateSchema) deleteColumn(path []string) error {
 		return fmt.Errorf("field not found: %s", fullName)
 	}
 
-	if _, ok := u.adds[field.ID]; ok {
-		return fmt.Errorf("field that has additions cannot be deleted: %s", fullName)
+	for parentID := range u.adds {
+		if u.isInside(parentID, field.ID) {
+			return fmt.Errorf("field that has additions cannot be deleted: %s", fullName)
+		}
 	}
 
 	// u.updates is keyed by parent ID, then by the field's own ID, so a
@@ -864,19 +894,19 @@ func (u *UpdateSchema) unionField(path []string, newField iceberg.NestedField) e
 	}
 
 	switch t := newField.Type.(type) {
-	case *iceberg.StructType:
+	case iceberg.StructType:
 		for _, child := range t.Fields() {
 			if err := u.unionField(childPath(path, child.Name), child); err != nil {
 				return err
 			}
 		}
-	case *iceberg.ListType:
+	case iceberg.ListType:
 		if err := u.unionField(childPath(path, "element"), t.ElementField()); err != nil {
 			return err
 		}
-	case *iceberg.MapType:
+	case iceberg.MapType:
 		// Map keys are immutable; reject any key change up front
-		existingMap, ok := existing.Type.(*iceberg.MapType)
+		existingMap, ok := existing.Type.(iceberg.MapType)
 		if !ok {
 			return fmt.Errorf("cannot change field to map: %s", strings.Join(path, "."))
 		}
@@ -914,13 +944,13 @@ func (u *UpdateSchema) unionAddColumn(path []string, newField iceberg.NestedFiel
 		}
 
 		switch parentType := parentField.Type.(type) {
-		case *iceberg.ListType:
+		case iceberg.ListType:
 			parentField = parentType.ElementField()
-		case *iceberg.MapType:
+		case iceberg.MapType:
 			parentField = parentType.ValueField()
 		}
 
-		if _, ok := parentField.Type.(*iceberg.StructType); !ok {
+		if _, ok := parentField.Type.(iceberg.StructType); !ok {
 			return fmt.Errorf("cannot add field to non-struct type: %s", parentFullPath)
 		}
 
@@ -952,8 +982,7 @@ func (u *UpdateSchema) unionAddColumn(path []string, newField iceberg.NestedFiel
 	if err != nil {
 		return fmt.Errorf("failed to assign field id: %w", err)
 	}
-	u.adds[parentID] = append(u.adds[parentID], sch.Field(0))
-	u.addedNameToID[u.addedNameKey(fullName)] = sch.Field(0).ID
+	u.recordAddedField(parentID, fullName, sch.Field(0))
 
 	return nil
 }
@@ -1030,15 +1059,15 @@ func (u *UpdateSchema) setWriteDefault(existing iceberg.NestedField, fieldType i
 
 func validateNestedDefaults(t iceberg.Type) error {
 	switch typ := t.(type) {
-	case *iceberg.StructType:
+	case iceberg.StructType:
 		for _, f := range typ.Fields() {
 			if err := validateFieldDefaults(f); err != nil {
 				return err
 			}
 		}
-	case *iceberg.ListType:
+	case iceberg.ListType:
 		return validateFieldDefaults(typ.ElementField())
-	case *iceberg.MapType:
+	case iceberg.MapType:
 		if err := validateFieldDefaults(typ.KeyField()); err != nil {
 			return err
 		}
@@ -1051,7 +1080,7 @@ func validateNestedDefaults(t iceberg.Type) error {
 
 func validateFieldDefaults(f iceberg.NestedField) error {
 	switch f.Type.(type) {
-	case *iceberg.StructType, *iceberg.ListType, *iceberg.MapType:
+	case iceberg.StructType, iceberg.ListType, iceberg.MapType:
 		if err := validateComplexDefault(f); err != nil {
 			return err
 		}
@@ -1164,16 +1193,16 @@ func isIgnorableTypeUpdate(existingType, newType iceberg.Type) bool {
 	}
 
 	switch existingType.(type) {
-	case *iceberg.StructType:
-		_, ok := newType.(*iceberg.StructType)
+	case iceberg.StructType:
+		_, ok := newType.(iceberg.StructType)
 
 		return ok
-	case *iceberg.ListType:
-		_, ok := newType.(*iceberg.ListType)
+	case iceberg.ListType:
+		_, ok := newType.(iceberg.ListType)
 
 		return ok
-	case *iceberg.MapType:
-		_, ok := newType.(*iceberg.MapType)
+	case iceberg.MapType:
+		_, ok := newType.(iceberg.MapType)
 
 		return ok
 	}
@@ -1191,7 +1220,12 @@ func (u *UpdateSchema) BuildUpdates() ([]Update, []Requirement, error) {
 		return nil, nil, err
 	}
 
+	u.txn.mx.Lock()
 	meta, err := u.txn.txnMeta()
+	if err == nil {
+		meta = meta.clone()
+	}
+	u.txn.mx.Unlock()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -1215,7 +1249,9 @@ func (u *UpdateSchema) BuildUpdates() ([]Update, []Requirement, error) {
 			// base. Skipped when the stored last-column-id is below the
 			// schema history: the catalog and the transaction then disagree
 			// on the counter and every commit would fail.
+			u.txn.mx.Lock()
 			base := u.txn.tbl.Metadata()
+			u.txn.mx.Unlock()
 			if base.LastColumnID() == columnIDFloor(base.LastColumnID(), base.Schemas()) {
 				requirements = append(requirements, AssertLastAssignedFieldID(base.LastColumnID()))
 			}
@@ -1361,7 +1397,7 @@ func (u *UpdateSchema) Apply() (*iceberg.Schema, error) {
 	}
 
 	identifierFieldIDs := make([]int, 0)
-	newSchema := iceberg.NewSchema(0, st.(*iceberg.StructType).Fields()...)
+	newSchema := iceberg.NewSchema(0, st.(iceberg.StructType).Fields()...)
 	for name := range u.identifierFieldNames {
 		// As in Java, check the identifier fields against the original schema
 		// first, so deleting one (or a struct that contains one) is reported as
@@ -1390,19 +1426,22 @@ func (u *UpdateSchema) Apply() (*iceberg.Schema, error) {
 	// an unsorted slice would make otherwise-identical schemas compare unequal at random.
 	slices.Sort(identifierFieldIDs)
 
+	u.txn.mx.Lock()
 	meta, err := u.txn.txnMeta()
 	if err != nil {
+		u.txn.mx.Unlock()
+
 		return nil, err
 	}
-
 	nextSchemaID := 1
 	if len(meta.schemaList) > 0 {
 		nextSchemaID = 1 + slices.MaxFunc(meta.schemaList, func(a, b *iceberg.Schema) int {
 			return a.ID - b.ID
 		}).ID
 	}
+	u.txn.mx.Unlock()
 
-	return iceberg.NewSchemaWithIdentifiers(nextSchemaID, identifierFieldIDs, st.(*iceberg.StructType).Fields()...), nil
+	return iceberg.NewSchemaWithIdentifiers(nextSchemaID, identifierFieldIDs, st.(iceberg.StructType).Fields()...), nil
 }
 
 func (u *UpdateSchema) Commit() error {
@@ -1433,7 +1472,7 @@ func (a *applyChanges) Schema(schema *iceberg.Schema, structResult iceberg.Type)
 	moves := a.moves[TableRootID]
 
 	if len(added) > 0 || len(moves) > 0 {
-		if newFields := addAndMoveFields(structResult.(*iceberg.StructType).Fields(), added, moves); newFields != nil {
+		if newFields := addAndMoveFields(structResult.(iceberg.StructType).Fields(), added, moves); newFields != nil {
 			return iceberg.NewStructType(newFields...)
 		}
 	}
@@ -1489,7 +1528,7 @@ func (a *applyChanges) Struct(structType iceberg.StructType, fieldResults []iceb
 		return iceberg.NewStructType(newFields...)
 	}
 
-	return &structType
+	return structType
 }
 
 func (a *applyChanges) Field(field iceberg.NestedField, fieldResult iceberg.Type) iceberg.Type {
@@ -1501,7 +1540,7 @@ func (a *applyChanges) Field(field iceberg.NestedField, fieldResult iceberg.Type
 		return update.Type
 	}
 
-	st, ok := fieldResult.(*iceberg.StructType)
+	st, ok := fieldResult.(iceberg.StructType)
 	if !ok {
 		return fieldResult
 	}

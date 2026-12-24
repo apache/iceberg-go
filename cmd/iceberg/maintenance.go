@@ -51,6 +51,12 @@ type PartitionStatsCmd struct {
 	All        bool   `arg:"--all" help:"show partition statistics for all snapshots"`
 }
 
+type ComputeStatsCmd struct {
+	TableID    string   `arg:"positional,required" help:"full path to a table"`
+	SnapshotID *int64   `arg:"--snapshot-id" help:"snapshot to analyze (defaults to current)"`
+	Columns    []string `arg:"--column,separate" help:"top-level column to analyze; repeatable (defaults to all primitive columns except geospatial and unknown types); replaces any statistics already registered for the snapshot"`
+}
+
 type ExpireSnapshotsCmd struct {
 	TableID    string `arg:"positional,required" help:"full path to a table"`
 	OlderThan  string `arg:"--older-than" help:"expire snapshots older than duration (e.g. 7d, 168h)"`
@@ -65,6 +71,13 @@ type CleanOrphanFilesCmd struct {
 	DryRun    bool   `arg:"--dry-run" help:"list orphan files without deleting"`
 	Yes       bool   `arg:"--yes" help:"skip confirmation prompt"`
 	Location  string `arg:"--location" help:"override location to scan for orphan files"`
+}
+
+type DanglingDeletesCmd struct {
+	TableID string `arg:"positional,required" help:"full path to a table"`
+	Branch  string `arg:"--branch" help:"branch to clean (default main)"`
+	DryRun  bool   `arg:"--dry-run" help:"list dangling delete files without removing them"`
+	Yes     bool   `arg:"--yes" help:"skip confirmation prompt"`
 }
 
 type UpgradeCmd struct {
@@ -192,6 +205,20 @@ type CleanOrphanFilesResult struct {
 type OrphanFileEntry struct {
 	Path      string `json:"path"`
 	SizeBytes int64  `json:"size_bytes"`
+}
+
+type RemoveDanglingDeletesResult struct {
+	DryRun              bool                 `json:"dry_run"`
+	Table               string               `json:"table"`
+	Branch              string               `json:"branch"`
+	DanglingDeleteCount int                  `json:"dangling_delete_count"`
+	DanglingDeleteFiles []DanglingDeleteFile `json:"dangling_delete_files"`
+}
+
+type DanglingDeleteFile struct {
+	Path               string `json:"path"`
+	Content            string `json:"content"`
+	ReferencedDataFile string `json:"referenced_data_file,omitempty"`
 }
 
 type UpgradeResult struct {

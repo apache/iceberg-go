@@ -323,6 +323,10 @@ SDK default credential chain.
 | `dynamodb.endpoint` | Optional endpoint, including DynamoDB Local. |
 | `client.region` | AWS region override. |
 
+`NewCatalog` accepts `WithClientOptions` to configure the AWS SDK DynamoDB
+client and `WithIORegistry(registry *io.Registry)` to use a catalog-scoped
+FileIO registry.
+
 Use separate backing tables for separate logical catalogs. See the
 [DynamoDB catalog guide](https://github.com/apache/iceberg-go/blob/main/catalog/dynamodb/README.md)
 for namespace rules and coordination with other Iceberg clients.
@@ -456,7 +460,7 @@ Tuning properties:
 | `adls.connection-string.<account-name>` (prefix `io.ADLSConnectionStringPrefix`) | Per-account connection string. |
 | `adls.token` (`io.ADLSToken`) | Static Azure Storage access token, without the `Bearer ` prefix. Subject to the precedence above; not refreshed. |
 | `adls.client-id` (`io.ADLSClientID`) | Client ID of a user-assigned managed identity. Used only when the explicit managed-identity authentication path is selected. |
-| `adls.endpoint` (`io.ADLSEndpoint`) | Storage domain (e.g. `blob.core.windows.net`). |
+| `adls.endpoint` (`io.ADLSEndpoint`) | Storage domain (e.g. `blob.core.windows.net`). When unset, the domain comes from the location if it's a known Azure storage domain (including OneLake), otherwise `blob.core.windows.net`. |
 | `adls.protocol` (`io.ADLSProtocol`) | `http` or `https`. |
 | `adls.auth.managed-identity.enabled` (`io.ADLSManagedIdentityEnabled`) | Set to exactly `"true"` to use `ManagedIdentityCredential` directly, subject to the precedence above. |
 
@@ -534,13 +538,16 @@ fs, err := registry.LoadFS(ctx, props, "myfs://bucket/key")
 
 `io.NewRegistry()` copies schemes already registered globally (including blank-imported cloud backends) but keeps later registrations independent. `registry.Clone()` makes an isolated copy of another registry. `registry.Names()` lists the schemes registered in that instance. `registry.LoadFSFunc()` is the lazy factory equivalent. Global `io.LoadFS()` and `io.LoadFSFunc()` continue using the default registry.
 
-Pass the catalog's `WithIORegistry(registry)` option to `NewCatalog` in
-Glue, Hadoop, Hive, REST, or SQL. For direct view metadata creation or
-writes, pass `view.WithIORegistry(registry)` to the view helper.
+Pass `catalog.WithIORegistry(registry)` to `catalog.Load` or
+`(*catalog.Registry).Load` for any built-in catalog, or pass each catalog's
+`WithIORegistry(registry)` option directly to `NewCatalog` in DynamoDB, Glue,
+Hadoop, Hive, REST, or SQL. View metadata helpers accept
+`view.WithIORegistry(registry)`.
+
 Omitting the option or passing nil uses the global registry. An empty
-non-nil registry has no registered schemes. A catalog-scoped registry does
-not affect `catalog.Load`, which uses the global registry with the built-in
-catalog registrars.
+non-nil registry has no registered schemes. A custom factory must implement
+`catalog.IORegistryRegistrar` to receive a non-nil scoped registry. Otherwise the
+loader returns an error wrapping `iceberg.ErrNotImplemented`.
 
 The catalog holds the supplied registry, so registering or unregistering a
 scheme affects future FileIO resolutions. Hadoop opens its warehouse
@@ -578,6 +585,10 @@ func init() {
 
 After registration, `catalog.Load(ctx, "default", iceberg.Properties{"type": "mycatalog", ...})` will route to the factory. Custom catalogs must implement `Close() error` to satisfy `catalog.Catalog`, and callers must close them when finished. Built-in types: `rest`, `hive`, `glue`, `sql`, `hadoop`, `dynamodb`.
 
+To opt in to `catalog.WithIORegistry`, implement `catalog.IORegistryRegistrar` or
+register a `catalog.IORegistryRegistrarFunc`. Other factories return an error
+wrapping `iceberg.ErrNotImplemented` when called with a non-nil FileIO registry.
+
 `catalog.GetRegisteredCatalogs()` returns the current list; `catalog.Unregister(catalogType)` removes one.
 
 ### LocationProvider
@@ -592,7 +603,8 @@ Property key constants are in [`table/properties.go`](https://github.com/apache/
 
 | Key | Default | Description |
 |---|---|---|
-| `write.format.default` | `parquet` | File format used when writing data files. Read in `table/writer.go` and `table/rolling_data_writer.go`. |
+| `write.format.default` | `parquet` | File format used when writing data files, and the fallback for delete files when `write.delete.format.default` is unset. Only `parquet` can be written; `avro` and `orc` fail with `iceberg.ErrNotImplemented`, and unknown values also fail. Read in `table/writer.go`. |
+| `write.delete.format.default` | unset, falls back to `write.format.default` | File format used when writing equality deletes and v2 position deletes. Only `parquet` can be written; `avro` and `orc` fail with `iceberg.ErrNotImplemented`; unknown values also fail. v3 deletion vectors are always Puffin. Read in `table/writer.go`. |
 | `write.target-file-size-bytes` | `536870912` (512 MB) | Target size for newly written data files. Read in `table/arrow_utils.go`. |
 | `write.delete.target-file-size-bytes` | `67108864` (64 MB) | Target size for equality-delete and v2 position-delete files where file rolling applies. Read in `table/equality_delete_writer.go` and `table/arrow_utils.go`. |
 
@@ -761,5 +773,9 @@ settings, while position deletes always retain full `file_path` and `pos` bounds
 | `read.parquet.batch-size` | Arrow record-batch size used by the Parquet reader. |
 | `read.parquet.max-compressed-page-size-bytes` | Maximum compressed page body. Default: 64 MiB. |
 | `read.parquet.max-uncompressed-page-size-bytes` | Maximum uncompressed page body. Default: 256 MiB. |
+| `read.parquet.page-streaming-enabled` | Decode eligible PLAIN data pages larger than 1 MiB incrementally instead of materializing the whole uncompressed page. Default: `false`. |
+| `read.parquet.buffered-stream-enabled` | Read column chunks incrementally through a buffered stream instead of reading the whole chunk into memory at once. On object stores this issues one range request per buffer refill; use a MiB-sized `read.parquet.buffer-size-bytes` to avoid high request counts. Default: `false`. |
+| `read.parquet.buffer-size-bytes` | Initial read buffer size in bytes when `read.parquet.buffered-stream-enabled` is `true`. Default: 16 KiB (`16384`). |
+| `read.parquet.pre-alloc-binary-data` | Pre-allocate binary and string builder data buffers per batch using column chunk metadata. Default: `false`. |
 
-The page limits are Go-specific reader settings; Iceberg Java ignores them. Explicit values must be integers from `1` to `2147483647`, the largest size representable in a Parquet page header. Table properties apply to scans, deletes, delete-file inspection and maintenance. A scan can override them through `table.WithOptions` without changing saved metadata. Compressed and uncompressed limits are independent; raising one does not raise the other.
+These settings (except `read.parquet.batch-size`) are Go-specific Parquet reader settings; Iceberg Java ignores them. Integer size properties must be between `1` and `2147483647`, and boolean properties accept `true`, `false`, `1`, `0`, `t`, `f`, `T`, `F`, `TRUE`, `FALSE`, `True`, or `False` (other values fail validation). Table properties apply to scans, deletes, delete-file inspection and maintenance; a scan can override them through `table.WithOptions` without changing saved metadata. Compressed and uncompressed page limits are independent; raising one does not raise the other. `read.parquet.buffered-stream-enabled` defaults to `false` so object-store reads issue one range request per column chunk unless opted in, and `read.parquet.buffer-size-bytes` sizes the stream read buffer when enabled.

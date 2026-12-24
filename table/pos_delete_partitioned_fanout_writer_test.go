@@ -406,6 +406,46 @@ func TestPositionDeletePartitionedFanoutWriterRoutesPartitionsIndependently(t *t
 	assert.Equal(t, int64(1), byPart[2].Count(), "id=2 delete file must contain only the one row targeting pathB")
 }
 
+func TestPositionDeletePartitionedFanoutWriterKeepsNullApartFromNullString(t *testing.T) {
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "cat", Type: iceberg.PrimitiveTypes.String})
+	spec := iceberg.NewPartitionSpec(iceberg.PartitionField{
+		SourceIDs: []int{1}, FieldID: 1000, Name: "cat", Transform: iceberg.IdentityTransform{},
+	})
+	meta, err := NewMetadata(schema, &spec, UnsortedSortOrder, t.TempDir(), iceberg.Properties{PropertyFormatVersion: "2"})
+	require.NoError(t, err)
+	builder, err := MetadataBuilderFromBase(meta, "")
+	require.NoError(t, err)
+
+	writeUUID := uuid.New()
+	factory, err := newWriterFactory(t.TempDir(), recordWritingArgs{
+		fs:        &io.LocalFS{},
+		sc:        PositionalDeleteArrowSchema,
+		writeUUID: &writeUUID,
+		counter:   internal.Counter(0),
+	}, builder, iceberg.PositionalDeleteSchema, 1024*1024,
+		withContentType(iceberg.EntryContentPosDeletes),
+		withFactoryFileSchema(iceberg.PositionalDeleteSchema))
+	require.NoError(t, err)
+	writer := newPositionDeletePartitionedFanoutWriter(meta, map[string]partitionContext{
+		"null.parquet":   {partitionData: map[int]any{1000: nil}},
+		"string.parquet": {partitionData: map[int]any{1000: "null"}},
+	}, nil, factory)
+
+	output := make(chan iceberg.DataFile, 2)
+	for _, path := range []string{"null.parquet", "string.parquet"} {
+		batch := mustLoadRecordBatchFromJSON(PositionalDeleteArrowSchema, fmt.Sprintf(`[{"file_path": %q, "pos": 0}]`, path))
+		require.NoError(t, writer.processBatch(t.Context(), t.Context(), batch, output))
+	}
+	require.NoError(t, factory.closeAll())
+	close(output)
+
+	var partitions []any
+	for file := range output {
+		partitions = append(partitions, file.Partition()[1000])
+	}
+	assert.ElementsMatch(t, []any{nil, "null"}, partitions)
+}
+
 func TestPositionDeletePartitionedFanoutWriterReportsFailedUploadAfterWriterLeftFactory(t *testing.T) {
 	metadataBuilder := newPositionDeletePartitionedMetadata(t, 2)
 	latestMeta, err := metadataBuilder.Build()

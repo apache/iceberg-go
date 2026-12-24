@@ -18,12 +18,10 @@
 package table
 
 import (
-	"cmp"
 	"context"
 	"errors"
 	"fmt"
 	"iter"
-	"slices"
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/iceberg-go"
@@ -106,15 +104,7 @@ func clusteredPartitionedWrite(
 			}
 		}()
 
-		takeFn := partitionBatchByKey(ctx)
-
-		processPart := func(rec arrow.RecordBatch, part *partitionInfo) error {
-			subBatch, err := takeFn(rec, part.rows)
-			if err != nil {
-				return err
-			}
-			defer subBatch.Release()
-
+		writePart := func(subBatch arrow.RecordBatch, part *partitionInfo) error {
 			if currentWriter == nil || !partitionRecordsEqual(currentRec, part.partitionRec) {
 				if err := closeCurrentWriter(); err != nil {
 					return err
@@ -146,43 +136,17 @@ func clusteredPartitionedWrite(
 				return
 			}
 
-			if extractionPlan == nil {
-				extractionPlan, err = newPartitionExtractionPlan(spec, schema, rec.Schema())
-				if err != nil {
-					fail(err)
-
-					return
-				}
-			}
-
-			partitions, err := extractionPlan.getRecordPartitions(rec)
+			extractionPlan, err = partitionPlanForSchema(extractionPlan, spec, schema, rec.Schema())
 			if err != nil {
 				fail(err)
 
 				return
 			}
 
-			// Process partitions in input row order so the revisit
-			// check is deterministic; getRecordPartitions returns
-			// them in arbitrary (Go map iteration) order.
-			slices.SortFunc(partitions, func(a, b *partitionInfo) int {
-				return cmp.Compare(a.rows[0], b.rows[0])
-			})
+			if err := extractionPlan.forEachPartition(ctx, rec, writePart); err != nil {
+				fail(err)
 
-			for _, part := range partitions {
-				select {
-				case <-ctx.Done():
-					fail(context.Cause(ctx))
-
-					return
-				default:
-				}
-
-				if err := processPart(rec, part); err != nil {
-					fail(err)
-
-					return
-				}
+				return
 			}
 		}
 

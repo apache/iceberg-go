@@ -53,11 +53,17 @@ func TestDecideDeadPositionDeletes(t *testing.T) {
 		partitionKey: "2:y",
 		seq:          5,
 	}
+	partitionWithEqualSurvivor := positionDeleteCandidate{
+		df:           newDelete("del-p-equal.parquet"),
+		partitionKey: "3:z",
+		seq:          5,
+	}
 
 	// "1:x" has a survivor at seq 3 (<= 5), so the delete still applies.
 	// "2:y" has a survivor at seq 8 (> 5), so the delete predates it.
+	// "3:z" has a survivor at seq 5 (= 5), so the delete still applies.
 	// "0:_" has no survivor.
-	minSurvivorSeq := map[string]int64{"1:x": 3, "2:y": 8}
+	minSurvivorSeq := map[string]int64{"1:x": 3, "2:y": 8, "3:z": 5}
 
 	dead := decideDeadPositionDeletes(
 		[]positionDeleteCandidate{
@@ -66,6 +72,7 @@ func TestDecideDeadPositionDeletes(t *testing.T) {
 			partitionCovered,
 			partitionWithOlderSurvivor,
 			partitionWithNewerSurvivor,
+			partitionWithEqualSurvivor,
 		},
 		rewritten,
 		minSurvivorSeq,

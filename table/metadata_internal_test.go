@@ -30,6 +30,7 @@ import (
 	"testing"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/puffin"
 	"github.com/davecgh/go-spew/spew"
@@ -38,6 +39,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// The internal package keeps its own copy of the codec names, because it cannot
+// import this package.
+func TestMetadataCompressionCodecMatchesTableConstants(t *testing.T) {
+	require.Equal(t, MetadataCompressionCodecGzip, internal.MetadataCompressionCodec("x.gz.metadata.json"))
+	require.Equal(t, MetadataCompressionCodecZstd, internal.MetadataCompressionCodec("x.zstd.metadata.json"))
+}
 
 func TestSnapshotIDFromUUIDClearsSignBit(t *testing.T) {
 	for _, id := range []uuid.UUID{
@@ -196,7 +204,7 @@ const ExampleTableMetadataV1 = `{
 	"partition-spec": [{"name": "x", "transform": "identity", "source-id": 1, "field-id": 1000}],
 	"properties": {},
 	"current-snapshot-id": -1,
-	"snapshots": [{"snapshot-id": 1925, "timestamp-ms": 1602638573822}]
+	"snapshots": [{"snapshot-id": 1925, "timestamp-ms": 1602638573822, "manifests": []}]
 }`
 
 func TestMetadataV1Parsing(t *testing.T) {
@@ -277,6 +285,38 @@ func TestMetadataV2Parsing(t *testing.T) {
 	assert.Equal(t, data.SnapshotList[1], *meta.CurrentSnapshot())
 	assert.Equal(t, data.SnapshotList[0], *meta.SnapshotByName("test"))
 	assert.EqualValues(t, "134217728", meta.Properties()["read.split.target.size"])
+}
+
+func TestMetadataV3RejectsRequiredUnknownField(t *testing.T) {
+	const field = `{"id": 3, "name": "z", "required": true, "type": "long"}`
+	const requiredUnknown = `{"id": 3, "name": "z", "required": true, "type": "unknown"}`
+	data := strings.Replace(ExampleTableMetadataV3, field, requiredUnknown, 1)
+	require.NotEqual(t, ExampleTableMetadataV3, data)
+
+	_, err := ParseMetadataBytes([]byte(data))
+	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+	require.ErrorContains(t, err, `unknown type field "z"`)
+}
+
+func TestMetadataV3RejectsInvalidHistoricalUnknownField(t *testing.T) {
+	const historical = `{"id": 1, "name": "x", "required": true, "type": "long"}`
+	for _, tt := range []struct {
+		name  string
+		field string
+		want  string
+	}{
+		{"required", `{"id": 1, "name": "x", "required": true, "type": "unknown"}`, "must be optional"},
+		{"initial default", `{"id": 1, "name": "x", "required": false, "type": "unknown", "initial-default": "value"}`, "must have null initial-default"},
+		{"write default", `{"id": 1, "name": "x", "required": false, "type": "unknown", "write-default": "value"}`, "must have null write-default"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			data := strings.Replace(ExampleTableMetadataV3, historical, tt.field, 1)
+			require.NotEqual(t, ExampleTableMetadataV3, data)
+			_, err := ParseMetadataBytes([]byte(data))
+			require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+			require.ErrorContains(t, err, tt.want)
+		})
+	}
 }
 
 func TestMetadataV3Parsing(t *testing.T) {
@@ -756,6 +796,56 @@ func TestMetadataEqualsIncludesStatistics(t *testing.T) {
 	assert.False(t, base.Equals(&clone))
 }
 
+func TestMetadataEqualsNilGuards(t *testing.T) {
+	t.Run("typed nil metadata", func(t *testing.T) {
+		var (
+			nilV1 *metadataV1
+			nilV2 *metadataV2
+			nilV3 *metadataV3
+		)
+
+		cases := []struct {
+			name    string
+			nilMeta Metadata
+			nonNil  Metadata
+		}{
+			{name: "v1", nilMeta: nilV1, nonNil: &metadataV1{}},
+			{name: "v2", nilMeta: nilV2, nonNil: &metadataV2{}},
+			{name: "v3", nilMeta: nilV3, nonNil: &metadataV3{}},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				assert.True(t, tc.nilMeta.Equals(tc.nilMeta))
+				assert.False(t, tc.nilMeta.Equals(tc.nonNil))
+				assert.False(t, tc.nonNil.Equals(tc.nilMeta))
+				assert.False(t, tc.nonNil.Equals(nil))
+				assert.False(t, tc.nilMeta.Equals(nil))
+			})
+		}
+	})
+
+	t.Run("v1 nil singular schema", func(t *testing.T) {
+		schema := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		)
+		base := commonMetadata{
+			FormatVersion:   1,
+			CurrentSchemaID: 0,
+			SchemaList:      []*iceberg.Schema{schema},
+		}
+
+		a := &metadataV1{commonMetadata: base}
+		b := &metadataV1{commonMetadata: base}
+		withSchema := &metadataV1{Schema: schema, commonMetadata: base}
+
+		assert.True(t, a.Equals(a))
+		assert.True(t, a.Equals(b))
+		assert.False(t, a.Equals(withSchema))
+		assert.False(t, withSchema.Equals(a))
+	})
+}
+
 func TestMetadataV3Builder(t *testing.T) {
 	// Test creating v3 metadata with builder
 	schema := iceberg.NewSchema(0,
@@ -860,7 +950,7 @@ func TestSerializeMetadataV1(t *testing.T) {
 		"default-spec-id": 0, 
 		"last-partition-id": 1000, 
 		"snapshots": [
-			{"snapshot-id": 1925, "sequence-number": 0, "timestamp-ms": 1602638573822}
+			{"snapshot-id": 1925, "timestamp-ms": 1602638573822, "manifests": []}
 		], 
 		"sort-orders": [{"order-id": 0, "fields": []}], 
 		"default-sort-order-id": 0,
@@ -1570,8 +1660,7 @@ func TestV1WriteMetadataToV2(t *testing.T) {
 		},
 		"partition-spec": [{"name": "x", "transform": "identity", "source-id": 1, "field-id": 1000}],
 		"properties": {},
-		"current-snapshot-id": -1,
-		"snapshots": [{"snapshot-id": 1925, "timestamp-ms": 1602638573822}]
+		"current-snapshot-id": -1
 	}`
 
 	meta, err := ParseMetadataString(minimalV1Example)

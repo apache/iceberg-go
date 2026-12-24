@@ -42,14 +42,18 @@ func newReplaceFilesTestTable(t *testing.T) *table.Table {
 }
 
 func newReplaceFilesTestTableVersion(t *testing.T, version int) *table.Table {
-	t.Helper()
-
-	location := filepath.ToSlash(t.TempDir())
-
 	schema := iceberg.NewSchema(0,
 		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
 		iceberg.NestedField{ID: 2, Name: "data", Type: iceberg.PrimitiveTypes.String, Required: false},
 	)
+
+	return newReplaceFilesTestTableWithSchema(t, schema, version)
+}
+
+func newReplaceFilesTestTableWithSchema(t *testing.T, schema *iceberg.Schema, version int) *table.Table {
+	t.Helper()
+
+	location := filepath.ToSlash(t.TempDir())
 
 	meta, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec,
 		table.UnsortedSortOrder, location,
@@ -778,6 +782,41 @@ func TestRewriteDeleteFilesAllowsDroppedEqualityField(t *testing.T) {
 		[]rewriteDeleteAddition{{File: newDelete, DataSequenceNumber: sequence}}))
 }
 
+func TestRewriteDeleteFilesRejectsDroppedListElementEqualityField(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "items", Type: iceberg.NewListType(3, iceberg.PrimitiveTypes.String, false), Required: false},
+	)
+	tbl := newReplaceFilesTestTableWithSchema(t, schema, 2)
+	elementID := equalityDeleteValidationFieldID(t, tbl.Schema(), "items.element")
+
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.UpdateSchema(true, false).DeleteColumn([]string{"items"}).Commit())
+	tbl, err := tx.Commit(t.Context())
+	require.NoError(t, err)
+	_, currentHasElement := tbl.Schema().FindFieldByID(elementID)
+	require.False(t, currentHasElement)
+
+	oldDeleteBuilder, err := iceberg.NewDataFileBuilder(
+		*iceberg.UnpartitionedSpec, iceberg.EntryContentEqDeletes,
+		tbl.Location()+"/data/old-list-equality-delete.parquet", iceberg.ParquetFile,
+		nil, nil, nil, 1, 128)
+	require.NoError(t, err)
+	oldDelete := oldDeleteBuilder.EqualityFieldIDs([]int{elementID}).Build()
+	newDeleteBuilder, err := iceberg.NewDataFileBuilder(
+		*iceberg.UnpartitionedSpec, iceberg.EntryContentEqDeletes,
+		tbl.Location()+"/data/new-list-equality-delete.parquet", iceberg.ParquetFile,
+		nil, nil, nil, 1, 128)
+	require.NoError(t, err)
+	newDelete := newDeleteBuilder.EqualityFieldIDs([]int{elementID}).Build()
+
+	err = stageDeleteFileRewrite(t.Context(), tbl.NewTransaction(),
+		[]iceberg.DataFile{oldDelete},
+		[]rewriteDeleteAddition{{File: newDelete, DataSequenceNumber: 0}})
+	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+	assert.ErrorContains(t, err, "cannot be nested in items")
+}
+
 // currentManifestEntry returns the manifest entry for path in the current
 // snapshot, including DELETED entries.
 func currentManifestEntry(t *testing.T, tbl *table.Table, path string) iceberg.ManifestEntry {
@@ -1132,12 +1171,25 @@ func newCompactedDataFile(t *testing.T, tbl *table.Table, path string, recordCou
 
 // compactWithDeletes swaps data for compacted and removes dels, either through
 // ReplaceFiles or, when automatic is set, through RewriteFiles.
-func compactWithDeletes(ctx context.Context, tx *table.Transaction, automatic bool, data, compacted, dels []iceberg.DataFile) error {
+func compactWithDeletes(t *testing.T, tbl *table.Table, tx *table.Transaction, automatic bool, data, compacted, dels []iceberg.DataFile) error {
+	t.Helper()
+	ctx := t.Context()
 	if !automatic {
 		return tx.ReplaceFiles(ctx, data, compacted, dels, nil)
 	}
 
-	result := table.CompactionGroupResult{OldDataFiles: data, NewDataFiles: compacted}
+	// The fixture uses metadata-only files and exercises the commit path.
+	result := table.CompactionGroupResult{OldDataFiles: data, NewDataFiles: compacted, PreservedRowLineage: true}
+	if tbl.Metadata().FormatVersion() >= 3 {
+		result.SourceRowLineage = make(map[string]table.CompactionSourceRowLineage, len(data))
+		for _, source := range data {
+			entry := currentManifestEntry(t, tbl, source.FilePath())
+			result.SourceRowLineage[source.FilePath()] = table.CompactionSourceRowLineage{
+				FirstRowID:         entry.DataFile().FirstRowID(),
+				DataSequenceNumber: entry.DataSequenceNumber(),
+			}
+		}
+	}
 	for _, del := range dels {
 		if table.IsDeletionVector(del) {
 			result.SafeDeletionVectors = append(result.SafeDeletionVectors, del)
@@ -1247,7 +1299,7 @@ func TestReplaceFilesRejectsDeleteFileRemovedByCurrentSnapshot(t *testing.T) {
 
 			compacted := newCompactedDataFile(t, tbl, tbl.Location()+"/data/compacted.parquet", 1)
 			before := metadataFileCount(t, tbl)
-			err = compactWithDeletes(t.Context(), tbl.NewTransaction(), tt.automatic,
+			err = compactWithDeletes(t, tbl, tbl.NewTransaction(), tt.automatic,
 				[]iceberg.DataFile{data}, []iceberg.DataFile{compacted}, []iceberg.DataFile{del})
 			assert.ErrorContains(t, err, tt.wantErr)
 			assert.Equal(t, before, metadataFileCount(t, tbl), "a rejected replace must not write manifests")
@@ -1263,7 +1315,7 @@ func TestReplaceFilesRejectsDeletionVectorSupersededByCurrentSnapshot(t *testing
 		return func(t *testing.T, tx *table.Transaction, tbl *table.Table, task table.FileScanTask, superseded iceberg.DataFile) error {
 			compacted := newCompactedDataFile(t, tbl, tbl.Location()+"/data/compacted.parquet", 4)
 
-			return compactWithDeletes(t.Context(), tx, automatic,
+			return compactWithDeletes(t, tbl, tx, automatic,
 				[]iceberg.DataFile{task.File}, []iceberg.DataFile{compacted}, []iceberg.DataFile{superseded})
 		}
 	}

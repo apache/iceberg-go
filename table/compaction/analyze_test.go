@@ -219,7 +219,7 @@ func TestAnalyze_ClosesRemotePlan(t *testing.T) {
 	base := newAnalyzeTestTable(t)
 	const snapshotID = 1
 	meta, err := table.UpdateTableMetadata(base.Metadata(), []table.Update{
-		table.NewAddSnapshotUpdate(&table.Snapshot{SnapshotID: snapshotID, SequenceNumber: 1, TimestampMs: time.Now().UnixMilli()}),
+		table.NewAddSnapshotUpdate(&table.Snapshot{SnapshotID: snapshotID, SequenceNumber: 1, TimestampMs: time.Now().UnixMilli(), ManifestList: "memory://snapshot-1.avro"}),
 		table.NewSetSnapshotRefUpdate(table.MainBranch, snapshotID, table.BranchRef, 0, 0, 0),
 	}, "")
 	require.NoError(t, err)

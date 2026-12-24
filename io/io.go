@@ -387,15 +387,20 @@ func (f ioFile) ReadDir(count int) ([]fs.DirEntry, error) {
 	return d.ReadDir(count)
 }
 
-// LoadFS takes properties and a URI location and resolves a FileIO using
-// the global scheme registry. When location is empty, the warehouse property
-// is used. Import the desired io/gocloud backends for their scheme factories.
+// LoadFS takes properties and a location and resolves a FileIO using the
+// global scheme registry. The location may be a URI or a native filesystem
+// path. When location is empty, the warehouse property is used. Prefix a
+// relative path such as `partition:2026/x` with `./` to select the local
+// filesystem. Import the desired io/gocloud backends for their scheme
+// factories.
 func LoadFS(ctx context.Context, props map[string]string, location string) (IO, error) {
 	return defaultRegistry.LoadFS(ctx, props, location)
 }
 
 // LoadFS loads a FileIO using only this registry's scheme factories.
-// If location is empty, the warehouse property is used instead.
+// If location is empty, the warehouse property is used instead. Prefix a
+// relative path such as `partition:2026/x` with `./` to select the local
+// filesystem.
 func (r *Registry) LoadFS(ctx context.Context, props map[string]string, location string) (IO, error) {
 	if location == "" {
 		location = props["warehouse"]

@@ -130,6 +130,39 @@ func TestProcessRecordsUsesRowGroupFilterForPruning(t *testing.T) {
 	result.Record.Value.Release()
 }
 
+// A bbox row-group filter must survive translation in processRecords' fallback
+// (no precompiled plans) path so the geo column reaches the stats evaluator.
+func TestProcessRecordsKeepsBBoxRowGroupFilter(t *testing.T) {
+	ctx := context.Background()
+	fileSchema := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32},
+		iceberg.NestedField{ID: 2, Name: "geom", Type: iceberg.GeometryType{}})
+	rowGroupFilter, err := iceberg.BindExpr(fileSchema, iceberg.BBoxIntersects(
+		iceberg.Reference("geom"), iceberg.BoundingBox{MinX: 0, MinY: 0, MaxX: 10, MaxY: 10}), true)
+	require.NoError(t, err)
+
+	dataFileBuilder, err := iceberg.NewDataFileBuilder(
+		*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
+		"file:///test.parquet", iceberg.ParquetFile, nil, nil, nil, 1, 1)
+	require.NoError(t, err)
+
+	arrowSchema := arrow.NewSchema([]arrow.Field{{Name: "id", Type: arrow.PrimitiveTypes.Int32}}, nil)
+	reader := &pruningFilterTestReader{schema: arrowSchema}
+	out := make(chan enumeratedRecord, 1)
+	err = (&arrowScan{rowGroupFilter: rowGroupFilter, projectedSchema: fileSchema}).processRecords(
+		ctx,
+		tblutils.Enumerated[FileScanTask]{Value: FileScanTask{File: dataFileBuilder.Build()}},
+		fileSchema, iceberg.AlwaysTrue{}, reader, []int{0}, nil, nil, newRecordSink(out))
+	require.NoError(t, err)
+
+	require.NotNil(t, reader.tester)
+	assert.ElementsMatch(t, []int{2}, reader.tester.StatsFieldIDs)
+	assert.NotNil(t, reader.tester.StatsFn)
+
+	result := <-out
+	result.Record.Value.Release()
+}
+
 func TestProcessRecordsRebindsRowGroupFilterToPromotedFileSchema(t *testing.T) {
 	ctx := context.Background()
 	fileSchema := iceberg.NewSchema(1, iceberg.NestedField{

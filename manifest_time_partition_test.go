@@ -35,7 +35,7 @@ import (
 const timePartitionFieldID = 1001
 
 // writeTimePartitionManifest encodes a single-entry v2 manifest whose only
-// partition field carries the given Avro schema node and integer value. The
+// partition field carries the given Avro schema node and value. The
 // node's logical type is written verbatim to the on-disk schema, letting the
 // test reproduce manifests from foreign writers that declare a time/timestamp
 // logical type on an underlying Avro type the spec does not permit for it.
@@ -141,6 +141,18 @@ func TestTimeLogicalPartitionScaling(t *testing.T) {
 			value:    int64(1_700_000_000_000), // milliseconds
 			want:     Timestamp(1_700_000_000_000_000),
 		},
+		{
+			name:     "timestamp-nanos",
+			partNode: internal.NullableNode(internal.TimestampNsNode),
+			value:    int64(1_700_000_000_123_456_789),
+			want:     TimestampNano(1_700_000_000_123_456_789),
+		},
+		{
+			name:     "timestamptz-nanos",
+			partNode: internal.NullableNode(internal.TimestampTzNsNode),
+			value:    int64(1_700_000_000_123_456_789),
+			want:     TimestampNano(1_700_000_000_123_456_789),
+		},
 	}
 
 	for _, tc := range cases {
@@ -160,26 +172,91 @@ func TestTimeLogicalPartitionScaling(t *testing.T) {
 	}
 }
 
-// TestTimestampLogicalOnMismatchedTypeDoesNotPanic reproduces a manifest from a
-// foreign writer that declares timestamp-millis on an Avro int, which the spec
-// does not permit. twmb/avro drops the invalid logical type when decoding and
-// yields the raw int32, yet Schema.Root still reports the logical type. Reading
-// such a manifest must not panic (previously an unchecked v.(int64) assertion
-// crashed here). See apache/iceberg-go#1847.
-func TestTimestampLogicalOnMismatchedTypeDoesNotPanic(t *testing.T) {
-	partNode := internal.NullableNode(avro.SchemaNode{Type: atype.Int, LogicalType: atype.TimestampMillis})
+// TestUUIDPartitionValue verifies that a uuid partition value, stored as an
+// Avro fixed(16) with the uuid logical type, decodes to iceberg.UUID with its
+// bytes in order.
+func TestUUIDPartitionValue(t *testing.T) {
+	value := [16]byte{
+		0xf7, 0x9c, 0x3e, 0x09, 0x67, 0x7c, 0x4b, 0xbd,
+		0xa4, 0x79, 0x3f, 0x34, 0x9c, 0xb7, 0x85, 0xe7,
+	}
 
-	data, file := writeTimePartitionManifest(t, partNode, int32(123456))
+	data, file := writeTimePartitionManifest(t, internal.NullableNode(internal.UUIDNode), value)
 
 	entries, err := ReadManifest(file, bytes.NewReader(data), false)
 	require.NoError(t, err)
 	require.Len(t, entries, 1)
 
-	require.NotPanics(t, func() {
-		partition := entries[0].DataFile().Partition()
-		got, ok := partition[timePartitionFieldID]
-		require.True(t, ok)
-		// The raw millisecond value is scaled to microseconds.
-		assert.Equal(t, Timestamp(int64(123456)*1000), got)
-	})
+	got, ok := entries[0].DataFile().Partition()[timePartitionFieldID]
+	require.True(t, ok, "partition value for field %d must be present", timePartitionFieldID)
+	want := UUID{
+		0xf7, 0x9c, 0x3e, 0x09, 0x67, 0x7c, 0x4b, 0xbd,
+		0xa4, 0x79, 0x3f, 0x34, 0x9c, 0xb7, 0x85, 0xe7,
+	}
+	require.IsType(t, want, got)
+	assert.Equal(t, want, got)
+}
+
+// TestLogicalPartitionOnMismatchedAvroType reads manifests from a foreign
+// writer that declares a time or timestamp logical type on an Avro integer
+// width the spec does not permit for it. twmb/avro drops the invalid logical
+// type when decoding and yields the raw integer, yet Schema.Root still reports
+// the logical type. Each value must come out as the Iceberg type the logical
+// type names, in that type's unit, without a panic (an unchecked v.(int64)
+// assertion used to crash here). See apache/iceberg-go#1847.
+func TestLogicalPartitionOnMismatchedAvroType(t *testing.T) {
+	cases := []struct {
+		name     string
+		partNode avro.SchemaNode
+		value    any
+		want     any
+	}{
+		{
+			name:     "time-millis on long",
+			partNode: avro.SchemaNode{Type: atype.Long, LogicalType: atype.TimeMillis},
+			value:    int64(3_600_000), // 01:00:00 in milliseconds
+			want:     Time(3_600_000_000),
+		},
+		{
+			name:     "time-micros on int",
+			partNode: avro.SchemaNode{Type: atype.Int, LogicalType: atype.TimeMicros},
+			value:    int32(1_500_000), // 00:00:01.5 in microseconds
+			want:     Time(1_500_000),
+		},
+		{
+			name:     "timestamp-millis on int",
+			partNode: avro.SchemaNode{Type: atype.Int, LogicalType: atype.TimestampMillis},
+			value:    int32(123_456), // milliseconds
+			want:     Timestamp(123_456_000),
+		},
+		{
+			name:     "timestamp-micros on int",
+			partNode: avro.SchemaNode{Type: atype.Int, LogicalType: atype.TimestampMicros},
+			value:    int32(123_456),
+			want:     Timestamp(123_456),
+		},
+		{
+			name:     "timestamp-nanos on int",
+			partNode: avro.SchemaNode{Type: atype.Int, LogicalType: atype.TimestampNanos},
+			value:    int32(123_456),
+			want:     TimestampNano(123_456),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			data, file := writeTimePartitionManifest(t, internal.NullableNode(tc.partNode), tc.value)
+
+			entries, err := ReadManifest(file, bytes.NewReader(data), false)
+			require.NoError(t, err)
+			require.Len(t, entries, 1)
+
+			require.NotPanics(t, func() {
+				got, ok := entries[0].DataFile().Partition()[timePartitionFieldID]
+				require.True(t, ok, "partition value for field %d must be present", timePartitionFieldID)
+				assert.IsType(t, tc.want, got)
+				assert.Equal(t, tc.want, got)
+			})
+		})
+	}
 }

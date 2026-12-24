@@ -256,6 +256,11 @@ var fileScanTaskSchema *avro.Schema
 // envelope and residual framing stay stable for tasks without a snapshot ID.
 var fileScanTaskSnapshotMagic = []byte{0xf5, 's', 'n', 'p', 1}
 
+// Residuals are framed as an optional extension after the Avro envelope (and
+// the snapshot ID, when present). Keeping the envelope schema byte-for-byte
+// stable lets the new decoder read legacy payloads and lets legacy decoders
+// continue reading the known prefix (they already ignored the bytes returned
+// by Schema.Decode).
 var fileScanTaskResidualMagic = []byte{0xf5, 'r', 'e', 's', 1}
 
 func init() {

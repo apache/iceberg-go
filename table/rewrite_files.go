@@ -109,6 +109,10 @@ type RewriteFiles struct {
 	skipReplacementPathTracking bool
 	err                         error
 	committed                   bool
+
+	workerSourceLineage        map[string]CompactionSourceRowLineage
+	workerSourceWithoutLineage string
+	workerLineageUnverified    bool
 }
 
 type rewriteDeleteFileAddition struct {
@@ -173,31 +177,6 @@ func (r *RewriteFiles) DeleteFile(df iceberg.DataFile) *RewriteFiles {
 		r.deleteFilesToRemove = append(r.deleteFilesToRemove, df)
 	default:
 		r.err = fmt.Errorf("%w: DeleteFile got unsupported content type %s (%s)",
-			ErrInvalidOperation, df.ContentType(), df.FilePath())
-	}
-
-	return r
-}
-
-// removeAutomaticDeleteFile queues a delete file that became removable as a
-// consequence of rewriting data files. These files are removed in the same
-// snapshot, but they are not considered source files for an explicit delete
-// file rewrite.
-func (r *RewriteFiles) removeAutomaticDeleteFile(df iceberg.DataFile) *RewriteFiles {
-	if r.err != nil {
-		return r
-	}
-	if df == nil {
-		r.err = fmt.Errorf("%w: automatic delete removal got nil data file", ErrInvalidOperation)
-
-		return r
-	}
-
-	switch df.ContentType() {
-	case iceberg.EntryContentPosDeletes, iceberg.EntryContentEqDeletes:
-		r.autoDeleteFilesToRemove = append(r.autoDeleteFilesToRemove, df)
-	default:
-		r.err = fmt.Errorf("%w: automatic delete removal got unsupported content type %s (%s)",
 			ErrInvalidOperation, df.ContentType(), df.FilePath())
 	}
 
@@ -330,7 +309,9 @@ func (r *RewriteFiles) AddFile(df iceberg.DataFile) *RewriteFiles {
 
 // ApplyResult queues a worker's [CompactionGroupResult] onto this builder,
 // routing OldDataFiles (DeleteFile), NewDataFiles (AddFile), SafePosDeletes
-// and SafeDeletionVectors as automatic delete-file removals.
+// and SafeDeletionVectors as automatic delete-file removal candidates. Commit
+// checks position deletes against surviving files and deletion vectors against
+// the data files being replaced.
 //
 // Typical distributed-coordinator pattern:
 //
@@ -339,6 +320,9 @@ func (r *RewriteFiles) AddFile(df iceberg.DataFile) *RewriteFiles {
 //	    rewrite.ApplyResult(gr)
 //	}
 //	if err := rewrite.Commit(ctx); err != nil { ... }
+//
+// For v3 rewrites, results must carry [CompactionGroupResult.SourceRowLineage]
+// and set [CompactionGroupResult.PreservedRowLineage].
 func (r *RewriteFiles) ApplyResult(gr CompactionGroupResult) *RewriteFiles {
 	if r.err == nil && len(gr.OldDataFiles) > 0 {
 		r.err = r.workerSnapshots.add(gr.PlanningSnapshotID)
@@ -346,16 +330,30 @@ func (r *RewriteFiles) ApplyResult(gr CompactionGroupResult) *RewriteFiles {
 
 	for _, df := range gr.OldDataFiles {
 		r.DeleteFile(df)
+		if r.err != nil {
+			return r
+		}
+		path := df.FilePath()
+		if lineage, ok := gr.SourceRowLineage[path]; ok {
+			if r.workerSourceLineage == nil {
+				r.workerSourceLineage = make(map[string]CompactionSourceRowLineage)
+			}
+			r.workerSourceLineage[path] = lineage
+		} else if r.workerSourceWithoutLineage == "" {
+			r.workerSourceWithoutLineage = path
+		}
 	}
 	for _, df := range gr.NewDataFiles {
 		r.AddFile(df)
 	}
-	// DVs are automatic removals keyed by their referenced data file.
 	for _, df := range gr.SafePosDeletes {
-		r.removeAutomaticDeleteFile(df)
+		r.removeAutomaticDeleteFile(df, false)
 	}
 	for _, df := range gr.SafeDeletionVectors {
-		r.removeAutomaticDeleteFile(df)
+		r.removeAutomaticDeleteFile(df, true)
+	}
+	if (len(gr.OldDataFiles) > 0 || len(gr.NewDataFiles) > 0) && !gr.PreservedRowLineage {
+		r.workerLineageUnverified = true
 	}
 
 	return r
@@ -363,6 +361,9 @@ func (r *RewriteFiles) ApplyResult(gr CompactionGroupResult) *RewriteFiles {
 
 // Commit stages the rewrite snapshot on the underlying transaction.
 // The catalog commit happens once, later, at [Transaction.Commit] time.
+//
+// To check position-delete removal candidates, Commit reads delete manifests in
+// the staging snapshot and also reads data manifests for partition-scoped candidates.
 //
 // Commit is single-shot: any second call returns an error regardless
 // of whether the first call succeeded, and neither re-stages the
@@ -384,6 +385,12 @@ func (r *RewriteFiles) commit(ctx context.Context, extraOpts ...WriteOption) err
 	if r.err != nil {
 		return r.err
 	}
+	removals, deleteParent, err := r.automaticDeleteRemovals(ctx)
+	if err != nil {
+		return err
+	}
+	r.autoDeleteFilesToRemove = removals
+
 	if len(r.dataFilesToDelete) == 0 && len(r.dataFilesToAdd) == 0 &&
 		len(r.deleteFilesToAdd) == 0 && len(r.deleteFilesToRemove) == 0 &&
 		len(r.autoDeleteFilesToRemove) == 0 {
@@ -397,6 +404,10 @@ func (r *RewriteFiles) commit(ctx context.Context, extraOpts ...WriteOption) err
 	// deleteFilesToRemove non-empty) is still legitimate.
 	if len(r.dataFilesToDelete) == 0 && len(r.dataFilesToAdd) > 0 {
 		return fmt.Errorf("%w: rewrite must delete at least one data file when adding data files", ErrInvalidOperation)
+	}
+
+	if err := r.validateWorkerLineage(); err != nil {
+		return err
 	}
 
 	snapshotID, err := r.workerSnapshots.resolve(r.planningSnapshotID)
@@ -426,7 +437,11 @@ func (r *RewriteFiles) commit(ctx context.Context, extraOpts ...WriteOption) err
 	if r.dataSequenceNumber != nil {
 		opts = append(opts, withDataSequenceNumber(*r.dataSequenceNumber))
 	}
+	if len(r.workerSourceLineage) > 0 {
+		opts = append(opts, withCompactionSourceRowLineage(r.workerSourceLineage))
+	}
 	if err := r.txn.replaceFiles(ctx, r.dataFilesToDelete, r.dataFilesToAdd,
+		deleteParent,
 		r.deleteFilesToRemove, r.autoDeleteFilesToRemove, r.deleteFilesToAdd,
 		r.snapshotProps, append(opts, extraOpts...)...); err != nil {
 		return err

@@ -340,7 +340,9 @@ func rejectPlanOption(cfg *orphanCleanupConfig, name string) {
 // Orphan cleanup, including dry runs, is rejected when garbage collection is disabled via gc.enabled.
 // It also rejects REST refs-only snapshot history, which can omit still-live files.
 // Configure the REST catalog with snapshot-loading-mode=all and reload the
-// table before cleanup. A server override can force refs mode.
+// table, or load it with [table.FullSnapshotHistoryLoader]'s
+// LoadTableWithFullSnapshotHistory. Refresh keeps such a load complete, so
+// cleanup works even when a server override forces refs mode.
 func DeleteOrphanFiles(ctx context.Context, tbl *table.Table, opts ...OrphanCleanupOption) (OrphanCleanupResult, error) {
 	cfg := newOrphanCleanupConfig(opts...)
 	if cfg.validationErr != nil {

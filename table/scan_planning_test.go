@@ -273,8 +273,8 @@ func TestReadTasksKeepsRetiredPlanIOAliveForIterator(t *testing.T) {
 	planner := &sequenceScanPlanner{
 		results: []ScanPlanningResult{{IO: first}, {IO: second}},
 	}
-	txn, _ := createTestTransactionWithMemIO(t, *iceberg.UnpartitionedSpec)
-	txn.tbl.metadata = withScanPlanningTestSnapshot(t, txn.tbl.metadata)
+	txn, fs := createTestTransactionWithMemIO(t, *iceberg.UnpartitionedSpec)
+	txn.tbl.metadata = withScanPlanningTestSnapshot(t, txn.tbl.metadata, fs)
 	scan := txn.tbl.Scan(WithScanPlanningMode(ScanPlanningRemote))
 	scan.planner = planner
 
@@ -427,7 +427,7 @@ func TestScanPlanningRemoteResolvesDefaultProjectionAndSchema(t *testing.T) {
 
 	metadata, err := createTestMetadata(nil, nil)
 	require.NoError(t, err)
-	metadata = withScanPlanningTestSnapshot(t, metadata)
+	metadata = withScanPlanningTestSnapshot(t, metadata, icebergio.NewMemFS())
 	planner := &fakeScanPlanner{supports: true}
 	scan := (&Table{metadata: metadata}).Scan(
 		WithScanPlanningMode(ScanPlanningRemote),
@@ -601,7 +601,7 @@ func TestScanPlanningRemotePassesFileIOProperties(t *testing.T) {
 
 	metadata, err := createTestMetadata(nil, nil)
 	require.NoError(t, err)
-	metadata = withScanPlanningTestSnapshot(t, metadata)
+	metadata = withScanPlanningTestSnapshot(t, metadata, icebergio.NewMemFS())
 	props := iceberg.Properties{"s3.endpoint": "https://table.local"}
 	planner := &fakeScanPlanner{supports: true}
 	tbl := New(
@@ -897,9 +897,9 @@ func TestScanEnforcesPlanningDirective(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
 
-			txn, _ := createTestTransactionWithMemIO(t, *iceberg.UnpartitionedSpec)
+			txn, fs := createTestTransactionWithMemIO(t, *iceberg.UnpartitionedSpec)
 			tbl := txn.tbl
-			tbl.metadata = withScanPlanningTestSnapshot(t, tbl.metadata)
+			tbl.metadata = withScanPlanningTestSnapshot(t, tbl.metadata, fs)
 			planner := &fakeScanPlanner{result: remoteTasks, supports: tt.supports}
 			tbl.planner = planner
 			if tt.directive != nil {
@@ -926,12 +926,20 @@ func TestScanEnforcesPlanningDirective(t *testing.T) {
 	}
 }
 
-func withScanPlanningTestSnapshot(t *testing.T, metadata Metadata) Metadata {
+func withScanPlanningTestSnapshot(t *testing.T, metadata Metadata, fs icebergio.WriteFileIO) Metadata {
 	t.Helper()
+
+	const snapshotID = int64(10)
+	const manifestListPath = "mem://default/scan-planning/snapshot-10.avro"
+	manifestList, err := fs.Create(t.Context(), manifestListPath)
+	require.NoError(t, err)
+	sequenceNumber := int64(1)
+	require.NoError(t, iceberg.WriteManifestList(2, manifestList, snapshotID, nil, &sequenceNumber, 0, nil))
+	require.NoError(t, manifestList.Close())
 
 	b, err := MetadataBuilderFromBase(metadata, "")
 	require.NoError(t, err)
-	snapshot := &Snapshot{SnapshotID: 10, SequenceNumber: 1, TimestampMs: time.Now().UnixMilli()}
+	snapshot := &Snapshot{SnapshotID: snapshotID, SequenceNumber: sequenceNumber, TimestampMs: time.Now().UnixMilli(), ManifestList: manifestListPath}
 	require.NoError(t, b.AddSnapshot(snapshot))
 	require.NoError(t, b.SetSnapshotRef(MainBranch, snapshot.SnapshotID, BranchRef))
 	metadata, err = b.Build()

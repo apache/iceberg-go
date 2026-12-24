@@ -24,6 +24,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"iter"
 	"maps"
 	"math"
 	"reflect"
@@ -139,7 +140,7 @@ func indexArrowFields(schema *iceberg.Schema) arrowFieldRefsByID {
 			path := append(append([]int(nil), parentPath...), i)
 			refs[field.ID] = append(refs[field.ID], arrowFieldRef{path: path})
 
-			if nested, ok := field.Type.(*iceberg.StructType); ok {
+			if nested, ok := field.Type.(iceberg.StructType); ok {
 				visit(nested.Fields(), path)
 			}
 		}
@@ -156,7 +157,7 @@ type requestedArrowFieldResolver struct {
 	pathBuf   [8]int
 }
 
-func (r *requestedArrowFieldResolver) visit(fields []iceberg.NestedField) {
+func (r *requestedArrowFieldResolver) visit(fields iter.Seq2[int, iceberg.NestedField]) {
 	for i, field := range fields {
 		parentLen := len(r.path)
 		r.path = append(r.path, i)
@@ -165,8 +166,8 @@ func (r *requestedArrowFieldResolver) visit(fields []iceberg.NestedField) {
 			r.refs[field.ID] = append(r.refs[field.ID], arrowFieldRef{path: slices.Clone(r.path)})
 		}
 
-		if nested, ok := field.Type.(*iceberg.StructType); ok {
-			r.visit(nested.Fields())
+		if nested, ok := field.Type.(iceberg.StructType); ok {
+			r.visit(nested.All())
 		}
 
 		r.path = r.path[:parentLen]
@@ -174,7 +175,7 @@ func (r *requestedArrowFieldResolver) visit(fields []iceberg.NestedField) {
 }
 
 // resolveArrowFieldsByID resolves paths only for the requested field IDs.
-// It walks the schema using borrowed fields and keeps one reusable path stack,
+// It walks the schema without copying field lists and keeps one reusable path stack,
 // copying a path only when it matches an equality field.
 func resolveArrowFieldsByID(schema *iceberg.Schema, fieldIDs []int) arrowFieldRefsByID {
 	refs := make(arrowFieldRefsByID, len(fieldIDs))
@@ -192,7 +193,7 @@ func resolveArrowFieldsByID(schema *iceberg.Schema, fieldIDs []int) arrowFieldRe
 		refs:      refs,
 	}
 	resolver.path = resolver.pathBuf[:0]
-	resolver.visit(schema.FieldsRef(iceinternal.SchemaRef{}))
+	resolver.visit(schema.All())
 
 	return refs
 }
@@ -350,7 +351,25 @@ func makeArrowFieldEncoderWithTypes(
 	}
 
 	var release func()
-	if !sourceType.Equals(targetType) {
+	if canDowncastTimestampPrecision(sourceType, targetType, true) {
+		// A nanosecond column under a microsecond table column, such as Spark
+		// INT96, keys on the microseconds the scan projects it to. This holds
+		// for data files and equality delete files alike, on every format
+		// version.
+		arrowType, err := TypeToArrowType(targetType, false, false)
+		if err != nil {
+			return nil, nil, err
+		}
+		values, okValues := column.(*array.Timestamp)
+		targetArrowType, okTarget := arrowType.(*arrow.TimestampType)
+		if !okValues || !okTarget {
+			return nil, nil, fmt.Errorf("%w: equality delete field %d (%s) is %s, not a timestamp",
+				iceberg.ErrInvalidArgument, fieldID, fieldName, column.DataType())
+		}
+		floored := floorTimestampNanosecondsToMicroseconds(compute.GetAllocator(ctx), values, targetArrowType)
+		column = floored
+		release = floored.Release
+	} else if !sourceType.Equals(targetType) {
 		// Iceberg v3 permits date-to-timestamp promotions, which PromoteType
 		// does not handle; use the same exception as schema projection.
 		if !canPromoteDateToTimestamp(sourceType, targetType) {
@@ -583,8 +602,8 @@ func mergeEqualityProjectionFields(
 				continue
 			}
 
-			existingStruct, existingIsStruct := fields[i].Type.(*iceberg.StructType)
-			projectedStruct, projectedIsStruct := projectedField.Type.(*iceberg.StructType)
+			existingStruct, existingIsStruct := fields[i].Type.(iceberg.StructType)
+			projectedStruct, projectedIsStruct := projectedField.Type.(iceberg.StructType)
 			if existingIsStruct && projectedIsStruct {
 				fields[i].Type = iceberg.NewStructType(mergeEqualityProjectionFields(existingStruct.Fields(), projectedStruct.Fields())...)
 			}
@@ -1206,7 +1225,7 @@ func readEqualityDeleteFile(ctx context.Context, fs iceio.IO, tableSchema *icebe
 	if hasFieldIDs {
 		fieldRefsByID = resolveArrowFieldsByMetadata(projectedSchema, fieldIDs)
 	} else {
-		fileSchema, err = ArrowSchemaToIcebergWithOptions(projectedSchema, ArrowToIcebergOptions{
+		fileSchema, err = dataFileSchemaToIceberg(projectedSchema, ArrowToIcebergOptions{
 			NameMapping: nameMapping,
 			TableSchema: tableSchema,
 		})

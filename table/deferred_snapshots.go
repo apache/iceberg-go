@@ -19,6 +19,7 @@ package table
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -31,6 +32,7 @@ import (
 // upgrades and builders; copying a used sync.Once would be unsafe.
 type deferredSnapshotState struct {
 	raw     json.RawMessage
+	rawHash [32]byte
 	entries []deferredSnapshotEntry
 	byID    map[int64]int
 
@@ -104,9 +106,12 @@ func (s *deferredSnapshotState) load() ([]Snapshot, *snapshotIndexData, error) {
 			return
 		}
 
+		rawHash := sha256.Sum256(raw)
+
 		s.mu.Lock()
 		s.snapshots = snapshots
 		s.index = buildSnapshotIndex(snapshots)
+		s.rawHash = rawHash
 		s.raw = nil
 		s.entries = nil
 		s.byID = nil
@@ -117,6 +122,38 @@ func (s *deferredSnapshotState) load() ([]Snapshot, *snapshotIndexData, error) {
 	defer s.mu.RUnlock()
 
 	return s.snapshots, s.index, s.err
+}
+
+func (s *deferredSnapshotState) rawEqual(other *deferredSnapshotState) bool {
+	if s == other {
+		return true
+	}
+	if s == nil || other == nil {
+		return false
+	}
+
+	s.mu.RLock()
+	sRaw, sHash, sErr := s.raw, s.rawHash, s.err
+	s.mu.RUnlock()
+
+	other.mu.RLock()
+	oRaw, oHash, oErr := other.raw, other.rawHash, other.err
+	other.mu.RUnlock()
+
+	if sErr != nil || oErr != nil {
+		return false
+	}
+
+	switch {
+	case sRaw != nil && oRaw != nil:
+		return bytes.Equal(sRaw, oRaw)
+	case sRaw == nil && oRaw == nil:
+		return sHash == oHash
+	case sRaw == nil:
+		return sHash == sha256.Sum256(oRaw)
+	default:
+		return oHash == sha256.Sum256(sRaw)
+	}
 }
 
 func (s *deferredSnapshotState) snapshotByID(id int64) (*Snapshot, error) {
@@ -590,6 +627,12 @@ func prepareDeferredSnapshots(rawSnapshots json.RawMessage, common *commonMetada
 
 		if err := fields.validateHeavyFields(); err != nil {
 			return nil, nil, fmt.Errorf("%w: snapshot %d: %w", ErrInvalidMetadata, *fields.SnapshotID, err)
+		}
+		// A present, non-null manifests array is valid even when it is empty.
+		manifests := bytes.TrimSpace(fields.ManifestLocations)
+		hasEmbeddedManifests := len(manifests) > 0 && !bytes.Equal(manifests, []byte("null"))
+		if err := requireSnapshotManifestSource(*fields.SnapshotID, fields.ManifestList, hasEmbeddedManifests); err != nil {
+			return nil, nil, err
 		}
 		if metadata.FormatVersion() > 1 && fields.SequenceNumber > metadata.LastSequenceNumber() {
 			return nil, nil, fmt.Errorf("%w: snapshot %d has sequence number %d which is greater than last-sequence-number %d",

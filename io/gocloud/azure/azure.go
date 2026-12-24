@@ -80,8 +80,9 @@ func productionAzureCredentialFactories() azureCredentialFactories {
 // createServiceURL creates an Azure blob service URL from adls.* properties.
 // Loopback endpoints such as Azurite use the emulator form
 // "<protocol>://<endpoint>/<account>"; other endpoints use
-// "<protocol>://<account>.<endpoint>". The endpoint is operator configuration,
-// so it is not checked against gocloud's azureblob.AllowedStorageDomains.
+// "<protocol>://<account>.<endpoint>". The endpoint is either operator
+// configuration or a domain derived from the location, which the caller has
+// already checked against gocloud's azureblob.AllowedStorageDomains.
 func createServiceURL(accountName, protocol, endpoint, sasToken string) (string, error) {
 	if accountName == "" {
 		return "", errors.New("azure: account name is required")
@@ -177,6 +178,17 @@ func createAzureBucketWithOptions(
 
 	sharedKeyAccountName := props[io.ADLSSharedKeyAccountName]
 	endpoint := props[io.ADLSEndpoint]
+	if endpoint == "" {
+		// The host comes from table metadata, so credentials only follow it to
+		// known Azure storage domains.
+		_, domain, _ := strings.Cut(strings.ToLower(location.hostname), ".")
+		if d, ok := strings.CutPrefix(domain, "dfs."); ok {
+			domain = "blob." + d
+		}
+		if azureblob.AllowedStorageDomains[domain] || domain == "blob.fabric.microsoft.com" {
+			endpoint = domain
+		}
+	}
 	protocol := props[io.ADLSProtocol]
 
 	var client *container.Client

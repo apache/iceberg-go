@@ -124,17 +124,19 @@ func (t Table) RewritePositionDeleteFiles(
 func (t *Transaction) RewritePositionDeleteFiles(
 	ctx context.Context, opts PositionDeleteRewriteOptions,
 ) (*PositionDeleteRewriteResult, error) {
-	meta, err := t.txnMeta()
+	_, planning, err := t.planningTransaction()
 	if err != nil {
 		return nil, err
 	}
+	meta := planning.meta
 	if meta.formatVersion != 2 {
 		return nil, fmt.Errorf("%w: position delete rewrites require v2 table format", iceberg.ErrNotImplemented)
 	}
-	if err := tblutils.ValidateParquetReadProperties(meta.props); err != nil {
+	parquetCfg, err := tblutils.ParseParquetReadConfig(meta.props)
+	if err != nil {
 		return nil, err
 	}
-	ctx = tblutils.WithTableProperties(ctx, meta.props)
+	ctx = tblutils.WithParquetReadConfig(ctx, parquetCfg)
 
 	if opts.MinInputFiles <= 0 {
 		opts.MinInputFiles = 2
@@ -142,7 +144,7 @@ func (t *Transaction) RewritePositionDeleteFiles(
 	if opts.MaxInputBytes <= 0 {
 		opts.MaxInputBytes = 128 << 20
 	}
-	snap := t.planningSnapshot(meta)
+	snap := planning.planningSnapshot(meta)
 	if snap == nil {
 		return &PositionDeleteRewriteResult{}, nil
 	}
@@ -151,7 +153,7 @@ func (t *Transaction) RewritePositionDeleteFiles(
 		return nil, err
 	}
 
-	fs, err := t.tbl.FS(ctx)
+	fs, err := planning.tbl.FS(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -267,7 +269,9 @@ func (t *Transaction) RewritePositionDeleteFiles(
 	if props == nil {
 		props = make(iceberg.Properties)
 	}
-	props[WriteFormatDefaultKey] = string(iceberg.ParquetFile)
+	// The rewrite always writes Parquet position deletes, whatever the
+	// table's write format properties say.
+	props[WriteDeleteFormatDefaultKey] = string(iceberg.ParquetFile)
 	writer, err := newPositionDeleteWriter(meta.loc, wfs, meta, props)
 	if err != nil {
 		return nil, err

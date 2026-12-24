@@ -24,7 +24,6 @@ import (
 	"iter"
 	"log/slog"
 	"slices"
-	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -62,18 +61,15 @@ type writerFactory struct {
 	tableProps       iceberg.Properties
 	fileSchema       *iceberg.Schema
 	propertySchema   *iceberg.Schema
-	arrowSchema      *arrow.Schema
-	writeProps       any
-	rowGroupBytes    int64
-	statsCols        map[int]tblutils.StatisticsCollector
-	colMapping       map[string]int
-	variantFieldIDs  map[int]struct{}
-	currentSpec      iceberg.PartitionSpec
-	fileFormat       iceberg.FileFormat
 	format           tblutils.FileFormat
 	content          iceberg.ManifestEntryContent
 	equalityFieldIDs []int
 	sortKeys         []compute.SortKey
+	// nestedSortKeys replaces sortKeys for default sort orders with a source
+	// nested in a struct, which Arrow's sort kernel cannot order by
+	// directly. At most one of the two is set.
+	nestedSortKeys nestedSortKeys
+	dataWriterInvariants
 
 	// presorted marks the input as already globally sorted, so batches are
 	// not re-sorted and every file records sortOrderID.
@@ -88,6 +84,8 @@ type writerFactory struct {
 	// capacity; non-positive uses rollingDataWriterQueueCapacity.
 	recordBufferSize int
 
+	// writers maps canonicalPartitionKey(spec ID, partition values) to its writer.
+	// it keys by values, not path: a null value and the string "null" share the path cat=null.
 	writers            sync.Map
 	nextCount          func() (int, bool)
 	stopCount          func()
@@ -101,21 +99,17 @@ type writerFactory struct {
 	created []*RollingDataWriter
 }
 
-type writerFactoryOption func(*writerFactory) error
+type writerFactoryOption func(*writerFactory)
 
 func withContentType(content iceberg.ManifestEntryContent) writerFactoryOption {
-	return func(w *writerFactory) error {
+	return func(w *writerFactory) {
 		w.content = content
-
-		return nil
 	}
 }
 
 func withFactoryEqualityFieldIDs(ids []int) writerFactoryOption {
-	return func(w *writerFactory) error {
+	return func(w *writerFactory) {
 		w.equalityFieldIDs = ids
-
-		return nil
 	}
 }
 
@@ -123,27 +117,15 @@ func withFactoryEqualityFieldIDs(ids []int) writerFactoryOption {
 // sort order with id sortOrderID (UnsortedSortOrderID to make no claim).
 // Each rolled file holds a contiguous run of the input, so it is sorted too.
 func withFactoryPresorted(sortOrderID int) writerFactoryOption {
-	return func(w *writerFactory) error {
+	return func(w *writerFactory) {
 		w.presorted = true
 		w.sortOrderID = sortOrderID
-
-		return nil
 	}
 }
 
 func withFactoryFileSchema(schema *iceberg.Schema) writerFactoryOption {
-	return func(w *writerFactory) error {
+	return func(w *writerFactory) {
 		w.fileSchema = schema
-		arrowSc, err := SchemaToArrowSchemaWithOptions(schema, ArrowSchemaOptions{
-			IncludeFieldIDs: true,
-			TableProperties: w.tableProps,
-		})
-		if err != nil {
-			return fmt.Errorf("withFactoryFileSchema: failed to convert schema: %w", err)
-		}
-		w.arrowSchema = arrowSc
-
-		return nil
 	}
 }
 
@@ -151,49 +133,25 @@ func withFactoryFileSchema(schema *iceberg.Schema) writerFactoryOption {
 // configuration derived from the table metadata.
 func newWriterFactory(rootLocation string, args recordWritingArgs, meta *MetadataBuilder, taskSchema *iceberg.Schema, targetFileSize int64, opts ...writerFactoryOption) (*writerFactory, error) {
 	nextCount, stopCount := iter.Pull(args.counter)
+	ok := false
+	defer func() {
+		if !ok {
+			stopCount()
+		}
+	}()
 
 	locProvider, err := LoadLocationProvider(rootLocation, meta.props)
 	if err != nil {
-		stopCount()
-
 		return nil, err
 	}
 
 	fileSchema := meta.CurrentSchema()
 	sanitized, err := iceberg.SanitizeColumnNames(fileSchema)
 	if err != nil {
-		stopCount()
-
 		return nil, err
 	}
 	if !sanitized.Equals(fileSchema) {
 		fileSchema = sanitized
-	}
-
-	fileFormat, err := iceberg.FileFormatFromString(
-		iceberg.Properties(meta.props).Get(WriteFormatDefaultKey, WriteFormatDefaultDefault))
-	if err != nil {
-		stopCount()
-
-		return nil, err
-	}
-	format := tblutils.GetFileFormat(fileFormat)
-
-	arrowSchema, err := SchemaToArrowSchemaWithOptions(fileSchema, ArrowSchemaOptions{
-		IncludeFieldIDs: true,
-		TableProperties: meta.props,
-	})
-	if err != nil {
-		stopCount()
-
-		return nil, err
-	}
-
-	currentSpec, err := meta.CurrentSpec()
-	if err != nil || currentSpec == nil {
-		stopCount()
-
-		return nil, fmt.Errorf("%w: cannot write files without a current spec", err)
 	}
 
 	f := &writerFactory{
@@ -205,70 +163,46 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		tableProps:       meta.props,
 		fileSchema:       fileSchema,
 		propertySchema:   meta.CurrentSchema(),
-		arrowSchema:      arrowSchema,
-		currentSpec:      *currentSpec,
-		fileFormat:       fileFormat,
-		format:           format,
 		nextCount:        nextCount,
 		stopCount:        stopCount,
 		recordBufferSize: args.recordBatchBufferSize,
 	}
 	for _, apply := range opts {
-		if err := apply(f); err != nil {
-			stopCount()
-
-			return nil, err
-		}
+		apply(f)
 	}
-	writeProps := meta.props
-	if f.fileFormat == iceberg.ParquetFile {
-		writeProps, err = parquetPropsFor(f.content, meta.props)
-		if err != nil {
-			stopCount()
 
-			return nil, err
-		}
-		f.rowGroupBytes, err = tblutils.ParquetRowGroupTargetSizeBytes(writeProps)
-		if err != nil {
-			stopCount()
-
-			return nil, err
-		}
-		f.colMapping, err = f.format.PathToIDMapping(f.fileSchema)
-		if err != nil {
-			stopCount()
-
-			return nil, err
-		}
-		f.variantFieldIDs = tblutils.VariantFieldIDsFromSchema(f.fileSchema)
-		writeProps = tblutils.ResolveParquetBloomColumnPaths(writeProps, meta.CurrentSchema(), f.fileSchema, f.colMapping, f.content)
-		writeProps = tblutils.ResolveParquetStatsColumnPaths(writeProps, meta.CurrentSchema(), f.fileSchema, f.colMapping, f.content)
-		if err := tblutils.ValidateParquetWriteProperties(writeProps); err != nil {
-			stopCount()
-
-			return nil, err
-		}
-	}
-	f.writeProps = f.format.GetWriteProperties(writeProps)
-
-	f.statsCols, err = computeStatsPlan(f.fileSchema, metricsPropsFor(f.content, meta.props))
+	// The content may come from an option, so the format must be picked after
+	// the options are applied.
+	fileFormat, format, err := writeFileFormat(meta.props, f.content)
 	if err != nil {
-		stopCount()
-
 		return nil, err
 	}
+	f.format = format
+
+	invariants, err := buildDataWriterInvariants(dataWriterInvariantParams{
+		meta:       meta,
+		fileSchema: f.fileSchema,
+		fileFormat: fileFormat,
+		format:     f.format,
+		content:    f.content,
+		props:      meta.props,
+	})
+	if err != nil {
+		return nil, err
+	}
+	f.dataWriterInvariants = invariants
 
 	if f.content == iceberg.EntryContentData && !f.presorted && meta.defaultSortOrderID != UnsortedSortOrderID {
 		sortOrder, err := meta.GetSortOrderByID(meta.defaultSortOrderID)
 		if err != nil {
-			stopCount()
-
 			return nil, err
 		}
-		f.sortKeys, err = resolveSortKeys(*sortOrder, f.fileSchema)
+		if allTopLevelSortSources(*sortOrder, f.fileSchema.Fields()) {
+			f.sortKeys, err = resolveSortKeys(*sortOrder, f.fileSchema)
+		} else {
+			f.nestedSortKeys, err = newNestedSortKeys(*sortOrder, f.fileSchema, f.arrowSchema)
+		}
 		if err != nil {
-			stopCount()
-
 			return nil, err
 		}
 	}
@@ -286,6 +220,8 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 		}
 	}
 
+	ok = true
+
 	return f, nil
 }
 
@@ -300,8 +236,7 @@ func (w *writerFactory) openFileWriter(ctx context.Context, partitionPath string
 	w.countMu.Unlock()
 
 	// Names files directly, not via WriteTask: it has no per-task sort claim.
-	fileName := dataFileName(*w.writeUUID, cnt, partitionID, fileCount,
-		strings.ToLower(string(w.fileFormat)))
+	fileName := dataFileName(*w.writeUUID, cnt, partitionID, fileCount, w.extension)
 
 	filePath := w.locProvider.NewDataLocation(fileName, partitionPath)
 
@@ -324,16 +259,11 @@ func (w *writerFactory) openFileWriter(ctx context.Context, partitionPath string
 	}, arrowSchema)
 }
 
-type rollingWriterKey struct {
-	specID int
-	path   string
-}
-
 // RollingDataWriter writes Arrow records for a specific partition, rolling to
 // new data files when the actual compressed file size reaches the target.
 type RollingDataWriter struct {
-	key             rollingWriterKey
-	partitionKey    string
+	key             string
+	partitionPath   string
 	partitionID     int
 	fileCount       atomic.Int64
 	recordCh        chan arrow.RecordBatch
@@ -354,6 +284,10 @@ type RollingDataWriter struct {
 	// that will ever reach recordCh.
 	sendMu      sync.RWMutex
 	noMoreSends bool
+
+	// firstErr keeps the first error stream reported, so that Add can return
+	// it after the stream stops instead of ErrWriterClosed or ctx.Err().
+	firstErr atomic.Pointer[error]
 }
 
 func (w *writerFactory) recordQueueCapacity() int {
@@ -365,11 +299,18 @@ func (w *writerFactory) recordQueueCapacity() int {
 }
 
 func (w *writerFactory) newRollingDataWriter(ctx context.Context, partition string, partitionValues map[int]any, outputDataFilesCh chan<- iceberg.DataFile, spec iceberg.PartitionSpec) *RollingDataWriter {
+	writer := w.buildRollingDataWriter(ctx, partition, partitionValues, spec)
+	writer.start(outputDataFilesCh)
+
+	return writer
+}
+
+func (w *writerFactory) buildRollingDataWriter(ctx context.Context, partition string, partitionValues map[int]any, spec iceberg.PartitionSpec) *RollingDataWriter {
 	ctx, cancel := context.WithCancel(ctx)
 	partitionID := int(w.partitionIDCounter.Add(1) - 1)
-	writer := &RollingDataWriter{
-		key:             rollingWriterKey{spec.ID(), partition},
-		partitionKey:    partition,
+
+	return &RollingDataWriter{
+		partitionPath:   partition,
 		partitionID:     partitionID,
 		recordCh:        make(chan arrow.RecordBatch, w.recordQueueCapacity()),
 		errorCh:         make(chan error, 1),
@@ -379,15 +320,18 @@ func (w *writerFactory) newRollingDataWriter(ctx context.Context, partition stri
 		ctx:             ctx,
 		cancel:          cancel,
 	}
+}
 
-	writer.wg.Add(1)
-	go writer.stream(outputDataFilesCh)
-
-	return writer
+func (r *RollingDataWriter) start(outputDataFilesCh chan<- iceberg.DataFile) {
+	r.wg.Add(1)
+	go r.stream(outputDataFilesCh)
 }
 
 func (w *writerFactory) getOrCreateRollingDataWriter(ctx context.Context, partition string, partitionValues map[int]any, outputDataFilesCh chan<- iceberg.DataFile, spec iceberg.PartitionSpec) (*RollingDataWriter, error) {
-	key := rollingWriterKey{spec.ID(), partition}
+	key, err := canonicalPartitionKey(int32(spec.ID()), partitionValues)
+	if err != nil {
+		return nil, fmt.Errorf("building writer key for partition %s: %w", partition, err)
+	}
 	if existing, ok := w.writers.Load(key); ok {
 		if writer, ok := existing.(*RollingDataWriter); ok {
 			return writer, nil
@@ -409,7 +353,10 @@ func (w *writerFactory) getOrCreateRollingDataWriter(ctx context.Context, partit
 		return nil, fmt.Errorf("invalid writer type for partition: %s", partition)
 	}
 
-	writer := w.newRollingDataWriter(ctx, partition, partitionValues, outputDataFilesCh, spec)
+	writer := w.buildRollingDataWriter(ctx, partition, partitionValues, spec)
+	// stream reads key as it starts, so set it first.
+	writer.key = key
+	writer.start(outputDataFilesCh)
 	w.writers.Store(key, writer)
 	w.created = append(w.created, writer)
 
@@ -425,7 +372,7 @@ func (r *RollingDataWriter) Add(record arrow.RecordBatch) error {
 	defer r.sendMu.RUnlock()
 
 	if r.noMoreSends {
-		return ErrWriterClosed
+		return r.stoppedErr(ErrWriterClosed)
 	}
 
 	record.Retain()
@@ -435,15 +382,25 @@ func (r *RollingDataWriter) Add(record arrow.RecordBatch) error {
 	case err, ok := <-r.errorCh:
 		record.Release()
 		if !ok {
-			return ErrWriterClosed
+			return r.stoppedErr(ErrWriterClosed)
 		}
 
 		return err
 	case <-r.ctx.Done():
 		record.Release()
 
-		return r.ctx.Err()
+		return r.stoppedErr(r.ctx.Err())
 	}
+}
+
+// stoppedErr returns the error that stopped the stream, or fallback when the
+// stream did not report one.
+func (r *RollingDataWriter) stoppedErr(fallback error) error {
+	if err := r.firstErr.Load(); err != nil {
+		return *err
+	}
+
+	return fallback
 }
 
 func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
@@ -546,7 +503,7 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		fileCount := int(r.fileCount.Add(1))
 		var err error
 		currentWriter, err = r.factory.openFileWriter(
-			r.ctx, r.partitionKey, r.partitionValues, r.partitionID, fileCount, fileArrowSchema, r.spec)
+			r.ctx, r.partitionPath, r.partitionValues, r.partitionID, fileCount, fileArrowSchema, r.spec)
 
 		return err
 	}
@@ -568,6 +525,13 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		// batches. See resolveSortKeys for the full list of limitations.
 		if len(r.factory.sortKeys) > 0 {
 			sorted, err := compute.SortRecordBatch(r.ctx, converted, r.factory.sortKeys)
+			converted.Release()
+			if err != nil {
+				return err
+			}
+			converted = sorted
+		} else if len(r.factory.nestedSortKeys.fields) > 0 {
+			sorted, err := sortRecordBatch(r.ctx, converted, r.factory.nestedSortKeys)
 			converted.Release()
 			if err != nil {
 				return err
@@ -623,15 +587,16 @@ func (r *RollingDataWriter) stream(outputDataFilesCh chan<- iceberg.DataFile) {
 		return nil
 	}
 
+	projector := newRecordProjector(r.factory.fileSchema, r.factory.taskSchema, r.factory.schemaOpts, r.factory.arrowSchema)
+
 	for record := range r.recordCh {
-		converted, err := toRequestedSchema(r.ctx, r.factory.fileSchema,
-			r.factory.taskSchema, record, SchemaOptions{
-				DowncastTimestamp: true,
-				IncludeFieldIDs:   true,
-				UseWriteDefault:   true,
-				TableProperties:   r.factory.tableProps,
-			}, r.factory.arrowSchema)
+		converted, err := projector.project(r.ctx, record)
 		record.Release()
+		if err == nil {
+			if err = checkRequiredNulls(r.factory.fileSchema, converted); err != nil {
+				converted.Release()
+			}
+		}
 		if err != nil {
 			r.sendError(err)
 
@@ -781,6 +746,7 @@ func inferShreddingFromBatches(buf []arrow.RecordBatch, limit int) map[int]arrow
 }
 
 func (r *RollingDataWriter) sendError(err error) {
+	r.firstErr.CompareAndSwap(nil, &err)
 	select {
 	case r.errorCh <- err:
 	default:
