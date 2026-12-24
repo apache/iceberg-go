@@ -370,13 +370,10 @@ func createS3Bucket(ctx context.Context, parsed *url.URL, props map[string]strin
 	// DefaultsMode HTTP-default resolution still sets TLSHandshakeTimeout and read
 	// timeouts, then restore our connect timeout and wrapped dialers before any
 	// caller-supplied ServiceOptions run.
-	var (
-		connectTimeout time.Duration
-		restoredClient aws.HTTPClient
-	)
+	preServiceOptClient := awscfg.HTTPClient
 	if rawTimeout, hasTimeout := props[io.S3ConnectTimeout]; hasTimeout {
 		if buildable, ok := awscfg.HTTPClient.(*awshttp.BuildableClient); ok && buildable != nil {
-			connectTimeout, err = parseS3ConnectTimeout(rawTimeout)
+			connectTimeout, err := parseS3ConnectTimeout(rawTimeout)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -400,7 +397,7 @@ func createS3Bucket(ctx context.Context, parsed *url.URL, props map[string]strin
 						t.DialContext = preDialContext
 						t.DialTLSContext = preDialTLS
 					})
-					restoredClient = o.HTTPClient
+					preServiceOptClient = o.HTTPClient
 				}
 			})
 			cfgCopy.ServiceOptions = append(cfgCopy.ServiceOptions, awscfg.ServiceOptions...)
@@ -417,14 +414,12 @@ func createS3Bucket(ctx context.Context, parsed *url.URL, props map[string]strin
 
 	var serviceOptErr error
 	client := s3.NewFromConfig(*awscfg, func(o *s3.Options) {
-		if connectTimeout > 0 && o.HTTPClient != restoredClient {
-			if buildable, ok := o.HTTPClient.(*awshttp.BuildableClient); ok && buildable != nil {
-				updated, cfgErr := applyS3BuildableTransport(buildable, nil, connectTimeout)
-				if cfgErr != nil {
-					serviceOptErr = cfgErr
-				} else {
-					o.HTTPClient = updated
-				}
+		if o.HTTPClient != preServiceOptClient {
+			updated, cfgErr := configureS3HTTPClient(o.HTTPClient, props)
+			if cfgErr != nil {
+				serviceOptErr = cfgErr
+			} else if updated != nil {
+				o.HTTPClient = updated
 			}
 		}
 		if endpoint != "" {

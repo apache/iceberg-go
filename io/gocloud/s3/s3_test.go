@@ -425,6 +425,60 @@ func TestResolveS3AWSConfigCredentialPrecedence(t *testing.T) {
 		assert.LessOrEqual(t, remDL, 3*time.Second)
 	})
 
+	t.Run("ServiceOptions replacing HTTPClient still applies proxy and connect timeout or errors", func(t *testing.T) {
+		props := map[string]string{
+			io.S3ProxyURI:       "http://proxy.example.com:8080",
+			io.S3ConnectTimeout: "3s",
+		}
+		makeCfg := func(replace aws.HTTPClient) *aws.Config {
+			return &aws.Config{
+				Region: "us-east-1",
+				ServiceOptions: []func(string, any){
+					func(serviceID string, opt any) {
+						if serviceID == s3.ServiceID {
+							opt.(*s3.Options).HTTPClient = replace
+						}
+					},
+				},
+			}
+		}
+
+		// Replacement BuildableClient retains both s3.proxy-uri and s3.connect-timeout.
+		bucket, s3Client, err := createS3Bucket(
+			awsconfig.NewContext(context.Background(), makeCfg(awshttp.NewBuildableClient())),
+			&url.URL{Scheme: "s3", Host: "test-bucket"},
+			props,
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = bucket.Close() })
+		gotBuildable, ok := s3Client.Options().HTTPClient.(*awshttp.BuildableClient)
+		require.True(t, ok)
+		assertProxyURL(t, gotBuildable.GetTransport(), "http://proxy.example.com:8080")
+
+		// Replacement *http.Client gets cloned with both s3.proxy-uri and s3.connect-timeout.
+		customStd := &http.Client{Transport: &http.Transport{}}
+		bucket2, s3Client2, err := createS3Bucket(
+			awsconfig.NewContext(context.Background(), makeCfg(customStd)),
+			&url.URL{Scheme: "s3", Host: "test-bucket"},
+			props,
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = bucket2.Close() })
+		gotStd, ok := s3Client2.Options().HTTPClient.(*http.Client)
+		require.True(t, ok)
+		require.NotSame(t, customStd, gotStd)
+		assertProxyURL(t, gotStd.Transport.(*http.Transport), "http://proxy.example.com:8080")
+		assert.NotNil(t, gotStd.Transport.(*http.Transport).DialContext)
+
+		// Replacement unsupported aws.HTTPClient returns an error instead of silently ignoring properties.
+		_, _, err = createS3Bucket(
+			awsconfig.NewContext(context.Background(), makeCfg(&wrappedHTTPClient{Client: &http.Client{}})),
+			&url.URL{Scheme: "s3", Host: "test-bucket"},
+			props,
+		)
+		require.ErrorContains(t, err, "cannot apply s3 proxy or connect timeout")
+	})
+
 	// Cloning a default &http.Transport{} preserves HTTP/2 over TLS when adding a dialer,
 	// while explicit HTTP/2 opt-outs stay on HTTP/1.1.
 	t.Run("cloned http transport preserves effective HTTP/2 configuration over TLS", func(t *testing.T) {
