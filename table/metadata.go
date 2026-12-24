@@ -29,6 +29,7 @@ import (
 	"math"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/apache/iceberg-go"
@@ -39,7 +40,8 @@ import (
 
 const (
 	partitionFieldStartID       = 1000
-	supportedTableFormatVersion = 3
+	supportedTableFormatVersion = 4
+	writableTableFormatVersion  = 3
 	minFormatVersionRowLineage  = 3
 	initialRowID                = int64(0)
 	initialSequenceNumber       = int64(0)
@@ -462,6 +464,9 @@ func NewMetadataBuilder(formatVersion int) (*MetadataBuilder, error) {
 	if formatVersion < 1 || formatVersion > supportedTableFormatVersion {
 		return nil, fmt.Errorf("%w: %d", iceberg.ErrInvalidFormatVersion, formatVersion)
 	}
+	if formatVersion > writableTableFormatVersion {
+		return nil, errFormatVersionNotWritable(formatVersion)
+	}
 
 	return &MetadataBuilder{
 		updates:            make([]Update, 0),
@@ -494,6 +499,10 @@ type metadataBuilderSource interface {
 // file is stored. This is used to update the metadata log. If currentFileLocation is
 // empty, the metadata log will not be updated. This should only be used to stage-create tables.
 func MetadataBuilderFromBase(metadata Metadata, currentFileLocation string) (*MetadataBuilder, error) {
+	if metadata.FormatVersion() > writableTableFormatVersion {
+		return nil, errFormatVersionNotWritable(metadata.FormatVersion())
+	}
+
 	b := &MetadataBuilder{}
 	b.base = metadata
 
@@ -1327,6 +1336,10 @@ func (b *MetadataBuilder) SetFormatVersion(formatVersion int) error {
 
 	if formatVersion == b.formatVersion {
 		return nil
+	}
+
+	if formatVersion > writableTableFormatVersion {
+		return errFormatVersionNotWritable(formatVersion)
 	}
 
 	if err := b.validateLastColumnID(); err != nil {
@@ -2251,6 +2264,8 @@ func parseMetadataBytes(b []byte) (Metadata, error) {
 		ret = &metadataV2{}
 	case 3:
 		ret = &metadataV3{}
+	case 4:
+		ret = &metadataV4{}
 	default:
 		return nil, ErrInvalidMetadataFormatVersion
 	}
@@ -2264,7 +2279,7 @@ func parseMetadataBytes(b []byte) (Metadata, error) {
 	// scanning the entire document again before entering UnmarshalJSON.
 	start, end := trimJSONSpan(normalized, 0, len(normalized))
 	if err := ret.UnmarshalJSON(normalized[start:end]); err != nil {
-		if errors.Is(err, ErrInvalidMetadata) {
+		if errors.Is(err, ErrInvalidMetadata) || errors.Is(err, iceberg.ErrNotImplemented) {
 			return nil, err
 		}
 
@@ -2309,6 +2324,15 @@ func preflightMetadataBytes(b []byte) (map[string]json.RawMessage, int, error) {
 	if rawVersion, ok := metadata["format-version"]; ok {
 		if err := json.Unmarshal(rawVersion, &formatVersion); err != nil {
 			return nil, 0, fmt.Errorf("%w: %w", ErrInvalidMetadata, err)
+		}
+	}
+
+	if formatVersion == 4 {
+		for key, raw := range metadata {
+			var snapshots []json.RawMessage
+			if strings.EqualFold(key, "snapshots") && json.Unmarshal(raw, &snapshots) == nil && len(snapshots) > 0 {
+				return nil, 0, fmt.Errorf("%w: reading snapshots of format version 4 tables", iceberg.ErrNotImplemented)
+			}
 		}
 	}
 
@@ -3744,12 +3768,8 @@ func (m *metadataV3) validate() error {
 }
 
 func (m *metadataV3) checkNextRowID() error {
-	if m.NextRowIDValue < 0 {
-		if m.NextRowIDValue == -1 {
-			return fmt.Errorf("%w: next-row-id is required for v3 tables", ErrInvalidMetadata)
-		}
-
-		return fmt.Errorf("%w: next-row-id must be non-negative, got %d", ErrInvalidMetadata, m.NextRowIDValue)
+	if err := checkNextRowIDValue(3, m.NextRowIDValue); err != nil {
+		return err
 	}
 
 	for _, snap := range m.SnapshotList {
@@ -3760,6 +3780,120 @@ func (m *metadataV3) checkNextRowID() error {
 	}
 
 	return nil
+}
+
+// metadataV4 is read-only until iceberg-go can write format version 4.
+type metadataV4 struct {
+	LastSeqNum     int64 `json:"last-sequence-number"`
+	NextRowIDValue int64 `json:"next-row-id"`
+
+	commonMetadata
+}
+
+func initMetadataV4Deser() *metadataV4 {
+	return &metadataV4{
+		LastSeqNum:     -1,
+		NextRowIDValue: -1,
+		commonMetadata: initCommonMetadataForDeserialization(),
+	}
+}
+
+func (m *metadataV4) FormatVersion() int { return m.commonMetadata.FormatVersion }
+
+func (m *metadataV4) LastSequenceNumber() int64 { return m.LastSeqNum }
+
+func (m *metadataV4) NextRowID() int64 { return m.NextRowIDValue }
+
+func (m *metadataV4) Equals(other Metadata) bool {
+	rhs, ok := other.(*metadataV4)
+	if !ok {
+		return false
+	}
+
+	if m == rhs {
+		return true
+	}
+
+	if m == nil || rhs == nil {
+		return false
+	}
+
+	return m.LastSeqNum == rhs.LastSeqNum &&
+		m.NextRowIDValue == rhs.NextRowIDValue &&
+		m.commonMetadata.Equals(&rhs.commonMetadata)
+}
+
+func (m *metadataV4) UnmarshalJSON(b []byte) error {
+	type Alias metadataV4
+	next := initMetadataV4Deser()
+	aux := (*Alias)(next)
+
+	if err := json.Unmarshal(b, aux); err != nil {
+		return err
+	}
+	if err := next.finishUnmarshal(); err != nil {
+		return err
+	}
+
+	*m = *next
+
+	return nil
+}
+
+func (m *metadataV4) finishUnmarshal() error {
+	if err := rejectFieldsBeyondVersion(m.commonMetadata.FormatVersion); err != nil {
+		return err
+	}
+
+	m.preValidate()
+	if m.Loc == "" {
+		return fmt.Errorf("%w: reading format version 4 tables without a location", iceberg.ErrNotImplemented)
+	}
+	if err := m.checkRequiredFields(); err != nil {
+		return err
+	}
+
+	return m.validate()
+}
+
+// MarshalJSON emits current-snapshot-id as null when unset, as v3 does.
+func (m metadataV4) MarshalJSON() ([]byte, error) {
+	type Alias metadataV4
+
+	return json.Marshal(&struct {
+		*Alias
+		CurrentSnapshotID *int64 `json:"current-snapshot-id"`
+	}{
+		Alias:             (*Alias)(&m),
+		CurrentSnapshotID: m.CurrentSnapshotID,
+	})
+}
+
+func (m *metadataV4) validate() error {
+	if err := checkLastSequenceNumber(m, m.SnapshotList); err != nil {
+		return err
+	}
+
+	if err := checkNextRowIDValue(4, m.NextRowIDValue); err != nil {
+		return err
+	}
+
+	return m.commonMetadata.validate()
+}
+
+func checkNextRowIDValue(formatVersion int, nextRowID int64) error {
+	if nextRowID == -1 {
+		return fmt.Errorf("%w: next-row-id is required for v%d tables", ErrInvalidMetadata, formatVersion)
+	}
+	if nextRowID < 0 {
+		return fmt.Errorf("%w: next-row-id must be non-negative, got %d", ErrInvalidMetadata, nextRowID)
+	}
+
+	return nil
+}
+
+func errFormatVersionNotWritable(formatVersion int) error {
+	return fmt.Errorf("%w: writing format version %d tables", iceberg.ErrNotImplemented, formatVersion)
 }
 
 // SequenceNumberValidator defines an interface for types that can validate sequence numbers
