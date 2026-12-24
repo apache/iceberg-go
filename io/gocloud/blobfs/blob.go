@@ -249,6 +249,16 @@ func WithStorageIdentity(id string, err error) Option {
 	}
 }
 
+// WithCloser registers an additional io.Closer to close when FileIO.Close runs.
+// Nil closers are ignored.
+func WithCloser(c io.Closer) Option {
+	return func(bfs *fileIO) {
+		if c != nil {
+			bfs.closers = append(bfs.closers, c)
+		}
+	}
+}
+
 type fileIO struct {
 	*blob.Bucket
 
@@ -257,6 +267,7 @@ type fileIO struct {
 	batchDeleter       BatchDeleter
 	storageIdentity    string
 	storageIdentityErr error
+	closers            []io.Closer
 
 	closeMu sync.RWMutex
 	closed  bool
@@ -274,7 +285,12 @@ func (bfs *fileIO) Close() error {
 	bfs.closeMu.Lock()
 	bfs.closed = true
 	err := bfs.Bucket.Close()
+	closers := bfs.closers
+	bfs.closers = nil
 	bfs.closeMu.Unlock()
+	for _, c := range closers {
+		err = errors.Join(err, c.Close())
+	}
 
 	return err
 }

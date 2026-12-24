@@ -268,7 +268,7 @@ func gcsCredentialsWithDefault(
 }
 
 // Construct a GCS bucket from a URL
-func createGCSBucket(ctx context.Context, parsed *url.URL, props map[string]string, target gcsTarget) (*blob.Bucket, error) {
+func createGCSBucket(ctx context.Context, parsed *url.URL, props map[string]string, target gcsTarget) (*blob.Bucket, *storage.Client, error) {
 	return createGCSBucketWithTransport(ctx, parsed, props, target, gcp.DefaultTransport())
 }
 
@@ -278,9 +278,9 @@ func createGCSBucketWithTransport(
 	props map[string]string,
 	target gcsTarget,
 	transport http.RoundTripper,
-) (*blob.Bucket, error) {
+) (*blob.Bucket, *storage.Client, error) {
 	if parsed.Host == "" {
-		return nil, errors.New("gcsblob.OpenBucket: bucketName is required")
+		return nil, nil, errors.New("gcsblob.OpenBucket: bucketName is required")
 	}
 
 	gcscfg := parseGCSConfig(props, target)
@@ -291,7 +291,7 @@ func createGCSBucketWithTransport(
 	} else {
 		creds, err := gcsCredentials(ctx, props)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 
 		var client *gcp.HTTPClient
@@ -303,7 +303,7 @@ func createGCSBucketWithTransport(
 				gcp.CredentialsTokenSource(creds),
 			)
 			if err != nil {
-				return nil, err
+				return nil, nil, err
 			}
 		}
 		clientOpts = append(clientOpts, option.WithHTTPClient(&client.Client))
@@ -314,15 +314,15 @@ func createGCSBucketWithTransport(
 	// does not re-read STORAGE_EMULATOR_HOST independently of resolveGCSTarget.
 	storageClient, err := storage.NewClient(ctx, clientOpts...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	bucket, err := gcsblob.OpenBucket(ctx, nil, parsed.Host, &gcsblob.Options{Client: storageClient})
 	if err != nil {
 		_ = storageClient.Close()
 
-		return nil, err
+		return nil, nil, err
 	}
 
-	return bucket, nil
+	return bucket, storageClient, nil
 }

@@ -1871,4 +1871,25 @@ func TestBlobFileIOWithBatchDeleter(t *testing.T) {
 		assert.Nil(t, deleted)
 		assert.False(t, called)
 	})
+
+	t.Run("closes registered closers once on Close", func(t *testing.T) {
+		t.Parallel()
+
+		bucket := memblob.OpenBucket(nil)
+		var closes int
+		c := closerFunc(func() error {
+			closes++
+
+			return nil
+		})
+		bfs := NewWithOptions(ctx, bucket, extractor, WithCloser(nil), WithCloser(c))
+		require.NoError(t, bfs.Close())
+		assert.Equal(t, 1, closes)
+		_ = bfs.Close()
+		assert.Equal(t, 1, closes, "registered closers must only be closed once")
+	})
 }
+
+type closerFunc func() error
+
+func (f closerFunc) Close() error { return f() }

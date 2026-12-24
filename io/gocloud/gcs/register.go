@@ -37,7 +37,7 @@ func init() {
 		if err != nil {
 			return nil, err
 		}
-		bucket, err := createGCSBucket(ctx, parsed, props, target)
+		bucket, storageClient, err := createGCSBucket(ctx, parsed, props, target)
 		if err != nil {
 			return nil, err
 		}
@@ -47,6 +47,7 @@ func init() {
 			bucket,
 			blobfs.DefaultObjectLocationExtractor(parsed.Host, schemes.GCS...),
 			blobfs.WithStorageIdentity(gcsStorageIdentity(parsed.Host, target), nil),
+			blobfs.WithCloser(storageClient),
 		), nil
 	}
 

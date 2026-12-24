@@ -273,23 +273,27 @@ func TestResolveGCSTargetAndBucketConsistency(t *testing.T) {
 	require.NoError(t, err)
 	captureHost := func(target gcsTarget) string {
 		var gotHost string
-		bkt, err := createGCSBucketWithTransport(ctx, parsedBucket, noAuth, target, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		bkt, storageClient, err := createGCSBucketWithTransport(ctx, parsedBucket, noAuth, target, roundTripFunc(func(r *http.Request) (*http.Response, error) {
 			gotHost = r.URL.Scheme + "://" + r.URL.Host
 
 			return nil, errors.New("stop-after-capture")
 		}))
 		require.NoError(t, err)
-		defer bkt.Close()
+		defer func() {
+			_ = bkt.Close()
+			_ = storageClient.Close()
+		}()
 		_, _ = bkt.Exists(ctx, "probe")
 		require.NotEmpty(t, gotHost)
 
 		return gotHost
 	}
 	probeBucket := func(props map[string]string, target gcsTarget) {
-		bkt, err := createGCSBucket(ctx, parsedBucket, props, target)
+		bkt, storageClient, err := createGCSBucket(ctx, parsedBucket, props, target)
 		require.NoError(t, err)
 		_, _ = bkt.Exists(ctx, "probe")
 		require.NoError(t, bkt.Close())
+		require.NoError(t, storageClient.Close())
 	}
 	newStub := func() (*httptest.Server, *atomic.Int32, *atomic.Value) {
 		var hits atomic.Int32
