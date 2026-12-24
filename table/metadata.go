@@ -27,8 +27,10 @@ import (
 	"iter"
 	"maps"
 	"math"
+	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/apache/iceberg-go"
@@ -2297,6 +2299,10 @@ func ParseMetadataBytesDeferredSnapshots(b []byte) (Metadata, error) {
 	return parseNormalizedMetadataBytesDeferredSnapshots(normalized, formatVersion)
 }
 
+// Iceberg defines absolute paths by their URI scheme. Object keys may contain
+// literal characters such as '%' that are not URL escapes.
+var locationScheme = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.\-]*:`)
+
 // preflightMetadataBytes keeps the raw top-level object for normalization and
 // format selection so eager and deferred parsing share one document scan.
 func preflightMetadataBytes(b []byte) (map[string]json.RawMessage, int, error) {
@@ -2309,6 +2315,20 @@ func preflightMetadataBytes(b []byte) (map[string]json.RawMessage, int, error) {
 	if rawVersion, ok := metadata["format-version"]; ok {
 		if err := json.Unmarshal(rawVersion, &formatVersion); err != nil {
 			return nil, 0, fmt.Errorf("%w: %w", ErrInvalidMetadata, err)
+		}
+	}
+
+	// Check the raw field before decoding into a string loses the distinction
+	// between an omitted location and an explicit empty string.
+	if formatVersion == 4 {
+		for key, raw := range metadata {
+			if !strings.EqualFold(key, "location") {
+				continue
+			}
+			var location *string
+			if err := json.Unmarshal(raw, &location); err != nil || (location != nil && !locationScheme.MatchString(*location)) {
+				return nil, 0, fmt.Errorf("%w: location must be absolute", ErrInvalidMetadata)
+			}
 		}
 	}
 
@@ -2490,13 +2510,12 @@ func requireLastUpdatedMS(fields map[string]json.RawMessage) error {
 
 // checkRequiredFields validates fields required when reading persisted table
 // metadata. Keep this at the JSON boundary: catalog create-via-commit paths use
-// builders with an empty staging location. Location becomes optional in format
-// v4, so the location check must be version-gated when v4 support is added.
+// builders with an empty staging location.
 func (c *commonMetadata) checkRequiredFields() error {
 	if c.UUID == (uuid.UUID{}) && c.FormatVersion > 1 {
 		return fmt.Errorf("%w: table-uuid is required for format version %d", ErrInvalidMetadata, c.FormatVersion)
 	}
-	if c.Loc == "" {
+	if c.FormatVersion < 4 && c.Loc == "" {
 		return fmt.Errorf("%w: location is required", ErrInvalidMetadata)
 	}
 
