@@ -261,6 +261,7 @@ docker run -p 8181:8181 apache/iceberg-rest-fixture:latest
 <tr><td><code>--catalog</code></td><td>Catalog type: <code>rest</code> (default), <code>glue</code>, <code>hive</code>, <code>hadoop</code>, <code>sql</code>, <code>dynamodb</code>.</td></tr>
 <tr><td><code>--uri</code></td><td>Catalog URI (REST/Hive), SQL DSN, or DynamoDB endpoint override</td></tr>
 <tr><td><code>--warehouse</code></td><td>Warehouse location</td></tr>
+<tr><td><code>--catalog-property</code></td><td>Extra catalog property as <code>key=value</code> (repeatable; REST catalogs only)</td></tr>
 <tr><td><code>--dynamodb-table-name</code></td><td>DynamoDB backing table name (default <code>iceberg</code>)</td></tr>
 <tr><td><code>--credential</code></td><td>Credentials for the catalog</td></tr>
 <tr><td><code>--token</code></td><td>OAuth token (skips OAuth flow)</td></tr>

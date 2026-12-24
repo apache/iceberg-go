@@ -250,6 +250,9 @@
 <h3 id="unreleased-compatibility-notes"><a class="header" href="#unreleased-compatibility-notes">Unreleased compatibility notes</a></h3>
 <ul>
 <li>
+<p><strong>A REST client <code>WithScope</code> now beats a server <code>defaults.scope</code>.</strong> <code>rest.WithScope</code> now keeps the client scope instead of letting a server <code>defaults.scope</code> override it. Library callers that relied on the server default overriding the client scope must stop passing <code>WithScope</code> or set the scope on the server side. A <code>scope</code> passed through <code>rest.WithAdditionalProps</code> without <code>WithScope</code> is now also used for the initial token request instead of <code>catalog</code>.</p>
+</li>
+<li>
 <p><strong>Delete files follow <code>write.delete.format.default</code>.</strong> Equality deletes and v2 position deletes now read this property and fall back to <code>write.format.default</code>, as in Java. Only Parquet can be written, so with <code>orc</code> or <code>avro</code> these deletes now fail with <code>iceberg.ErrNotImplemented</code>, and an unknown or empty value also fails. The check runs before rows are read, so a delete that matches no rows can fail too. Previously the property was ignored. To keep writing Parquet deletes, set it to <code>parquet</code>. On data writes, an unknown <code>write.format.default</code> now also wraps <code>iceberg.ErrInvalidArgument</code> and names the property.</p>
 </li>
 <li>
