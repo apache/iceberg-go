@@ -120,10 +120,11 @@ func (t *Transaction) moveBranchToRef(target, source string, fastForward bool) e
 	return t.publishPlanning(base, planning, nil, nil)
 }
 
-// refsToPinForSnapshot also pins the commit branch when a promotion uses a
-// snapshot staged in this transaction. Retrying on a different commit-branch
-// head could rebuild the snapshot with different ancestry. For an existing
-// snapshot, keep normal retries of unrelated branch moves available.
+// refsToPinForSnapshot also pins the commit branch (and inherited main parent
+// when creating a branch from main) when a promotion uses a snapshot staged in
+// this transaction. Retrying on a different head could rebuild the snapshot
+// with different ancestry. For an existing snapshot, keep normal retries of
+// unrelated branch moves available.
 func (t *Transaction) refsToPinForSnapshot(snapshotID int64, refs ...string) []string {
 	if t == nil {
 		return refs
@@ -133,7 +134,12 @@ func (t *Transaction) refsToPinForSnapshot(snapshotID int64, refs ...string) []s
 	for _, staged := range t.meta.updates {
 		if added, ok := staged.(*addSnapshotUpdate); ok && added.Snapshot != nil &&
 			added.Snapshot.SnapshotID == snapshotID {
-			return append(refs, t.branch)
+			pins := append(refs, t.branch)
+			if t.tbl != nil && t.tbl.metadata != nil && createsBranchFromMain(t.tbl.metadata, t.branch, t.meta.updates) {
+				pins = append(pins, MainBranch)
+			}
+
+			return pins
 		}
 	}
 
