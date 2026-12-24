@@ -20,9 +20,14 @@ package gcs
 import (
 	"context"
 	"errors"
+	"maps"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -41,22 +46,22 @@ const (
 
 func TestParseGCSConfigUseJSONAPI(t *testing.T) {
 	t.Run("defaults to disabled", func(t *testing.T) {
-		cfg := parseGCSConfig(map[string]string{})
+		cfg := parseGCSConfig(map[string]string{}, gcsTarget{})
 		assert.Len(t, cfg.ClientOptions, 0)
 	})
 
 	t.Run("enables reads on true", func(t *testing.T) {
-		cfg := parseGCSConfig(map[string]string{io.GCSUseJSONAPI: "true"})
+		cfg := parseGCSConfig(map[string]string{io.GCSUseJSONAPI: "true"}, gcsTarget{})
 		assert.Len(t, cfg.ClientOptions, 1)
 	})
 
 	t.Run("does not enable on false", func(t *testing.T) {
-		cfg := parseGCSConfig(map[string]string{io.GCSUseJSONAPI: "false"})
+		cfg := parseGCSConfig(map[string]string{io.GCSUseJSONAPI: "false"}, gcsTarget{})
 		assert.Len(t, cfg.ClientOptions, 0)
 	})
 
 	t.Run("does not enable on invalid value", func(t *testing.T) {
-		cfg := parseGCSConfig(map[string]string{io.GCSUseJSONAPI: "not-a-bool"})
+		cfg := parseGCSConfig(map[string]string{io.GCSUseJSONAPI: "not-a-bool"}, gcsTarget{})
 		assert.Len(t, cfg.ClientOptions, 0)
 	})
 }
@@ -214,4 +219,147 @@ func TestGCSEndpointPrefersServiceHost(t *testing.T) {
 	assert.Equal(t, "ep", gcsEndpoint(map[string]string{io.GCSEndpoint: "ep"}))
 	assert.Equal(t, "svc", gcsEndpoint(map[string]string{io.GCSServiceHost: "svc", io.GCSEndpoint: "ep"}))
 	assert.Empty(t, gcsEndpoint(map[string]string{}))
+}
+
+func clearGCSEnv(t *testing.T) {
+	for k, v := range map[string]string{"STORAGE_EMULATOR_HOST": "", "GOOGLE_CLOUD_UNIVERSE_DOMAIN": "", "GOOGLE_API_USE_MTLS_ENDPOINT": "never", "GOOGLE_API_USE_MTLS": "", "GOOGLE_API_USE_CLIENT_CERTIFICATE": ""} {
+		t.Setenv(k, v)
+	}
+}
+
+func TestGCSStorageIdentity(t *testing.T) {
+	clearGCSEnv(t)
+	ctx := t.Context()
+	idOf := func(location string, props map[string]string) string {
+		merged := map[string]string{io.GCSNoAuth: "true"}
+		maps.Copy(merged, props)
+		fsys, err := io.LoadFS(ctx, merged, location)
+		require.NoError(t, err)
+		id, err := fsys.(io.StorageIdentityIO).StorageIdentity()
+		require.NoError(t, err)
+		require.NotEmpty(t, id)
+
+		return id
+	}
+
+	const loc = "gs://bucket-a/table"
+	base := idOf(loc, nil)
+	assert.Equal(t, base, idOf(loc, map[string]string{"comment": "ok", io.GCSUseJSONAPI: "true"}))
+	assert.NotEqual(t, base, idOf("gs://bucket-b/table", nil))
+	assert.NotEqual(t, base, idOf(loc, map[string]string{io.GCSServiceHost: "http://gcs-a.example"}))
+	assert.NotEqual(t, base, idOf(loc, map[string]string{io.GCSEndpoint: "http://gcs-b.example"}))
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", defaultGCSUniverseDomain)
+	assert.Equal(t, base, idOf(loc, nil))
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "custom.universe.example")
+	assert.NotEqual(t, base, idOf(loc, nil))
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	fullEP, bareEP := idOf(loc, map[string]string{io.GCSServiceHost: "https://gcs-a.example/storage/v1/"}), idOf(loc, map[string]string{io.GCSEndpoint: "127.0.0.1:4443"})
+	t.Setenv("STORAGE_EMULATOR_HOST", "localhost:4443")
+	emuBare := idOf(loc, nil)
+	assert.NotEqual(t, base, emuBare)
+	assert.NotEqual(t, bareEP, idOf(loc, map[string]string{io.GCSEndpoint: "127.0.0.1:4443"}))
+	assert.Equal(t, fullEP, idOf(loc, map[string]string{io.GCSServiceHost: "https://gcs-a.example/storage/v1/"}))
+	t.Setenv("STORAGE_EMULATOR_HOST", "http://localhost:4443")
+	assert.Equal(t, emuBare, idOf(loc, nil))
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestResolveGCSTargetAndBucketConsistency(t *testing.T) {
+	ctx, noAuth := t.Context(), map[string]string{io.GCSNoAuth: "true"}
+	parsedBucket, err := url.Parse("gs://bucket-a/table")
+	require.NoError(t, err)
+	captureHost := func(target gcsTarget) string {
+		var gotHost string
+		bkt, storageClient, err := createGCSBucketWithTransport(ctx, parsedBucket, noAuth, target, roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			gotHost = r.URL.Scheme + "://" + r.URL.Host
+
+			return nil, errors.New("stop-after-capture")
+		}))
+		require.NoError(t, err)
+		defer func() {
+			_ = bkt.Close()
+			_ = storageClient.Close()
+		}()
+		_, _ = bkt.Exists(ctx, "probe")
+		require.NotEmpty(t, gotHost)
+
+		return gotHost
+	}
+	probeBucket := func(props map[string]string, target gcsTarget) {
+		bkt, storageClient, err := createGCSBucket(ctx, parsedBucket, props, target)
+		require.NoError(t, err)
+		_, _ = bkt.Exists(ctx, "probe")
+		require.NoError(t, bkt.Close())
+		require.NoError(t, storageClient.Close())
+	}
+	newStub := func() (*httptest.Server, *atomic.Int32, *atomic.Value) {
+		var hits atomic.Int32
+		var lastAuth atomic.Value
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			hits.Add(1)
+			lastAuth.Store(r.Header.Get("Authorization"))
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		t.Cleanup(srv.Close)
+
+		return srv, &hits, &lastAuth
+	}
+
+	clearGCSEnv(t)
+	emuA, hitsA, _ := newStub()
+	emuB, hitsB, _ := newStub()
+	defTarget, err := resolveGCSTarget(ctx, noAuth)
+	require.NoError(t, err)
+	assert.Equal(t, "https://storage.googleapis.com/storage/v1/", defTarget.endpoint)
+	t.Setenv("STORAGE_EMULATOR_HOST", emuA.URL)
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "mutated.universe.example")
+	assert.Equal(t, "https://storage.googleapis.com", captureHost(defTarget))
+	assert.Zero(t, hitsA.Load())
+
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	emuTarget, err := resolveGCSTarget(ctx, noAuth)
+	require.NoError(t, err)
+	for _, mutated := range []string{"", emuB.URL} {
+		t.Setenv("STORAGE_EMULATOR_HOST", mutated)
+		probeBucket(noAuth, emuTarget)
+	}
+	assert.Equal(t, int32(2), hitsA.Load())
+	assert.Zero(t, hitsB.Load())
+
+	clearGCSEnv(t)
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "custom.universe.example")
+	univTarget, err := resolveGCSTarget(ctx, noAuth)
+	require.NoError(t, err)
+	assert.Equal(t, "https://storage.custom.universe.example/storage/v1/", univTarget.endpoint)
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "")
+	assert.Equal(t, "https://storage.custom.universe.example", captureHost(univTarget))
+	t.Setenv("GOOGLE_API_USE_MTLS_ENDPOINT", "always")
+	mtlsTarget, err := resolveGCSTarget(ctx, noAuth)
+	require.NoError(t, err)
+	assert.Equal(t, "https://storage.mtls.googleapis.com/storage/v1/", mtlsTarget.endpoint)
+	assert.Equal(t, "https://storage.mtls.googleapis.com", captureHost(mtlsTarget))
+	t.Setenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN", "custom.universe.example")
+	_, err = resolveGCSTarget(ctx, noAuth)
+	require.Error(t, err)
+
+	srv, _, lastAuth := newStub()
+	srvURL, err := url.Parse(srv.URL)
+	require.NoError(t, err)
+	for _, tc := range [][3]string{
+		{"localhost:4443", srv.URL + "/storage/v1/", ""},
+		{"localhost:4443", srvURL.Host, ""},
+		{"", srv.URL + "/storage/v1/", "Bearer secret-token"},
+	} {
+		clearGCSEnv(t)
+		t.Setenv("STORAGE_EMULATOR_HOST", tc[0])
+		lastAuth.Store("<unset>")
+		props := map[string]string{io.GCSOAuthToken: "secret-token", io.GCSEndpoint: tc[1]}
+		target, err := resolveGCSTarget(ctx, props)
+		require.NoError(t, err)
+		probeBucket(props, target)
+		assert.Equal(t, tc[2], lastAuth.Load())
+	}
 }

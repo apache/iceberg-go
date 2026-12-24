@@ -254,6 +254,7 @@ type OrphanCleanupPlan struct {
 	tableUUID           uuid.UUID
 	metadataWithoutUUID table.Metadata
 	metadataLocation    string
+	storageIdentity     string
 }
 
 // ErrStaleOrphanCleanupPlan marks a plan that cannot be safely executed against
@@ -485,6 +486,10 @@ func planOrphanFiles(ctx context.Context, tbl *table.Table, cfg *orphanCleanupCo
 	if err != nil {
 		return OrphanCleanupPlan{}, fmt.Errorf("failed to get filesystem: %w", err)
 	}
+	storageIdentity, err := storageIdentityOf(fs)
+	if err != nil {
+		return OrphanCleanupPlan{}, fmt.Errorf("failed to resolve storage identity: %w", err)
+	}
 
 	scanLocation := cfg.location
 	if scanLocation == "" {
@@ -535,6 +540,7 @@ func planOrphanFiles(ctx context.Context, tbl *table.Table, cfg *orphanCleanupCo
 		plan.metadataWithoutUUID = tbl.Metadata()
 	}
 	plan.metadataLocation = tbl.MetadataLocation()
+	plan.storageIdentity = storageIdentity
 
 	return plan, nil
 }
@@ -577,10 +583,25 @@ func findOrphanFiles(
 	return plan, nil
 }
 
+func storageIdentityOf(fs io.IO) (string, error) {
+	if s, ok := fs.(io.StorageIdentityIO); ok {
+		return s.StorageIdentity()
+	}
+
+	return "", nil
+}
+
 func executeOrphanCleanup(ctx context.Context, tbl *table.Table, plan OrphanCleanupPlan, cfg *orphanCleanupConfig) (OrphanCleanupResult, error) {
 	fs, err := tbl.FS(ctx)
 	if err != nil {
 		return OrphanCleanupResult{}, fmt.Errorf("failed to get filesystem: %w", err)
+	}
+	execID, err := storageIdentityOf(fs)
+	if err != nil {
+		return OrphanCleanupResult{}, fmt.Errorf("failed to resolve storage identity: %w", err)
+	}
+	if execID != plan.storageIdentity {
+		return OrphanCleanupResult{}, fmt.Errorf("%w: storage target changed after planning", ErrStaleOrphanCleanupPlan)
 	}
 	orphanFiles := plan.Files()
 	deletedFiles, err := deleteFiles(ctx, fs, orphanFiles, cfg)

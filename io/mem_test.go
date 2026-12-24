@@ -413,3 +413,40 @@ func TestMemIO_WalkDirNestedPrefixes(t *testing.T) {
 		{path: "mem://bucket/root/ab/second.parquet", size: 11},
 	}, got)
 }
+
+func TestStorageIdentityLocalAndMemFS(t *testing.T) {
+	idOf := func(fsys icebergio.StorageIdentityIO) string {
+		id, err := fsys.StorageIdentity()
+		require.NoError(t, err)
+		require.NotEmpty(t, id)
+
+		return id
+	}
+	localID := idOf(icebergio.LocalFS{})
+	assert.Equal(t, localID, idOf(icebergio.LocalFS{}))
+	t.Run("local identity changes across chdir", func(t *testing.T) {
+		dirA, dirB := t.TempDir(), t.TempDir()
+		t.Chdir(dirA)
+		idA := idOf(icebergio.LocalFS{})
+		assert.Equal(t, idA, idOf(icebergio.LocalFS{}))
+		t.Chdir(dirB)
+		assert.NotEqual(t, idA, idOf(icebergio.LocalFS{}))
+	})
+	m1, m2 := icebergio.NewMemFS(), icebergio.NewMemFS()
+	var zero1, zero2 icebergio.MemFS
+	assert.Equal(t, idOf(m1), idOf(m1))
+	assert.NotEqual(t, idOf(m1), idOf(m2))
+	z1 := idOf(&zero1)
+	assert.Equal(t, z1, idOf(&zero1))
+	assert.NotEqual(t, z1, idOf(&zero2))
+	assert.NotEqual(t, idOf(m1), z1)
+
+	loadID := func(loc string) string {
+		fsys, err := icebergio.LoadFS(t.Context(), nil, loc)
+		require.NoError(t, err)
+
+		return idOf(fsys.(icebergio.StorageIdentityIO))
+	}
+	assert.Equal(t, loadID("mem://bucket-a/path"), loadID("mem://bucket-a/other"))
+	assert.NotEqual(t, loadID("mem://bucket-a/path"), loadID("mem://bucket-b/path"))
+}

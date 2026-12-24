@@ -434,6 +434,82 @@ func TestOrphanCleanupRequiresCatalogForDeletion(t *testing.T) {
 	require.NoError(t, file.Close())
 }
 
+type nonIdentityListableFS struct{ iceio.ListableIO }
+
+type erroredIdentityFS struct {
+	*iceio.MemFS
+	err error
+}
+
+func (f erroredIdentityFS) StorageIdentity() (string, error) { return "", f.err }
+
+func TestExecuteOrphanCleanupStorageIdentity(t *testing.T) {
+	ctx := t.Context()
+	const location = "mem://storage-id/table"
+	const metadataLocation, orphanPath = location + "/metadata/v1.metadata.json", location + "/data/orphan.parquet"
+	meta, err := table.NewMetadata(iceberg.NewSchema(0), iceberg.UnpartitionedSpec, table.UnsortedSortOrder, location, nil)
+	require.NoError(t, err)
+
+	makeTable := func(fs iceio.IO) *table.Table {
+		fsF := testFSF(fs)
+
+		return table.New(table.Identifier{"db", "tbl"}, meta, metadataLocation, fsF, &orphanCleanupTestCatalog{metadata: meta, location: metadataLocation, fsF: fsF})
+	}
+	newStore := func(t *testing.T, data string) *iceio.MemFS {
+		store := iceio.NewMemFS()
+		require.NoError(t, store.WriteFile(ctx, orphanPath, []byte(data)))
+
+		return store
+	}
+	assertExists := func(t *testing.T, store *iceio.MemFS) {
+		f, err := store.Open(ctx, orphanPath)
+		require.NoError(t, err)
+		require.NoError(t, f.Close())
+	}
+
+	// Mismatched identities reject (different MemFS, StorageIdentityIO <-> non-StorageIdentityIO) and leave target intact.
+	storeA, storeB := newStore(t, "a"), newStore(t, "b")
+	plain := nonIdentityListableFS{storeA}
+	_, hasID := iceio.IO(plain).(iceio.StorageIdentityIO)
+	require.False(t, hasID)
+	for _, pair := range [][2]iceio.IO{{storeA, storeB}, {storeA, plain}, {plain, storeA}} {
+		plan, err := PlanOrphanFiles(ctx, makeTable(pair[0]), WithCleanupFilesOlderThan(0))
+		require.NoError(t, err)
+		require.Equal(t, []string{orphanPath}, plan.Files())
+		_, err = ExecuteOrphanCleanup(ctx, makeTable(pair[1]), plan)
+		require.ErrorIs(t, err, ErrStaleOrphanCleanupPlan)
+	}
+	assertExists(t, storeA)
+	assertExists(t, storeB)
+
+	// Unresolved storage identity fails directly on plan, delete, and execute (not ErrStaleOrphanCleanupPlan).
+	store := newStore(t, "data")
+	planErr, execErr := errors.New("unresolved"), errors.New("unresolved on refresh")
+	unresolvedTbl := makeTable(erroredIdentityFS{MemFS: store, err: planErr})
+	_, err = PlanOrphanFiles(ctx, unresolvedTbl, WithCleanupFilesOlderThan(0))
+	require.ErrorIs(t, err, planErr)
+	require.NotErrorIs(t, err, ErrStaleOrphanCleanupPlan)
+	_, err = DeleteOrphanFiles(ctx, unresolvedTbl, WithCleanupFilesOlderThan(0))
+	require.ErrorIs(t, err, planErr)
+	require.NotErrorIs(t, err, ErrStaleOrphanCleanupPlan)
+	plan, err := PlanOrphanFiles(ctx, makeTable(store), WithCleanupFilesOlderThan(0))
+	require.NoError(t, err)
+	_, err = ExecuteOrphanCleanup(ctx, makeTable(erroredIdentityFS{MemFS: store, err: execErr}), plan)
+	require.ErrorIs(t, err, execErr)
+	require.NotErrorIs(t, err, ErrStaleOrphanCleanupPlan)
+	assertExists(t, store)
+
+	// Matching identities succeed for both StorageIdentityIO and non-StorageIdentityIO.
+	for _, fs := range []iceio.IO{newStore(t, "data"), nonIdentityListableFS{newStore(t, "data")}} {
+		tbl := makeTable(fs)
+		plan, err := PlanOrphanFiles(ctx, tbl, WithCleanupFilesOlderThan(0))
+		require.NoError(t, err)
+		res, err := ExecuteOrphanCleanup(ctx, tbl, plan)
+		require.NoError(t, err)
+		require.Equal(t, []string{orphanPath}, res.DeletedFiles)
+	}
+}
+
 type orphanCleanupTestCatalog struct {
 	metadata   table.Metadata
 	location   string

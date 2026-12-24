@@ -35,6 +35,7 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"strings"
 )
 
@@ -139,6 +140,26 @@ type BulkRemovableIO interface {
 	//
 	// An empty paths slice is a no-op and must not error.
 	DeleteFiles(ctx context.Context, paths []string) (deleted []string, err error)
+}
+
+// StorageIdentityIO is an optional interface implemented by file systems that
+// report an opaque identifier for the backing storage endpoint and bucket or
+// container they target, independent of rotating authentication credentials.
+// Two FileIO instances targeting the same backing store return equal identities.
+// Returning ("", nil) indicates that no identity is available. Custom FileIO
+// implementations that serve destructive maintenance (such as orphan cleanup)
+// should implement StorageIdentityIO, because ("", nil) on both sides passes
+// the orphan-cleanup check and provides no protection. A non-nil error
+// indicates that the backing store identity could not be resolved safely, and
+// callers guarding destructive operations should fail closed.
+//
+// The identity covers endpoint resolution rather than transport-level
+// redirection (such as a custom http.Client, RoundTripper rewrites, custom
+// dialers, or SDK APIOptions middleware), and assumes stable bucket-level
+// routing rather than per-key dynamic routing.
+type StorageIdentityIO interface {
+	IO
+	StorageIdentity() (string, error)
 }
 
 // A File provides access to a single file. The File interface is the
@@ -417,8 +438,10 @@ func LoadFSFunc(props map[string]string, location string) func(ctx context.Conte
 // LoadFSFunc constructs a lazy factory backed by this registry. It keeps the
 // registry selection even when other schemes are registered globally later.
 func (r *Registry) LoadFSFunc(props map[string]string, location string) func(ctx context.Context) (IO, error) {
+	clonedProps := maps.Clone(props)
+
 	return func(ctx context.Context) (IO, error) {
-		iofs, err := r.LoadFS(ctx, props, location)
+		iofs, err := r.LoadFS(ctx, clonedProps, location)
 		if err != nil {
 			return nil, fmt.Errorf("failed to load metadata file at %s: %w", location, err)
 		}

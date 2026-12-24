@@ -25,14 +25,17 @@ import (
 	"net/url"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
 var (
 	memBuckets   = map[string]*MemFS{}
 	memBucketsMu sync.Mutex
+	nextMemFSID  atomic.Uint64
 )
 
 func openOrCreateMemBucket(bucket string) *MemFS {
@@ -41,7 +44,7 @@ func openOrCreateMemBucket(bucket string) *MemFS {
 	if b, ok := memBuckets[bucket]; ok {
 		return b
 	}
-	b := &MemFS{files: map[string][]byte{}}
+	b := NewMemFS()
 	memBuckets[bucket] = b
 
 	return b
@@ -58,12 +61,26 @@ func init() {
 // Use the "mem://bucket/path" URI scheme to access files.
 type MemFS struct {
 	mu    sync.RWMutex
+	id    uint64
 	files map[string][]byte // immutable snapshots, keyed by full URI
 }
 
+var _ StorageIdentityIO = (*MemFS)(nil)
+
 // NewMemFS creates an initialized MemFS ready for use.
 func NewMemFS() *MemFS {
-	return &MemFS{files: make(map[string][]byte)}
+	return &MemFS{files: map[string][]byte{}}
+}
+
+func (m *MemFS) StorageIdentity() (string, error) {
+	m.mu.Lock()
+	if m.id == 0 {
+		m.id = nextMemFSID.Add(1)
+	}
+	id := m.id
+	m.mu.Unlock()
+
+	return "mem:" + strconv.FormatUint(id, 10), nil
 }
 
 func (m *MemFS) Open(_ context.Context, name string) (File, error) {

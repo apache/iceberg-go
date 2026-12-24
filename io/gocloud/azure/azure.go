@@ -19,6 +19,8 @@ package azure
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"net/url"
@@ -156,7 +158,7 @@ func newAdlsLocation(adlsURI *url.URL) (*adlsLocation, error) {
 }
 
 // Construct a Azure bucket from a URL
-func createAzureBucket(ctx context.Context, parsed *url.URL, props map[string]string) (*blob.Bucket, error) {
+func createAzureBucket(ctx context.Context, parsed *url.URL, props map[string]string) (*blob.Bucket, string, error) {
 	return createAzureBucketWithOptions(ctx, parsed, props, productionAzureCredentialFactories(), nil)
 }
 
@@ -166,14 +168,14 @@ func createAzureBucketWithOptions(
 	props map[string]string,
 	credentialFactories azureCredentialFactories,
 	clientOptions *container.ClientOptions,
-) (*blob.Bucket, error) {
+) (*blob.Bucket, string, error) {
 	adlsSasTokens := propertiesWithPrefix(props, io.ADLSSASTokenPrefix)
 	adlsConnectionStrings := propertiesWithPrefix(props, io.ADLSConnectionStringPrefix)
 
 	// Construct the client
 	location, err := newAdlsLocation(parsed)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	sharedKeyAccountName := props[io.ADLSSharedKeyAccountName]
@@ -196,53 +198,53 @@ func createAzureBucketWithOptions(
 	if sharedKeyAccountName != "" {
 		sharedKeyAccountKey, ok := props[io.ADLSSharedKeyAccountKey]
 		if !ok || sharedKeyAccountKey == "" {
-			return nil, fmt.Errorf("azure authentication: shared-key requires both %s and %s", io.ADLSSharedKeyAccountName, io.ADLSSharedKeyAccountKey)
+			return nil, "", fmt.Errorf("azure authentication: shared-key requires both %s and %s", io.ADLSSharedKeyAccountName, io.ADLSSharedKeyAccountKey)
 		}
 
 		containerURL, err := createContainerURL(location.accountName, protocol, endpoint, "", location.containerName)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 
 		sharedKeyCred, err := azblob.NewSharedKeyCredential(sharedKeyAccountName, sharedKeyAccountKey)
 		if err != nil {
-			return nil, fmt.Errorf("failed azblob.NewSharedKeyCredential: %w", err)
+			return nil, "", fmt.Errorf("failed azblob.NewSharedKeyCredential: %w", err)
 		}
 
 		client, err = container.NewClientWithSharedKeyCredential(containerURL, sharedKeyCred, clientOptions)
 		if err != nil {
-			return nil, fmt.Errorf("failed container.NewClientWithSharedKeyCredential: %w", err)
+			return nil, "", fmt.Errorf("failed container.NewClientWithSharedKeyCredential: %w", err)
 		}
 	} else if sasToken, ok := adlsSasTokens[location.hostname]; ok {
 		containerURL, err := createContainerURL(location.accountName, protocol, endpoint, sasToken, location.containerName)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 
 		client, err = container.NewClientWithNoCredential(containerURL, clientOptions)
 		if err != nil {
-			return nil, fmt.Errorf("failed container.NewClientWithNoCredential: %w", err)
+			return nil, "", fmt.Errorf("failed container.NewClientWithNoCredential: %w", err)
 		}
 	} else if connectionString, ok := adlsConnectionStrings[location.accountName]; ok {
 		var err error
 		client, err = container.NewClientFromConnectionString(connectionString, location.containerName, clientOptions)
 		if err != nil {
-			return nil, fmt.Errorf("failed container.NewClientFromConnectionString: %w", err)
+			return nil, "", fmt.Errorf("failed container.NewClientFromConnectionString: %w", err)
 		}
 	} else if token := props[io.ADLSToken]; token != "" {
 		containerURL, err := createContainerURL(location.accountName, protocol, endpoint, "", location.containerName)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 
 		client, err = container.NewClient(containerURL, staticTokenCredential{token: token}, clientOptions)
 		if err != nil {
-			return nil, fmt.Errorf("failed container.NewClient: %w", err)
+			return nil, "", fmt.Errorf("failed container.NewClient: %w", err)
 		}
 	} else if props[io.ADLSManagedIdentityEnabled] == "true" {
 		containerURL, err := createContainerURL(location.accountName, protocol, endpoint, "", location.containerName)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 
 		var miOpts *azidentity.ManagedIdentityCredentialOptions
@@ -254,31 +256,53 @@ func createAzureBucketWithOptions(
 
 		cred, err := credentialFactories.newManagedIdentity(miOpts)
 		if err != nil {
-			return nil, fmt.Errorf("failed azidentity.NewManagedIdentityCredential: %w", err)
+			return nil, "", fmt.Errorf("failed azidentity.NewManagedIdentityCredential: %w", err)
 		}
 
 		client, err = container.NewClient(containerURL, cred, clientOptions)
 		if err != nil {
-			return nil, fmt.Errorf("failed container.NewClient: %w", err)
+			return nil, "", fmt.Errorf("failed container.NewClient: %w", err)
 		}
 	} else {
 		containerURL, err := createContainerURL(location.accountName, protocol, endpoint, "", location.containerName)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 
 		cred, err := credentialFactories.newDefaultCredential(nil)
 		if err != nil {
-			return nil, fmt.Errorf("failed azidentity.NewDefaultAzureCredential: %w", err)
+			return nil, "", fmt.Errorf("failed azidentity.NewDefaultAzureCredential: %w", err)
 		}
 
 		client, err = container.NewClient(containerURL, cred, clientOptions)
 		if err != nil {
-			return nil, fmt.Errorf("failed container.NewClient: %w", err)
+			return nil, "", fmt.Errorf("failed container.NewClient: %w", err)
 		}
 	}
 
-	return azureblob.OpenBucket(ctx, client, nil)
+	bucket, err := azureblob.OpenBucket(ctx, client, nil)
+	if err != nil {
+		return nil, "", err
+	}
+
+	return bucket, client.URL(), nil
+}
+
+var errInvalidAzureStorageURL = errors.New("azure: invalid container URL")
+
+func azureStorageIdentity(rawURL string) (string, error) {
+	parsed, err := url.Parse(rawURL)
+	if err != nil {
+		return "", errInvalidAzureStorageURL
+	}
+	parsed.Host = strings.ToLower(parsed.Host)
+	parsed.User = nil
+	parsed.RawQuery = ""
+	parsed.ForceQuery = false
+	parsed.Fragment = ""
+	sum := sha256.Sum256([]byte(parsed.String()))
+
+	return "azure:" + hex.EncodeToString(sum[:]), nil
 }
 
 func adlsAuthority(parsed *url.URL) string {

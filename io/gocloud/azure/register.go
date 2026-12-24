@@ -33,12 +33,17 @@ import (
 
 func init() {
 	factory := func(ctx context.Context, parsed *url.URL, props map[string]string) (io.IO, error) {
-		bucket, err := createAzureBucket(ctx, parsed, props)
+		bucket, containerURL, err := createAzureBucket(ctx, parsed, props)
 		if err != nil {
 			return nil, err
 		}
 
-		return blobfs.New(ctx, bucket, adlsObjectLocationExtractor(parsed)), nil
+		return blobfs.NewWithOptions(
+			ctx,
+			bucket,
+			adlsObjectLocationExtractor(parsed),
+			blobfs.WithStorageIdentity(azureStorageIdentity(containerURL)),
+		), nil
 	}
 
 	for _, scheme := range schemes.Azure {
