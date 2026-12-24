@@ -4573,3 +4573,105 @@ func TestAddColumnTemporalDefaultsSurviveMetadataRoundTrip(t *testing.T) {
 	stamps := result.Column(result.Schema().FieldIndices("ts")[0]).Data().Chunk(0).(*array.Timestamp)
 	assert.Equal(t, arrow.Timestamp(ts.(iceberg.TimestampLiteral).Value()), stamps.Value(0))
 }
+
+func TestExpandedDateDefaultsAfterSchemaEvolution(t *testing.T) {
+	ctx := context.Background()
+	dir := filepath.ToSlash(t.TempDir())
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true})
+	meta, err := NewMetadata(schema, iceberg.UnpartitionedSpec, UnsortedSortOrder, dir,
+		iceberg.Properties{PropertyFormatVersion: "3"})
+	require.NoError(t, err)
+	fsF := func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
+	tbl := New(Identifier{"default", "expanded_date"}, meta, dir+"/metadata/00000.json", fsF,
+		&countingCatalog{metadata: meta})
+
+	writeRows := func(path string, ids []int32, future, past []arrow.Date32) {
+		fields := []arrow.Field{{Name: "id", Type: arrow.PrimitiveTypes.Int32}}
+		idBuilder := array.NewInt32Builder(memory.DefaultAllocator)
+		defer idBuilder.Release()
+		idBuilder.AppendValues(ids, nil)
+		columns := []arrow.Array{idBuilder.NewArray()}
+		defer columns[0].Release()
+		if future != nil {
+			for i, values := range [][]arrow.Date32{future, past} {
+				name := []string{"future", "past"}[i]
+				fields = append(fields, arrow.Field{Name: name, Type: arrow.PrimitiveTypes.Date32, Nullable: true})
+				builder := array.NewDate32Builder(memory.DefaultAllocator)
+				builder.AppendValues(values, nil)
+				col := builder.NewArray()
+				builder.Release()
+				defer col.Release()
+				columns = append(columns, col)
+			}
+		}
+		arrSchema := arrow.NewSchema(fields, nil)
+		rec := array.NewRecordBatch(arrSchema, columns, int64(len(ids)))
+		defer rec.Release()
+		arrTbl := array.NewTableFromRecords(arrSchema, []arrow.RecordBatch{rec})
+		defer arrTbl.Release()
+		fo, err := iceio.LocalFS{}.Create(ctx, path)
+		require.NoError(t, err)
+		require.NoError(t, pqarrow.WriteTable(arrTbl, fo, arrTbl.NumRows(), nil, pqarrow.DefaultWriterProps()))
+	}
+
+	oldPath := dir + "/data/old.parquet"
+	writeRows(oldPath, []int32{1, 2}, nil, nil)
+	txn := tbl.NewTransaction()
+	require.NoError(t, txn.AddDataFilesByPath(ctx, []string{oldPath}, nil, false))
+	tbl, err = txn.Commit(ctx)
+	require.NoError(t, err)
+
+	txn = tbl.NewTransaction()
+	require.NoError(t, txn.UpdateSchema(true, false).
+		AddColumn([]string{"future"}, iceberg.PrimitiveTypes.Date, "", false, iceberg.DateLiteral(2932897)).
+		AddColumn([]string{"past"}, iceberg.PrimitiveTypes.Date, "", false, iceberg.DateLiteral(-719893)).Commit())
+	tbl, err = txn.Commit(ctx)
+	require.NoError(t, err)
+
+	newPath := dir + "/data/new.parquet"
+	writeRows(newPath, []int32{3, 4}, []arrow.Date32{2932897, 0}, []arrow.Date32{0, -719893})
+	txn = tbl.NewTransaction()
+	require.NoError(t, txn.AddDataFilesByPath(ctx, []string{newPath}, nil, false))
+	tbl, err = txn.Commit(ctx)
+	require.NoError(t, err)
+
+	raw, err := json.Marshal(tbl.Metadata())
+	require.NoError(t, err)
+	reloaded, err := ParseMetadataBytes(raw)
+	require.NoError(t, err)
+	tbl = New(Identifier{"default", "expanded_date"}, reloaded, dir+"/metadata/00003.json", fsF,
+		&countingCatalog{metadata: reloaded})
+
+	for _, tt := range []struct {
+		field, value string
+		ids          []int32
+	}{
+		{"future", "+10000-01-01", []int32{1, 2, 3}},
+		{"past", "-0001-01-01", []int32{1, 2, 4}},
+	} {
+		t.Run(tt.field, func(t *testing.T) {
+			result, err := tbl.Scan(WithRowFilter(iceberg.EqualTo(iceberg.Reference(tt.field), tt.value))).ToArrowTable(ctx)
+			require.NoError(t, err)
+			defer result.Release()
+			var ids []int32
+			for _, chunk := range result.Column(result.Schema().FieldIndices("id")[0]).Data().Chunks() {
+				id := chunk.(*array.Int32)
+				for i := range id.Len() {
+					ids = append(ids, id.Value(i))
+				}
+			}
+			slices.Sort(ids)
+			require.Equal(t, tt.ids, ids)
+			for _, chunk := range result.Column(result.Schema().FieldIndices(tt.field)[0]).Data().Chunks() {
+				for i := range chunk.Len() {
+					value := chunk.(*array.Date32).Value(i)
+					if tt.field == "future" {
+						require.Equal(t, arrow.Date32(2932897), value)
+					} else {
+						require.Equal(t, arrow.Date32(-719893), value)
+					}
+				}
+			}
+		})
+	}
+}
