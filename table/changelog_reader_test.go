@@ -19,9 +19,7 @@ package table
 
 import (
 	"context"
-	"iter"
 	"path/filepath"
-	"sync"
 	"testing"
 	"testing/synctest"
 
@@ -123,6 +121,7 @@ func TestChangelogReadParallelReadsAheadOfHeadTask(t *testing.T) {
 			context.Background(), []ChangelogScanTask{task0, task1})
 		require.NoError(t, err)
 
+		var ids []int64
 		done := make(chan error, 1)
 		go func() {
 			for rec, err := range records {
@@ -131,6 +130,7 @@ func TestChangelogReadParallelReadsAheadOfHeadTask(t *testing.T) {
 
 					return
 				}
+				ids = append(ids, rec.Column(0).(*array.Int64).Int64Values()...)
 				rec.Release()
 			}
 			done <- nil
@@ -140,53 +140,6 @@ func TestChangelogReadParallelReadsAheadOfHeadTask(t *testing.T) {
 		require.GreaterOrEqual(t, gateIO.gatedCloses(), 1, "second task should be read while the first is gated")
 		gateIO.release()
 		require.NoError(t, <-done)
+		require.Equal(t, []int64{0, 1, 2, 3}, ids, "rows should stay in task order")
 	})
-}
-
-func TestChangelogParallelTaskClonesUseSingleFileConcurrency(t *testing.T) {
-	dir := filepath.ToSlash(t.TempDir())
-	schema := iceberg.NewSchema(0,
-		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
-		iceberg.NestedField{ID: 2, Name: "data", Type: iceberg.PrimitiveTypes.String, Required: true},
-	)
-	arrowSchema, err := SchemaToArrowSchemaWithOptions(schema, ArrowSchemaOptions{IncludeFieldIDs: true})
-	require.NoError(t, err)
-	meta, err := NewMetadata(schema, iceberg.UnpartitionedSpec, UnsortedSortOrder, dir,
-		iceberg.Properties{PropertyFormatVersion: "2", ParquetCompressionKey: "uncompressed"})
-	require.NoError(t, err)
-	first := writeReorderDataFile(t, arrowSchema, dir+"/data/0.parquet", 0, 2, "a")
-	second := writeReorderDataFile(t, arrowSchema, dir+"/data/1.parquet", 2, 2, "b")
-	task0, err := NewAddedRowsScanTask(first, nil, 0, 1)
-	require.NoError(t, err)
-	task1, err := NewAddedRowsScanTask(second, nil, 1, 2)
-	require.NoError(t, err)
-
-	tbl := New(Identifier{"db", "changelog"}, meta, dir+"/metadata/v1.metadata.json",
-		func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, nil)
-
-	scan := tbl.NewIncrementalChangelogScan(WithMaxConcurrency(2))
-	var (
-		mu   sync.Mutex
-		seen []int
-	)
-	scan.scan.readRecords = func(as *arrowScan, ctx context.Context, tasks []FileScanTask) (*arrow.Schema, iter.Seq2[arrow.RecordBatch, error], error) {
-		mu.Lock()
-		seen = append(seen, as.concurrency)
-		mu.Unlock()
-		return (*arrowScan).GetRecords(as, ctx, tasks)
-	}
-
-	_, records, err := scan.Read(context.Background(), []ChangelogScanTask{task0, task1})
-	require.NoError(t, err)
-	for rec, err := range records {
-		require.NoError(t, err)
-		rec.Release()
-	}
-
-	mu.Lock()
-	defer mu.Unlock()
-	require.NotEmpty(t, seen)
-	for _, concurrency := range seen {
-		require.Equal(t, 1, concurrency)
-	}
 }

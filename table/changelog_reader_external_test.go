@@ -233,7 +233,7 @@ func TestIncrementalChangelogReadParallelPreservesTaskOrder(t *testing.T) {
 	require.NoError(t, err)
 	require.Len(t, tasks, 3)
 
-	_, sequential, err := tbl.NewIncrementalChangelogScan().Read(ctx, tasks)
+	_, sequential, err := tbl.NewIncrementalChangelogScan(table.WithMaxConcurrency(1)).Read(ctx, tasks)
 	require.NoError(t, err)
 
 	_, parallel, err := tbl.NewIncrementalChangelogScan(table.WithMaxConcurrency(3)).Read(ctx, tasks)
@@ -242,7 +242,7 @@ func TestIncrementalChangelogReadParallelPreservesTaskOrder(t *testing.T) {
 	require.Equal(t, collectChangelogRows(t, sequential), collectChangelogRows(t, parallel))
 }
 
-func TestIncrementalChangelogReadParallelHonorsLimit(t *testing.T) {
+func TestIncrementalChangelogReadLimitWithMaxConcurrency(t *testing.T) {
 	ctx := t.Context()
 	tbl := changelogOverwriteTable(t, ctx)
 

@@ -72,12 +72,11 @@ func (s *IncrementalChangelogScan) ToArrowRecords(ctx context.Context) (*arrow.S
 // are added. DeletedRowsScanTask emits rows matched by AddedDeletes and skips
 // rows matched by ExistingDeletes. Files are read in task order, so the rows
 // stay in that order. With [WithMaxConcurrency] above one, up to that many
-// files are read in parallel, each with a single reader, and each file streams
-// its batches through an ordered channel; a later task holds at most one
-// produced batch while an earlier task is being returned. When a row limit is
-// set, files are read one at a time
-// in task order so the limit can stop before later files are opened. The
-// returned iterator is single-use. The caller releases every batch.
+// files are read in parallel, and each file streams its batches through an
+// ordered channel; a later task holds a small fixed number of batches while an
+// earlier task is being returned. When a row limit is set, files are read one
+// at a time in task order so the limit can stop before later files are opened.
+// The returned iterator is single-use. The caller releases every batch.
 func (s *IncrementalChangelogScan) Read(ctx context.Context, tasks []ChangelogScanTask) (*arrow.Schema, iter.Seq2[arrow.RecordBatch, error], error) {
 	if s == nil || s.scan == nil {
 		return nil, nil, fmt.Errorf("%w: incremental changelog scan is not initialized", ErrInvalidOperation)
@@ -117,8 +116,6 @@ func (s *IncrementalChangelogScan) Read(ctx context.Context, tasks []ChangelogSc
 		}
 
 		ctx, cancel := context.WithCancel(ctx)
-		defer cancel()
-
 		slots := make(chan struct{}, concurrency)
 		events := make([]chan changelogTaskEvent, len(tasks))
 		for i := range events {
@@ -126,6 +123,10 @@ func (s *IncrementalChangelogScan) Read(ctx context.Context, tasks []ChangelogSc
 		}
 
 		var wg sync.WaitGroup
+		defer func() {
+			cancel()
+			wg.Wait()
+		}()
 		wg.Go(func() {
 			for i, task := range tasks {
 				select {
@@ -133,22 +134,16 @@ func (s *IncrementalChangelogScan) Read(ctx context.Context, tasks []ChangelogSc
 				case <-ctx.Done():
 					return
 				}
+				// select picks at random when both are ready
+				if ctx.Err() != nil {
+					return
+				}
 				wg.Go(func() {
-					// Each task owns a clone so limit or plan state cannot be
-					// shared across the concurrent readers. One reader per task
-					// keeps the total readers close to the configured concurrency.
-					taskScan := readScan.clone()
-					taskScan.concurrency = 1
-					readChangelogTask(ctx, taskScan, task, events[i])
+					readChangelogTask(ctx, readScan, task, events[i])
 				})
 			}
 		})
-		defer func() {
-			cancel()
-			wg.Wait()
-		}()
 
-		var emitted int64
 		for i, task := range tasks {
 			for {
 				var ev changelogTaskEvent
@@ -167,23 +162,8 @@ func (s *IncrementalChangelogScan) Read(ctx context.Context, tasks []ChangelogSc
 				if ev.done {
 					break
 				}
-
-				rec := ev.rec
-				stamped, rows, err := stampChangelogBatch(ctx, schema, useLargeTypes, rec, task, limit, emitted)
-				rec.Release()
-				if err != nil {
-					yield(nil, err)
-
-					return
-				}
-				if stamped == nil {
-					continue
-				}
-				if !yield(stamped, nil) {
-					return
-				}
-				emitted += rows
-				if limit > 0 && emitted >= limit {
+				// A row limit is only read sequentially, see above.
+				if _, ok := yieldChangelogBatch(ctx, schema, useLargeTypes, ev.rec, task, ScanNoLimit, 0, yield); !ok {
 					return
 				}
 			}
@@ -213,13 +193,7 @@ func readChangelogTasksSequential(
 			readScan.limit = limit - emitted
 		}
 
-		var records iter.Seq2[arrow.RecordBatch, error]
-		var err error
-		if deleted, ok := task.(DeletedRowsScanTask); ok {
-			_, records, err = readScan.readDeletedRows(ctx, deleted)
-		} else {
-			_, records, err = readScan.ReadTasks(ctx, []FileScanTask{task.ScanTask()})
-		}
+		records, err := openChangelogTask(ctx, readScan, task)
 		if err != nil {
 			yield(nil, err)
 
@@ -232,17 +206,8 @@ func readChangelogTasksSequential(
 
 				return
 			}
-			stamped, rows, err := stampChangelogBatch(ctx, schema, useLargeTypes, rec, task, limit, emitted)
-			rec.Release()
-			if err != nil {
-				yield(nil, err)
-
-				return
-			}
-			if stamped == nil {
-				continue
-			}
-			if !yield(stamped, nil) {
+			rows, ok := yieldChangelogBatch(ctx, schema, useLargeTypes, rec, task, limit, emitted, yield)
+			if !ok {
 				return
 			}
 			emitted += rows
@@ -251,6 +216,44 @@ func readChangelogTasksSequential(
 			}
 		}
 	}
+}
+
+// openChangelogTask starts reading the rows of task, without the changelog
+// columns.
+func openChangelogTask(ctx context.Context, scan *Scan, task ChangelogScanTask) (iter.Seq2[arrow.RecordBatch, error], error) {
+	if deleted, ok := task.(DeletedRowsScanTask); ok {
+		_, records, err := scan.readDeletedRows(ctx, deleted)
+
+		return records, err
+	}
+	_, records, err := scan.ReadTasks(ctx, []FileScanTask{task.ScanTask()})
+
+	return records, err
+}
+
+// yieldChangelogBatch stamps rec, releases it, and yields the result. It
+// returns the number of rows yielded and whether to continue.
+func yieldChangelogBatch(
+	ctx context.Context,
+	schema *arrow.Schema,
+	useLargeTypes bool,
+	rec arrow.RecordBatch,
+	task ChangelogScanTask,
+	limit, emitted int64,
+	yield func(arrow.RecordBatch, error) bool,
+) (int64, bool) {
+	stamped, rows, err := stampChangelogBatch(ctx, schema, useLargeTypes, rec, task, limit, emitted)
+	rec.Release()
+	if err != nil {
+		yield(nil, err)
+
+		return 0, false
+	}
+	if stamped == nil {
+		return 0, true
+	}
+
+	return rows, yield(stamped, nil)
 }
 
 type changelogTaskEvent struct {
@@ -273,15 +276,7 @@ func readChangelogTask(ctx context.Context, scan *Scan, task ChangelogScanTask, 
 		}
 	}
 
-	var (
-		records iter.Seq2[arrow.RecordBatch, error]
-		err     error
-	)
-	if deleted, ok := task.(DeletedRowsScanTask); ok {
-		_, records, err = scan.readDeletedRows(ctx, deleted)
-	} else {
-		_, records, err = scan.ReadTasks(ctx, []FileScanTask{task.ScanTask()})
-	}
+	records, err := openChangelogTask(ctx, scan, task)
 	if err != nil {
 		send(changelogTaskEvent{err: err})
 
