@@ -607,7 +607,8 @@ Property key constants are in [`table/properties.go`](https://github.com/apache/
 
 | Key | Default | Description |
 |---|---|---|
-| `write.format.default` | `parquet` | File format used when writing data files, equality deletes and v2 position deletes. Only `parquet` can be written; `avro` and `orc` fail with `iceberg.ErrNotImplemented`. Read in `table/writer.go`. |
+| `write.format.default` | `parquet` | File format used when writing data files, and the fallback for delete files when `write.delete.format.default` is unset. Only `parquet` can be written; `avro` and `orc` fail with `iceberg.ErrNotImplemented`, and unknown values also fail. Read in `table/writer.go`. |
+| `write.delete.format.default` | unset, falls back to `write.format.default` | File format used when writing equality deletes and v2 position deletes. Only `parquet` can be written; `avro` and `orc` fail with `iceberg.ErrNotImplemented`; unknown values also fail. v3 deletion vectors are always Puffin. Read in `table/writer.go`. |
 | `write.target-file-size-bytes` | `536870912` (512 MB) | Target size for newly written data files. Read in `table/arrow_utils.go`. |
 | `write.delete.target-file-size-bytes` | `67108864` (64 MB) | Target size for equality-delete and v2 position-delete files where file rolling applies. Read in `table/equality_delete_writer.go` and `table/arrow_utils.go`. |
 

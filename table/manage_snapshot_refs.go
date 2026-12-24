@@ -68,10 +68,11 @@ func (t *Transaction) ReplaceBranchFromRef(target, source string) error {
 }
 
 func (t *Transaction) moveBranchToRef(target, source string, fastForward bool) error {
-	meta, err := t.txnMeta()
+	base, planning, err := t.planningTransaction()
 	if err != nil {
 		return err
 	}
+	meta := planning.meta
 	if target == "" || source == "" {
 		return fmt.Errorf("%w: target and source ref names must not be empty", iceberg.ErrInvalidArgument)
 	}
@@ -85,16 +86,20 @@ func (t *Transaction) moveBranchToRef(target, source string, fastForward bool) e
 	if exists && targetRef.Type != BranchRef {
 		return fmt.Errorf("%w: target ref %q is a %s, not a branch", iceberg.ErrInvalidArgument, target, targetRef.Type)
 	}
-	requirements := []Requirement{assertBranchRefSnapshotID(target, t.baseRefSnapshotID(target))}
+	requirements := []Requirement{assertBranchRefSnapshotID(target, planning.baseRefSnapshotID(target))}
 	if source != target {
-		requirements = append(requirements, AssertRefSnapshotID(source, t.baseRefSnapshotID(source)))
+		requirements = append(requirements, AssertRefSnapshotID(source, planning.baseRefSnapshotID(source)))
 	}
-	refsToPin := t.refsToPinForSnapshot(sourceRef.SnapshotID, target, source)
+	refsToPin := planning.refsToPinForSnapshot(sourceRef.SnapshotID, target, source)
 	if exists {
 		if targetRef.SnapshotID == sourceRef.SnapshotID {
 			// No metadata update is needed, but pin both refs so that a
 			// staged metadata-only commit cannot miss a concurrent move.
-			return t.applyPinned(nil, requirements, refsToPin)
+			if err := planning.applyPinned(nil, requirements, refsToPin); err != nil {
+				return err
+			}
+
+			return t.publishPlanning(base, planning, nil, nil)
 		}
 		lookup := func(id int64) *Snapshot {
 			snap, _ := meta.SnapshotByID(id)
@@ -108,8 +113,11 @@ func (t *Transaction) moveBranchToRef(target, source string, fastForward bool) e
 	}
 
 	update := meta.NewRetainingSnapshotRefUpdate(target, sourceRef.SnapshotID, BranchRef)
+	if err := planning.applyPinned([]Update{update}, requirements, refsToPin); err != nil {
+		return err
+	}
 
-	return t.applyPinned([]Update{update}, requirements, refsToPin)
+	return t.publishPlanning(base, planning, nil, nil)
 }
 
 // refsToPinForSnapshot also pins the commit branch when a promotion uses a
@@ -117,6 +125,11 @@ func (t *Transaction) moveBranchToRef(target, source string, fastForward bool) e
 // head could rebuild the snapshot with different ancestry. For an existing
 // snapshot, keep normal retries of unrelated branch moves available.
 func (t *Transaction) refsToPinForSnapshot(snapshotID int64, refs ...string) []string {
+	if t == nil {
+		return refs
+	}
+	t.mx.Lock()
+	defer t.mx.Unlock()
 	for _, staged := range t.meta.updates {
 		if added, ok := staged.(*addSnapshotUpdate); ok && added.Snapshot != nil &&
 			added.Snapshot.SnapshotID == snapshotID {
@@ -142,10 +155,11 @@ func (t *Transaction) refsToPinForSnapshot(snapshotID int64, refs ...string) []s
 // snapshot-loading-mode=refs may omit a requested historical snapshot; reload
 // with snapshot-loading-mode=all.
 func (t *Transaction) ReplaceBranch(name string, snapshotID int64) error {
-	meta, err := t.txnMeta()
+	base, planning, err := t.planningTransaction()
 	if err != nil {
 		return err
 	}
+	meta := planning.meta
 	if name == "" {
 		return fmt.Errorf("%w: branch name must not be empty", iceberg.ErrInvalidArgument)
 	}
@@ -156,20 +170,27 @@ func (t *Transaction) ReplaceBranch(name string, snapshotID int64) error {
 	if existing.Type != BranchRef {
 		return fmt.Errorf("%w: ref %q is a %s, not a branch", iceberg.ErrInvalidArgument, name, existing.Type)
 	}
-	requirements := []Requirement{assertBranchRefSnapshotID(name, t.baseRefSnapshotID(name))}
-	refsToPin := t.refsToPinForSnapshot(snapshotID, name)
+	requirements := []Requirement{assertBranchRefSnapshotID(name, planning.baseRefSnapshotID(name))}
+	refsToPin := planning.refsToPinForSnapshot(snapshotID, name)
 	if existing.SnapshotID == snapshotID {
 		// A no-op still fences a co-staged metadata update.
-		return t.applyPinned(nil, requirements, refsToPin)
+		if err := planning.applyPinned(nil, requirements, refsToPin); err != nil {
+			return err
+		}
+
+		return t.publishPlanning(base, planning, nil, nil)
 	}
 
 	update := meta.NewRetainingSnapshotRefUpdate(name, snapshotID, BranchRef)
 
-	err = t.applyPinned([]Update{update}, requirements, refsToPin)
+	err = planning.applyPinned([]Update{update}, requirements, refsToPin)
 	if errors.Is(err, ErrSnapshotNotFound) {
 		return fmt.Errorf("cannot replace branch %q with snapshot %d (REST snapshot-loading-mode=refs may omit historical snapshots; reload with snapshot-loading-mode=all): %w",
 			name, snapshotID, err)
 	}
+	if err != nil {
+		return err
+	}
 
-	return err
+	return t.publishPlanning(base, planning, nil, nil)
 }

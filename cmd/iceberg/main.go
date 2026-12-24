@@ -214,6 +214,7 @@ type Args struct {
 	Snapshots        *SnapshotsCmd        `arg:"subcommand:snapshots" help:"list table snapshots"`
 	Refs             *RefsCmd             `arg:"subcommand:refs" help:"list snapshot refs"`
 	PartStats        *PartitionStatsCmd   `arg:"subcommand:partition-stats" help:"list partition statistics files"`
+	ComputeStats     *ComputeStatsCmd     `arg:"subcommand:compute-stats" help:"compute and write NDV statistics for a snapshot"`
 	Branch           *BranchCmd           `arg:"subcommand:branch" help:"manage table branches"`
 	Tag              *TagCmd              `arg:"subcommand:tag" help:"manage table tags"`
 	ExpireSnaps      *ExpireSnapshotsCmd  `arg:"subcommand:expire-snapshots" help:"expire old snapshots"`
@@ -369,6 +370,8 @@ func main() {
 		runRefs(ctx, output, cat, args.Refs)
 	case args.PartStats != nil:
 		runPartitionStats(ctx, output, cat, args.PartStats)
+	case args.ComputeStats != nil:
+		runComputeStats(ctx, output, cat, args.ComputeStats)
 	case args.Branch != nil:
 		runBranch(ctx, output, cat, args.Branch)
 	case args.Tag != nil:

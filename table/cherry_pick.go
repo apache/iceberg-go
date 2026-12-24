@@ -61,10 +61,11 @@ import (
 // publishing from an incomplete refs-only view. Normal snapshot expiration may
 // remove old ancestors and does not by itself prevent cherry-picking.
 func (t *Transaction) CherryPickSnapshot(ctx context.Context, snapshotID int64, snapshotProps iceberg.Properties) error {
-	meta, err := t.txnMeta()
+	base, planning, err := t.planningTransaction()
 	if err != nil {
 		return err
 	}
+	meta := planning.meta
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -79,7 +80,7 @@ func (t *Transaction) CherryPickSnapshot(ctx context.Context, snapshotID int64, 
 	if source.Summary != nil {
 		wapID = source.Summary.Properties["wap.id"]
 	}
-	head := t.planningSnapshot(meta)
+	head := planning.planningSnapshot(meta)
 	if head != nil {
 		lookup := func(id int64) *Snapshot {
 			snapshot, _ := meta.SnapshotByID(id)
@@ -97,7 +98,7 @@ func (t *Transaction) CherryPickSnapshot(ctx context.Context, snapshotID int64, 
 				return fmt.Errorf("%w: WAP ID %q has already been published", ErrInvalidOperation, wapID)
 			}
 		}
-		if !complete && t.tbl.snapshotHistoryRefsOnly {
+		if !complete && planning.tbl.snapshotHistoryRefsOnly {
 			return fmt.Errorf("%w: cannot cherry-pick snapshot %d onto branch %q with incomplete target ancestry under snapshot-loading-mode=refs; reload with snapshot-loading-mode=all",
 				ErrInvalidOperation, snapshotID, t.branch)
 		}
@@ -120,14 +121,18 @@ func (t *Transaction) CherryPickSnapshot(ctx context.Context, snapshotID int64, 
 			return fmt.Errorf("%w: target ref %q is not a branch", ErrInvalidOperation, target)
 		}
 		update := meta.NewRetainingSnapshotRefUpdate(target, source.SnapshotID, BranchRef)
-		baseHead := t.baseRefSnapshotID(target)
+		baseHead := planning.baseRefSnapshotID(target)
 		req := AssertRefSnapshotID(target, baseHead)
 		if baseHead != nil {
 			req = assertBranchRefSnapshotID(target, baseHead)
 		}
 		// A fast-forward to a missing branch references source directly;
 		// unlike a replay, it does not fork from main.
-		return t.applyPinned([]Update{update}, []Requirement{req}, []string{target})
+		if err := planning.applyPinned([]Update{update}, []Requirement{req}, []string{target}); err != nil {
+			return err
+		}
+
+		return t.publishPlanning(base, planning, nil, nil)
 	}
 
 	if source.Summary == nil || source.Summary.Operation != OpAppend {
@@ -156,7 +161,7 @@ func (t *Transaction) CherryPickSnapshot(ctx context.Context, snapshotID int64, 
 		props["published-wap-id"] = wapID
 	}
 
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := planning.tbl.fsF(ctx)
 	if err != nil {
 		return err
 	}
@@ -219,22 +224,18 @@ func (t *Transaction) CherryPickSnapshot(ctx context.Context, snapshotID int64, 
 		if err != nil {
 			return err
 		}
-		meta, err := t.txnMeta()
-		if err != nil {
-			return err
-		}
-		updates, reqs, err := t.appendSnapshotProducer(meta, wfs, props).commit(ctx)
+		updates, reqs, err := planning.appendSnapshotProducer(meta, wfs, props).commit(ctx)
 		if err != nil {
 			return err
 		}
 
-		if err := t.apply(updates, reqs); err != nil {
+		if err := planning.apply(updates, reqs); err != nil {
 			return err
 		}
 	} else {
 		// The files already belong to this table. Cherry-picking does not
 		// need to modify its schema name mapping.
-		if err := t.AddDataFiles(ctx, added, props, WithoutAutoNameMapping()); err != nil {
+		if err := planning.AddDataFiles(ctx, added, props, WithoutAutoNameMapping()); err != nil {
 			return err
 		}
 	}
@@ -244,12 +245,12 @@ func (t *Transaction) CherryPickSnapshot(ctx context.Context, snapshotID int64, 
 		target = MainBranch
 	}
 	pins := []string{target}
-	if target != MainBranch && t.baseRefSnapshotID(target) == nil {
+	if target != MainBranch && planning.baseRefSnapshotID(target) == nil {
 		// Snapshot producers fork a newly created branch from main. Pin
 		// main too, or a retry could graft the source's files twice after
 		// another writer publishes them on main.
-		if err := t.apply(nil, []Requirement{
-			AssertRefSnapshotID(MainBranch, t.baseRefSnapshotID(MainBranch)),
+		if err := planning.apply(nil, []Requirement{
+			AssertRefSnapshotID(MainBranch, planning.baseRefSnapshotID(MainBranch)),
 		}); err != nil {
 			return err
 		}
@@ -259,5 +260,9 @@ func (t *Transaction) CherryPickSnapshot(ctx context.Context, snapshotID int64, 
 	// AddDataFiles and appendSnapshotProducer have already registered the
 	// base-head requirement on target. Mark it pinned without validating an
 	// assertion against the staged (and now advanced) target head.
-	return t.applyPinned(nil, nil, pins)
+	if err := planning.applyPinned(nil, nil, pins); err != nil {
+		return err
+	}
+
+	return t.publishPlanning(base, planning, nil, nil)
 }
