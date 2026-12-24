@@ -629,6 +629,47 @@ func TestExpireSnapshotsMaterializesDeferredHistory(t *testing.T) {
 	assert.Contains(t, removal.SnapshotIDs, historicalID)
 }
 
+func TestPlanExpirationUsesStagedSnapshotPositions(t *testing.T) {
+	meta, err := ParseMetadataBytesDeferredSnapshots(metadataWithUnreferencedSnapshot(t))
+	require.NoError(t, err)
+	builder, err := MetadataBuilderFromBase(meta, "")
+	require.NoError(t, err)
+	current := meta.CurrentSnapshot()
+	require.NotNil(t, current)
+	require.NotNil(t, current.ParentSnapshotID)
+
+	// Replacing the oldest snapshot with a new head leaves the history
+	// length unchanged but moves the current snapshot to a different slot.
+	require.NoError(t, builder.RemoveSnapshots([]int64{*current.ParentSnapshotID}, false))
+	next := Snapshot{
+		SnapshotID:       123,
+		ParentSnapshotID: &current.SnapshotID,
+		SequenceNumber:   meta.LastSequenceNumber() + 1,
+		TimestampMs:      meta.LastUpdatedMillis() + 1,
+		ManifestList:     "next.avro",
+	}
+	require.NoError(t, builder.AddSnapshot(&next))
+	require.NoError(t, builder.SetSnapshotRef(MainBranch, next.SnapshotID, BranchRef))
+
+	// A stale index can still yield a correct plan via the lookup fallback.
+	snapshots, index, err := builder.snapshotsForFullScan()
+	require.NoError(t, err)
+	require.False(t, snapshotIndexNeedsRebuild(index, snapshots))
+	require.Contains(t, index.positions, next.SnapshotID)
+	for i, snap := range snapshots {
+		require.Contains(t, index.positions, snap.SnapshotID)
+		require.Equal(t, i, index.positions[snap.SnapshotID])
+	}
+
+	updates, _, err := planExpiration(builder, expireSnapshotsCfg{maxSnapshotAgeMs: new(int64(0))}, next.TimestampMs)
+	require.NoError(t, err)
+	require.Len(t, updates, 1)
+	removal := updates[0].(*removeSnapshotsUpdate)
+	require.Equal(t, []int64{current.SnapshotID}, removal.SnapshotIDs)
+	require.Contains(t, removal.expired, current.SnapshotID)
+	require.Equal(t, current.ManifestList, removal.expired[current.SnapshotID].ManifestList)
+}
+
 func TestExpireSnapshotsCleansUpSnapshotStagedInSameTransaction(t *testing.T) {
 	ctx := context.Background()
 	spec := iceberg.NewPartitionSpec()
@@ -1085,9 +1126,73 @@ func TestExpireSnapshotsRetainsOnlyRefHeadsWhenMinSnapshotsToKeepIsZero(t *testi
 	require.Error(t, err, "expired interior ancestor must not be retained by the head-retention fix")
 }
 
-// Both ancestor walks in ExpireSnapshots must terminate on a parent cycle in
-// malformed metadata. Snapshots are left young so the age cutoff cannot end
-// the retention walk, leaving AncestorsOf's cycle guard as the only exit.
+func TestPlanExpirationSharedBranchHistory(t *testing.T) {
+	// Both branches fork at 4. Whether main keeps 4 or just visits it,
+	// feature must be able to walk past it and retain 3.
+	for _, tc := range []struct {
+		name    string
+		mainAge int64
+		minKeep int
+		maxAge  int64
+	}{
+		{name: "retain by count", mainAge: 100, minKeep: 3, maxAge: 100},
+		{name: "retain at age boundary", mainAge: 100, minKeep: 1, maxAge: 300},
+		{name: "both retain fork point", mainAge: 200, minKeep: 3, maxAge: 100},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			meta := &MetadataBuilder{
+				snapshotList: []Snapshot{
+					{SnapshotID: 1, TimestampMs: 100},
+					{SnapshotID: 2, TimestampMs: 200, ParentSnapshotID: new(int64(1))},
+					{SnapshotID: 3, TimestampMs: 300, ParentSnapshotID: new(int64(2))},
+					{SnapshotID: 4, TimestampMs: 400, ParentSnapshotID: new(int64(3))},
+					{SnapshotID: 5, TimestampMs: 500, ParentSnapshotID: new(int64(4))},
+					{SnapshotID: 6, TimestampMs: 600, ParentSnapshotID: new(int64(4))},
+				},
+				refs: map[string]SnapshotRef{
+					MainBranch: {Type: BranchRef, SnapshotID: 5, MaxSnapshotAgeMs: &tc.mainAge},
+					"feature":  {Type: BranchRef, SnapshotID: 6, MinSnapshotsToKeep: &tc.minKeep, MaxSnapshotAgeMs: &tc.maxAge},
+				},
+			}
+
+			for _, order := range [][]string{{MainBranch, "feature"}, {"feature", MainBranch}} {
+				updates, err := planExpirationForRefs(meta, expireSnapshotsCfg{}, 600, order)
+				require.NoError(t, err)
+				require.Len(t, updates, 1, "order %v", order)
+				require.Equal(t, []int64{1, 2}, updates[0].(*removeSnapshotsUpdate).SnapshotIDs, "order %v", order)
+			}
+		})
+	}
+}
+
+func TestPlanExpirationTagDoesNotMarkBranchAncestry(t *testing.T) {
+	// Snapshot 2 is past main's cutoff, but its tag protects it. The walk
+	// must still reach 1 and expire it even though clock skew gives it a
+	// newer timestamp. Only the standalone tag's parent is unreferenced.
+	meta := &MetadataBuilder{
+		snapshotList: []Snapshot{
+			{SnapshotID: 1, TimestampMs: 275},
+			{SnapshotID: 2, TimestampMs: 200, ParentSnapshotID: new(int64(1))},
+			{SnapshotID: 3, TimestampMs: 300, ParentSnapshotID: new(int64(2))},
+			{SnapshotID: 4, TimestampMs: 100},
+			{SnapshotID: 5, TimestampMs: 200, ParentSnapshotID: new(int64(4))},
+		},
+		refs: map[string]SnapshotRef{
+			MainBranch:   {Type: BranchRef, SnapshotID: 3, MaxSnapshotAgeMs: new(int64(50))},
+			"release":    {Type: TagRef, SnapshotID: 2},
+			"standalone": {Type: TagRef, SnapshotID: 5},
+		},
+	}
+
+	for _, order := range [][]string{{MainBranch, "release", "standalone"}, {"release", MainBranch, "standalone"}} {
+		updates, err := planExpirationForRefs(meta, expireSnapshotsCfg{}, 300, order)
+		require.NoError(t, err)
+		require.Len(t, updates, 1, "order %v", order)
+		require.Equal(t, []int64{1}, updates[0].(*removeSnapshotsUpdate).SnapshotIDs, "order %v", order)
+	}
+}
+
+// Keep both snapshots young so only cycle detection can end the walk.
 func TestExpireSnapshotsTerminatesOnParentCycle(t *testing.T) {
 	txn := newTransactionWithSnapshotRefs(t)
 	expireSnapshotsSnapshot(t, txn, 10).ParentSnapshotID = new(int64(20))
