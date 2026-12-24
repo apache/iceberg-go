@@ -370,8 +370,31 @@ func createS3Bucket(ctx context.Context, parsed *url.URL, props map[string]strin
 	// DefaultsMode HTTP-default resolution still sets TLSHandshakeTimeout and read
 	// timeouts, then restore our connect timeout and wrapped dialers before any
 	// caller-supplied ServiceOptions run.
-	preServiceOptClient := awscfg.HTTPClient
-	if rawTimeout, hasTimeout := props[io.S3ConnectTimeout]; hasTimeout {
+	_, hasProxy := props[io.S3ProxyURI]
+	rawTimeout, hasTimeout := props[io.S3ConnectTimeout]
+	hasTransportOverrides := hasProxy || hasTimeout
+	var (
+		preBuildable     *awshttp.BuildableClient
+		preStdClient     *http.Client
+		preStdTransport  *http.Transport
+		preRemoteSigning *remoteSigningClient
+	)
+	if hasTransportOverrides {
+		switch c := awscfg.HTTPClient.(type) {
+		case *awshttp.BuildableClient:
+			preBuildable = c
+		case *http.Client:
+			preStdClient = c
+			if c != nil {
+				if tr, ok := c.Transport.(*http.Transport); ok {
+					preStdTransport = tr
+				}
+			}
+		case *remoteSigningClient:
+			preRemoteSigning = c
+		}
+	}
+	if hasTimeout {
 		if buildable, ok := awscfg.HTTPClient.(*awshttp.BuildableClient); ok && buildable != nil {
 			connectTimeout, err := parseS3ConnectTimeout(rawTimeout)
 			if err != nil {
@@ -391,13 +414,14 @@ func createS3Bucket(ctx context.Context, parsed *url.URL, props map[string]strin
 					return
 				}
 				if b, ok := o.HTTPClient.(*awshttp.BuildableClient); ok && b != nil {
-					o.HTTPClient = b.WithDialerOptions(func(d *net.Dialer) {
+					restored := b.WithDialerOptions(func(d *net.Dialer) {
 						d.Timeout = connectTimeout
 					}).WithTransportOptions(func(t *http.Transport) {
 						t.DialContext = preDialContext
 						t.DialTLSContext = preDialTLS
 					})
-					preServiceOptClient = o.HTTPClient
+					o.HTTPClient = restored
+					preBuildable = restored
 				}
 			})
 			cfgCopy.ServiceOptions = append(cfgCopy.ServiceOptions, awscfg.ServiceOptions...)
@@ -414,12 +438,26 @@ func createS3Bucket(ctx context.Context, parsed *url.URL, props map[string]strin
 
 	var serviceOptErr error
 	client := s3.NewFromConfig(*awscfg, func(o *s3.Options) {
-		if o.HTTPClient != preServiceOptClient {
-			updated, cfgErr := configureS3HTTPClient(o.HTTPClient, props)
-			if cfgErr != nil {
-				serviceOptErr = cfgErr
-			} else if updated != nil {
-				o.HTTPClient = updated
+		if hasTransportOverrides {
+			unchanged := false
+			switch c := o.HTTPClient.(type) {
+			case *awshttp.BuildableClient:
+				unchanged = preBuildable != nil && c == preBuildable
+			case *http.Client:
+				if preStdClient != nil && c == preStdClient {
+					tr, ok := c.Transport.(*http.Transport)
+					unchanged = ok && preStdTransport != nil && tr == preStdTransport
+				}
+			case *remoteSigningClient:
+				unchanged = preRemoteSigning != nil && c == preRemoteSigning
+			}
+			if !unchanged {
+				updated, cfgErr := configureS3HTTPClient(o.HTTPClient, props)
+				if cfgErr != nil {
+					serviceOptErr = cfgErr
+				} else if updated != nil {
+					o.HTTPClient = updated
+				}
 			}
 		}
 		if endpoint != "" {

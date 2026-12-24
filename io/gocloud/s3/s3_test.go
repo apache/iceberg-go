@@ -47,6 +47,10 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+type httpClientFunc func(*http.Request) (*http.Response, error)
+
+func (f httpClientFunc) Do(req *http.Request) (*http.Response, error) { return f(req) }
+
 func TestResolveS3AWSConfigCredentialPrecedence(t *testing.T) {
 	t.Parallel()
 
@@ -477,6 +481,57 @@ func TestResolveS3AWSConfigCredentialPrecedence(t *testing.T) {
 			props,
 		)
 		require.ErrorContains(t, err, "cannot apply s3 proxy or connect timeout")
+
+		// ServiceOptions mutating *http.Client.Transport in place still gets proxy and connect timeout applied.
+		inPlaceStd := &http.Client{Transport: &http.Transport{}}
+		inPlaceCfg := &aws.Config{
+			Region:     "us-east-1",
+			HTTPClient: inPlaceStd,
+			ServiceOptions: []func(string, any){
+				func(serviceID string, opt any) {
+					if serviceID == s3.ServiceID {
+						opt.(*s3.Options).HTTPClient.(*http.Client).Transport = &http.Transport{}
+					}
+				},
+			},
+		}
+		bucket3, s3Client3, err := createS3Bucket(
+			awsconfig.NewContext(context.Background(), inPlaceCfg),
+			&url.URL{Scheme: "s3", Host: "test-bucket"},
+			props,
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = bucket3.Close() })
+		gotStd3 := s3Client3.Options().HTTPClient.(*http.Client)
+		assertProxyURL(t, gotStd3.Transport.(*http.Transport), "http://proxy.example.com:8080")
+		assert.NotNil(t, gotStd3.Transport.(*http.Transport).DialContext)
+
+		// Uncomparable function-backed aws.HTTPClient does not panic when no transport overrides are configured.
+		fnClient := aws.HTTPClient(httpClientFunc(func(*http.Request) (*http.Response, error) { return nil, nil }))
+		bucket4, _, err := createS3Bucket(
+			awsconfig.NewContext(context.Background(), &aws.Config{Region: "us-east-1", HTTPClient: fnClient}),
+			&url.URL{Scheme: "s3", Host: "test-bucket"},
+			map[string]string{},
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = bucket4.Close() })
+
+		// Remote signing wrapped client stays intact when proxy and connect timeout are also set.
+		rsProps := map[string]string{
+			io.S3ProxyURI:             "http://proxy.example.com:8080",
+			io.S3ConnectTimeout:       "3s",
+			io.S3RemoteSigningEnabled: "true",
+			"s3.signer.uri":           "https://signer.example.com/sign",
+		}
+		bucket5, s3Client5, err := createS3Bucket(
+			awsconfig.NewContext(context.Background(), &aws.Config{Region: "us-east-1"}),
+			&url.URL{Scheme: "s3", Host: "test-bucket"},
+			rsProps,
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = bucket5.Close() })
+		_, ok = s3Client5.Options().HTTPClient.(*remoteSigningClient)
+		assert.True(t, ok)
 	})
 
 	// Cloning a default &http.Transport{} preserves HTTP/2 over TLS when adding a dialer,
