@@ -107,7 +107,8 @@ type OrphanCleanupOption func(*orphanCleanupConfig)
 // WithCleanupLocation sets the location to scan for orphan files. Defaults to
 // the table location. Write it in the same form as the table location: a URI
 // such as s3://bucket/path, an absolute path, or a relative path. Planning
-// rejects another form with iceberg.ErrInvalidArgument.
+// rejects another form with iceberg.ErrInvalidArgument. Scheme and authority
+// are not compared by this check.
 func WithCleanupLocation(location string) OrphanCleanupOption {
 	return func(cfg *orphanCleanupConfig) {
 		rejectPlanOption(cfg, "WithCleanupLocation")
