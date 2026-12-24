@@ -26,6 +26,7 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/decimal"
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
@@ -295,6 +296,30 @@ func TestSameAdjacentPartitionSourceSupportedTypes(t *testing.T) {
 				b.Append([]byte("same"))
 				b.Append([]byte("same"))
 				b.Append([]byte("other"))
+
+				return b.NewArray()
+			},
+		},
+		{
+			name: "decimal32",
+			newArray: func() arrow.Array {
+				b := array.NewDecimal32Builder(mem, &arrow.Decimal32Type{Precision: 7, Scale: 2})
+				defer b.Release()
+				b.Append(decimal.Decimal32(1234))
+				b.Append(decimal.Decimal32(1234))
+				b.Append(decimal.Decimal32(5678))
+
+				return b.NewArray()
+			},
+		},
+		{
+			name: "decimal64",
+			newArray: func() arrow.Array {
+				b := array.NewDecimal64Builder(mem, &arrow.Decimal64Type{Precision: 15, Scale: 2})
+				defer b.Release()
+				b.Append(decimal.Decimal64(123_456_789_012))
+				b.Append(decimal.Decimal64(123_456_789_012))
+				b.Append(decimal.Decimal64(567_890_123_456))
 
 				return b.NewArray()
 			},

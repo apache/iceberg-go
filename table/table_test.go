@@ -938,6 +938,73 @@ func (t *TableWritingTestSuite) TestScanWithOptionsAliasing() {
 	t.True(t.arrSchema.Equal(result.Schema()))
 }
 
+func (t *TableWritingTestSuite) TestNarrowDecimalAppendAndScan() {
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "d7", Type: iceberg.MustDecimalTypeOf(7, 2)},
+		iceberg.NestedField{ID: 2, Name: "d15", Type: iceberg.MustDecimalTypeOf(15, 2)},
+		iceberg.NestedField{ID: 3, Name: "d20", Type: iceberg.MustDecimalTypeOf(20, 2)},
+	)
+	narrowSchema, err := table.SchemaToArrowSchemaWithOptions(sc, table.ArrowSchemaOptions{
+		UseNarrowDecimals: true,
+	})
+	t.Require().NoError(err)
+	t.Equal(arrow.DECIMAL32, narrowSchema.Field(0).Type.ID())
+	t.Equal(arrow.DECIMAL64, narrowSchema.Field(1).Type.ID())
+	t.Equal(arrow.DECIMAL128, narrowSchema.Field(2).Type.ID())
+
+	partSpec := iceberg.NewPartitionSpec(
+		iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "d7_id", Transform: iceberg.IdentityTransform{}},
+	)
+
+	for _, tc := range []struct {
+		name string
+		spec iceberg.PartitionSpec
+	}{
+		{"unpartitioned", *iceberg.UnpartitionedSpec},
+		{"partitioned", partSpec},
+	} {
+		t.Run(tc.name, func() {
+			ident := table.Identifier{"default", "test_narrow_decimal_" + tc.name + "_v" + strconv.Itoa(t.formatVersion)}
+			tbl := t.createTable(ident, t.formatVersion, tc.spec, sc)
+
+			rec, _, err := array.RecordFromJSON(memory.DefaultAllocator, narrowSchema, strings.NewReader(`[
+				{"d7": "-12.34", "d15": "1234567890.12", "d20": "123456789012345.67"},
+				{"d7": "56.78", "d15": "-9876543210.34", "d20": null}
+			]`))
+			t.Require().NoError(err)
+			defer rec.Release()
+
+			inTbl := array.NewTableFromRecords(narrowSchema, []arrow.RecordBatch{rec})
+			defer inTbl.Release()
+
+			tx := tbl.NewTransaction()
+			t.Require().NoError(tx.AppendTable(t.ctx, inTbl, 100, nil))
+			tbl, err = tx.Commit(t.ctx)
+			t.Require().NoError(err)
+
+			// Default scan returns Decimal128 for all columns.
+			defTbl, err := tbl.Scan().ToArrowTable(t.ctx)
+			t.Require().NoError(err)
+			defer defTbl.Release()
+			t.EqualValues(2, defTbl.NumRows())
+			for i := range 3 {
+				t.Equal(arrow.DECIMAL128, defTbl.Schema().Field(i).Type.ID(), "default col %d", i)
+			}
+
+			// Opt-in scan returns Decimal32 / Decimal64 / Decimal128.
+			narrowScan, err := tbl.Scan(table.WithOptions(iceberg.Properties{
+				table.ScanOptionArrowUseNarrowDecimals: "true",
+			})).ToArrowTable(t.ctx)
+			t.Require().NoError(err)
+			defer narrowScan.Release()
+			t.EqualValues(2, narrowScan.NumRows())
+			t.Equal(arrow.DECIMAL32, narrowScan.Schema().Field(0).Type.ID())
+			t.Equal(arrow.DECIMAL64, narrowScan.Schema().Field(1).Type.ID())
+			t.Equal(arrow.DECIMAL128, narrowScan.Schema().Field(2).Type.ID())
+		})
+	}
+}
+
 func (t *TableWritingTestSuite) TestAddFilesValidUpcast() {
 	ident := table.Identifier{"default", "test_table_with_valid_upcast_v" + strconv.Itoa(t.formatVersion)}
 	tbl := t.createTable(ident, t.formatVersion, *iceberg.UnpartitionedSpec, t.tableSchemaPromotedTypes)

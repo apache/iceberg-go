@@ -23,8 +23,12 @@ import (
 	"math"
 	"testing"
 
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/decimal"
+	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/arrow/scalar"
 	"github.com/apache/arrow-go/v18/parquet"
 	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/arrow-go/v18/parquet/metadata"
@@ -869,4 +873,22 @@ func TestPositionDeleteDatePromotion(t *testing.T) {
 	require.False(t, canPromoteDateToTimestamp(
 		iceberg.PrimitiveTypes.Date, iceberg.PrimitiveTypes.TimestampTz),
 		"date promotion must not target a timezone-aware timestamp")
+}
+
+func TestDefaultToScalarNarrowDecimals(t *testing.T) {
+	d32Type := iceberg.MustDecimalTypeOf(7, 2)
+	d32Arrow := &arrow.Decimal32Type{Precision: 7, Scale: 2}
+	s32 := defaultToScalar(iceberg.Decimal{Val: decimal128.FromI64(-12345), Scale: 2}, d32Type, d32Arrow)
+	require.Equal(t, decimal.Decimal32(-12345), s32.(*scalar.Decimal32).Value)
+
+	s32Str := defaultToScalar("42.50", d32Type, d32Arrow)
+	require.Equal(t, decimal.Decimal32(4250), s32Str.(*scalar.Decimal32).Value)
+
+	d64Type := iceberg.MustDecimalTypeOf(15, 2)
+	d64Arrow := &arrow.Decimal64Type{Precision: 15, Scale: 2}
+	s64 := defaultToScalar(iceberg.Decimal{Val: decimal128.FromI64(-123_456_789_012), Scale: 2}, d64Type, d64Arrow)
+	require.Equal(t, decimal.Decimal64(-123_456_789_012), s64.(*scalar.Decimal64).Value)
+
+	s64Str := defaultToScalar("1234567890.12", d64Type, d64Arrow)
+	require.Equal(t, decimal.Decimal64(123_456_789_012), s64Str.(*scalar.Decimal64).Value)
 }

@@ -93,7 +93,7 @@ func (s *IncrementalChangelogScan) ToNormalizedArrowRecords(ctx context.Context,
 	if opts.MaxBufferedRows == 0 {
 		opts.MaxBufferedRows = 1_000_000
 	}
-	outSchema, useLargeTypes, err := changelogArrowSchema(s.scan)
+	outSchema, useLargeTypes, useNarrowDecimals, err := changelogArrowSchema(s.scan)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -121,7 +121,7 @@ func (s *IncrementalChangelogScan) ToNormalizedArrowRecords(ctx context.Context,
 	if err != nil {
 		return nil, nil, err
 	}
-	_, _, err = changelogArrowSchema(&readScan)
+	_, _, _, err = changelogArrowSchema(&readScan)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -216,6 +216,7 @@ func (s *IncrementalChangelogScan) ToNormalizedArrowRecords(ctx context.Context,
 					}
 					out, err := projectNormalizedChangelog(ctx, rec, outSchema, requested, fullProjection, SchemaOptions{
 						UseLargeTypes:      useLargeTypes,
+						UseNarrowDecimals:  useNarrowDecimals,
 						FormatVersion:      version,
 						TableProperties:    props,
 						dictionaryFieldIDs: dictionaryFieldIDs,
