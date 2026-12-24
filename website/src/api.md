@@ -583,9 +583,14 @@ A direct-child source fast-forwards without copying data and ignores
 metadata; user-supplied WAP publication markers are not trusted. Divergent v3
 appends and divergent replace-partitions overwrites are tracked in
 [issue #2415](https://github.com/apache/iceberg-go/issues/2415). Cherry-picks
-pin the refs they rely on. Divergent replays onto new branches also pin main;
-fast-forwards onto new branches do not. A moved pinned ref fails the commit;
-other conflicts can be retried under the normal commit retry policy.
+pin the target branch to its base head. For a non-`main` target, a divergent
+replay also pins `main` whenever the target's staged lineage forks from `main`,
+such as on a new branch or after removing the target earlier in the
+transaction, including when an earlier staged write already forked from `main`.
+Repointing that target to another non-`main` branch before replay, or
+fast-forwarding it when missing, does not pin `main`. A moved pinned ref fails
+the commit; other conflicts can be retried under the normal commit retry
+policy.
 
 `Commit` retries a conflict (`ErrCommitFailed`) up to `commit.retry.num-retries` times, 4 by default. See [Automatic retry](./concurrent-writes.md#automatic-retry) for the `commit.retry.*` table properties.
 
