@@ -174,24 +174,29 @@ func refreshCompactionRowIDs(group CompactionTaskGroup, lineage map[string]Compa
 	return group, nil
 }
 
-func (r *RewriteFiles) validateWorkerLineage() error {
-	if !r.workerLineageUnverified && r.workerSourceWithoutLineage == "" {
+type workerLineageCheck struct {
+	unverified           bool
+	sourceWithoutLineage string
+}
+
+func withWorkerLineageCheck(check workerLineageCheck) WriteOption {
+	return func(cfg *dataFileCfg) {
+		cfg.workerLineage = check
+	}
+}
+
+func (c workerLineageCheck) validate(formatVersion int) error {
+	if formatVersion < 3 {
 		return nil
 	}
-
-	meta, err := r.txn.txnMeta()
-	if err != nil {
-		return err
-	}
-	if meta.formatVersion < 3 {
-		return nil
-	}
-
-	if r.workerLineageUnverified {
+	if c.unverified {
 		return fmt.Errorf("%w: worker result did not confirm v3 row lineage preservation; replan and rerun compaction with a v3 worker",
 			ErrInvalidOperation)
 	}
+	if c.sourceWithoutLineage != "" {
+		return fmt.Errorf("%w: worker result for %q is missing source row lineage; replan from the target branch",
+			ErrInvalidOperation, c.sourceWithoutLineage)
+	}
 
-	return fmt.Errorf("%w: worker result for %q is missing source row lineage; replan from the target branch",
-		ErrInvalidOperation, r.workerSourceWithoutLineage)
+	return nil
 }

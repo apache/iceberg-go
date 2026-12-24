@@ -1821,6 +1821,7 @@ type dataFileCfg struct {
 	dataSequenceNumber           *int64
 	// Keep dataFileCfg comparable because it is part of WriteOption's signature.
 	compactionSourceRowLineage *map[string]CompactionSourceRowLineage
+	workerLineage              workerLineageCheck
 }
 
 func (cfg dataFileCfg) compactionLineage() map[string]CompactionSourceRowLineage {
@@ -2076,6 +2077,9 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 	for _, o := range opts {
 		o(&cfg)
 	}
+	if err := cfg.workerLineage.validate(meta.formatVersion); err != nil {
+		return err
+	}
 	if cfg.dataSequenceNumber != nil && *cfg.dataSequenceNumber > meta.nextSequenceNumber() {
 		return fmt.Errorf("%w: data sequence number %d cannot be greater than new snapshot sequence number %d",
 			ErrInvalidOperation, *cfg.dataSequenceNumber, meta.nextSequenceNumber())
@@ -2230,6 +2234,9 @@ func (t *Transaction) replaceFiles(
 	var cfg dataFileCfg
 	for _, o := range opts {
 		o(&cfg)
+	}
+	if err := cfg.workerLineage.validate(meta.formatVersion); err != nil {
+		return err
 	}
 
 	nextSequenceNumber := meta.nextSequenceNumber()
