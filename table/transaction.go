@@ -953,10 +953,21 @@ func removesRef(updates []Update, name string) bool {
 }
 
 func planExpiration(meta *MetadataBuilder, cfg expireSnapshotsCfg, nowMs int64) ([]Update, []string, error) {
-	var (
-		updates []Update
-		walked  = make([]string, 0, len(meta.refs))
-	)
+	walked := make([]string, 0, len(meta.refs))
+	for name := range meta.refs {
+		walked = append(walked, name)
+	}
+	updates, err := planExpirationForRefs(meta, cfg, nowMs, walked)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	return updates, walked, nil
+}
+
+// Every ref must participate in the plan, in any order, including refs that expire.
+func planExpirationForRefs(meta *MetadataBuilder, cfg expireSnapshotsCfg, nowMs int64, names []string) ([]Update, error) {
+	var updates []Update
 
 	// Read table-level retention properties as the last-resort defaults,
 	// mirroring the Java implementation. The unprefixed property names are
@@ -977,25 +988,27 @@ func planExpiration(meta *MetadataBuilder, cfg expireSnapshotsCfg, nowMs int64) 
 	}
 	snapshots, index, err := meta.snapshotsForFullScan()
 	if err != nil {
-		return nil, nil, err
+		return nil, err
 	}
 	position := func(id int64) (int, bool) {
 		return snapshotIndexPosition(index, snapshots, id)
 	}
 
-	// Track retention separately from reachability. A tag protects just its
-	// target, while a branch can reach snapshots beyond its retention cutoff.
-	type retention struct {
-		keep     bool
-		lastWalk int // 1-based index in walked, zero if no branch visited
+	// A branch can reach snapshots beyond its retention cutoff.
+	type snapState struct {
+		keep bool
+		// lastWalk is the 1-based index in names of the last branch to visit
+		// this snapshot, or zero if none did. Once that walk finishes, all
+		// reachable ancestors are marked. Tags must never set lastWalk
+		// because they protect only their target.
+		lastWalk int
 	}
-	state := make([]retention, len(snapshots))
-	for refName, ref := range meta.refs {
-		walked = append(walked, refName)
-
+	state := make([]snapState, len(snapshots))
+	for i, refName := range names {
+		ref := meta.refs[refName]
 		pos, ok := position(ref.SnapshotID)
 		if !ok {
-			return nil, nil, fmt.Errorf("%w: id %d", ErrSnapshotNotFound, ref.SnapshotID)
+			return nil, fmt.Errorf("%w: id %d", ErrSnapshotNotFound, ref.SnapshotID)
 		}
 
 		maxRefAgeMs := cmp.Or(ref.MaxRefAgeMs, &propMaxRefAgeMs)
@@ -1021,7 +1034,7 @@ func planExpiration(meta *MetadataBuilder, cfg expireSnapshotsCfg, nowMs int64) 
 		// Apply this branch's policy even on shared history. Past its cutoff
 		// we only need to mark reachability, so a previous walk can supply
 		// the rest of the chain. Revisiting this walk means a parent cycle.
-		walkID := len(walked)
+		walkID := i + 1
 		retaining := true
 		for depth := 0; ok; depth++ {
 			snap := &snapshots[pos]
@@ -1067,7 +1080,7 @@ func planExpiration(meta *MetadataBuilder, cfg expireSnapshotsCfg, nowMs int64) 
 		updates = append(updates, removal)
 	}
 
-	return updates, walked, nil
+	return updates, nil
 }
 
 func (t *Transaction) AppendTable(ctx context.Context, tbl arrow.Table, batchSize int64, snapshotProps iceberg.Properties) error {

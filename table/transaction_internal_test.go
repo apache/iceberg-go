@@ -649,6 +649,16 @@ func TestPlanExpirationUsesStagedSnapshotPositions(t *testing.T) {
 	require.NoError(t, builder.AddSnapshot(&next))
 	require.NoError(t, builder.SetSnapshotRef(MainBranch, next.SnapshotID, BranchRef))
 
+	// A stale index can still yield a correct plan via the lookup fallback.
+	snapshots, index, err := builder.snapshotsForFullScan()
+	require.NoError(t, err)
+	require.False(t, snapshotIndexNeedsRebuild(index, snapshots))
+	require.Contains(t, index.positions, next.SnapshotID)
+	for i, snap := range snapshots {
+		require.Contains(t, index.positions, snap.SnapshotID)
+		require.Equal(t, i, index.positions[snap.SnapshotID])
+	}
+
 	updates, _, err := planExpiration(builder, expireSnapshotsCfg{maxSnapshotAgeMs: new(int64(0))}, next.TimestampMs)
 	require.NoError(t, err)
 	require.Len(t, updates, 1)
@@ -1115,15 +1125,17 @@ func TestExpireSnapshotsRetainsOnlyRefHeadsWhenMinSnapshotsToKeepIsZero(t *testi
 }
 
 func TestPlanExpirationSharedBranchHistory(t *testing.T) {
-	// Both branches fork at 4. The shorter policy on main must not prevent
-	// the other branch from retaining 3, even when main is visited first.
+	// Both branches fork at 4. Whether main keeps 4 or just visits it,
+	// feature must be able to walk past it and retain 3.
 	for _, tc := range []struct {
 		name    string
+		mainAge int64
 		minKeep int
 		maxAge  int64
 	}{
-		{name: "retain by count", minKeep: 3, maxAge: 100},
-		{name: "retain at age boundary", minKeep: 1, maxAge: 300},
+		{name: "retain by count", mainAge: 100, minKeep: 3, maxAge: 100},
+		{name: "retain at age boundary", mainAge: 100, minKeep: 1, maxAge: 300},
+		{name: "both retain fork point", mainAge: 200, minKeep: 3, maxAge: 100},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			meta := &MetadataBuilder{
@@ -1136,16 +1148,17 @@ func TestPlanExpirationSharedBranchHistory(t *testing.T) {
 					{SnapshotID: 6, TimestampMs: 600, ParentSnapshotID: new(int64(4))},
 				},
 				refs: map[string]SnapshotRef{
-					MainBranch: {Type: BranchRef, SnapshotID: 5, MaxSnapshotAgeMs: new(int64(100))},
+					MainBranch: {Type: BranchRef, SnapshotID: 5, MaxSnapshotAgeMs: &tc.mainAge},
 					"feature":  {Type: BranchRef, SnapshotID: 6, MinSnapshotsToKeep: &tc.minKeep, MaxSnapshotAgeMs: &tc.maxAge},
 				},
 			}
 
-			updates, walked, err := planExpiration(meta, expireSnapshotsCfg{}, 600)
-			require.NoError(t, err)
-			require.ElementsMatch(t, []string{MainBranch, "feature"}, walked)
-			require.Len(t, updates, 1)
-			require.Equal(t, []int64{1, 2}, updates[0].(*removeSnapshotsUpdate).SnapshotIDs)
+			for _, order := range [][]string{{MainBranch, "feature"}, {"feature", MainBranch}} {
+				updates, err := planExpirationForRefs(meta, expireSnapshotsCfg{}, 600, order)
+				require.NoError(t, err)
+				require.Len(t, updates, 1, "order %v", order)
+				require.Equal(t, []int64{1, 2}, updates[0].(*removeSnapshotsUpdate).SnapshotIDs, "order %v", order)
+			}
 		})
 	}
 }
@@ -1169,10 +1182,12 @@ func TestPlanExpirationTagDoesNotMarkBranchAncestry(t *testing.T) {
 		},
 	}
 
-	updates, _, err := planExpiration(meta, expireSnapshotsCfg{}, 300)
-	require.NoError(t, err)
-	require.Len(t, updates, 1)
-	require.Equal(t, []int64{1}, updates[0].(*removeSnapshotsUpdate).SnapshotIDs)
+	for _, order := range [][]string{{MainBranch, "release", "standalone"}, {"release", MainBranch, "standalone"}} {
+		updates, err := planExpirationForRefs(meta, expireSnapshotsCfg{}, 300, order)
+		require.NoError(t, err)
+		require.Len(t, updates, 1, "order %v", order)
+		require.Equal(t, []int64{1}, updates[0].(*removeSnapshotsUpdate).SnapshotIDs, "order %v", order)
+	}
 }
 
 // Keep both snapshots young so only cycle detection can end the walk.
