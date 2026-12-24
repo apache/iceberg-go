@@ -582,4 +582,60 @@ func TestTagWithExpireSnapshots(t *testing.T) {
 			assert.Equal(t, SnapshotRef{SnapshotID: 100, Type: tc.peerType}, SnapshotRef{SnapshotID: ref.SnapshotID, Type: ref.Type})
 		})
 	}
+
+	t.Run("pre-expiry ref not marked by unrelated ReplaceDataFiles rewrite", func(t *testing.T) {
+		loc := t.TempDir()
+		mkFile := func(name string) iceberg.DataFile {
+			b, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData, loc+"/data/"+name, iceberg.ParquetFile, nil, nil, nil, 1, 100)
+			require.NoError(t, err)
+
+			return b.Build()
+		}
+		f1, f2, fPeer := mkFile("f1.parquet"), mkFile("f2.parquet"), mkFile("peer.parquet")
+		oldTs := time.Now().UnixMilli() - (2 * time.Hour).Milliseconds()
+		props := iceberg.Properties{MaxRefAgeMsKey: strconv.FormatInt((24 * time.Hour).Milliseconds(), 10)}
+		maps.Copy(props, assertRefRetryProps)
+		spec := iceberg.NewPartitionSpec()
+		mb, err := NewMetadataBuilder(2)
+		require.NoError(t, err)
+		require.NoError(t, join(
+			mb.SetLoc(loc), mb.AddSchema(simpleSchema()), mb.SetCurrentSchemaID(-1),
+			mb.AddPartitionSpec(&spec, true), mb.SetDefaultSpecID(-1),
+			mb.AddSortOrder(&UnsortedSortOrder), mb.SetDefaultSortOrderID(-1), mb.SetProperties(props),
+			mb.AddSnapshot(&Snapshot{SnapshotID: 100, SequenceNumber: 1, TimestampMs: oldTs, ManifestList: loc + "/s100.avro", Summary: &Summary{Operation: OpAppend}}),
+			mb.SetSnapshotRef("release", 100, TagRef),
+		))
+		seed, err := mb.Build()
+		require.NoError(t, err)
+
+		tbl, cat := newAssertRefTestTable(t, seed, seed)
+		seedTx := tbl.NewTransaction()
+		require.NoError(t, seedTx.AddDataFiles(t.Context(), []iceberg.DataFile{f1}, nil))
+		baseTbl, err := seedTx.Commit(t.Context())
+		require.NoError(t, err)
+
+		peerTx := baseTbl.NewTransaction()
+		require.NoError(t, join(
+			peerTx.AddDataFiles(t.Context(), []iceberg.DataFile{fPeer}, nil),
+			peerTx.SetProperties(iceberg.Properties{MaxRefAgeMsKey: strconv.FormatInt(time.Hour.Milliseconds(), 10)}),
+		))
+		_, err = peerTx.Commit(t.Context())
+		require.NoError(t, err)
+		cat.attempts.Store(0)
+
+		tx := baseTbl.NewTransaction()
+		require.NoError(t, join(
+			tx.AssertRefSnapshotID("release"),
+			expireNoGC(t, tx),
+			tx.ReplaceDataFiles(t.Context(), []iceberg.DataFile{f1}, []iceberg.DataFile{f2}, nil, withRewriteSemantics()),
+		))
+		require.Len(t, tx.expirations, 1)
+		assert.NotContains(t, tx.expirations[0].laterCheckedRefs, "release")
+		assert.Contains(t, tx.expirations[0].laterCheckedRefs, MainBranch)
+
+		committed, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+		assert.Equal(t, int32(2), cat.attempts.Load())
+		assert.NotContains(t, maps.Collect(committed.Metadata().Refs()), "release")
+	})
 }

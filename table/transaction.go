@@ -675,9 +675,10 @@ func (t *Transaction) commitRewrite(ctx context.Context, base *MetadataBuilder, 
 		return fmt.Errorf("%w: transaction metadata changed while staging the rewrite; replan the replacement", ErrCommitFailed)
 	}
 
+	checkedRefs := appendCheckedRefNames(slices.Clone(planning.checkedRefs), reqs)
 	reqs = append(slices.Clone(planning.reqs), reqs...)
 	updates = slices.Concat(planning.meta.updates[len(base.updates):], updates)
-	if err := t.applyLocked(updates, reqs); err != nil {
+	if err := t.applyLockedWithCheckedRefs(updates, reqs, checkedRefs); err != nil {
 		return err
 	}
 	t.recordPinnedRefsLocked(pins)
