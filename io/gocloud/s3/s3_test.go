@@ -19,6 +19,7 @@ package s3
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"fmt"
 	stdio "io"
@@ -278,9 +279,9 @@ func TestResolveS3AWSConfigCredentialPrecedence(t *testing.T) {
 		assert.NotNil(t, gotBuildableTr.Dial)
 	})
 
-	// createS3Bucket freezes BuildableClient when s3.connect-timeout is set so
-	// s3.NewFromConfig under non-legacy DefaultsMode cannot overwrite it.
-	t.Run("createS3Bucket preserves connect timeout and custom DialContext under DefaultsModeStandard", func(t *testing.T) {
+	// createS3Bucket lets s3.NewFromConfig apply DefaultsMode TLS/read-timeout
+	// settings first, then restores s3.connect-timeout and any wrapped dial hooks.
+	t.Run("createS3Bucket preserves connect timeout, custom DialContext, and DefaultsMode TLS timeout", func(t *testing.T) {
 		t.Parallel()
 		bucketURL, err := url.Parse("s3://test-bucket")
 		require.NoError(t, err)
@@ -306,7 +307,7 @@ func TestResolveS3AWSConfigCredentialPrecedence(t *testing.T) {
 		})
 		shared := &aws.Config{
 			Region:       "us-east-1",
-			DefaultsMode: aws.DefaultsModeStandard,
+			DefaultsMode: aws.DefaultsModeMobile,
 			HTTPClient:   baseClient,
 		}
 		bucket, s3Client, err := createS3Bucket(
@@ -320,23 +321,27 @@ func TestResolveS3AWSConfigCredentialPrecedence(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = bucket.Close() })
 
-		_, isBuildable := s3Client.Options().HTTPClient.(*awshttp.BuildableClient)
-		assert.False(t, isBuildable, "HTTPClient must be frozen before s3.NewFromConfig")
+		gotBuildable, isBuildable := s3Client.Options().HTTPClient.(*awshttp.BuildableClient)
+		require.True(t, isBuildable, "HTTPClient should remain a BuildableClient after DefaultsMode resolution")
+		assert.Equal(t, 30*time.Second, gotBuildable.GetTransport().TLSHandshakeTimeout,
+			"DefaultsModeMobile TLSHandshakeTimeout must be preserved")
+		assert.Equal(t, 3*time.Second, gotBuildable.GetDialer().Timeout,
+			"s3.connect-timeout must win over DefaultsModeMobile connect timeout")
 
 		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.com", nil)
 		require.NoError(t, err)
 		_, doErr := s3Client.Options().HTTPClient.Do(req)
 		require.ErrorContains(t, doErr, "defaults-mode dial sentinel")
-		assert.Equal(t, 1, dialCalls, "custom DialContext must be preserved under DefaultsModeStandard")
+		assert.Equal(t, 1, dialCalls, "custom DialContext must be preserved under DefaultsModeMobile")
 		assert.Equal(t, "proxy.example.com:8080", dialAddr, "configured proxy must be used")
 		assert.True(t, hasDL, "wrapped DialContext must carry a deadline")
 		assert.Greater(t, remDL, time.Duration(0))
 		assert.LessOrEqual(t, remDL, 3*time.Second)
 
-		// nil HTTPClient + DefaultsModeStandard + s3.connect-timeout also freezes before s3.NewFromConfig.
+		// nil HTTPClient + DefaultsModeMobile + s3.connect-timeout keeps Mobile TLS timeout and 7s connect timeout.
 		nilClientCfg := &aws.Config{
 			Region:       "us-east-1",
-			DefaultsMode: aws.DefaultsModeStandard,
+			DefaultsMode: aws.DefaultsModeMobile,
 		}
 		bucket2, s3Client2, err := createS3Bucket(
 			awsconfig.NewContext(context.Background(), nilClientCfg),
@@ -346,8 +351,100 @@ func TestResolveS3AWSConfigCredentialPrecedence(t *testing.T) {
 		require.NoError(t, err)
 		t.Cleanup(func() { _ = bucket2.Close() })
 
-		_, isBuildable2 := s3Client2.Options().HTTPClient.(*awshttp.BuildableClient)
-		assert.False(t, isBuildable2, "nil-base HTTPClient with s3.connect-timeout must be frozen before s3.NewFromConfig")
+		gotBuildable2, isBuildable2 := s3Client2.Options().HTTPClient.(*awshttp.BuildableClient)
+		require.True(t, isBuildable2)
+		assert.Equal(t, 30*time.Second, gotBuildable2.GetTransport().TLSHandshakeTimeout)
+		assert.Equal(t, 7*time.Second, gotBuildable2.GetDialer().Timeout)
+
+		// Proxy-only without s3.connect-timeout keeps both DefaultsMode timeouts active.
+		proxyOnlyCfg := &aws.Config{
+			Region:       "us-east-1",
+			DefaultsMode: aws.DefaultsModeStandard,
+		}
+		bucket3, s3Client3, err := createS3Bucket(
+			awsconfig.NewContext(context.Background(), proxyOnlyCfg),
+			bucketURL,
+			map[string]string{io.S3ProxyURI: "http://proxy.example.com:8080"},
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = bucket3.Close() })
+
+		gotBuildable3, isBuildable3 := s3Client3.Options().HTTPClient.(*awshttp.BuildableClient)
+		require.True(t, isBuildable3)
+		assert.Equal(t, 3100*time.Millisecond, gotBuildable3.GetTransport().TLSHandshakeTimeout)
+		assert.Equal(t, 3100*time.Millisecond, gotBuildable3.GetDialer().Timeout)
+		assertProxyURL(t, gotBuildable3.GetTransport(), "http://proxy.example.com:8080")
+	})
+
+	// Cloning a default &http.Transport{} preserves HTTP/2 over TLS when adding a dialer,
+	// while explicit HTTP/2 opt-outs stay on HTTP/1.1.
+	t.Run("cloned http transport preserves effective HTTP/2 configuration over TLS", func(t *testing.T) {
+		t.Parallel()
+		srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.WriteHeader(http.StatusOK)
+		}))
+		srv.EnableHTTP2 = true
+		srv.StartTLS()
+		t.Cleanup(srv.Close)
+
+		rootCAs := srv.Client().Transport.(*http.Transport).TLSClientConfig.RootCAs
+
+		// Zero-value &http.Transport{} enables HTTP/2 by default; cloning and setting
+		// s3.connect-timeout must keep HTTP/2 working instead of advertising "h2" without a handler.
+		cfg, err := resolveS3AWSConfig(
+			awsconfig.NewContext(context.Background(), &aws.Config{
+				HTTPClient: &http.Client{Transport: &http.Transport{}},
+			}),
+			map[string]string{io.S3ConnectTimeout: "3s"},
+		)
+		require.NoError(t, err)
+		gotClient := cfg.HTTPClient.(*http.Client)
+		gotTr := gotClient.Transport.(*http.Transport)
+		if gotTr.TLSClientConfig == nil {
+			gotTr.TLSClientConfig = &tls.Config{RootCAs: rootCAs}
+		} else {
+			gotTr.TLSClientConfig.RootCAs = rootCAs
+		}
+		resp, err := gotClient.Get(srv.URL)
+		require.NoError(t, err)
+		_ = resp.Body.Close()
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, 2, resp.ProtoMajor)
+
+		// Explicit TLSNextProto opt-out stays on HTTP/1.1.
+		optOutCfg, err := resolveS3AWSConfig(
+			awsconfig.NewContext(context.Background(), &aws.Config{
+				HTTPClient: &http.Client{Transport: &http.Transport{
+					TLSNextProto:    make(map[string]func(string, *tls.Conn) http.RoundTripper),
+					TLSClientConfig: &tls.Config{RootCAs: rootCAs},
+				}},
+			}),
+			map[string]string{io.S3ConnectTimeout: "3s"},
+		)
+		require.NoError(t, err)
+		optOutClient := optOutCfg.HTTPClient.(*http.Client)
+		assert.False(t, optOutClient.Transport.(*http.Transport).ForceAttemptHTTP2)
+		optOutResp, err := optOutClient.Get(srv.URL)
+		require.NoError(t, err)
+		_ = optOutResp.Body.Close()
+		assert.Equal(t, 1, optOutResp.ProtoMajor)
+
+		// Custom TLSClientConfig with ForceAttemptHTTP2=false stays on HTTP/1.1.
+		customTLSCfg, err := resolveS3AWSConfig(
+			awsconfig.NewContext(context.Background(), &aws.Config{
+				HTTPClient: &http.Client{Transport: &http.Transport{
+					TLSClientConfig: &tls.Config{RootCAs: rootCAs},
+				}},
+			}),
+			map[string]string{io.S3ConnectTimeout: "3s"},
+		)
+		require.NoError(t, err)
+		customTLSClient := customTLSCfg.HTTPClient.(*http.Client)
+		assert.False(t, customTLSClient.Transport.(*http.Transport).ForceAttemptHTTP2)
+		customTLSResp, err := customTLSClient.Get(srv.URL)
+		require.NoError(t, err)
+		_ = customTLSResp.Body.Close()
+		assert.Equal(t, 1, customTLSResp.ProtoMajor)
 	})
 
 	// Invalid proxy or connect timeout fails even when a context config is present.
