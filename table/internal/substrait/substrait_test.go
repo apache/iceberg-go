@@ -199,9 +199,9 @@ func TestExprs(t *testing.T) {
 // for nullable fields nested inside nullable structs.
 func TestNotStartsWithUsesNullSafeSubstraitForNestedField(t *testing.T) {
 	schema := iceberg.NewSchema(1,
-		iceberg.NestedField{ID: 1, Name: "nested", Type: &iceberg.StructType{FieldList: []iceberg.NestedField{
+		iceberg.NestedField{ID: 1, Name: "nested", Type: iceberg.NewStructType([]iceberg.NestedField{
 			{ID: 2, Name: "value", Type: iceberg.PrimitiveTypes.String},
-		}}},
+		}...)},
 	)
 	bound, err := iceberg.NotStartsWith(iceberg.Reference("nested.value"), "ab").Bind(schema, true)
 	require.NoError(t, err)
