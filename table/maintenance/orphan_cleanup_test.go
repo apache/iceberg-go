@@ -2288,8 +2288,10 @@ func TestDeleteOrphanFilesRejectsCleanupLocationInAnotherForm(t *testing.T) {
 		{name: "s3 table rejects absolute path", tableLocation: s3Table, cleanupLocation: "/warehouse/db/tbl", wantRejected: true},
 		{name: "absolute local table rejects relative path", tableLocation: "{dir}/warehouse/db/tbl", cleanupLocation: "warehouse/db/tbl", wantRejected: true},
 		{name: "relative local table rejects absolute path", tableLocation: "warehouse/db/tbl", cleanupLocation: "{dir}/warehouse/db/tbl", wantRejected: true},
+		{name: "relative local table rejects malformed file URI", tableLocation: "warehouse/db/tbl", cleanupLocation: "file://{dir}/warehouse/db/%zz", wantRejected: true},
 		{name: "s3 table accepts s3 URI", tableLocation: s3Table, cleanupLocation: s3Table},
 		{name: "absolute local table accepts file URI", tableLocation: "{dir}/warehouse/db/tbl", cleanupLocation: "file://{dir}/warehouse/db/tbl"},
+		{name: "file URI table accepts absolute path", tableLocation: "file://{dir}/warehouse/db/tbl", cleanupLocation: "{dir}/warehouse/db/tbl"},
 		{name: "relative local table accepts relative path", tableLocation: "warehouse/db/tbl", cleanupLocation: "./warehouse/db/tbl"},
 	}
 
@@ -2309,8 +2311,8 @@ func TestDeleteOrphanFilesRejectsCleanupLocationInAnotherForm(t *testing.T) {
 			}
 			tbl, orphan := newOrphanCleanupLocationTable(t, tableLocation, fsys)
 			if tableLocation != s3Table {
-				// LocalFS lists paths with native separators.
-				orphan = filepath.Clean(orphan)
+				// LocalFS lists native paths, also under a file URI root.
+				orphan = filepath.Clean(strings.TrimPrefix(orphan, "file://"))
 			}
 			listFiles := func() []string {
 				var files []string

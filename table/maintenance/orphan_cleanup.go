@@ -302,7 +302,7 @@ func newExecutionOrphanCleanupConfig(opts ...OrphanCleanupOption) *orphanCleanup
 
 func newOrphanCleanupConfigWithMode(executingPlan bool, opts ...OrphanCleanupOption) *orphanCleanupConfig {
 	cfg := &orphanCleanupConfig{
-		location:           "",             // empty means use table's data location
+		location:           "",             // empty means use the table location
 		olderThan:          72 * time.Hour, // 3 days ago
 		dryRun:             false,
 		deleteFunc:         nil,
@@ -549,7 +549,14 @@ func planOrphanFiles(ctx context.Context, tbl *table.Table, cfg *orphanCleanupCo
 // match references in another form, so every live file would look orphaned.
 // Java accepts a relative local path only because Hadoop qualifies listed paths.
 func checkCleanupLocationForm(cleanupLocation, tableLocation string) error {
-	cleanupForm, tableForm := locationForm(cleanupLocation), locationForm(tableLocation)
+	cleanupForm, err := locationForm(cleanupLocation)
+	if err != nil {
+		return fmt.Errorf("%w: cleanup location: %w", iceberg.ErrInvalidArgument, err)
+	}
+	tableForm, err := locationForm(tableLocation)
+	if err != nil {
+		return fmt.Errorf("table location: %w", err)
+	}
 	if cleanupForm != tableForm {
 		return fmt.Errorf("%w: cleanup location %q is %s, but table location %q is %s",
 			iceberg.ErrInvalidArgument, cleanupLocation, cleanupForm, tableLocation, tableForm)
@@ -558,20 +565,25 @@ func checkCleanupLocationForm(cleanupLocation, tableLocation string) error {
 	return nil
 }
 
-func locationForm(location string) string {
+// locationForm reports whether location is a URI, an absolute path or a
+// relative path. A file: URI counts as the path it names, because LocalFS
+// lists it as plain paths.
+func locationForm(location string) (string, error) {
 	localPath := location
 	if strings.HasPrefix(strings.ToLower(location), "file:") {
-		if fileURI, err := fileuri.Parse(location); err == nil {
-			localPath = fileURI.LocalPathForOS()
+		fileURI, err := fileuri.Parse(location)
+		if err != nil {
+			return "", err
 		}
+		localPath = fileURI.LocalPathForOS()
 	} else if _, ok := splitURLPath(location); ok {
-		return "a URI"
+		return "a URI", nil
 	}
 	if filepath.IsAbs(localPath) {
-		return "an absolute path"
+		return "an absolute path", nil
 	}
 
-	return "a relative path"
+	return "a relative path", nil
 }
 
 // findOrphanFiles defers building the URI alias index until it is needed.
