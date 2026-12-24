@@ -33,10 +33,11 @@ import (
 // using the same conflict checks as RollbackToSnapshot. The timestamp is
 // resolved when staging, not re-selected after concurrent commits.
 func (t *Transaction) RollbackToTime(timestampMs int64) error {
-	meta, err := t.txnMeta()
+	_, planning, err := t.planningTransaction()
 	if err != nil {
 		return err
 	}
+	meta := planning.meta
 
 	branch := t.branch
 	if branch == "" {

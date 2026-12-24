@@ -45,12 +45,7 @@ func dynamicPartitionKeys(files []iceberg.DataFile) (map[string]struct{}, error)
 	return keys, nil
 }
 
-func (t *Transaction) dynamicOverwriteSpec() (*iceberg.PartitionSpec, error) {
-	meta, err := t.txnMeta()
-	if err != nil {
-		return nil, err
-	}
-
+func dynamicOverwriteSpecFromMeta(meta *MetadataBuilder) (*iceberg.PartitionSpec, error) {
 	if meta.formatVersion > 3 {
 		return nil, fmt.Errorf("%w: dynamic partition overwrite does not support format v%d", ErrInvalidOperation, meta.formatVersion)
 	}
@@ -252,7 +247,12 @@ func (t *Transaction) dynamicPartitionOverwriteDataFiles(
 	checkExistingPaths bool,
 	opts ...WriteOption,
 ) error {
-	spec, err := t.dynamicOverwriteSpec()
+	base, planning, err := t.planningTransaction()
+	if err != nil {
+		return err
+	}
+	meta := planning.meta
+	spec, err := dynamicOverwriteSpecFromMeta(meta)
 	if err != nil {
 		return err
 	}
@@ -273,7 +273,7 @@ func (t *Transaction) dynamicPartitionOverwriteDataFiles(
 
 	// Dynamic overwrite adds new rows, so v3 first_row_id can be inherited
 	// from the manifest. Java ReplacePartitions uses the same inheritance.
-	addedPaths, err := t.validateDataFilesToAdd(filesToAdd, "DynamicPartitionOverwriteDataFiles")
+	addedPaths, err := planning.validateDataFilesToAdd(filesToAdd, "DynamicPartitionOverwriteDataFiles")
 	if err != nil {
 		return err
 	}
@@ -284,7 +284,7 @@ func (t *Transaction) dynamicPartitionOverwriteDataFiles(
 		}
 	}
 
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := planning.tbl.fsF(ctx)
 	if err != nil {
 		return err
 	}
@@ -303,17 +303,13 @@ func (t *Transaction) dynamicPartitionOverwriteDataFiles(
 	survivingDataPaths := make(map[string]struct{})
 	var hasSurvivingOldSpecData bool
 	validationPlan := newPartitionValidationPlan(spec)
-	if snapshot := t.planningSnapshot(t.meta); snapshot != nil {
+	if snapshot := planning.planningSnapshot(meta); snapshot != nil {
 		dataFiles := snapshot.dataFiles(ctx, fs, nil)
 		deleteEntries := snapshot.entries(ctx, fs, iceberg.ManifestContentDeletes, true)
 		if !checkExistingPaths {
 			manifests, err := snapshot.Manifests(ctx, fs)
 			if err != nil {
 				return fmt.Errorf("dynamic partition overwrite: read manifest list: %w", err)
-			}
-			meta, err := t.txnMeta()
-			if err != nil {
-				return err
 			}
 			partitions := make([]map[int]any, len(filesToAdd))
 			for idx, file := range filesToAdd {
@@ -477,8 +473,8 @@ func (t *Transaction) dynamicPartitionOverwriteDataFiles(
 	}
 
 	var dvs liveDeletionVectors
-	if t.meta.formatVersion >= 3 && len(toDelete) != 0 {
-		if dvs, err = t.readLiveDeletionVectors(ctx, fs); err != nil {
+	if meta.formatVersion >= 3 && len(toDelete) != 0 {
+		if dvs, err = planning.readLiveDeletionVectors(ctx, fs); err != nil {
 			return err
 		}
 	}
@@ -486,26 +482,26 @@ func (t *Transaction) dynamicPartitionOverwriteDataFiles(
 		return err
 	}
 
-	if err := t.AssertDefaultShape(); err != nil {
+	if err := planning.AssertDefaultShape(); err != nil {
 		return err
 	}
-	branch := t.branch
+	branch := planning.branch
 	if branch == "" {
 		branch = MainBranch
 	}
-	if t.baseRefSnapshotID(branch) == nil {
-		if err := t.AssertRefSnapshotID(branch); err != nil {
+	if planning.baseRefSnapshotID(branch) == nil {
+		if err := planning.AssertRefSnapshotID(branch); err != nil {
 			return err
 		}
 		if branch != MainBranch {
-			if err := t.AssertRefSnapshotID(MainBranch); err != nil {
+			if err := planning.AssertRefSnapshotID(MainBranch); err != nil {
 				return err
 			}
 		}
 	}
 
 	if !cfg.skipAutoNameMapping {
-		if err := t.ensureNameMapping(); err != nil {
+		if err := planning.ensureNameMapping(); err != nil {
 			return err
 		}
 	}
@@ -517,7 +513,7 @@ func (t *Transaction) dynamicPartitionOverwriteDataFiles(
 	// Use one producer for additions and removals. In contrast,
 	// ReplaceDataFiles would scan manifests again and produce an append
 	// operation when there are no existing files in the touched partitions.
-	producer := newOverwriteFilesProducer(OpOverwrite, t, wfs, nil, props)
+	producer := newOverwriteFilesProducer(OpOverwrite, planning, wfs, nil, props)
 	producer.setSkipDefaultValidator(true)
 	for _, file := range toDelete {
 		dvs.removeDataFile(producer, file)
@@ -535,16 +531,11 @@ func (t *Transaction) dynamicPartitionOverwriteDataFiles(
 
 	// Publish the staged snapshot and validator together so concurrent
 	// Commit cannot see one without the other.
-	t.mx.Lock()
-	defer t.mx.Unlock()
-	if err := t.applyLocked(updates, reqs); err != nil {
-		return err
-	}
-	t.validators = append(t.validators, func(cc *conflictContext) error {
+	planning.validators = append(planning.validators, func(cc *conflictContext) error {
 		return validateDynamicOverwriteConflicts(cc, spec.ID(), unpartitioned, keys, replacesExistingData)
 	})
 
-	return nil
+	return t.publishPlanning(base, planning, updates, reqs)
 }
 
 // DynamicPartitionOverwrite writes Arrow records to data files and replaces
@@ -559,18 +550,19 @@ func (t *Transaction) DynamicPartitionOverwrite(
 	if rdr == nil {
 		return fmt.Errorf("%w: nil record reader for dynamic partition overwrite", ErrInvalidOperation)
 	}
-	if _, err := t.dynamicOverwriteSpec(); err != nil {
+	_, planning, err := t.planningTransaction()
+	if err != nil {
+		return err
+	}
+	meta := planning.meta
+	if _, err := dynamicOverwriteSpecFromMeta(meta); err != nil {
 		return err
 	}
 	if err := ctx.Err(); err != nil {
 		return err
 	}
 
-	meta, err := t.txnMeta()
-	if err != nil {
-		return err
-	}
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := planning.tbl.fsF(ctx)
 	if err != nil {
 		return err
 	}
