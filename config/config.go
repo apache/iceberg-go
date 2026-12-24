@@ -43,16 +43,21 @@ type RestOptions struct {
 	SigningRegion string `yaml:"signing-region"`
 }
 
+// CatalogProperties holds the free-form properties passed to a catalog. It is
+// referenced by pointer from CatalogConfig so that struct stays comparable.
+type CatalogProperties map[string]string
+
 type CatalogConfig struct {
-	CatalogType string       `yaml:"type"`
-	URI         string       `yaml:"uri"`
-	Output      string       `yaml:"output"`
-	Credential  string       `yaml:"credential"`
-	Warehouse   string       `yaml:"warehouse"`
-	AWSProfile  string       `yaml:"aws-profile"`
-	SQLDriver   string       `yaml:"sql-driver"`
-	SQLDialect  string       `yaml:"sql-dialect"`
-	RestOptions *RestOptions `yaml:"rest,omitempty"`
+	CatalogType string             `yaml:"type"`
+	URI         string             `yaml:"uri"`
+	Output      string             `yaml:"output"`
+	Credential  string             `yaml:"credential"`
+	Warehouse   string             `yaml:"warehouse"`
+	AWSProfile  string             `yaml:"aws-profile"`
+	SQLDriver   string             `yaml:"sql-driver"`
+	SQLDialect  string             `yaml:"sql-dialect"`
+	Properties  *CatalogProperties `yaml:"properties,omitempty"`
+	RestOptions *RestOptions       `yaml:"rest,omitempty"`
 }
 
 // LoadConfig reads configuration data and reports path and read failures.

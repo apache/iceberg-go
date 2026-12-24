@@ -929,6 +929,7 @@ func toProps(o *options) iceberg.Properties {
 
 	setIf(keyOauthToken, o.oauthToken)
 	setIf(keyOauthCredential, o.credential)
+	setIf(keyScope, o.scope)
 	setIf(keyWarehouseLocation, o.warehouseLocation)
 	setIf(keyMetadataLocation, o.metadataLocation)
 	if o.enableSigv4 || o.authTypeSigV4 {
@@ -1088,6 +1089,8 @@ func setupOAuthManager(r *Catalog, cl *http.Client, opts *options) (AuthManager,
 	scope := "catalog"
 	if opts.scope != "" {
 		scope = opts.scope
+	} else if propertyScope := opts.additionalProps[keyScope]; propertyScope != "" {
+		scope = propertyScope
 	}
 	cfg.Scopes = []string{scope}
 
