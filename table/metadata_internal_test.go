@@ -649,6 +649,32 @@ func assertMissingLastUpdatedMS(t *testing.T, metadata map[string]any) {
 	assert.ErrorContains(t, err, "last-updated-ms is absent or null")
 }
 
+func TestV4TableLocation(t *testing.T) {
+	for _, field := range []string{
+		``, `, "location": null`, `, "location": "s3://bucket/table"`,
+		`, "location": "file:///warehouse/table"`, `, "location": "s3://bucket/100%raw"`,
+	} {
+		raw := []byte(`{"format-version":4` + field + `}`)
+		_, _, err := preflightMetadataBytes(raw)
+		require.NoError(t, err, field)
+	}
+
+	for _, field := range []string{
+		`"location": ""`, `"location": "warehouse/table"`, `"location": "/warehouse/table"`,
+		`"location": "1bad:table"`, `"location": 5`, `"location": "s3://a", "Location": ""`,
+	} {
+		raw := []byte(`{"format-version":4,` + field + `}`)
+		for _, parse := range []func([]byte) (Metadata, error){ParseMetadataBytes, ParseMetadataBytesDeferredSnapshots} {
+			_, err := parse(raw)
+			require.ErrorIs(t, err, ErrInvalidMetadata, field)
+			require.ErrorContains(t, err, "location must be absolute", field)
+		}
+	}
+
+	m := commonMetadata{FormatVersion: 4, UUID: uuid.New()}
+	require.NoError(t, m.checkRequiredFields())
+}
+
 func TestMetadataRequiredFields(t *testing.T) {
 	versions := []struct {
 		name          string
@@ -3225,23 +3251,4 @@ func TestPropertiesRoundTripToEmptyMap(t *testing.T) {
 	parsed, err := ParseMetadataBytes(raw)
 	require.NoError(t, err)
 	assert.NotNil(t, parsed.Properties(), "omitted properties must parse back to an empty map, not nil")
-}
-
-func TestV4TableLocation(t *testing.T) {
-	m := commonMetadata{FormatVersion: 4, UUID: uuid.New()}
-	require.NoError(t, m.checkRequiredFields())
-	data, err := json.Marshal(m)
-	require.NoError(t, err)
-	var fields map[string]json.RawMessage
-	require.NoError(t, json.Unmarshal(data, &fields))
-	require.NotContains(t, fields, "location")
-
-	for _, loc := range []string{"s3://bucket/table", "file:///warehouse/table"} {
-		m.Loc = loc
-		require.NoError(t, m.checkRequiredFields(), loc)
-	}
-	for _, loc := range []string{"warehouse/table", "/warehouse/table", "s3://bucket/%zz"} {
-		m.Loc = loc
-		require.ErrorIs(t, m.checkRequiredFields(), ErrInvalidMetadata, loc)
-	}
 }
