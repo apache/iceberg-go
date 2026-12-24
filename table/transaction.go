@@ -88,6 +88,8 @@ type Transaction struct {
 	// validator (they are safe under any isolation).
 	validators []conflictValidatorFunc
 
+	rewriteNeedsFullHistory bool
+
 	// noReplay marks the commit as non-replayable: on a CAS conflict
 	// doCommit fails instead of refreshing and replaying. Set by
 	// snapshot producers whose staged snapshot carries delete-file removals;
@@ -216,6 +218,7 @@ func (t *Transaction) publishPlanning(base *MetadataBuilder, planning *Transacti
 		return err
 	}
 	t.validators = append(t.validators, planning.validators...)
+	t.rewriteNeedsFullHistory = t.rewriteNeedsFullHistory || planning.rewriteNeedsFullHistory
 	if len(planning.pinnedRefs) > 0 {
 		if t.pinnedRefs == nil {
 			t.pinnedRefs = make(map[string]struct{}, len(planning.pinnedRefs))
@@ -488,6 +491,110 @@ func rewriteMetadataCompatible(base, current *MetadataBuilder) bool {
 	return true
 }
 
+// rewriteStartSnapshotID uses the transaction's base for plans without provenance.
+func (t *Transaction) rewriteStartSnapshotID(planned *int64) *int64 {
+	if planned != nil {
+		return planned
+	}
+	if base := latestSnapshotForBranch(t.tbl.metadata, t.branch); base != nil {
+		return &base.SnapshotID
+	}
+
+	return nil
+}
+
+// commitRewrite writes manifests against the private planning transaction and
+// publishes its updates and conflict checks together if staging is still valid.
+func (t *Transaction) commitRewrite(ctx context.Context, base *MetadataBuilder, parent *Snapshot, updater *snapshotProducer, rewritesData bool, validator conflictValidatorFunc) (err error) {
+	planning := updater.txn
+
+	updates, reqs, pins, err := planning.prepareRewriteCommit(ctx, updater, rewritesData)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if err != nil {
+			cleanupCtx := context.WithoutCancel(ctx)
+			for path := range updater.written.staged {
+				if removeErr := updater.io.Remove(cleanupCtx, path); removeErr != nil {
+					err = errors.Join(err, fmt.Errorf("remove unstaged rewrite manifest %s: %w", path, removeErr))
+				}
+			}
+			if removeErr := updater.io.Remove(cleanupCtx, updater.written.stagedList); removeErr != nil {
+				err = errors.Join(err, fmt.Errorf("remove unstaged rewrite manifest list: %w", removeErr))
+			}
+		}
+	}()
+
+	t.mx.Lock()
+	defer t.mx.Unlock()
+	if err := t.checkRewriteParentLocked(parent); err != nil {
+		return err
+	}
+	if t.tbl != planning.tbl || !rewriteMetadataCompatible(base, t.meta) {
+		return fmt.Errorf("%w: transaction metadata changed while staging the rewrite; replan the replacement", ErrCommitFailed)
+	}
+
+	reqs = append(slices.Clone(planning.reqs), reqs...)
+	updates = slices.Concat(planning.meta.updates[len(base.updates):], updates)
+	if err := t.applyLocked(updates, reqs); err != nil {
+		return err
+	}
+	t.recordPinnedRefsLocked(pins)
+	for ref := range planning.pinnedRefs {
+		t.recordPinnedRefsLocked([]string{ref})
+	}
+	t.validators = append(t.validators, planning.validators...)
+	t.rewriteNeedsFullHistory = t.rewriteNeedsFullHistory || planning.rewriteNeedsFullHistory
+	if validator != nil {
+		t.validators = append(t.validators, validator)
+		t.rewriteNeedsFullHistory = true
+	}
+	t.noReplay = t.noReplay || planning.noReplay
+
+	return nil
+}
+
+// prepareRewriteCommit adds the parent requirement when a new branch inherits main.
+func (t *Transaction) prepareRewriteCommit(ctx context.Context, updater *snapshotProducer, rewritesData bool) ([]Update, []Requirement, []string, error) {
+	updates, reqs, err := updater.commit(ctx)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	if !rewritesData || t.branch == "" || t.branch == MainBranch || t.baseRefSnapshotID(t.branch) != nil ||
+		!t.rewriteNeedsMainRequirement() {
+		return updates, reqs, nil, nil
+	}
+
+	reqs = append(reqs, AssertRefSnapshotID(MainBranch, t.baseRefSnapshotID(MainBranch)))
+
+	return updates, reqs, []string{t.branch, MainBranch}, nil
+}
+
+// A new branch inherits main when a snapshot is staged before its ref is set.
+// An explicit ref assignment tells replay where to start the branch.
+func (t *Transaction) rewriteNeedsMainRequirement() bool {
+	var branchExists bool
+	for _, update := range t.meta.updates {
+		switch u := update.(type) {
+		case *addSnapshotUpdate:
+			if !branchExists {
+				return true
+			}
+		case *setSnapshotRefUpdate:
+			if u.RefName == t.branch {
+				branchExists = true
+			}
+		case *removeSnapshotRefUpdate:
+			if u.RefName == t.branch {
+				branchExists = false
+			}
+		}
+	}
+
+	return !branchExists
+}
+
 // transactionRequirements returns the requirements a commit on branch must carry.
 // The result is always a fresh allocation, never aliasing reqs, so callers may append to it
 // while holding the transaction lock.
@@ -617,14 +724,21 @@ func (t *Transaction) applyPinned(updates []Update, reqs []Requirement, refs []s
 	if err := t.applyLocked(updates, reqs); err != nil {
 		return err
 	}
+	t.recordPinnedRefsLocked(refs)
+
+	return nil
+}
+
+func (t *Transaction) recordPinnedRefsLocked(refs []string) {
+	if len(refs) == 0 {
+		return
+	}
 	if t.pinnedRefs == nil {
 		t.pinnedRefs = make(map[string]struct{}, len(refs))
 	}
 	for _, ref := range refs {
 		t.pinnedRefs[ref] = struct{}{}
 	}
-
-	return nil
 }
 
 // AssertDefaultShape registers requirements pinning the table's default
@@ -969,7 +1083,7 @@ func (t *Transaction) ExpireSnapshots(ctx context.Context, opts ...ExpireSnapsho
 	}
 	base := t.tbl
 	if base.snapshotHistoryRefsOnly {
-		base, meta, err = loadExpirationHistory(ctx, base, meta)
+		base, meta, err = loadStagedSnapshotHistory(ctx, base, meta, errSnapshotHistoryIncompleteForExpiration, ErrInvalidOperation)
 		if err != nil {
 			return err
 		}
@@ -1702,6 +1816,7 @@ type dataFileCfg struct {
 	skipDuplicateCheck           bool
 	skipReplacementPathTracking  bool
 	rewriteSemantics             bool
+	rewriteFromSnapshotID        *int64
 	equalityDeleteToDVConversion bool
 	dataSequenceNumber           *int64
 	// Keep dataFileCfg comparable because it is part of WriteOption's signature.
@@ -1946,13 +2061,24 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 			return t.AddDataFiles(ctx, filesToAdd, snapshotProps, opts...)
 		}
 
-		return nil
+		if err := t.checkNotNil(); err != nil {
+			return err
+		}
+		t.mx.Lock()
+		defer t.mx.Unlock()
+		_, err := t.txnMeta()
+
+		return err
 	}
 
 	meta := planning.meta
 	var cfg dataFileCfg
 	for _, o := range opts {
 		o(&cfg)
+	}
+	if cfg.dataSequenceNumber != nil && *cfg.dataSequenceNumber > meta.nextSequenceNumber() {
+		return fmt.Errorf("%w: data sequence number %d cannot be greater than new snapshot sequence number %d",
+			ErrInvalidOperation, *cfg.dataSequenceNumber, meta.nextSequenceNumber())
 	}
 
 	setToAdd, err := planning.validateDataFilesToAdd(filesToAdd, "ReplaceDataFiles")
@@ -1980,6 +2106,9 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 	s := planning.planningSnapshot(meta)
 	if s == nil {
 		return fmt.Errorf("%w: cannot replace files in a table without an existing snapshot", ErrInvalidOperation)
+	}
+	if err := planning.validateRewriteFromSnapshot(ctx, s, cfg.rewriteFromSnapshotID, filesToDelete); err != nil {
+		return err
 	}
 
 	fs, err := planning.tbl.fsF(ctx)
@@ -2061,51 +2190,16 @@ func (t *Transaction) ReplaceDataFiles(ctx context.Context, filesToDelete, files
 		updater.appendDataFile(df)
 	}
 
-	updates, reqs, err := updater.commit(ctx)
-	if err != nil {
-		return err
-	}
-
-	defer func() {
-		if err != nil {
-			// None of this producer's files are reachable if staging failed.
-			cleanupCtx := context.WithoutCancel(ctx)
-			for path := range updater.written.staged {
-				if removeErr := wfs.Remove(cleanupCtx, path); removeErr != nil {
-					err = errors.Join(err, fmt.Errorf("remove unstaged rewrite manifest %s: %w", path, removeErr))
-				}
-			}
-			if removeErr := wfs.Remove(cleanupCtx, updater.written.stagedList); removeErr != nil {
-				err = errors.Join(err, fmt.Errorf("remove unstaged rewrite manifest list: %w", removeErr))
-			}
-		}
-	}()
-
-	t.mx.Lock()
-	defer t.mx.Unlock()
-	if err := t.checkRewriteParentLocked(s); err != nil {
-		return err
-	}
-	if t.tbl != planning.tbl || !rewriteMetadataCompatible(base, t.meta) {
-		return fmt.Errorf("%w: transaction metadata changed while staging the rewrite; replan the replacement", ErrCommitFailed)
-	}
-
-	// Publish the producer's updates and conflict state together.
-	updates = slices.Concat(planning.meta.updates[len(base.updates):], updates)
-	if err := t.applyLocked(updates, reqs); err != nil {
-		return err
-	}
-	t.validators = append(t.validators, planning.validators...)
-	t.noReplay = t.noReplay || planning.noReplay
+	var validator conflictValidatorFunc
 	if len(filesToAdd) > 0 || cfg.rewriteSemantics {
 		// Replacing data files must preserve deletes committed after the
 		// replacement was planned. This is independent of overwrite isolation:
 		// a newer replacement file would otherwise stop an older equality
 		// delete from applying.
-		t.validators = append(t.validators, rewriteValidator(markedForDeletion))
+		validator = rewriteValidator(markedForDeletion)
 	}
 
-	return nil
+	return t.commitRewrite(ctx, base, s, updater, cfg.rewriteSemantics, validator)
 }
 
 // ReplaceFiles atomically replaces data files and removes associated delete files
@@ -2246,6 +2340,9 @@ func (t *Transaction) replaceFiles(
 	s := planning.planningSnapshot(meta)
 	if s == nil {
 		return fmt.Errorf("%w: cannot replace files in a table without an existing snapshot", ErrInvalidOperation)
+	}
+	if err := planning.validateRewriteFromSnapshot(ctx, s, cfg.rewriteFromSnapshotID, dataFilesToDelete); err != nil {
+		return err
 	}
 
 	fs, err := planning.tbl.fsF(ctx)
@@ -2540,26 +2637,6 @@ func (t *Transaction) replaceFiles(
 		updater.removeDeletionVector(df)
 	}
 
-	updates, reqs, err := updater.commit(ctx)
-	if err != nil {
-		return err
-	}
-
-	defer func() {
-		if err != nil {
-			// None of this producer's files are reachable if staging failed.
-			cleanupCtx := context.WithoutCancel(ctx)
-			for path := range updater.written.staged {
-				if removeErr := wfs.Remove(cleanupCtx, path); removeErr != nil {
-					err = errors.Join(err, fmt.Errorf("remove unstaged rewrite manifest %s: %w", path, removeErr))
-				}
-			}
-			if removeErr := wfs.Remove(cleanupCtx, updater.written.stagedList); removeErr != nil {
-				err = errors.Join(err, fmt.Errorf("remove unstaged rewrite manifest list: %w", removeErr))
-			}
-		}
-	}()
-
 	var validator conflictValidatorFunc
 	if len(rewriteValidationFiles) > 0 {
 		validator = rewriteValidatorWithReferencedDataFiles(rewriteValidationFiles, referencedDataFilePaths)
@@ -2567,27 +2644,7 @@ func (t *Transaction) replaceFiles(
 		validator = rewriteValidator(markedDataForDeletion)
 	}
 
-	t.mx.Lock()
-	defer t.mx.Unlock()
-	if err := t.checkRewriteParentLocked(s); err != nil {
-		return err
-	}
-	if t.tbl != planning.tbl || !rewriteMetadataCompatible(base, t.meta) {
-		return fmt.Errorf("%w: transaction metadata changed while staging the rewrite; replan the replacement", ErrCommitFailed)
-	}
-
-	// Publish the producer's updates and conflict state together.
-	updates = slices.Concat(planning.meta.updates[len(base.updates):], updates)
-	if err := t.applyLocked(updates, reqs); err != nil {
-		return err
-	}
-	t.validators = append(t.validators, planning.validators...)
-	if validator != nil {
-		t.validators = append(t.validators, validator)
-	}
-	t.noReplay = t.noReplay || planning.noReplay
-
-	return nil
+	return t.commitRewrite(ctx, base, s, updater, cfg.rewriteSemantics && len(markedDataForDeletion) > 0, validator)
 }
 
 type AddDataFilesByPathOption func(addFilesOp *addFilesOperation)
@@ -3019,6 +3076,7 @@ func (t *Transaction) Commit(ctx context.Context) (*Table, error) {
 		tbl, err := t.tbl.doCommit(ctx, meta.updates, reqs,
 			withCommitBranch(t.branch),
 			withCommitValidators(t.validators...),
+			withCommitRewriteFullHistory(t.rewriteNeedsFullHistory),
 			withCommitNoReplay(t.noReplay),
 			withCommitPinnedRefs(t.pinnedRefs),
 			withCommitResume(t.failedCommits),
