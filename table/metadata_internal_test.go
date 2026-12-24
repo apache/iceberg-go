@@ -796,6 +796,56 @@ func TestMetadataEqualsIncludesStatistics(t *testing.T) {
 	assert.False(t, base.Equals(&clone))
 }
 
+func TestMetadataEqualsNilGuards(t *testing.T) {
+	t.Run("typed nil metadata", func(t *testing.T) {
+		var (
+			nilV1 *metadataV1
+			nilV2 *metadataV2
+			nilV3 *metadataV3
+		)
+
+		cases := []struct {
+			name    string
+			nilMeta Metadata
+			nonNil  Metadata
+		}{
+			{name: "v1", nilMeta: nilV1, nonNil: &metadataV1{}},
+			{name: "v2", nilMeta: nilV2, nonNil: &metadataV2{}},
+			{name: "v3", nilMeta: nilV3, nonNil: &metadataV3{}},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				assert.True(t, tc.nilMeta.Equals(tc.nilMeta))
+				assert.False(t, tc.nilMeta.Equals(tc.nonNil))
+				assert.False(t, tc.nonNil.Equals(tc.nilMeta))
+				assert.False(t, tc.nonNil.Equals(nil))
+				assert.False(t, tc.nilMeta.Equals(nil))
+			})
+		}
+	})
+
+	t.Run("v1 nil singular schema", func(t *testing.T) {
+		schema := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		)
+		base := commonMetadata{
+			FormatVersion:   1,
+			CurrentSchemaID: 0,
+			SchemaList:      []*iceberg.Schema{schema},
+		}
+
+		a := &metadataV1{commonMetadata: base}
+		b := &metadataV1{commonMetadata: base}
+		withSchema := &metadataV1{Schema: schema, commonMetadata: base}
+
+		assert.True(t, a.Equals(a))
+		assert.True(t, a.Equals(b))
+		assert.False(t, a.Equals(withSchema))
+		assert.False(t, withSchema.Equals(a))
+	})
+}
+
 func TestMetadataV3Builder(t *testing.T) {
 	// Test creating v3 metadata with builder
 	schema := iceberg.NewSchema(0,

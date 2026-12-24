@@ -3642,6 +3642,37 @@ func (r *RestTLSCatalogSuite) TestSSLCerts() {
 	r.Equal(r.configVals.Get("warehouse"), "s3://some-bucket")
 }
 
+func TestClientScopeBeatsServerDefaultScope(t *testing.T) {
+	var scopes []string
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("/v1/oauth/tokens", func(w http.ResponseWriter, r *http.Request) {
+		require.NoError(t, r.ParseForm())
+		scopes = append(scopes, r.PostForm.Get("scope"))
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"access_token":"some_jwt_token","token_type":"Bearer","expires_in":3600}`))
+	})
+	mux.HandleFunc("/v1/config", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"defaults":{"scope":"server-scope"},"overrides":{}}`))
+	})
+	mux.HandleFunc("/v1/namespaces", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"namespaces":[]}`))
+	})
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	cat, err := rest.NewCatalog(context.Background(), "rest", srv.URL,
+		rest.WithCredential(TestCreds), rest.WithScope("client-scope"))
+	require.NoError(t, err)
+	defer cat.Close()
+
+	_, err = cat.ListNamespaces(context.Background(), nil)
+	require.NoError(t, err)
+	assert.Equal(t, []string{"client-scope", "client-scope"}, scopes)
+}
+
 func TestRestCatalog(t *testing.T) {
 	suite.Run(t, new(RestCatalogSuite))
 	suite.Run(t, new(RestTLSCatalogSuite))

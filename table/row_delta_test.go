@@ -82,6 +82,23 @@ func newRowDeltaFloatingPointTestTable(t *testing.T) *table.Table {
 	)
 }
 
+func newRowDeltaEqualityKeyValidationTable(t *testing.T) *table.Table {
+	t.Helper()
+
+	location := filepath.ToSlash(t.TempDir())
+	meta, err := table.NewMetadata(equalityDeleteKeyValidationSchema(), iceberg.UnpartitionedSpec,
+		table.UnsortedSortOrder, location,
+		iceberg.Properties{table.PropertyFormatVersion: "2"})
+	require.NoError(t, err)
+
+	return table.New(
+		table.Identifier{"db", "equality_key_validation_test"},
+		meta, location+"/metadata/v1.metadata.json",
+		func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil },
+		&rowDeltaCatalog{metadata: meta},
+	)
+}
+
 func formatVersionStr(v int) string {
 	return string(rune('0' + v))
 }
@@ -291,6 +308,37 @@ func TestRowDeltaRejectsEqDeleteWithFloatAndDoubleFieldIDs(t *testing.T) {
 			assert.ErrorContains(t, err, tt.fieldType)
 		})
 	}
+}
+
+func TestRowDeltaValidatesEqualityKeyShape(t *testing.T) {
+	tbl := newRowDeltaEqualityKeyValidationTable(t)
+	schema := tbl.Schema()
+
+	for _, tt := range []struct {
+		name     string
+		fieldIDs []int
+		want     string
+	}{
+		{name: "struct", fieldIDs: []int{equalityDeleteValidationFieldID(t, schema, "struct_key")}, want: "must be primitive"},
+		{name: "list element", fieldIDs: []int{equalityDeleteValidationFieldID(t, schema, "items.element")}, want: "cannot be nested in items"},
+		{name: "map key", fieldIDs: []int{equalityDeleteValidationFieldID(t, schema, "lookup.key")}, want: "cannot be nested in lookup"},
+		{name: "map value", fieldIDs: []int{equalityDeleteValidationFieldID(t, schema, "lookup.value")}, want: "cannot be nested in lookup"},
+		{name: "duplicate IDs", fieldIDs: []int{equalityDeleteValidationFieldID(t, schema, "id"), equalityDeleteValidationFieldID(t, schema, "id")}, want: "duplicate equality field ID"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			rd := tbl.NewTransaction().NewRowDelta(nil)
+			rd.AddDeletes(buildEqDeleteFile(t, tbl.Location()+"/data/eq-del.parquet", tt.fieldIDs))
+
+			err := rd.Commit(t.Context())
+			require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+			assert.ErrorContains(t, err, tt.want)
+		})
+	}
+
+	rd := tbl.NewTransaction().NewRowDelta(nil)
+	optionalKeyID := equalityDeleteValidationFieldID(t, schema, "optional_record.key")
+	rd.AddDeletes(buildEqDeleteFile(t, tbl.Location()+"/data/optional-key.parquet", []int{optionalKeyID}))
+	require.NoError(t, rd.Commit(t.Context()), "optional keys under optional structs are valid")
 }
 
 // rowDeltaCatalog simulates catalog behavior for RowDelta commit tests.
