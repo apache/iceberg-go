@@ -376,6 +376,55 @@ func TestResolveS3AWSConfigCredentialPrecedence(t *testing.T) {
 		assertProxyURL(t, gotBuildable3.GetTransport(), "http://proxy.example.com:8080")
 	})
 
+	t.Run("ServiceOptions custom DialContext preserved with s3.connect-timeout", func(t *testing.T) {
+		var (
+			dialCalls int
+			hasDL     bool
+			remDL     time.Duration
+		)
+		shared := &aws.Config{
+			Region:       "us-east-1",
+			DefaultsMode: aws.DefaultsModeMobile,
+			ServiceOptions: []func(string, any){
+				func(serviceID string, opt any) {
+					if serviceID != s3.ServiceID {
+						return
+					}
+					o := opt.(*s3.Options)
+					b := o.HTTPClient.(*awshttp.BuildableClient)
+					o.HTTPClient = b.WithTransportOptions(func(tr *http.Transport) {
+						tr.DialContext = func(ctx context.Context, _, _ string) (net.Conn, error) {
+							dialCalls++
+							var dl time.Time
+							dl, hasDL = ctx.Deadline()
+							if hasDL {
+								remDL = time.Until(dl)
+							}
+
+							return nil, errors.New("service-opt dial sentinel")
+						}
+					})
+				},
+			},
+		}
+		bucket, s3Client, err := createS3Bucket(
+			awsconfig.NewContext(context.Background(), shared),
+			&url.URL{Scheme: "s3", Host: "test-bucket"},
+			map[string]string{io.S3ConnectTimeout: "3s"},
+		)
+		require.NoError(t, err)
+		t.Cleanup(func() { _ = bucket.Close() })
+
+		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, "http://example.com", nil)
+		require.NoError(t, err)
+		_, doErr := s3Client.Options().HTTPClient.Do(req)
+		require.ErrorContains(t, doErr, "service-opt dial sentinel")
+		assert.Equal(t, 1, dialCalls, "ServiceOptions custom DialContext must not be overwritten")
+		assert.True(t, hasDL, "ServiceOptions DialContext must still receive s3.connect-timeout deadline")
+		assert.Greater(t, remDL, time.Duration(0))
+		assert.LessOrEqual(t, remDL, 3*time.Second)
+	})
+
 	// Cloning a default &http.Transport{} preserves HTTP/2 over TLS when adding a dialer,
 	// while explicit HTTP/2 opt-outs stay on HTTP/1.1.
 	t.Run("cloned http transport preserves effective HTTP/2 configuration over TLS", func(t *testing.T) {
