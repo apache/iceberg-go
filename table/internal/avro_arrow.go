@@ -223,7 +223,7 @@ func avroArrowType(node avro.SchemaNode, used map[int]struct{}) (arrow.DataType,
 		}
 		if node.LogicalType == "decimal" {
 			if node.Precision < 1 || node.Precision > 38 || node.Scale < 0 || node.Scale > node.Precision {
-				return nil, false, fmt.Errorf("%w: invalid or unsupported Avro decimal(%d,%d)", iceberg.ErrNotImplemented, node.Precision, node.Scale)
+				return nil, false, fmt.Errorf("%w: invalid Avro decimal(%d,%d)", iceberg.ErrInvalidSchema, node.Precision, node.Scale)
 			}
 
 			return &arrow.Decimal128Type{Precision: int32(node.Precision), Scale: int32(node.Scale)}, nullable, nil
