@@ -200,6 +200,42 @@ func buildExpireBenchmarkTables(b *testing.B, expiredCount, retainedCount, files
 		NewRemoveSnapshotsUpdate(expiredIDs, true)
 }
 
+// Compare planning the same expiration with and without post-commit cleanup.
+// The CLI preview disables cleanup even when the subsequent commit enables it.
+func BenchmarkPlanExpirationPostCommit(b *testing.B) {
+	const (
+		count    = 5_000
+		ageHours = 5 * 24
+		hourMs   = int64(time.Hour / time.Millisecond)
+	)
+	meta := benchmarkSnapshotBuilder(count)
+	for i := range meta.snapshotList {
+		snap := &meta.snapshotList[i]
+		snap.TimestampMs = int64(i) * hourMs
+		snap.ManifestList = fmt.Sprintf("s3://bucket/meta/snap-%d.avro", i)
+		if i > 0 {
+			snap.ParentSnapshotID = new(int64(i - 1))
+		}
+	}
+	meta.ensureSnapshotIndex()
+
+	for _, postCommit := range []bool{false, true} {
+		b.Run(fmt.Sprintf("postCommit=%t", postCommit), func(b *testing.B) {
+			cfg := expireSnapshotsCfg{maxSnapshotAgeMs: new(ageHours * hourMs), postCommit: postCommit}
+			b.ReportAllocs()
+			for b.Loop() {
+				updates, _, err := planExpiration(meta, cfg, (count-1)*hourMs)
+				if err != nil {
+					b.Fatal(err)
+				}
+				if len(updates) != 1 || len(updates[0].(*removeSnapshotsUpdate).SnapshotIDs) != count-ageHours-1 {
+					b.Fatal("unexpected expiration plan")
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkDeleteExpiredFiles(b *testing.B) {
 	cases := []struct {
 		name          string
