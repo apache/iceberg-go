@@ -850,6 +850,16 @@ func TestVariantExtractIncrementalScanReadTasks(t *testing.T) {
 	require.Equal(t, []int64{1}, ids, "$.a == 2 selects the a=2 row (id 1) on the incremental path")
 }
 
+// idColumnValues returns the values of the id column in result.
+func idColumnValues(result arrow.Table) []int64 {
+	ids := make([]int64, 0, result.NumRows())
+	for _, ch := range result.Column(result.Schema().FieldIndices("id")[0]).Data().Chunks() {
+		ids = append(ids, ch.(*array.Int64).Int64Values()...)
+	}
+
+	return ids
+}
+
 // Delete and Overwrite with a variant extract filter must remove the rows that the filter selects.
 // A copy-on-write rewrite and a merge-on-read delete both add columns to each batch after the
 // table columns, so the extract columns must still be where the filter expects them.
@@ -880,12 +890,8 @@ func TestVariantExtractDeleteAndOverwrite(t *testing.T) {
 		result, err := tbl.Scan().ToArrowTable(ctx)
 		require.NoError(t, err)
 		defer result.Release()
-		ids := make([]int64, 0, result.NumRows())
-		for _, ch := range result.Column(result.Schema().FieldIndices("id")[0]).Data().Chunks() {
-			ids = append(ids, ch.(*array.Int64).Int64Values()...)
-		}
 
-		return ids
+		return idColumnValues(result)
 	}
 
 	for _, mode := range []string{table.WriteModeCopyOnWrite, table.WriteModeMergeOnRead} {
@@ -956,11 +962,61 @@ func TestVariantExtractScanWithRowID(t *testing.T) {
 			require.NoError(t, err)
 			defer result.Release()
 
-			ids := make([]int64, 0, result.NumRows())
-			for _, ch := range result.Column(result.Schema().FieldIndices("id")[0]).Data().Chunks() {
-				ids = append(ids, ch.(*array.Int64).Int64Values()...)
-			}
-			require.ElementsMatch(t, tt.want, ids)
+			require.ElementsMatch(t, tt.want, idColumnValues(result))
+		})
+	}
+}
+
+func TestVariantExtractScanWithEqualityDelete(t *testing.T) {
+	ctx := context.Background()
+	tbl, _ := setupVariantScanTable(t, "variant_scan_equality_delete", []map[string]any{
+		{"a": int64(1), "b": "x"},
+		{"a": int64(2), "b": "y"},
+		{"a": "hello", "b": "x"},
+	})
+	extA := iceberg.Extract("payload", "$.a", iceberg.PrimitiveTypes.Int64)
+	extB := iceberg.Extract("payload", "$.b", iceberg.PrimitiveTypes.String)
+
+	// The data file was written before the key column was added, so the scan adds
+	// the key column after the file columns to apply the equality delete.
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.UpdateSchema(true, false).
+		AddColumn([]string{"key"}, iceberg.PrimitiveTypes.Int64, "", false, nil).Commit())
+	tbl, err := tx.Commit(ctx)
+	require.NoError(t, err)
+	key, ok := tbl.Schema().FindFieldByName("key")
+	require.True(t, ok)
+
+	keySchema, err := table.SchemaToArrowSchema(iceberg.NewSchema(0, key), nil, true, false)
+	require.NoError(t, err)
+	rec, _, err := array.RecordFromJSON(memory.DefaultAllocator, keySchema, strings.NewReader(`[{"key": 5}]`))
+	require.NoError(t, err)
+	defer rec.Release()
+
+	tx = tbl.NewTransaction()
+	require.NoError(t, tx.CommitEqualityDeletes(ctx, []int{key.ID}, func(yield func(arrow.RecordBatch, error) bool) {
+		yield(rec, nil)
+	}, nil))
+	tbl, err = tx.Commit(ctx)
+	require.NoError(t, err)
+
+	for _, tt := range []struct {
+		name   string
+		filter iceberg.BooleanExpression
+		want   []int64
+	}{
+		{"long extract", iceberg.EqualTo(extA, int64(2)), []int64{1}},
+		{"string extract", iceberg.EqualTo(extB, "x"), []int64{0, 2}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			result, err := tbl.Scan(
+				table.WithSelectedFields("id"),
+				table.WithRowFilter(tt.filter),
+			).ToArrowTable(ctx)
+			require.NoError(t, err)
+			defer result.Release()
+
+			require.ElementsMatch(t, tt.want, idColumnValues(result))
 		})
 	}
 }
