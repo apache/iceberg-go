@@ -33,6 +33,7 @@ import (
 	"net/url"
 	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -239,9 +240,94 @@ func (t *loadTableResponse) UnmarshalJSON(b []byte) (err error) {
 		return err
 	}
 
-	t.Metadata, err = table.ParseMetadataBytes(t.RawMetadata)
+	t.Metadata, err = parseTableMetadata(t.RawMetadata, table.ParseMetadataBytes)
 
 	return err
+}
+
+// maxTableFormatVersion is the highest table format version that the REST spec
+// allows. Servers must not return v4 metadata from the v1 endpoints.
+const maxTableFormatVersion = 3
+
+// tableFormatVersionError reports a table format version that REST does not
+// support. A 406 or 501 response also matches [iceberg.ErrNotImplemented], so
+// callers use this type to tell a refused response from a refused request.
+type tableFormatVersionError int
+
+func (e tableFormatVersionError) Error() string {
+	return fmt.Sprintf("%s: format version %d tables through the REST catalog", iceberg.ErrNotImplemented, int(e))
+}
+
+func (e tableFormatVersionError) Unwrap() error { return iceberg.ErrNotImplemented }
+
+func checkTableFormatVersion(formatVersion int) error {
+	if formatVersion > maxTableFormatVersion {
+		return tableFormatVersionError(formatVersion)
+	}
+
+	return nil
+}
+
+// parseTableMetadata parses metadata returned by the server and refuses format
+// versions that REST does not support. It reads the version on its own only when
+// parsing fails, to avoid a second pass over valid metadata.
+func parseTableMetadata(raw []byte, parse func([]byte) (table.Metadata, error)) (table.Metadata, error) {
+	metadata, err := parse(raw)
+	if err != nil {
+		var header struct {
+			FormatVersion int `json:"format-version"`
+		}
+		if json.Unmarshal(raw, &header) == nil {
+			if versionErr := checkTableFormatVersion(header.FormatVersion); versionErr != nil {
+				return nil, versionErr
+			}
+		}
+
+		return nil, err
+	}
+	if err := checkTableFormatVersion(metadata.FormatVersion()); err != nil {
+		return nil, err
+	}
+
+	return metadata, nil
+}
+
+// explainRefusedResponse adds that the server already applied the request when
+// err refuses the format version of the table in its response.
+func explainRefusedResponse(err error, applied string) error {
+	if _, ok := errors.AsType[tableFormatVersionError](err); ok {
+		return fmt.Errorf("the table was %s, but it cannot be used: %w", applied, err)
+	}
+
+	return err
+}
+
+// checkUpdateFormatVersions refuses updates that upgrade a table to a format
+// version that REST does not support. Call it before sending them: the error also
+// matches [table.ErrCommitRejected], which means that nothing was committed.
+func checkUpdateFormatVersions(updates []table.Update) error {
+	for _, update := range updates {
+		if update == nil || update.Action() != table.UpdateUpgradeFormatVersion {
+			continue
+		}
+
+		// The update type is not exported, so read the version from its JSON.
+		data, err := json.Marshal(update)
+		if err != nil {
+			return err
+		}
+		var upgrade struct {
+			FormatVersion int `json:"format-version"`
+		}
+		if err := json.Unmarshal(data, &upgrade); err != nil {
+			return err
+		}
+		if err := checkTableFormatVersion(upgrade.FormatVersion); err != nil {
+			return fmt.Errorf("%w: %w", table.ErrCommitRejected, err)
+		}
+	}
+
+	return nil
 }
 
 // createTableRequest is the create-table wire format. This client only encodes
@@ -689,6 +775,10 @@ func doPost[Payload, Result any](ctx context.Context, baseURI *url.URL, path []s
 func decodeJSONResponse(body io.Reader, dst any) error {
 	decoder := json.NewDecoder(body)
 	if err := decoder.Decode(dst); err != nil {
+		if errors.Is(err, iceberg.ErrNotImplemented) {
+			return fmt.Errorf("%w: %w", ErrRESTError, err)
+		}
+
 		return fmt.Errorf("%w: error decoding json payload: `%s`", ErrRESTError, err.Error())
 	}
 
@@ -1784,6 +1874,16 @@ func (r *Catalog) CreateTable(ctx context.Context, identifier table.Identifier, 
 		o(&cfg)
 	}
 
+	// A value that is not a number is left for the server to reject.
+	if version, err := strconv.Atoi(cfg.Properties[table.PropertyFormatVersion]); err == nil {
+		if err := checkTableFormatVersion(version); err != nil {
+			return nil, err
+		}
+	}
+	if err := checkUpdateFormatVersions(cfg.StagedUpdates); err != nil {
+		return nil, err
+	}
+
 	if cfg.SortOrder.Fields() == nil && cfg.SortOrder.OrderID() == 0 {
 		cfg.SortOrder = table.UnsortedSortOrder
 	}
@@ -1824,7 +1924,12 @@ func (r *Catalog) CreateTable(ctx context.Context, identifier table.Identifier, 
 	ret, err := doPost[createTableRequest, loadTableResponse](ctx, r.baseURI, path, payload,
 		r.cl, map[int]error{http.StatusNotFound: catalog.ErrNoSuchNamespace, http.StatusConflict: catalog.ErrTableAlreadyExists}, r.mutationHeaders())
 	if err != nil {
-		return nil, err
+		if stagedCreate {
+			// Staging does not create the table, so there is nothing to report.
+			return nil, err
+		}
+
+		return nil, explainRefusedResponse(err, "created")
 	}
 
 	if stagedCreate {
@@ -1898,6 +2003,9 @@ func (r *Catalog) CommitTable(ctx context.Context, ident table.Identifier, requi
 	if err := r.endpoints.check(endpointUpdateTable); err != nil {
 		return nil, "", err
 	}
+	if err := checkUpdateFormatVersions(updates); err != nil {
+		return nil, "", err
+	}
 
 	identPath, err := r.tableIdentifierPath(ident)
 	if err != nil {
@@ -1935,11 +2043,18 @@ func (r *Catalog) CommitTable(ctx context.Context, ident table.Identifier, requi
 }
 
 func (r *Catalog) parseCommitMetadata(raw json.RawMessage) (table.Metadata, error) {
+	parse := table.ParseMetadataBytes
 	if r.snapshotMode == SnapshotModeRefs {
-		return table.ParseMetadataBytesDeferredSnapshots(raw)
+		parse = table.ParseMetadataBytesDeferredSnapshots
 	}
 
-	return table.ParseMetadataBytes(raw)
+	metadata, err := parseTableMetadata(raw, parse)
+	if errors.Is(err, iceberg.ErrNotImplemented) {
+		// Another client upgraded the table, and the server took the commit.
+		return nil, fmt.Errorf("%w: %w", ErrCommitStateUnknown, err)
+	}
+
+	return metadata, err
 }
 
 // CommitTransaction atomically commits changes to multiple tables in a
@@ -1973,6 +2088,10 @@ func (r *Catalog) CommitTransaction(ctx context.Context, commits []table.TableCo
 			return catalog.ErrMissingIdentifier
 		}
 		if err := catalog.ValidateTableIdentifier(c.Identifier); err != nil {
+			return err
+		}
+
+		if err := checkUpdateFormatVersions(c.Updates); err != nil {
 			return err
 		}
 
@@ -2044,7 +2163,7 @@ func (r *Catalog) RegisterTable(ctx context.Context, identifier table.Identifier
 			http.StatusNotFound: catalog.ErrNoSuchNamespace, http.StatusConflict: catalog.ErrTableAlreadyExists,
 		}, r.mutationHeaders())
 	if err != nil {
-		return nil, err
+		return nil, explainRefusedResponse(err, "registered")
 	}
 
 	config, saved := ret.fileIOProperties(r.props)
@@ -2128,6 +2247,9 @@ func (r *Catalog) loadTableWithMode(ctx context.Context, identifier table.Identi
 
 func (r *Catalog) UpdateTable(ctx context.Context, ident table.Identifier, requirements []table.Requirement, updates []table.Update) (*table.Table, error) {
 	if err := r.endpoints.check(endpointUpdateTable); err != nil {
+		return nil, err
+	}
+	if err := checkUpdateFormatVersions(updates); err != nil {
 		return nil, err
 	}
 
@@ -2268,7 +2390,12 @@ func (r *Catalog) RenameTable(ctx context.Context, from, to table.Identifier) (*
 	}
 	r.tables.invalidate(from)
 
-	return r.LoadTable(ctx, to)
+	tbl, err := r.LoadTable(ctx, to)
+	if err != nil {
+		return nil, explainRefusedResponse(err, "renamed")
+	}
+
+	return tbl, nil
 }
 
 func (r *Catalog) CreateNamespace(ctx context.Context, namespace table.Identifier, props iceberg.Properties) error {
