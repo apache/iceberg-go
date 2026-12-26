@@ -20,8 +20,10 @@ package table
 import (
 	"context"
 	"encoding/json"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -296,62 +298,79 @@ func TestFilterOnPromotedUnknownColumn(t *testing.T) {
 // The delete file does not have the unknown key column, so the reader must use
 // null for it, both before and after the column gets another type.
 func TestEqualityDeleteWithUnknownKey(t *testing.T) {
-	tbl := newUnknownWriteTable(t, *iceberg.UnpartitionedSpec,
-		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32},
-		iceberg.NestedField{ID: 2, Name: "unk", Type: iceberg.UnknownType{}},
-		iceberg.NestedField{ID: 3, Name: "s", Type: iceberg.NewStructType(
-			iceberg.NestedField{ID: 4, Name: "u", Type: iceberg.UnknownType{}},
-			iceberg.NestedField{ID: 5, Name: "a", Type: iceberg.PrimitiveTypes.Int32})})
-	tbl, err := tbl.AppendTable(t.Context(), unknownWriteRows(t, tbl.Schema(),
-		`[{"id":1,"unk":null,"s":{"u":null,"a":1}},{"id":2,"unk":null,"s":null},{"id":3,"unk":null,"s":{"u":null,"a":3}}]`), 10, nil)
-	require.NoError(t, err)
+	for _, tt := range []struct {
+		name string
+		spec iceberg.PartitionSpec
+	}{
+		{name: "unpartitioned", spec: *iceberg.UnpartitionedSpec},
+		{name: "partitioned", spec: iceberg.NewPartitionSpec(iceberg.PartitionField{
+			SourceIDs: []int{1}, FieldID: 1000, Name: "part", Transform: iceberg.IdentityTransform{},
+		})},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			tbl := newUnknownWriteTable(t, tt.spec,
+				iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32},
+				iceberg.NestedField{ID: 2, Name: "unk", Type: iceberg.UnknownType{}},
+				iceberg.NestedField{ID: 3, Name: "s", Type: iceberg.NewStructType(
+					iceberg.NestedField{ID: 4, Name: "u", Type: iceberg.UnknownType{}},
+					iceberg.NestedField{ID: 5, Name: "a", Type: iceberg.PrimitiveTypes.Int32})})
+			tbl, err := tbl.AppendTable(t.Context(), unknownWriteRows(t, tbl.Schema(),
+				`[{"id":1,"unk":null,"s":{"u":null,"a":1}},{"id":2,"unk":null,"s":null},{"id":3,"unk":null,"s":{"u":null,"a":3}}]`), 10, nil)
+			require.NoError(t, err)
 
-	deleteKeys := func(rows string, names ...string) {
-		t.Helper()
-		ids := make([]int, len(names))
-		for i, name := range names {
-			field, ok := tbl.Schema().FindFieldByName(name)
-			require.True(t, ok)
-			ids[i] = field.ID
-		}
-		deleteSchema, err := equalityDeleteSchema(tbl.Schema(), ids)
-		require.NoError(t, err)
-		keys := unknownWriteRows(t, deleteSchema, rows)
+			deleteKeys := func(rows string, names ...string) {
+				t.Helper()
+				ids := make([]int, len(names))
+				for i, name := range names {
+					field, ok := tbl.Schema().FindFieldByName(name)
+					require.True(t, ok)
+					ids[i] = field.ID
+				}
+				deleteSchema, err := equalityDeleteSchema(tbl.Schema(), ids)
+				require.NoError(t, err)
+				keys := unknownWriteRows(t, deleteSchema, rows)
 
-		tx := tbl.NewTransaction()
-		require.NoError(t, tx.CommitEqualityDeletes(t.Context(), ids, func(yield func(arrow.RecordBatch, error) bool) {
-			rdr := array.NewTableReader(keys, 0)
-			defer rdr.Release()
-			for rdr.Next() {
-				rec := rdr.RecordBatch()
-				rec.Retain()
-				if !yield(rec, nil) {
-					return
+				tx := tbl.NewTransaction()
+				require.NoError(t, tx.CommitEqualityDeletes(t.Context(), ids, func(yield func(arrow.RecordBatch, error) bool) {
+					rdr := array.NewTableReader(keys, 0)
+					defer rdr.Release()
+					for rdr.Next() {
+						rec := rdr.RecordBatch()
+						rec.Retain()
+						if !yield(rec, nil) {
+							return
+						}
+					}
+				}, nil))
+				tbl, err = tx.Commit(t.Context())
+				require.NoError(t, err)
+			}
+			deleteKeys(`[{"id":1,"unk":null}]`, "id", "unk")
+			deleteKeys(`[{"id":2,"s":null}]`, "id", "s.u", "s.a")
+
+			tasks, err := tbl.Scan().PlanFiles(t.Context())
+			require.NoError(t, err)
+			deleteColumns := make(map[string][]string)
+			for _, task := range tasks {
+				for _, deleteFile := range task.EqualityDeleteFiles {
+					deleteColumns[deleteFile.FilePath()] = parquetColumnPaths(t, deleteFile.FilePath())
 				}
 			}
-		}, nil))
-		tbl, err = tx.Commit(t.Context())
-		require.NoError(t, err)
+			assert.ElementsMatch(t, [][]string{{"id"}, {"id", "s.a"}}, slices.Collect(maps.Values(deleteColumns)))
+
+			want := `[{"id":3,"unk":null,"s":{"u":null,"a":3}}]`
+			assert.JSONEq(t, want, scanUnknownWriteRows(t, tbl, iceberg.AlwaysTrue{}))
+
+			tbl = promoteUnknown(t, tbl, iceberg.PrimitiveTypes.String, "unk")
+			assert.JSONEq(t, want, scanUnknownWriteRows(t, tbl, iceberg.AlwaysTrue{}))
+
+			tbl, err = tbl.AppendTable(t.Context(), unknownWriteRows(t, tbl.Schema(),
+				`[{"id":1,"unk":"x","s":null}]`), 10, nil)
+			require.NoError(t, err)
+			assert.JSONEq(t, `[{"id":1,"unk":"x","s":null}]`,
+				scanUnknownWriteRows(t, tbl, iceberg.EqualTo(iceberg.Reference("unk"), "x")))
+		})
 	}
-	deleteKeys(`[{"id":1,"unk":null}]`, "id", "unk")
-	deleteKeys(`[{"id":2,"s":null}]`, "id", "s.u", "s.a")
-
-	tasks, err := tbl.Scan().PlanFiles(t.Context())
-	require.NoError(t, err)
-	require.Len(t, tasks, 1)
-	require.Len(t, tasks[0].EqualityDeleteFiles, 2)
-
-	want := `[{"id":3,"unk":null,"s":{"u":null,"a":3}}]`
-	assert.JSONEq(t, want, scanUnknownWriteRows(t, tbl, iceberg.AlwaysTrue{}))
-
-	tbl = promoteUnknown(t, tbl, iceberg.PrimitiveTypes.String, "unk")
-	assert.JSONEq(t, want, scanUnknownWriteRows(t, tbl, iceberg.AlwaysTrue{}))
-
-	tbl, err = tbl.AppendTable(t.Context(), unknownWriteRows(t, tbl.Schema(),
-		`[{"id":1,"unk":"x","s":null}]`), 10, nil)
-	require.NoError(t, err)
-	assert.JSONEq(t, `[{"id":1,"unk":"x","s":null}]`,
-		scanUnknownWriteRows(t, tbl, iceberg.EqualTo(iceberg.Reference("unk"), "x")))
 }
 
 func TestAddMissingEqualityKeysSkipsColumnsThatAreNotNull(t *testing.T) {
