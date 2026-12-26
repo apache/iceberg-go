@@ -627,6 +627,7 @@ func TestExpireSnapshotsMaterializesDeferredHistory(t *testing.T) {
 	}
 	require.NotNil(t, removal)
 	assert.Contains(t, removal.SnapshotIDs, historicalID)
+	assert.Nil(t, removal.expired, "disabled cleanup should only stage snapshot IDs")
 }
 
 func TestExpireSnapshotsCleansUpSnapshotStagedInSameTransaction(t *testing.T) {

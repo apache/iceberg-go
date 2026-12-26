@@ -648,8 +648,8 @@ type removeSnapshotsUpdate struct {
 	SnapshotIDs []int64 `json:"snapshot-ids"`
 	postCommit  bool
 
-	// Includes snapshots and statistics staged before this removal.
-	// Nil falls back to preTable.
+	// Captured only for post-commit cleanup, including snapshots and statistics
+	// staged before this removal. Cleanup falls back to preTable if nil.
 	expired map[int64]*expiredSnapshot
 }
 
