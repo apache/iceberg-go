@@ -183,3 +183,66 @@ func TestFormatVersion4MetadataIsRefused(t *testing.T) {
 		}
 	}
 }
+
+// A 501 and a refused v4 response match the same errors, but only the second
+// means that the server changed something. The message must tell them apart.
+func TestFormatVersion4ErrorSaysWhatTheServerDid(t *testing.T) {
+	calls := map[string]struct {
+		call    func(*rest.Catalog) error
+		applied string
+	}{
+		"create": {func(cat *rest.Catalog) error {
+			_, err := cat.CreateTable(t.Context(), formatVersionIdent, formatVersionSchema)
+
+			return err
+		}, "the table was created"},
+		"staged create": {func(cat *rest.Catalog) error {
+			_, err := cat.CreateTable(t.Context(), formatVersionIdent, formatVersionSchema,
+				catalog.WithStagedUpdates(table.NewSetPropertiesUpdate(iceberg.Properties{"k": "v"})))
+
+			return err
+		}, ""},
+		"register": {func(cat *rest.Catalog) error {
+			_, err := cat.RegisterTable(t.Context(), formatVersionIdent, "s3://bucket/t/metadata/v1.json")
+
+			return err
+		}, "the table was registered"},
+		"rename": {func(cat *rest.Catalog) error {
+			_, err := cat.RenameTable(t.Context(), table.Identifier{"db", "old"}, formatVersionIdent)
+
+			return err
+		}, "the table was renamed"},
+	}
+
+	for name, tc := range calls {
+		t.Run(name, func(t *testing.T) {
+			cat, _ := formatVersionServer(t, 4, "[]", nil)
+			err := tc.call(cat)
+			require.ErrorIs(t, err, rest.ErrRESTError)
+			require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+			require.ErrorContains(t, err, "format version 4 tables through the REST catalog")
+			if tc.applied == "" {
+				assert.NotContains(t, err.Error(), "the table was")
+			} else {
+				assert.ErrorContains(t, err, tc.applied)
+			}
+
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+				if req.URL.Path == "/v1/config" {
+					_, _ = io.WriteString(w, `{"defaults": {}, "overrides": {}, "endpoints": ["`+strings.Join(rest.AllEndpointStrings, `","`)+`"]}`)
+
+					return
+				}
+				w.WriteHeader(http.StatusNotImplemented)
+			}))
+			t.Cleanup(srv.Close)
+			cat, err = rest.NewCatalog(t.Context(), "rest", srv.URL)
+			require.NoError(t, err)
+
+			err = tc.call(cat)
+			require.ErrorIs(t, err, rest.ErrRESTError)
+			require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+			assert.NotContains(t, err.Error(), "the table was")
+		})
+	}
+}

@@ -249,10 +249,20 @@ func (t *loadTableResponse) UnmarshalJSON(b []byte) (err error) {
 // allows. Servers must not return v4 metadata from the v1 endpoints.
 const maxTableFormatVersion = 3
 
+// tableFormatVersionError reports a table format version that REST does not
+// support. A 406 or 501 response also matches [iceberg.ErrNotImplemented], so
+// callers use this type to tell a refused response from a refused request.
+type tableFormatVersionError int
+
+func (e tableFormatVersionError) Error() string {
+	return fmt.Sprintf("%s: format version %d tables through the REST catalog", iceberg.ErrNotImplemented, int(e))
+}
+
+func (e tableFormatVersionError) Unwrap() error { return iceberg.ErrNotImplemented }
+
 func checkTableFormatVersion(formatVersion int) error {
 	if formatVersion > maxTableFormatVersion {
-		return fmt.Errorf("%w: format version %d tables through the REST catalog",
-			iceberg.ErrNotImplemented, formatVersion)
+		return tableFormatVersionError(formatVersion)
 	}
 
 	return nil
@@ -280,6 +290,16 @@ func parseTableMetadata(raw []byte, parse func([]byte) (table.Metadata, error)) 
 	}
 
 	return metadata, nil
+}
+
+// explainRefusedResponse adds that the server already applied the request when
+// err refuses the format version of the table in its response.
+func explainRefusedResponse(err error, applied string) error {
+	if _, ok := errors.AsType[tableFormatVersionError](err); ok {
+		return fmt.Errorf("the table was %s, but it cannot be used: %w", applied, err)
+	}
+
+	return err
 }
 
 // checkUpdateFormatVersions refuses updates that upgrade a table to a format
@@ -1904,7 +1924,12 @@ func (r *Catalog) CreateTable(ctx context.Context, identifier table.Identifier, 
 	ret, err := doPost[createTableRequest, loadTableResponse](ctx, r.baseURI, path, payload,
 		r.cl, map[int]error{http.StatusNotFound: catalog.ErrNoSuchNamespace, http.StatusConflict: catalog.ErrTableAlreadyExists}, r.mutationHeaders())
 	if err != nil {
-		return nil, err
+		if stagedCreate {
+			// Staging does not create the table, so there is nothing to report.
+			return nil, err
+		}
+
+		return nil, explainRefusedResponse(err, "created")
 	}
 
 	if stagedCreate {
@@ -2138,7 +2163,7 @@ func (r *Catalog) RegisterTable(ctx context.Context, identifier table.Identifier
 			http.StatusNotFound: catalog.ErrNoSuchNamespace, http.StatusConflict: catalog.ErrTableAlreadyExists,
 		}, r.mutationHeaders())
 	if err != nil {
-		return nil, err
+		return nil, explainRefusedResponse(err, "registered")
 	}
 
 	config, saved := ret.fileIOProperties(r.props)
@@ -2365,7 +2390,12 @@ func (r *Catalog) RenameTable(ctx context.Context, from, to table.Identifier) (*
 	}
 	r.tables.invalidate(from)
 
-	return r.LoadTable(ctx, to)
+	tbl, err := r.LoadTable(ctx, to)
+	if err != nil {
+		return nil, explainRefusedResponse(err, "renamed")
+	}
+
+	return tbl, nil
 }
 
 func (r *Catalog) CreateNamespace(ctx context.Context, namespace table.Identifier, props iceberg.Properties) error {
