@@ -478,3 +478,162 @@ func TestCoWDeleteRemovingDVFailsInsteadOfReplaying(t *testing.T) {
 		})
 	}
 }
+
+// A write to a missing branch is planned against main's head, so main is the
+// snapshot its delete-file removals were resolved on. Such a commit must fail
+// when main has moved, its resume must stop before the catalog, and it must
+// still land when a peer only committed to another branch. A rollback of main
+// causes no sequence number conflict, so only the main assertion catches it.
+func TestNonReplayableCommitOnImplicitNewBranchPinsMain(t *testing.T) {
+	const branch = "compaction"
+
+	seedDataFile := func(t *testing.T) (*table.Table, *concurrentTestCatalog, string) {
+		tbl, cat := newConcurrentRewriteTestTable(t)
+		arrowSc, err := table.SchemaToArrowSchema(tbl.Schema(), nil, false, false)
+		require.NoError(t, err)
+		dataPath := tbl.Location() + "/data/data-001.parquet"
+		writeParquetFile(t, dataPath, arrowSc,
+			`[{"id": 1, "data": "alpha"}, {"id": 2, "data": "beta"}, {"id": 3, "data": "gamma"}]`)
+		tx := tbl.NewTransaction()
+		require.NoError(t, tx.AddDataFilesByPath(t.Context(), []string{dataPath}, nil, false))
+		tbl, err = tx.Commit(t.Context())
+		require.NoError(t, err)
+
+		return tbl, cat, dataPath
+	}
+	commitPosDelete := func(t *testing.T, tbl *table.Table, dataPath string, pos int) *table.Table {
+		path := fmt.Sprintf("%s/data/pos-del-%d.parquet", tbl.Location(), pos)
+		writeParquetFile(t, path, table.PositionalDeleteArrowSchema,
+			fmt.Sprintf(`[{"file_path": %q, "pos": %d}]`, dataPath, pos))
+		tx := tbl.NewTransaction()
+		rd := tx.NewRowDelta(nil)
+		rd.AddDeletes(newPosDeleteFile(t, path))
+		require.NoError(t, rd.Commit(t.Context()))
+		tbl, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+
+		return tbl
+	}
+	compact := func(t *testing.T, tx *table.Transaction, tbl *table.Table, removeDeletes bool) {
+		arrowSc, err := table.SchemaToArrowSchema(tbl.Schema(), nil, false, false)
+		require.NoError(t, err)
+		tasks, err := tbl.Scan().PlanFiles(t.Context())
+		require.NoError(t, err)
+		require.Len(t, tasks, 1)
+		require.Len(t, tasks[0].DeleteFiles, 1)
+		path := tbl.Location() + "/data/data-compacted.parquet"
+		writeParquetFile(t, path, arrowSc, `[{"id": 1, "data": "alpha"}, {"id": 3, "data": "gamma"}]`)
+		compacted, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData,
+			path, iceberg.ParquetFile, nil, nil, nil, 2, 512)
+		require.NoError(t, err)
+		var deletes []iceberg.DataFile
+		if removeDeletes {
+			deletes = tasks[0].DeleteFiles
+		}
+		require.NoError(t, tx.ReplaceFiles(t.Context(), []iceberg.DataFile{tasks[0].File},
+			[]iceberg.DataFile{compacted.Build()}, deletes, nil))
+	}
+
+	cases := []struct {
+		name string
+		// stage returns the uncommitted write to branch and a peer commit that moves main.
+		stage   func(t *testing.T) (tbl *table.Table, cat *concurrentTestCatalog, tx *table.Transaction, moveMain func())
+		wantIDs []int64
+	}{
+		{
+			name: "ReplaceFiles removing a position delete",
+			stage: func(t *testing.T) (*table.Table, *concurrentTestCatalog, *table.Transaction, func()) {
+				tbl, cat, dataPath := seedDataFile(t)
+				tbl = commitPosDelete(t, tbl, dataPath, 1)
+				tx, err := tbl.NewTransactionOnBranch(branch)
+				require.NoError(t, err)
+				compact(t, tx, tbl, true)
+
+				// The peer deletes id 3, which a rebased compaction would resurrect.
+				return tbl, cat, tx, func() { commitPosDelete(t, tbl, dataPath, 2) }
+			},
+			wantIDs: []int64{1, 3},
+		},
+		{
+			name: "RemoveDanglingDeleteFiles",
+			stage: func(t *testing.T) (*table.Table, *concurrentTestCatalog, *table.Transaction, func()) {
+				tbl, cat, dataPath := seedDataFile(t)
+				tbl = commitPosDelete(t, tbl, dataPath, 1)
+				compaction := tbl.NewTransaction()
+				compact(t, compaction, tbl, false)
+				tbl, err := compaction.Commit(t.Context())
+				require.NoError(t, err)
+
+				tx, err := tbl.NewTransactionOnBranch(branch)
+				require.NoError(t, err)
+				result, err := tx.RemoveDanglingDeleteFiles(t.Context())
+				require.NoError(t, err)
+				require.Equal(t, 1, result.RemovedDeleteFiles)
+
+				return tbl, cat, tx, func() { appendRowsOnRef(t, tbl, table.MainBranch, 100) }
+			},
+			wantIDs: []int64{1, 3},
+		},
+		{
+			name: "merge-on-read Delete superseding a deletion vector",
+			stage: func(t *testing.T) (*table.Table, *concurrentTestCatalog, *table.Transaction, func()) {
+				tbl, cat := newNoReplayV3Table(t)
+				tbl = mergeOnReadDelete(t, appendTenRows(t, tbl), 7)
+				tx, err := tbl.NewTransactionOnBranch(branch)
+				require.NoError(t, err)
+				require.NoError(t, tx.Delete(t.Context(), iceberg.EqualTo(iceberg.Reference("id"), int64(3)), nil))
+
+				return tbl, cat, tx, func() { appendRowsOnRef(t, tbl, table.MainBranch, 100) }
+			},
+			wantIDs: []int64{1, 2, 4, 5, 6, 8, 9, 10},
+		},
+	}
+
+	for _, tc := range cases {
+		for _, rollback := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/main moved/rollback=%t", tc.name, rollback), func(t *testing.T) {
+				tbl, cat, tx, moveMain := tc.stage(t)
+				if rollback {
+					peer := tbl.NewTransaction()
+					require.NoError(t, peer.RollbackToSnapshot(*tbl.CurrentSnapshot().ParentSnapshotID))
+					_, err := peer.Commit(t.Context())
+					require.NoError(t, err)
+				} else {
+					moveMain()
+				}
+
+				_, err := tx.Commit(t.Context())
+				require.ErrorIs(t, err, table.ErrCommitFailed)
+				require.NotErrorIs(t, err, table.ErrTransactionUnusable)
+
+				attempts := cat.attempts.Load()
+				_, err = tx.Commit(t.Context())
+				require.ErrorIs(t, err, table.ErrTransactionUnusable)
+				require.ErrorIs(t, err, table.ErrCommitFailed)
+				assert.ErrorContains(t, err, `branch "main" has changed`)
+				assert.Equal(t, attempts, cat.attempts.Load(), "the resume must stop before the catalog")
+
+				committed, err := cat.LoadTable(t.Context(), tbl.Identifier())
+				require.NoError(t, err)
+				assert.Nil(t, committed.Metadata().SnapshotByName(branch))
+			})
+		}
+		t.Run(tc.name+"/peer on another branch", func(t *testing.T) {
+			tbl, _, tx, _ := tc.stage(t)
+			mainHead := tbl.CurrentSnapshot().SnapshotID
+			appendRowsOnRef(t, tbl, "other", 100)
+
+			_, err := tx.Commit(t.Context())
+			require.ErrorIs(t, err, table.ErrCommitFailed)
+			require.NotErrorIs(t, err, table.ErrTransactionUnusable)
+
+			committed, err := tx.Commit(t.Context())
+			require.NoError(t, err)
+			head := committed.Metadata().SnapshotByName(branch)
+			require.NotNil(t, head)
+			require.NotNil(t, head.ParentSnapshotID)
+			assert.Equal(t, mainHead, *head.ParentSnapshotID, "the resume must keep main's pinned head as parent")
+			assert.ElementsMatch(t, tc.wantIDs, idsOnRef(t, committed, branch))
+		})
+	}
+}

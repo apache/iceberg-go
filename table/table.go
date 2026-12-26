@@ -835,15 +835,25 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 	// each of them.
 	attemptBase := co.resumes * int(totalAttempts)
 
-	// A non-replayable commit never rebases its branch, so a resume
-	// fails unless the branch head is still the one it was built on.
+	// A non-replayable commit never rebases its branch, so it fails unless
+	// the branch head is still the one it was built on. A branch created
+	// from main was built on main's head, so assert that too: a resume would
+	// otherwise rebuild the branch on main's new head.
 	pinned := co.pinnedRefs
-	if co.noReplay && co.resumes > 0 {
+	if co.noReplay {
 		pinned = maps.Clone(pinned)
 		if pinned == nil {
-			pinned = make(map[string]struct{}, 1)
+			pinned = make(map[string]struct{}, 2)
 		}
 		pinned[co.branch] = struct{}{}
+		if createsBranchFromMain(t.metadata, co.branch, updates) {
+			var mainHead *int64
+			if head := t.metadata.SnapshotByName(MainBranch); head != nil {
+				mainHead = &head.SnapshotID
+			}
+			reqs = append(slices.Clone(reqs), AssertRefSnapshotID(MainBranch, mainHead))
+			pinned[MainBranch] = struct{}{}
+		}
 	}
 
 	// commitStart brackets the commit loop itself (not FS resolution above or
