@@ -427,14 +427,15 @@ Tuning properties:
 
 ### Azure Data Lake Storage / Blob
 
-Authentication is selected in the following order (`io/gocloud/azure/azure.go`); the first applicable option wins, and if none of 1-5 apply the default credential chain (6) is used:
+Authentication is selected in the following order (`io/gocloud/azure/azure.go`); the first applicable option wins, and if none of 1-6 apply the default credential chain (7) is used:
 
 1. Shared key: a nonempty `adls.auth.shared-key.account.name` selects this path and requires a nonempty `adls.auth.shared-key.account.key`.
 2. Per-host SAS token: `adls.sas-token.<hostname>`, where `<hostname>` exactly matches the storage account hostname (for example, `myaccount.dfs.core.windows.net`).
 3. Per-account connection string: `adls.connection-string.<account-name>` (for example, `adls.connection-string.myaccount`).
 4. Static access token: a nonempty `adls.token`, supplied without the `Bearer ` prefix.
 5. Managed identity: `adls.auth.managed-identity.enabled` set to exactly `"true"` selects this path and uses `ManagedIdentityCredential` directly. Set `adls.client-id` to select a user-assigned managed identity; otherwise, the system-assigned managed identity is used.
-6. Default credential chain: `DefaultAzureCredential`, which includes managed identity among its credential sources.
+6. An `azcore.TokenCredential` from `azure.WithTokenCredential`, if the context carries one. Without one, each FileIO load looks up ambient credentials again, which can request a new token every time.
+7. Default credential chain: `DefaultAzureCredential`, which includes managed identity among its credential sources.
 
 `adls.token` accepts an OAuth2 access token for Azure Storage, including a token supplied by a catalog. An empty value is ignored. A rejected or expired token does not fall back to managed identity or the default credential chain.
 
