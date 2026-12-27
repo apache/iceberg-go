@@ -3862,9 +3862,6 @@ func (m *metadataV4) finishUnmarshal() error {
 	}
 
 	m.preValidate()
-	if m.Loc == "" {
-		return fmt.Errorf("%w: reading format version 4 tables without a location", iceberg.ErrNotImplemented)
-	}
 	if err := m.checkRequiredFields(); err != nil {
 		return err
 	}
@@ -3872,15 +3869,17 @@ func (m *metadataV4) finishUnmarshal() error {
 	return m.validate()
 }
 
-// MarshalJSON emits current-snapshot-id as null when unset, as v3 does.
+// MarshalJSON omits an unset location and emits an unset current-snapshot-id as null.
 func (m metadataV4) MarshalJSON() ([]byte, error) {
 	type Alias metadataV4
 
 	return json.Marshal(&struct {
 		*Alias
+		Loc               string `json:"location,omitempty"`
 		CurrentSnapshotID *int64 `json:"current-snapshot-id"`
 	}{
 		Alias:             (*Alias)(&m),
+		Loc:               m.Loc,
 		CurrentSnapshotID: m.CurrentSnapshotID,
 	})
 }

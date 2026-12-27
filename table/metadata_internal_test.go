@@ -649,32 +649,6 @@ func assertMissingLastUpdatedMS(t *testing.T, metadata map[string]any) {
 	assert.ErrorContains(t, err, "last-updated-ms is absent or null")
 }
 
-func TestV4TableLocation(t *testing.T) {
-	for _, field := range []string{
-		``, `, "location": null`, `, "location": "s3://bucket/table"`,
-		`, "location": "file:///warehouse/table"`, `, "location": "s3://bucket/100%raw"`,
-	} {
-		raw := []byte(`{"format-version":4` + field + `}`)
-		_, _, err := preflightMetadataBytes(raw)
-		require.NoError(t, err, field)
-	}
-
-	for _, field := range []string{
-		`"location": ""`, `"location": "warehouse/table"`, `"location": "/warehouse/table"`,
-		`"location": "1bad:table"`, `"location": "s3://a", "Location": ""`,
-	} {
-		raw := []byte(`{"format-version":4,` + field + `}`)
-		for _, parse := range []func([]byte) (Metadata, error){ParseMetadataBytes, ParseMetadataBytesDeferredSnapshots} {
-			_, err := parse(raw)
-			require.ErrorIs(t, err, ErrInvalidMetadata, field)
-			require.ErrorContains(t, err, "location must be absolute", field)
-		}
-	}
-
-	m := commonMetadata{FormatVersion: 4, UUID: uuid.New()}
-	require.NoError(t, m.checkRequiredFields())
-}
-
 func TestMetadataRequiredFields(t *testing.T) {
 	versions := []struct {
 		name          string
@@ -3305,23 +3279,59 @@ func TestMetadataV4ReadOnly(t *testing.T) {
 			})
 		}
 
-		for _, location := range []string{``, `"location": null,`} {
-			t.Run(name+" refuses a missing location "+location, func(t *testing.T) {
-				_, err := parse([]byte(strings.Replace(exampleTableMetadataV4, `"location": "s3://bucket/test/location",`, location, 1)))
-				require.ErrorIs(t, err, iceberg.ErrNotImplemented)
-				require.NotErrorIs(t, err, ErrInvalidMetadata)
+		withLocation := func(field string) []byte {
+			return []byte(strings.Replace(exampleTableMetadataV4, `"location": "s3://bucket/test/location",`, field, 1))
+		}
+		for _, tc := range []struct{ field, want string }{
+			{``, ""},
+			{`"location": null,`, ""},
+			{`"Location": "s3://bucket/test/location",`, "s3://bucket/test/location"},
+			{`"location": "file:///warehouse/table",`, "file:///warehouse/table"},
+			{`"location": "s3://bucket/100%raw",`, "s3://bucket/100%raw"},
+		} {
+			t.Run(name+" round-trips location "+tc.field, func(t *testing.T) {
+				meta, err := parse(withLocation(tc.field))
+				require.NoError(t, err)
+				require.Equal(t, tc.want, meta.Location())
+
+				raw, err := json.Marshal(meta)
+				require.NoError(t, err)
+				var fields map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal(raw, &fields))
+				if tc.want == "" {
+					require.NotContains(t, fields, "location")
+				}
+				again, err := parse(raw)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, again.Location())
+				require.True(t, meta.Equals(again))
 			})
 		}
 
-		t.Run(name+" reads a cased location key", func(t *testing.T) {
-			meta, err := parse([]byte(strings.Replace(exampleTableMetadataV4, `"location":`, `"Location":`, 1)))
-			require.NoError(t, err)
-			assert.Equal(t, "s3://bucket/test/location", meta.Location())
+		for _, location := range []string{"", "warehouse/table", "/warehouse/table", "1bad:table"} {
+			t.Run(name+" rejects location "+location, func(t *testing.T) {
+				_, err := parse(withLocation(`"location": "` + location + `",`))
+				require.ErrorIs(t, err, ErrInvalidMetadata)
+				require.ErrorContains(t, err, `location must be absolute: "`+location+`"`)
+			})
+		}
+
+		t.Run(name+" rejects an empty cased location", func(t *testing.T) {
+			_, err := parse(withLocation(`"location": "s3://a", "Location": "",`))
+			require.ErrorIs(t, err, ErrInvalidMetadata)
 		})
 
 		t.Run(name+" rejects a non-string location", func(t *testing.T) {
-			_, err := parse([]byte(strings.Replace(exampleTableMetadataV4, `"location": "s3://bucket/test/location",`, `"location": 5,`, 1)))
+			_, err := parse(withLocation(`"location": 5,`))
 			require.ErrorIs(t, err, ErrInvalidMetadata)
+			var typeErr *json.UnmarshalTypeError
+			require.ErrorAs(t, err, &typeErr)
+		})
+
+		t.Run(name+" rejects v5 before validating location", func(t *testing.T) {
+			v5 := bytes.Replace(withLocation(`"location": "",`), []byte(`"format-version": 4`), []byte(`"format-version": 5`), 1)
+			_, err := parse(v5)
+			require.ErrorIs(t, err, ErrInvalidMetadataFormatVersion)
 		})
 	}
 

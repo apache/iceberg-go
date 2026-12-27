@@ -267,6 +267,57 @@ func TestPlanOrphanFilesRejectsRefsOnlySnapshotHistory(t *testing.T) {
 	}
 }
 
+func TestCleanupWithoutTableLocation(t *testing.T) {
+	ctx := t.Context()
+	meta, err := table.ParseMetadataBytes([]byte(`{
+		"format-version": 4, "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c1",
+		"last-sequence-number": 0, "last-updated-ms": 1602638573590, "last-column-id": 0,
+		"next-row-id": 0, "current-schema-id": 0,
+		"schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
+		"default-spec-id": 0, "partition-specs": [{"spec-id": 0, "fields": []}],
+		"last-partition-id": 999, "default-sort-order-id": 0, "sort-orders": [{"order-id": 0, "fields": []}]
+	}`))
+	require.NoError(t, err)
+
+	const location = "mem://bucket/table"
+	const metadataPath = location + "/metadata/v1.metadata.json"
+	const orphan = location + "/data/orphan.parquet"
+	const unrelated = "mem://bucket/other/data/file.parquet"
+	fs := iceio.NewMemFS()
+	for _, path := range []string{metadataPath, orphan, unrelated} {
+		require.NoError(t, fs.WriteFile(ctx, path, []byte("file")))
+	}
+	var fsCalls atomic.Int32
+	fsF := func(context.Context) (iceio.IO, error) {
+		fsCalls.Add(1)
+
+		return fs, nil
+	}
+	cat := &orphanCleanupTestCatalog{metadata: meta, location: metadataPath, fsF: fsF}
+	tbl := table.New(table.Identifier{"db", "t"}, meta, metadataPath, fsF, cat)
+
+	require.ErrorIs(t, PurgeFiles(ctx, tbl), table.ErrInvalidOperation)
+	_, err = PlanOrphanFiles(ctx, tbl)
+	require.ErrorIs(t, err, table.ErrInvalidOperation)
+	for _, dryRun := range []bool{true, false} {
+		_, err = DeleteOrphanFiles(ctx, tbl, WithCleanupDryRun(dryRun))
+		require.ErrorIs(t, err, table.ErrInvalidOperation)
+	}
+	require.Zero(t, fsCalls.Load())
+
+	plan, err := PlanOrphanFiles(ctx, tbl, WithCleanupLocation(location), WithCleanupFilesOlderThan(0))
+	require.NoError(t, err)
+	require.Equal(t, []string{orphan}, plan.Files())
+	result, err := ExecuteOrphanCleanup(ctx, tbl, plan)
+	require.NoError(t, err)
+	require.Equal(t, []string{orphan}, result.DeletedFiles)
+	for _, path := range []string{metadataPath, unrelated} {
+		file, err := fs.Open(ctx, path)
+		require.NoError(t, err)
+		require.NoError(t, file.Close())
+	}
+}
+
 func TestPlanOrphanFilesAllowsFullHistoryOnEmptyTable(t *testing.T) {
 	ctx := t.Context()
 	fs := iceio.NewMemFS()
