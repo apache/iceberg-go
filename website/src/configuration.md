@@ -415,6 +415,8 @@ Authentication resolution (`io/gocloud/gcs/gcs.go`):
 2. Optional `gcs.credtype` selecting one of `service_account`, `authorized_user`, `impersonated_service_account`, `external_account`.
 3. The GCP default credentials chain (`gcp.DefaultCredentials`) - falls back to anonymous if no creds are found.
 
+To send storage requests through your own `http.RoundTripper`, load the FileIO or table with a context from `gcs.WithTransport`.
+
 Tuning properties:
 
 | Key (constant) | Purpose |
