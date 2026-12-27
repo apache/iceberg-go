@@ -256,7 +256,7 @@ func (t *Transaction) StageRewrittenDataFilesByPath(
 	}
 	planning.addValidator(validator)
 
-	return t.publishPlanning(base, planning, nil, nil)
+	return t.publishSnapshot(ctx, base, planning, nil, nil)
 }
 
 // completePathRewriteMetricTotals sums only columns reported by every file.

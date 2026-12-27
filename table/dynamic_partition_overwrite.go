@@ -535,7 +535,7 @@ func (t *Transaction) dynamicPartitionOverwriteDataFiles(
 		return validateDynamicOverwriteConflicts(cc, spec.ID(), unpartitioned, keys, replacesExistingData)
 	})
 
-	return t.publishPlanning(base, planning, updates, reqs)
+	return t.publishSnapshot(ctx, base, planning, updates, reqs)
 }
 
 // DynamicPartitionOverwrite writes Arrow records to data files and replaces
