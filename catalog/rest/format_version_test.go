@@ -19,6 +19,7 @@ package rest_test
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -76,7 +77,7 @@ var (
 		iceberg.NestedField{ID: 1, Name: "x", Required: true, Type: iceberg.PrimitiveTypes.Int64})
 )
 
-func TestFormatVersion4RequestsAreNotSent(t *testing.T) {
+func TestNewerFormatVersionRequestsAreNotSent(t *testing.T) {
 	calls := map[string]func(*rest.Catalog, int) error{
 		"create": func(cat *rest.Catalog, version int) error {
 			_, err := cat.CreateTable(t.Context(), formatVersionIdent, formatVersionSchema,
@@ -114,12 +115,14 @@ func TestFormatVersion4RequestsAreNotSent(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			cat, requests := formatVersionServer(t, 3, "[]", nil)
 
-			err := call(cat, 4)
-			require.ErrorIs(t, err, iceberg.ErrNotImplemented)
-			require.ErrorContains(t, err, "format version 4")
-			require.NotErrorIs(t, err, rest.ErrCommitStateUnknown)
-			if name != "create" {
-				require.ErrorIs(t, err, table.ErrCommitRejected)
+			for _, version := range []int{4, 5} {
+				err := call(cat, version)
+				require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+				require.ErrorContains(t, err, "format version "+strconv.Itoa(version))
+				require.NotErrorIs(t, err, rest.ErrCommitStateUnknown)
+				if name != "create" {
+					require.ErrorIs(t, err, table.ErrCommitRejected)
+				}
 			}
 			assert.Empty(t, *requests, "nothing may reach the server")
 
@@ -129,7 +132,29 @@ func TestFormatVersion4RequestsAreNotSent(t *testing.T) {
 	}
 }
 
-func TestFormatVersion4MetadataIsRefused(t *testing.T) {
+// zeroOf gives a typed nil for a pointer type that is not exported.
+func zeroOf[T any](T) T {
+	var zero T
+
+	return zero
+}
+
+// A nil update is sent as null, so the server gets to reject it.
+func TestNilUpdateReachesTheServer(t *testing.T) {
+	for name, update := range map[string]table.Update{
+		"untyped": nil,
+		"typed":   zeroOf(table.NewSetPropertiesUpdate(nil)),
+	} {
+		t.Run(name, func(t *testing.T) {
+			cat, requests := formatVersionServer(t, 3, "[]", nil)
+			_, err := cat.UpdateTable(t.Context(), formatVersionIdent, nil, []table.Update{update})
+			require.NoError(t, err)
+			assert.Len(t, *requests, 1)
+		})
+	}
+}
+
+func TestNewerFormatVersionMetadataIsRefused(t *testing.T) {
 	calls := map[string]func(*rest.Catalog) error{
 		"load": func(cat *rest.Catalog) error {
 			_, err := cat.LoadTable(t.Context(), formatVersionIdent)
@@ -165,13 +190,15 @@ func TestFormatVersion4MetadataIsRefused(t *testing.T) {
 		for _, mode := range []string{"all", "refs"} {
 			t.Run(name+" "+mode, func(t *testing.T) {
 				props := iceberg.Properties{"snapshot-loading-mode": mode}
-				for _, snapshots := range []string{"[]", v4Snapshot} {
-					cat, requests := formatVersionServer(t, 4, snapshots, props)
+				for _, response := range []struct {
+					version   int
+					snapshots string
+				}{{4, "[]"}, {4, v4Snapshot}, {5, "[]"}} {
+					cat, requests := formatVersionServer(t, response.version, response.snapshots, props)
 					err := call(cat)
 					require.ErrorIs(t, err, iceberg.ErrNotImplemented)
-					require.ErrorContains(t, err, "format version 4 tables through the REST catalog")
+					require.ErrorContains(t, err, fmt.Sprintf("format version %d tables through the REST catalog", response.version))
 					assert.Len(t, *requests, 1)
-					// The server took the commit, so callers must not treat it as failed.
 					committed := name == "update" || name == "commit"
 					assert.Equal(t, committed, errors.Is(err, rest.ErrCommitStateUnknown))
 					assert.NotErrorIs(t, err, table.ErrCommitRejected)
@@ -184,9 +211,9 @@ func TestFormatVersion4MetadataIsRefused(t *testing.T) {
 	}
 }
 
-// A 501 and a refused v4 response match the same errors, but only the second
+// A 501 and a refused response match the same errors, but only the second
 // means that the server changed something. The message must tell them apart.
-func TestFormatVersion4ErrorSaysWhatTheServerDid(t *testing.T) {
+func TestNewerFormatVersionErrorSaysWhatTheServerDid(t *testing.T) {
 	calls := map[string]struct {
 		call    func(*rest.Catalog) error
 		applied string

@@ -246,7 +246,7 @@ func (t *loadTableResponse) UnmarshalJSON(b []byte) (err error) {
 }
 
 // maxTableFormatVersion is the highest table format version that the REST spec
-// allows. Servers must not return v4 metadata from the v1 endpoints.
+// allows. Servers must not return newer metadata from the v1 endpoints.
 const maxTableFormatVersion = 3
 
 // tableFormatVersionError reports a table format version that REST does not
@@ -307,20 +307,21 @@ func explainRefusedResponse(err error, applied string) error {
 // matches [table.ErrCommitRejected], which means that nothing was committed.
 func checkUpdateFormatVersions(updates []table.Update) error {
 	for _, update := range updates {
-		if update == nil || update.Action() != table.UpdateUpgradeFormatVersion {
-			continue
-		}
-
-		// The update type is not exported, so read the version from its JSON.
+		// Read the JSON that will be sent. The upgrade type is not exported, and
+		// Action panics on a nil update, which the server should reject instead.
 		data, err := json.Marshal(update)
 		if err != nil {
 			return err
 		}
 		var upgrade struct {
-			FormatVersion int `json:"format-version"`
+			Action        string `json:"action"`
+			FormatVersion int    `json:"format-version"`
 		}
 		if err := json.Unmarshal(data, &upgrade); err != nil {
 			return err
+		}
+		if upgrade.Action != table.UpdateUpgradeFormatVersion {
+			continue
 		}
 		if err := checkTableFormatVersion(upgrade.FormatVersion); err != nil {
 			return fmt.Errorf("%w: %w", table.ErrCommitRejected, err)
@@ -2050,7 +2051,7 @@ func (r *Catalog) parseCommitMetadata(raw json.RawMessage) (table.Metadata, erro
 
 	metadata, err := parseTableMetadata(raw, parse)
 	if errors.Is(err, iceberg.ErrNotImplemented) {
-		// Another client upgraded the table, and the server took the commit.
+		// The server already applied the commit.
 		return nil, fmt.Errorf("%w: %w", ErrCommitStateUnknown, err)
 	}
 
