@@ -277,21 +277,15 @@ func TestDVMatchingToDataFiles(t *testing.T) {
 	// Match DVs against data-001 — should only get dv-001
 	dataEntry1 := iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapshotID, &seqNum, nil,
 		&mockDataFile{path: dataFilePath, contentType: iceberg.EntryContentData})
-	var visitedSpecIDs []int
-	matched, err := matchDVToData(dataEntry1, dvIndex, func(id int) (*iceberg.PartitionSpec, error) {
-		visitedSpecIDs = append(visitedSpecIDs, id)
-
-		return iceberg.UnpartitionedSpec, nil
-	}, nil)
+	matched, err := matchDVToData(dataEntry1, dvIndex)
 	assert.NoError(t, err)
-	assert.Equal(t, []int{int(dataEntry1.DataFile().SpecID())}, visitedSpecIDs)
 	assert.Len(t, matched, 1)
 	assert.Equal(t, dvForData1.path, matched[0].FilePath())
 
 	// Match DVs against data-002 — should only get dv-002
 	dataEntry2 := iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapshotID, &seqNum, nil,
 		&mockDataFile{path: otherDataFilePath, contentType: iceberg.EntryContentData})
-	matched2, err := matchDVToData(dataEntry2, dvIndex, nil, nil)
+	matched2, err := matchDVToData(dataEntry2, dvIndex)
 	assert.NoError(t, err)
 	assert.Len(t, matched2, 1)
 	assert.Equal(t, dvForData2.path, matched2[0].FilePath())
@@ -320,11 +314,7 @@ func TestDVMatchingNoMatch(t *testing.T) {
 
 	dataEntry := iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapshotID, &seqNum, nil,
 		&mockDataFile{path: "s3://bucket/data/data-001.parquet", contentType: iceberg.EntryContentData})
-	matched, err := matchDVToData(dataEntry, dvIndex, func(id int) (*iceberg.PartitionSpec, error) {
-		t.Fatalf("partition spec %d was looked up without a matching deletion vector", id)
-
-		return nil, nil
-	}, nil)
+	matched, err := matchDVToData(dataEntry, dvIndex)
 	assert.NoError(t, err)
 	assert.Empty(t, matched)
 }
@@ -412,6 +402,8 @@ func TestMatchDVToDataValidatesPartition(t *testing.T) {
 			dataSeq:   4,
 			wantError: true,
 		},
+		{name: "unsupported DV value", dvPartition: map[int]any{1000: int8(1)}, dataPartition: map[int]any{1000: int8(1)}, wantError: true},
+		{name: "unsupported data value", dataPartition: map[int]any{1000: int8(1)}, wantError: true},
 		{
 			name:          "inapplicable older DV",
 			dataPartition: map[int]any{1000: int32(4)},
@@ -444,12 +436,12 @@ func TestMatchDVToDataValidatesPartition(t *testing.T) {
 			dvIndex, err := buildDVIndex([]iceberg.ManifestEntry{dvEntry})
 			assert.NoError(t, err)
 
-			matched, err := matchDVToData(dataEntry, dvIndex, nil, nil)
+			matched, err := matchDVToData(dataEntry, dvIndex)
 			if tt.wantError {
 				assert.ErrorIs(t, err, ErrInvalidMetadata)
 				assert.Empty(t, matched)
 				// File scan task construction must fail before any DV is applied.
-				_, taskErr := fileScanTaskForDataEntry(dataEntry, nil, dvIndex, nil, nil, nil)
+				_, taskErr := fileScanTaskForDataEntry(dataEntry, nil, dvIndex, nil)
 				assert.ErrorIs(t, taskErr, ErrInvalidMetadata)
 			} else {
 				assert.NoError(t, err)
@@ -571,7 +563,7 @@ func TestMatchDVToData_SequenceNumberGuard(t *testing.T) {
 			seqNum := tt.dataSeqNum
 			dataEntry := iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapshotID, &seqNum, nil,
 				&mockDataFile{path: dataFilePath, contentType: iceberg.EntryContentData})
-			matched, err := matchDVToData(dataEntry, dvIndex, nil, nil)
+			matched, err := matchDVToData(dataEntry, dvIndex)
 			assert.NoError(t, err)
 			if tt.expectDV {
 				assert.Len(t, matched, 1)
@@ -583,16 +575,16 @@ func TestMatchDVToData_SequenceNumberGuard(t *testing.T) {
 	}
 }
 
-func TestMatchDVToData_LooksUpSpecOnlyForApplicableVectors(t *testing.T) {
+func TestMatchDVToData_EncodesOnlyApplicableVectors(t *testing.T) {
 	const dataPath = "s3://bucket/data/data-001.parquet"
 	dataFile := &mockDataFile{path: dataPath, contentType: iceberg.EntryContentData}
-	dvFile := &mockDataFile{path: "s3://bucket/data/dv-001.puffin", contentType: iceberg.EntryContentPosDeletes}
+	dvFile := &mockDataFile{path: "s3://bucket/data/dv-001.puffin", contentType: iceberg.EntryContentPosDeletes, partition: map[int]any{1000: int8(1)}}
 
 	for _, tt := range []struct {
-		name    string
-		dataSeq int64
-		dvSeq   *int64
-		lookup  bool
+		name       string
+		dataSeq    int64
+		dvSeq      *int64
+		applicable bool
 	}{
 		{"older DV", 7, new(int64(5)), false},
 		{"same sequence", 5, new(int64(5)), true},
@@ -602,17 +594,10 @@ func TestMatchDVToData_LooksUpSpecOnlyForApplicableVectors(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			dataEntry := iceberg.NewManifestEntry(iceberg.EntryStatusADDED, nil, &tt.dataSeq, nil, dataFile)
 			dvEntry := iceberg.NewManifestEntry(iceberg.EntryStatusADDED, nil, tt.dvSeq, nil, dvFile)
-			called := false
-			lookup := func(int) (*iceberg.PartitionSpec, error) {
-				called = true
-
-				return nil, ErrPartitionSpecNotFound
-			}
-			matched, err := matchDVToData(dataEntry, map[string]iceberg.ManifestEntry{dataPath: dvEntry}, lookup, nil)
-			assert.Equal(t, tt.lookup, called)
+			matched, err := matchDVToData(dataEntry, map[string]iceberg.ManifestEntry{dataPath: dvEntry})
 			assert.Empty(t, matched)
-			if tt.lookup {
-				assert.ErrorIs(t, err, ErrPartitionSpecNotFound)
+			if tt.applicable {
+				assert.ErrorIs(t, err, ErrInvalidMetadata)
 			} else {
 				assert.NoError(t, err)
 			}
@@ -663,7 +648,7 @@ func TestMatchDVToData_NilDVSequenceNumber(t *testing.T) {
 			dataEntry := iceberg.NewManifestEntry(iceberg.EntryStatusADDED, &snapshotID, tt.dataSeq, nil,
 				&mockDataFile{path: dataFilePath, contentType: iceberg.EntryContentData})
 
-			matched, err := matchDVToData(dataEntry, dvIndex, nil, nil)
+			matched, err := matchDVToData(dataEntry, dvIndex)
 			assert.NoError(t, err)
 			if tt.expectDV {
 				assert.Len(t, matched, 1)

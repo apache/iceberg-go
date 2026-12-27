@@ -1405,7 +1405,6 @@ func (scan *Scan) planDataManifestTasksWithOptions(
 		return nil, err
 	}
 
-	dvSpecByID := dvSpecLookupForMetadata(scan.metadata)
 	taskBatches := make([][]FileScanTask, len(manifestList))
 	skippedFiles := make([]int64, len(manifestList))
 	taskCapacities := make([]int, len(manifestList))
@@ -1490,7 +1489,7 @@ func (scan *Scan) planDataManifestTasksWithOptions(
 						ErrInvalidMetadata, dataFile.ContentType(), dataFile.FilePath())
 				}
 
-				task, err := fileScanTaskForDataEntry(entry, posDeleteIndex, dvIndex, eqDeleteIndex, dvSpecByID, schema)
+				task, err := fileScanTaskForDataEntry(entry, posDeleteIndex, dvIndex, eqDeleteIndex)
 				if err != nil {
 					return err
 				}
@@ -1581,8 +1580,6 @@ func fileScanTaskForDataEntry(
 	posDeleteIndex *positionalDeleteIndex,
 	dvIndex map[string]iceberg.ManifestEntry,
 	eqDeleteIndex *equalityDeleteIndex,
-	dvSpecByID dvSpecLookup,
-	schema *iceberg.Schema,
 ) (FileScanTask, error) {
 	// Spec §Scan Planning: when a deletion vector applies to a data file,
 	// positional-delete files must NOT be applied. The DV is guaranteed to
@@ -1590,7 +1587,7 @@ func fileScanTaskForDataEntry(
 	// would be wasteful I/O, and on a buggy writer whose DV omits prior
 	// positions, applying both would over-delete. Mirrors Java's
 	// DeleteFileIndex.forDataFile.
-	dvFiles, err := matchDVToData(entry, dvIndex, dvSpecByID, schema)
+	dvFiles, err := matchDVToData(entry, dvIndex)
 	if err != nil {
 		return FileScanTask{}, err
 	}
