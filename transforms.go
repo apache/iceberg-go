@@ -385,7 +385,7 @@ func (IdentityTransform) ToHumanString(typ Type, val any) string {
 	case bool:
 		return strconv.FormatBool(v)
 	case Date:
-		return formatISODate(v)
+		return v.ToTime().Format("2006-01-02")
 	case Time:
 		tm := v.ToTime()
 		micros := tm.Nanosecond() / 1000
@@ -1406,7 +1406,7 @@ func (DayTransform) ToHumanString(_ Type, val any) string {
 		return "null"
 	}
 
-	return formatISODate(Date(days))
+	return Date(days).ToTime().Format("2006-01-02")
 }
 
 func (t DayTransform) Project(name string, pred BoundPredicate) (UnboundPredicate, error) {

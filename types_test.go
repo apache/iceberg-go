@@ -1229,17 +1229,15 @@ func TestNestedFieldNormalizesStringTemporalDefaults(t *testing.T) {
 		`"initial-default":"2017-11-16T22:31:08.123456+00:00"}`, string(actual))
 }
 
-// Per issue 2839 and Iceberg Java's DateTimeUtil (which formats years outside
-// 0000 to 9999 with a sign, such as "+10000-01-01" or "-0001-01-01"), a string
-// temporal default that StringLiteral.To cannot parse or whose UTC instant
-// falls outside 0000 to 9999 is kept as written across UnmarshalJSON and
-// MarshalJSON so tables with such defaults still commit.
+// Unparseable temporal defaults and timestamps whose UTC year falls outside
+// 0000 to 9999 retain their original spelling across JSON round-trips.
 func TestNestedFieldKeepsUnparseableStringTemporalDefault(t *testing.T) {
 	tests := []struct {
 		name  string
 		typ   string
 		value string
 	}{
+		{"date above int32 day range", "date", "+5881580-07-12"},
 		{"java timestamptz after 9999", "timestamptz", "+10000-01-01T00:00:00+00:00"},
 		{"offset shifts past year 9999", "timestamptz", "9999-12-31T23:30:00-01:00"},
 		{"offset shifts before year 0000", "timestamptz", "0000-01-01T00:30:00+01:00"},

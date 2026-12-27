@@ -602,7 +602,7 @@ func TestPartitionToPathExpandedDates(t *testing.T) {
 		iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Transform: iceberg.IdentityTransform{}, Name: "future"},
 		iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1001, Transform: iceberg.DayTransform{}, Name: "past"},
 	)
-	require.Equal(t, "future=%2B10000-01-01/past=-0001-01-01",
+	require.Equal(t, "future=10000-01-01/past=-0001-01-01",
 		spec.PartitionToPath(partitionRecord{iceberg.Date(2932897), int32(-719893)}, schema))
 }
 

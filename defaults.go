@@ -122,9 +122,8 @@ func normalizedDefault(typ Type, value any) (string, bool) {
 	if encoded, ok := hexDefault(typ, value); ok {
 		return encoded, true
 	}
-	// A typed or numeric value with no string form is kept so writing the
-	// schema reports it; an unparseable or out-of-range string (such as Java's
-	// "+10000-01-01") is kept as written.
+	// Keep unrepresentable typed or numeric values so writing the schema
+	// reports the error. Preserve unparseable or out-of-range strings as written.
 	if s, ok, err := temporalDefaultString(typ, value); ok && err == nil {
 		if existing, isStr := value.(string); isStr && existing == s {
 			return "", false
