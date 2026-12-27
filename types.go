@@ -156,9 +156,15 @@ func (t *typeIFace) MarshalJSON() ([]byte, error) {
 }
 
 func (t *typeIFace) UnmarshalJSON(b []byte) error {
-	var typename string
-	err := json.Unmarshal(b, &typename)
-	if err == nil {
+	trimmed := b
+	for len(trimmed) > 0 && (trimmed[0] == ' ' || trimmed[0] == '\t' || trimmed[0] == '\n' || trimmed[0] == '\r') {
+		trimmed = trimmed[1:]
+	}
+	if len(trimmed) > 0 && trimmed[0] == '"' {
+		var typename string
+		if err := json.Unmarshal(trimmed, &typename); err != nil {
+			return err
+		}
 		switch typename {
 		case "boolean":
 			t.Type = BooleanType{}
@@ -285,29 +291,73 @@ func (t *typeIFace) UnmarshalJSON(b []byte) error {
 
 	aux := struct {
 		TypeName string `json:"type"`
+		// Struct fields
+		Fields *[]NestedField `json:"fields"`
+		// List fields
+		ElementID       *int      `json:"element-id"`
+		Element         typeIFace `json:"element"`
+		ElementRequired *bool     `json:"element-required"`
+		// Map fields
+		KeyID         *int      `json:"key-id"`
+		Key           typeIFace `json:"key"`
+		ValueID       *int      `json:"value-id"`
+		Value         typeIFace `json:"value"`
+		ValueRequired *bool     `json:"value-required"`
 	}{}
-	if err = json.Unmarshal(b, &aux); err != nil {
+	if err := json.Unmarshal(b, &aux); err != nil {
 		return err
 	}
 
 	switch aux.TypeName {
-	case "list":
-		var l ListType
-		err = l.UnmarshalJSON(b)
-		t.Type = l
-	case "map":
-		var m MapType
-		err = m.UnmarshalJSON(b)
-		t.Type = m
 	case "struct":
-		var s StructType
-		err = s.UnmarshalJSON(b)
-		t.Type = s
+		if aux.Fields == nil {
+			return fmt.Errorf("%w: struct is missing required 'fields' array in JSON", ErrInvalidSchema)
+		}
+		t.Type = newStructType(*aux.Fields)
+	case "list":
+		if aux.ElementID == nil {
+			return fmt.Errorf("%w: field is missing required 'element-id' key in JSON", ErrInvalidSchema)
+		}
+		if aux.Element.Type == nil {
+			return fmt.Errorf("%w: field is missing required 'element' key in JSON", ErrInvalidSchema)
+		}
+		if aux.ElementRequired == nil {
+			return fmt.Errorf("%w: field is missing required 'element-required' key in JSON", ErrInvalidSchema)
+		}
+		decoded := NewListType(*aux.ElementID, aux.Element.Type, *aux.ElementRequired)
+		if err := validateUnknownField(decoded.ElementField()); err != nil {
+			return err
+		}
+		t.Type = decoded
+	case "map":
+		if aux.KeyID == nil {
+			return fmt.Errorf("%w: field is missing required 'key-id' key in JSON", ErrInvalidSchema)
+		}
+		if aux.Key.Type == nil {
+			return fmt.Errorf("%w: field is missing required 'key' key in JSON", ErrInvalidSchema)
+		}
+		if aux.ValueID == nil {
+			return fmt.Errorf("%w: field is missing required 'value-id' key in JSON", ErrInvalidSchema)
+		}
+		if aux.Value.Type == nil {
+			return fmt.Errorf("%w: field is missing required 'value' key in JSON", ErrInvalidSchema)
+		}
+		if aux.ValueRequired == nil {
+			return fmt.Errorf("%w: field is missing required 'value-required' key in JSON", ErrInvalidSchema)
+		}
+		decoded := NewMapType(*aux.KeyID, aux.Key.Type, *aux.ValueID, aux.Value.Type, *aux.ValueRequired)
+		if err := validateUnknownField(decoded.KeyField()); err != nil {
+			return err
+		}
+		if err := validateUnknownField(decoded.ValueField()); err != nil {
+			return err
+		}
+		t.Type = decoded
 	default:
 		return fmt.Errorf("%w: %s", ErrInvalidTypeString, aux.TypeName)
 	}
 
-	return err
+	return nil
 }
 
 type NestedField struct {
