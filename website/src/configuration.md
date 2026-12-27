@@ -358,6 +358,8 @@ Without a matching blank import, these schemes return `ErrIOSchemeNotFound` with
 
 All credential and tuning property keys are constants in [`io/config.go`](https://github.com/apache/iceberg-go/blob/main/io/config.go). They can be supplied through table properties, catalog properties, or per-call `iceberg.Properties` arguments depending on context.
 
+FileIOs that resolve to the same ambient or key-based credentials share them, so a token is requested once and reused until it needs a refresh. Changes to the environment, the AWS profile, or a key file apply to the next FileIO. Tokens supplied through properties are used as given.
+
 ### S3
 
 When remote signing is disabled, authentication is resolved in this order (`io/gocloud/s3/s3.go`):

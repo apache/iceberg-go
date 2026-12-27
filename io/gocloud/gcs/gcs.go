@@ -118,7 +118,9 @@ func gcsCredentialsWithDefault(
 	// CredentialsFromJSONWithType requires the key's type to equal credType, so
 	// hint at gcs.credtype when a non-service-account key fails against it.
 	parse := func(data []byte, source string) (*google.Credentials, error) {
-		creds, err := google.CredentialsFromJSONWithType(ctx, data, credType, gcsScope)
+		creds, err := sharedGCSCredentials(ctx, "key", func(ctx context.Context) (*google.Credentials, error) {
+			return google.CredentialsFromJSONWithType(ctx, data, credType, gcsScope)
+		})
 		if err != nil {
 			return nil, fmt.Errorf("gcs: parsing %s: set %s if the key is not a service account: %w", source, io.GCSCredType, err)
 		}
@@ -139,7 +141,7 @@ func gcsCredentialsWithDefault(
 		return parse(data, fmt.Sprintf("%s %q", io.GCSKeyPath, path))
 	}
 
-	creds, err := defaultCredentials(ctx)
+	creds, err := sharedGCSCredentials(ctx, "default", defaultCredentials)
 	if err != nil {
 		return nil, fmt.Errorf("gcs: no credentials found; set %s=true for anonymous/public bucket access: %w", io.GCSNoAuth, err)
 	}

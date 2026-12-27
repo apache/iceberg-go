@@ -68,9 +68,7 @@ func (c staticTokenCredential) GetToken(context.Context, policy.TokenRequestOpti
 
 func productionAzureCredentialFactories() azureCredentialFactories {
 	return azureCredentialFactories{
-		newDefaultCredential: func(opts *azidentity.DefaultAzureCredentialOptions) (azcore.TokenCredential, error) {
-			return azidentity.NewDefaultAzureCredential(opts)
-		},
+		newDefaultCredential: sharedDefaultCredential,
 		newManagedIdentity: func(opts *azidentity.ManagedIdentityCredentialOptions) (azcore.TokenCredential, error) {
 			return azidentity.NewManagedIdentityCredential(opts)
 		},

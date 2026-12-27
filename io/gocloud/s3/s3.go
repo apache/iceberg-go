@@ -45,7 +45,12 @@ import (
 
 // ParseAWSConfig parses S3 properties and returns a configuration.
 func ParseAWSConfig(ctx context.Context, props map[string]string) (*aws.Config, error) {
-	opts := []func(*config.LoadOptions) error{}
+	opts := []func(*config.LoadOptions) error{
+		// By default the SDK uses temporary credentials up to the second they expire.
+		config.WithCredentialsCacheOptions(func(o *aws.CredentialsCacheOptions) {
+			o.ExpiryWindow = max(o.ExpiryWindow, credentialsExpiryWindow)
+		}),
+	}
 	var httpClient *awshttp.BuildableClient
 
 	if tok, ok := props["token"]; ok {
@@ -186,8 +191,11 @@ func resolveS3AWSConfig(ctx context.Context, props map[string]string) (*aws.Conf
 	)
 	if v := awsconfig.FromContext(ctx); v != nil {
 		base = v
-	} else if base, err = ParseAWSConfig(ctx, props); err != nil {
-		return nil, err
+	} else {
+		if base, err = ParseAWSConfig(ctx, props); err != nil {
+			return nil, err
+		}
+		shareAWSCredentials(base, props)
 	}
 
 	// Always copy so overrides (and the caller's later HTTPClient assignment)
