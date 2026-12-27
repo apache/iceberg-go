@@ -18,6 +18,7 @@
 package blobfs
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -1850,5 +1851,73 @@ func TestBlobFileIOWithBatchDeleter(t *testing.T) {
 		assert.Equal(t, gcerrors.FailedPrecondition, gcerrors.Code(err))
 		assert.Nil(t, deleted)
 		assert.False(t, called)
+	})
+}
+
+func TestBlobFileIOWriteFileAndCreate(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	bucket := memblob.OpenBucket(nil)
+	t.Cleanup(func() { require.NoError(t, bucket.Close()) })
+	bfs := testBlobFileIO(ctx, "test-bucket", bucket)
+
+	t.Run("WriteFile uploads empty and non-empty payloads", func(t *testing.T) {
+		require.NoError(t, bfs.WriteFile(ctx, "s3://test-bucket/meta/empty.json", nil))
+		got, err := bfs.ReadFile(ctx, "s3://test-bucket/meta/empty.json")
+		require.NoError(t, err)
+		assert.Empty(t, got)
+
+		want := []byte(`{"format-version":2}`)
+		require.NoError(t, bfs.WriteFile(ctx, "s3://test-bucket/meta/v1.json", want))
+		got, err = bfs.ReadFile(ctx, "s3://test-bucket/meta/v1.json")
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	})
+
+	t.Run("Create buffers small multi-write files", func(t *testing.T) {
+		w, err := bfs.Create(ctx, "s3://test-bucket/data/small.parquet")
+		require.NoError(t, err)
+		for range 100 {
+			_, err := w.Write([]byte("page-chunk-"))
+			require.NoError(t, err)
+		}
+		require.NoError(t, w.Close())
+		require.NoError(t, w.Close()) // idempotent
+
+		got, err := bfs.ReadFile(ctx, "s3://test-bucket/data/small.parquet")
+		require.NoError(t, err)
+		assert.Equal(t, bytes.Repeat([]byte("page-chunk-"), 100), got)
+	})
+
+	t.Run("Create supports ReadFrom", func(t *testing.T) {
+		want := bytes.Repeat([]byte("abcdefgh"), 1024)
+		w, err := bfs.Create(ctx, "s3://test-bucket/data/readfrom.parquet")
+		require.NoError(t, err)
+		n, err := w.ReadFrom(bytes.NewReader(want))
+		require.NoError(t, err)
+		assert.Equal(t, int64(len(want)), n)
+		require.NoError(t, w.Close())
+
+		got, err := bfs.ReadFile(ctx, "s3://test-bucket/data/readfrom.parquet")
+		require.NoError(t, err)
+		assert.Equal(t, want, got)
+	})
+
+	t.Run("Create spills to streaming writer above threshold", func(t *testing.T) {
+		chunk := bytes.Repeat([]byte("x"), 1<<20) // 1 MiB
+		const numChunks = 17                      // > 16 MiB maxBufferedUploadSize
+
+		w, err := bfs.Create(ctx, "s3://test-bucket/data/large.parquet")
+		require.NoError(t, err)
+		for range numChunks {
+			_, err := w.Write(chunk)
+			require.NoError(t, err)
+		}
+		require.NoError(t, w.Close())
+
+		got, err := bfs.ReadFile(ctx, "s3://test-bucket/data/large.parquet")
+		require.NoError(t, err)
+		assert.Len(t, got, numChunks*len(chunk))
 	})
 }
