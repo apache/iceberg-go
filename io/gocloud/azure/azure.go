@@ -267,9 +267,13 @@ func createAzureBucketWithOptions(
 			return nil, err
 		}
 
-		cred, err := credentialFactories.newDefaultCredential(nil)
-		if err != nil {
-			return nil, fmt.Errorf("failed azidentity.NewDefaultAzureCredential: %w", err)
+		// Nothing in the properties: prefer a credential from the caller to the default chain.
+		cred := tokenCredentialFromContext(ctx)
+		if cred == nil {
+			cred, err = credentialFactories.newDefaultCredential(nil)
+			if err != nil {
+				return nil, fmt.Errorf("failed azidentity.NewDefaultAzureCredential: %w", err)
+			}
 		}
 
 		client, err = container.NewClient(containerURL, cred, clientOptions)

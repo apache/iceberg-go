@@ -139,6 +139,11 @@ func gcsCredentialsWithDefault(
 		return parse(data, fmt.Sprintf("%s %q", io.GCSKeyPath, path))
 	}
 
+	// Nothing in the properties: prefer a token source from the caller to ADC.
+	if ts := tokenSourceFromContext(ctx); ts != nil {
+		return &google.Credentials{TokenSource: ts}, nil
+	}
+
 	creds, err := defaultCredentials(ctx)
 	if err != nil {
 		return nil, fmt.Errorf("gcs: no credentials found; set %s=true for anonymous/public bucket access: %w", io.GCSNoAuth, err)

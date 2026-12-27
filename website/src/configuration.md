@@ -358,12 +358,23 @@ Without a matching blank import, these schemes return `ErrIOSchemeNotFound` with
 
 All credential and tuning property keys are constants in [`io/config.go`](https://github.com/apache/iceberg-go/blob/main/io/config.go). They can be supplied through table properties, catalog properties, or per-call `iceberg.Properties` arguments depending on context.
 
+A FileIO looks up ambient credentials again each time it is loaded, which can request a new token every time. An application that loads tables or commits often can supply its own credentials on the context instead, and so reuse their tokens. They replace only the ambient credentials; credentials in the properties, including vended ones, take precedence.
+
+| Backend | Function |
+|---|---|
+| S3 | `awsconfig.NewContext(ctx, cfg)` with an `*aws.Config` |
+| GCS | `gcs.WithTokenSource(ctx, ts)` with an `oauth2.TokenSource` |
+| Azure | `azure.WithTokenCredential(ctx, cred)` with an `azcore.TokenCredential` |
+
+A FileIO keeps the credentials of the context it was loaded with. Do not use one table with contexts that carry different credentials.
+
 ### S3
 
 When remote signing is disabled, authentication is resolved in this order (`io/gocloud/s3/s3.go`):
 
 1. Static credentials in properties: `s3.access-key-id` + `s3.secret-access-key` (+ optional `s3.session-token`).
-2. The standard AWS SDK v2 default credential chain - environment variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`), `~/.aws/credentials`, container/IAM role.
+2. The credentials of an `*aws.Config` from `awsconfig.NewContext`, if the context carries one.
+3. The standard AWS SDK v2 default credential chain - environment variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`), `~/.aws/credentials`, container/IAM role.
 
 Tuning properties:
 
@@ -413,7 +424,8 @@ Authentication resolution (`io/gocloud/gcs/gcs.go`):
 
 1. Explicit JSON key bytes via `gcs.jsonkey` or path via `gcs.keypath`.
 2. Optional `gcs.credtype` selecting one of `service_account`, `authorized_user`, `impersonated_service_account`, `external_account`.
-3. The GCP default credentials chain (`gcp.DefaultCredentials`) - falls back to anonymous if no creds are found.
+3. A token source from `gcs.WithTokenSource`, if the context carries one.
+4. The GCP default credentials chain (`gcp.DefaultCredentials`) - falls back to anonymous if no creds are found.
 
 Tuning properties:
 
@@ -427,14 +439,15 @@ Tuning properties:
 
 ### Azure Data Lake Storage / Blob
 
-Authentication is selected in the following order (`io/gocloud/azure/azure.go`); the first applicable option wins, and if none of 1-5 apply the default credential chain (6) is used:
+Authentication is selected in the following order (`io/gocloud/azure/azure.go`); the first applicable option wins, and if none of 1-6 apply the default credential chain (7) is used:
 
 1. Shared key: a nonempty `adls.auth.shared-key.account.name` selects this path and requires a nonempty `adls.auth.shared-key.account.key`.
 2. Per-host SAS token: `adls.sas-token.<hostname>`, where `<hostname>` exactly matches the storage account hostname (for example, `myaccount.dfs.core.windows.net`).
 3. Per-account connection string: `adls.connection-string.<account-name>` (for example, `adls.connection-string.myaccount`).
 4. Static access token: a nonempty `adls.token`, supplied without the `Bearer ` prefix.
 5. Managed identity: `adls.auth.managed-identity.enabled` set to exactly `"true"` selects this path and uses `ManagedIdentityCredential` directly. Set `adls.client-id` to select a user-assigned managed identity; otherwise, the system-assigned managed identity is used.
-6. Default credential chain: `DefaultAzureCredential`, which includes managed identity among its credential sources.
+6. A credential from `azure.WithTokenCredential`, if the context carries one.
+7. Default credential chain: `DefaultAzureCredential`, which includes managed identity among its credential sources.
 
 `adls.token` accepts an OAuth2 access token for Azure Storage, including a token supplied by a catalog. An empty value is ignored. A rejected or expired token does not fall back to managed identity or the default credential chain.
 
