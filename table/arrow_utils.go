@@ -2205,14 +2205,23 @@ func hasVisibleNull(arr arrow.Array, valid []bool) bool {
 }
 
 type schemaCompatVisitor struct {
-	provided *iceberg.Schema
-
+	provided  *iceberg.Schema
+	record    bool
 	errorData [][]string
 }
 
 func checkSchemaCompat(requested, provided *iceberg.Schema) error {
+	// Fast path: verify compatibility without formatting field strings.
+	if ok, err := iceberg.PreOrderVisit(requested, &schemaCompatVisitor{provided: provided}); err != nil {
+		return err
+	} else if ok {
+		return nil
+	}
+
+	// Mismatch detected: re-run with recording enabled to build the full diff table.
 	sc := &schemaCompatVisitor{
 		provided:  provided,
+		record:    true,
 		errorData: [][]string{{"", "Table Field", "Requested Field"}},
 	}
 
@@ -2239,27 +2248,35 @@ func (sc *schemaCompatVisitor) isFieldCompat(lhs iceberg.NestedField) bool {
 	rhs, ok := sc.provided.FindFieldByID(lhs.ID)
 	if !ok {
 		if lhs.Required && lhs.WriteDefault == nil && lhs.InitialDefault == nil {
-			sc.errorData = append(sc.errorData,
-				[]string{"❌", lhs.String(), "missing"})
+			if sc.record {
+				sc.errorData = append(sc.errorData,
+					[]string{"❌", lhs.String(), "missing"})
+			}
 
 			return false
 		}
-		sc.errorData = append(sc.errorData,
-			[]string{"✅", lhs.String(), "missing"})
+		if sc.record {
+			sc.errorData = append(sc.errorData,
+				[]string{"✅", lhs.String(), "missing"})
+		}
 
 		return true
 	}
 
 	if lhs.Required && !rhs.Required {
-		sc.errorData = append(sc.errorData,
-			[]string{"❌", lhs.String(), rhs.String()})
+		if sc.record {
+			sc.errorData = append(sc.errorData,
+				[]string{"❌", lhs.String(), rhs.String()})
+		}
 
 		return false
 	}
 
 	if lhs.Type.Equals(rhs.Type) {
-		sc.errorData = append(sc.errorData,
-			[]string{"✅", lhs.String(), rhs.String()})
+		if sc.record {
+			sc.errorData = append(sc.errorData,
+				[]string{"✅", lhs.String(), rhs.String()})
+		}
 
 		return true
 	}
@@ -2268,43 +2285,56 @@ func (sc *schemaCompatVisitor) isFieldCompat(lhs iceberg.NestedField) bool {
 	// we check the type of the child nodes as we traverse them later
 	switch lhs.Type.(type) {
 	case iceberg.StructType:
-		if rhs, ok := rhs.Type.(iceberg.StructType); ok {
-			sc.errorData = append(sc.errorData,
-				[]string{"✅", lhs.String(), rhs.String()})
+		if _, ok := rhs.Type.(iceberg.StructType); ok {
+			if sc.record {
+				sc.errorData = append(sc.errorData,
+					[]string{"✅", lhs.String(), rhs.String()})
+			}
 
 			return true
 		}
 	case iceberg.ListType:
-		if rhs, ok := rhs.Type.(iceberg.ListType); ok {
-			sc.errorData = append(sc.errorData,
-				[]string{"✅", lhs.String(), rhs.String()})
+		if _, ok := rhs.Type.(iceberg.ListType); ok {
+			if sc.record {
+				sc.errorData = append(sc.errorData,
+					[]string{"✅", lhs.String(), rhs.String()})
+			}
 
 			return true
 		}
 	case iceberg.MapType:
-		if rhs, ok := rhs.Type.(iceberg.MapType); ok {
-			sc.errorData = append(sc.errorData,
-				[]string{"✅", lhs.String(), rhs.String()})
+		if _, ok := rhs.Type.(iceberg.MapType); ok {
+			if sc.record {
+				sc.errorData = append(sc.errorData,
+					[]string{"✅", lhs.String(), rhs.String()})
+			}
 
 			return true
 		}
 	}
 
 	if _, err := iceberg.PromoteType(rhs.Type, lhs.Type); err != nil {
-		sc.errorData = append(sc.errorData,
-			[]string{"❌", lhs.String(), rhs.String()})
+		if sc.record {
+			sc.errorData = append(sc.errorData,
+				[]string{"❌", lhs.String(), rhs.String()})
+		}
 
 		return false
 	}
 
-	sc.errorData = append(sc.errorData,
-		[]string{"✅", lhs.String(), rhs.String()})
+	if sc.record {
+		sc.errorData = append(sc.errorData,
+			[]string{"✅", lhs.String(), rhs.String()})
+	}
 
 	return true
 }
 
 func (sc *schemaCompatVisitor) Schema(s *iceberg.Schema, v func() bool) bool {
 	if !v() {
+		if !sc.record {
+			return false
+		}
 		// Render the collected mismatch rows into the error message with the
 		// stdlib tabwriter. Unlike the former pterm renderer this writes only to
 		// the returned error and has no stdout side effect. tabwriter measures
