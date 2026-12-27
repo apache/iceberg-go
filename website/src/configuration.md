@@ -413,7 +413,8 @@ Authentication resolution (`io/gocloud/gcs/gcs.go`):
 
 1. Explicit JSON key bytes via `gcs.jsonkey` or path via `gcs.keypath`.
 2. Optional `gcs.credtype` selecting one of `service_account`, `authorized_user`, `impersonated_service_account`, `external_account`.
-3. The GCP default credentials chain (`gcp.DefaultCredentials`) - falls back to anonymous if no creds are found.
+3. An `oauth2.TokenSource` from `gcs.WithTokenSource`, if the context carries one. Without one, each FileIO load looks up ambient credentials again, which can request a new token every time.
+4. The GCP default credentials chain (`gcp.DefaultCredentials`) - falls back to anonymous if no creds are found.
 
 Tuning properties:
 
