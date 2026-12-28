@@ -983,7 +983,6 @@ func (t *TableWritingTestSuite) TestNarrowDecimalAppendAndScan() {
 			tbl, err = tx.Commit(t.ctx)
 			t.Require().NoError(err)
 
-			// Default scan returns Decimal128 for all columns.
 			defTbl, err := tbl.Scan().ToArrowTable(t.ctx)
 			t.Require().NoError(err)
 			defer defTbl.Release()
