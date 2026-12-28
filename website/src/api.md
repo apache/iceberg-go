@@ -838,6 +838,90 @@ The file uniqueness and manifest requirements come from the
 [Iceberg spec](https://iceberg.apache.org/spec/#content-file-uniqueness)
 and [manifest list spec](https://iceberg.apache.org/spec/#manifest-lists).
 
+## Metadata tables
+
+The `table/inspect` package reads a table's metadata as Arrow records. Each
+metadata table is a function that takes the table and returns an
+`array.RecordReader`:
+
+```go
+import (
+    "github.com/apache/arrow-go/v18/arrow/array"
+    "github.com/apache/iceberg-go/table/inspect"
+)
+
+rr, err := inspect.Snapshots(ctx, tbl)
+if err != nil { /* ... */ }
+defer rr.Release()
+
+for rr.Next() {
+    batch := rr.RecordBatch() // valid until the next call to Next
+    ids := batch.Column(1).(*array.Int64)         // snapshot_id
+    operations := batch.Column(3).(*array.String) // operation
+    for i := range int(batch.NumRows()) {
+        fmt.Println(ids.Value(i), operations.Value(i))
+    }
+}
+if err := rr.Err(); err != nil { /* ... */ }
+```
+
+Always check `rr.Err()` after the loop. Most tables that read manifests do so
+while you iterate, so a failed read ends the loop early instead of failing the
+first call.
+
+In this table, a live file is one whose manifest entry is not marked deleted.
+
+| Function | Returns |
+|---|---|
+| `Snapshots` | One row per snapshot in the table metadata, with its operation and summary. |
+| `History` | One row per snapshot-log entry: when each snapshot became current, and whether it is an ancestor of the current one. |
+| `Refs` | One row per branch or tag, with its snapshot and retention settings. |
+| `MetadataLogEntries` | One row per metadata file in the metadata log, plus the current one. |
+| `Manifests` | One row per manifest in the current snapshot. |
+| `AllManifests` | One row per manifest per snapshot that references it, identified by `reference_snapshot_id`. |
+| `Entries` | Every manifest entry in the current snapshot, including entries marked deleted. |
+| `AllEntries` | Every manifest entry reachable from any snapshot, including entries marked deleted. |
+| `Files` | Live data and delete files in the current snapshot. |
+| `DataFiles` | Live data files in the current snapshot. |
+| `DeleteFiles` | Live delete files in the current snapshot: position deletes, equality deletes and deletion vectors. |
+| `AllFiles` | Live data and delete files reachable from any snapshot. |
+| `AllDataFiles` | Live data files reachable from any snapshot. |
+| `AllDeleteFiles` | Live delete files reachable from any snapshot. |
+| `Partitions` | One row per live partition in the current snapshot, with record, file and delete counts. |
+| `PositionDeletes` | One row per deleted position in the current snapshot, read from Parquet position-delete files and v3 deletion vectors. |
+
+The `All*` functions cover every snapshot still in the table metadata, so
+expired snapshots are not included. The `All*Files` functions can list files that
+the current snapshot has already deleted. They and `AllEntries` read a manifest
+shared by several snapshots once, but a file listed in more than one manifest
+appears more than once.
+
+REST tables loaded with `snapshot-loading-mode=refs` can omit snapshots, and
+`Snapshots` and the `All*` functions then omit them too. Use
+`snapshot-loading-mode=all` for the full history.
+
+A reader keeps the table as it was when the function was called. Refreshing
+`tbl` later does not change what the reader returns.
+
+Pass `inspect.WithAllocator(alloc)` to build the records with your own Arrow
+`memory.Allocator` instead of the default one.
+
+Each function has a matching `*Schema` function that returns the Iceberg schema
+without reading the table. The functions for tables with a partition column take
+the partition type, and `PositionDeletesSchema` also takes the table schema and
+format version:
+
+```go
+snapshotsSchema := inspect.SnapshotsSchema()
+spec := tbl.Spec()
+filesSchema := inspect.FilesSchema(spec.PartitionType(tbl.Schema()))
+```
+
+The reader's partition column combines the fields of all partition specs, so it
+can differ from a schema built from the current spec. `PositionDeletes` also
+assigns new IDs to its partition fields. Use `rr.Schema()` for the exact Arrow
+schema.
+
 ## Maintenance
 
 ### Partition statistics (v1-v3)
