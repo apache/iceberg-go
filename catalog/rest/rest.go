@@ -270,7 +270,9 @@ func checkTableFormatVersion(formatVersion int) error {
 
 // parseTableMetadata parses metadata returned by the server and refuses format
 // versions that REST does not support. It reads the version on its own only when
-// parsing fails, to avoid a second pass over valid metadata.
+// parsing fails, to avoid a second pass over valid metadata. v4 metadata without
+// snapshots parses, so the second check refuses it. The table parsers reject v4
+// metadata with snapshots and all later versions, so the first check does.
 func parseTableMetadata(raw []byte, parse func([]byte) (table.Metadata, error)) (table.Metadata, error) {
 	metadata, err := parse(raw)
 	if err != nil {
