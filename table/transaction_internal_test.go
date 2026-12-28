@@ -597,6 +597,21 @@ func TestExpireSnapshotsRejectsRefsOnlySnapshotHistory(t *testing.T) {
 	require.ErrorContains(t, err, "snapshot-loading-mode=all")
 }
 
+func requireSingleSnapshotRemoval(t *testing.T, txn *Transaction) *removeSnapshotsUpdate {
+	t.Helper()
+
+	var removal *removeSnapshotsUpdate
+	for _, update := range txn.meta.updates {
+		if candidate, ok := update.(*removeSnapshotsUpdate); ok {
+			require.Nil(t, removal, "expected a single remove-snapshots update")
+			removal = candidate
+		}
+	}
+	require.NotNil(t, removal, "expected a remove-snapshots update")
+
+	return removal
+}
+
 func TestExpireSnapshotsMaterializesDeferredHistory(t *testing.T) {
 	const historicalID = int64(3051729675574597004)
 
@@ -619,13 +634,7 @@ func TestExpireSnapshotsMaterializesDeferredHistory(t *testing.T) {
 	))
 	assert.True(t, state.isMaterialized(), "expiration must inspect complete deferred history")
 
-	var removal *removeSnapshotsUpdate
-	for _, update := range txn.meta.updates {
-		if candidate, ok := update.(*removeSnapshotsUpdate); ok {
-			removal = candidate
-		}
-	}
-	require.NotNil(t, removal)
+	removal := requireSingleSnapshotRemoval(t, txn)
 	assert.Contains(t, removal.SnapshotIDs, historicalID)
 	assert.Nil(t, removal.expired, "disabled cleanup should only stage snapshot IDs")
 }
@@ -654,6 +663,8 @@ func TestExpireSnapshotsCleansUpSnapshotStagedInSameTransaction(t *testing.T) {
 	s2 := stageAppend("mem://default/table-location/data/s2.parquet", meta.LastUpdatedMillis()-20_000)
 
 	require.NoError(t, txn.ExpireSnapshots(ctx, WithOlderThan(0), WithRetainLast(1)))
+	removal := requireSingleSnapshotRemoval(t, txn)
+	assert.NotNil(t, removal.expired[s1.SnapshotID], "default cleanup should capture the staged snapshot")
 
 	before := slices.Collect(maps.Keys(wfs.files))
 	committed, err := txn.Commit(ctx)

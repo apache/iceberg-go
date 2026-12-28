@@ -228,8 +228,18 @@ func BenchmarkPlanExpirationPostCommit(b *testing.B) {
 				if err != nil {
 					b.Fatal(err)
 				}
-				if len(updates) != 1 || len(updates[0].(*removeSnapshotsUpdate).SnapshotIDs) != count-ageHours-1 {
-					b.Fatal("unexpected expiration plan")
+				if len(updates) != 1 {
+					b.Fatalf("got %d updates, want 1", len(updates))
+				}
+				removal, ok := updates[0].(*removeSnapshotsUpdate)
+				if !ok {
+					b.Fatalf("got %T, want *removeSnapshotsUpdate", updates[0])
+				}
+				if got := len(removal.SnapshotIDs); got != count-ageHours-1 {
+					b.Fatalf("got %d expired snapshot IDs, want %d", got, count-ageHours-1)
+				}
+				if captured := removal.expired != nil; captured != postCommit {
+					b.Fatalf("expired snapshot capture = %t, want %t", captured, postCommit)
 				}
 			}
 		})
