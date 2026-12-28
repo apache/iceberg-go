@@ -3282,14 +3282,14 @@ func TestMetadataV4ReadOnly(t *testing.T) {
 		withLocation := func(field string) []byte {
 			return []byte(strings.Replace(exampleTableMetadataV4, `"location": "s3://bucket/test/location",`, field, 1))
 		}
-		for _, tc := range []struct{ field, want string }{
-			{``, ""},
-			{`"location": null,`, ""},
-			{`"Location": "s3://bucket/test/location",`, "s3://bucket/test/location"},
-			{`"location": "file:///warehouse/table",`, "file:///warehouse/table"},
-			{`"location": "s3://bucket/100%raw",`, "s3://bucket/100%raw"},
+		for _, tc := range []struct{ name, field, want string }{
+			{"omitted", ``, ""},
+			{"null", `"location": null,`, ""},
+			{"mixed case key", `"Location": "s3://bucket/test/location",`, "s3://bucket/test/location"},
+			{"file URI", `"location": "file:///warehouse/table",`, "file:///warehouse/table"},
+			{"literal percent", `"location": "s3://bucket/100%raw",`, "s3://bucket/100%raw"},
 		} {
-			t.Run(name+" round-trips location "+tc.field, func(t *testing.T) {
+			t.Run(name+" round-trips location "+tc.name, func(t *testing.T) {
 				meta, err := parse(withLocation(tc.field))
 				require.NoError(t, err)
 				require.Equal(t, tc.want, meta.Location())
@@ -3308,13 +3308,26 @@ func TestMetadataV4ReadOnly(t *testing.T) {
 			})
 		}
 
-		for _, location := range []string{"", "warehouse/table", "/warehouse/table", "1bad:table"} {
-			t.Run(name+" rejects location "+location, func(t *testing.T) {
-				_, err := parse(withLocation(`"location": "` + location + `",`))
+		for _, tc := range []struct{ name, location string }{
+			{"empty", ""},
+			{"relative path", "warehouse/table"},
+			{"leading slash", "/warehouse/table"},
+			{"invalid scheme", "1bad:table"},
+		} {
+			t.Run(name+" rejects location "+tc.name, func(t *testing.T) {
+				_, err := parse(withLocation(`"location": "` + tc.location + `",`))
 				require.ErrorIs(t, err, ErrInvalidMetadata)
-				require.ErrorContains(t, err, `location must be absolute: "`+location+`"`)
+				require.ErrorContains(t, err, `location must be absolute: "`+tc.location+`"`)
 			})
 		}
+
+		t.Run(name+" validates location before snapshots", func(t *testing.T) {
+			raw := withLocation(`"location": "warehouse/table",`)
+			raw = bytes.Replace(raw, []byte(`"snapshots": []`), []byte(`"snapshots": [{"snapshot-id": 1}]`), 1)
+			_, err := parse(raw)
+			require.ErrorIs(t, err, ErrInvalidMetadata)
+			require.NotErrorIs(t, err, iceberg.ErrNotImplemented)
+		})
 
 		t.Run(name+" rejects an empty cased location", func(t *testing.T) {
 			_, err := parse(withLocation(`"location": "s3://a", "Location": "",`))

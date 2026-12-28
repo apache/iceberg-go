@@ -1540,13 +1540,9 @@ func pathPrefix(path string) (scheme, authority string, ok bool) {
 // the catalog entry may already be gone, so a full reload is impossible. A
 // location walk removes files under the table root when GC is enabled; paths
 // outside that root omitted by refs-only metadata may remain for later cleanup.
-// Purging requires a table location to scope the directory walk.
+// Only the directory walk requires a table location. With GC disabled, purge
+// removes referenced metadata files and preserves data files.
 func PurgeFiles(ctx context.Context, tbl *table.Table) error {
-	location := tbl.Location()
-	if location == "" {
-		return fmt.Errorf("%w: purging files requires a table location", table.ErrInvalidOperation)
-	}
-
 	gcEnabled := table.IsGCEnabled(tbl.Properties())
 
 	fs, err := tbl.FS(ctx)
@@ -1562,6 +1558,10 @@ func PurgeFiles(ctx context.Context, tbl *table.Table) error {
 	// of unreferenced branched data files.
 	if gcEnabled {
 		if listable, ok := fs.(io.ListableIO); ok {
+			location := tbl.Location()
+			if location == "" {
+				return fmt.Errorf("%w: walking files for purge requires a table location", table.ErrInvalidOperation)
+			}
 			walkErr := listable.WalkDir(ctx, location, func(path string, d stdfs.DirEntry, err error) error {
 				if err := ctx.Err(); err != nil {
 					return err

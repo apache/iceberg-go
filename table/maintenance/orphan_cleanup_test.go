@@ -272,14 +272,15 @@ func TestPlanOrphanFilesRejectsRefsOnlySnapshotHistory(t *testing.T) {
 
 func TestCleanupWithoutTableLocation(t *testing.T) {
 	ctx := t.Context()
-	meta, err := table.ParseMetadataBytes([]byte(`{
+	const input = `{
 		"format-version": 4, "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c1",
 		"last-sequence-number": 0, "last-updated-ms": 1602638573590, "last-column-id": 0,
 		"next-row-id": 0, "current-schema-id": 0,
 		"schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
 		"default-spec-id": 0, "partition-specs": [{"spec-id": 0, "fields": []}],
 		"last-partition-id": 999, "default-sort-order-id": 0, "sort-orders": [{"order-id": 0, "fields": []}]
-	}`))
+	}`
+	meta, err := table.ParseMetadataString(input)
 	require.NoError(t, err)
 
 	const location = "mem://bucket/table"
@@ -299,7 +300,6 @@ func TestCleanupWithoutTableLocation(t *testing.T) {
 	cat := &orphanCleanupTestCatalog{metadata: meta, location: metadataPath, fsF: fsF}
 	tbl := table.New(table.Identifier{"db", "t"}, meta, metadataPath, fsF, cat)
 
-	require.ErrorIs(t, PurgeFiles(ctx, tbl), table.ErrInvalidOperation)
 	_, err = PlanOrphanFiles(ctx, tbl)
 	require.ErrorIs(t, err, table.ErrInvalidOperation)
 	for _, dryRun := range []bool{true, false} {
@@ -307,6 +307,32 @@ func TestCleanupWithoutTableLocation(t *testing.T) {
 		require.ErrorIs(t, err, table.ErrInvalidOperation)
 	}
 	require.Zero(t, fsCalls.Load())
+
+	t.Run("purge requires a location for the directory walk", func(t *testing.T) {
+		listable := &mockListableIO{root: "untouched"}
+		tbl := table.New(table.Identifier{"db", "t"}, meta, metadataPath, testFSF(listable), nil)
+		require.ErrorIs(t, PurgeFiles(ctx, tbl), table.ErrInvalidOperation)
+		require.Equal(t, "untouched", listable.root)
+		require.Empty(t, listable.removed)
+	})
+
+	t.Run("purge with GC disabled removes only metadata", func(t *testing.T) {
+		disabled, err := table.ParseMetadataString(strings.Replace(input, `"format-version": 4,`,
+			`"format-version": 4, "properties": {"gc.enabled": "false"},`, 1))
+		require.NoError(t, err)
+		listable := &mockListableIO{root: "untouched"}
+		tbl := table.New(table.Identifier{"db", "t"}, disabled, metadataPath, testFSF(listable), nil)
+		require.NoError(t, PurgeFiles(ctx, tbl))
+		require.Equal(t, "untouched", listable.root)
+		require.Equal(t, []string{metadataPath}, listable.removed)
+	})
+
+	t.Run("purge without directory listing removes referenced metadata", func(t *testing.T) {
+		plain := &mockPlainIO{}
+		tbl := table.New(table.Identifier{"db", "t"}, meta, metadataPath, testFSF(plain), nil)
+		require.NoError(t, PurgeFiles(ctx, tbl))
+		require.Equal(t, []string{metadataPath}, plain.removed)
+	})
 
 	plan, err := PlanOrphanFiles(ctx, tbl, WithCleanupLocation(location), WithCleanupFilesOlderThan(0))
 	require.NoError(t, err)

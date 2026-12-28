@@ -2333,22 +2333,24 @@ func preflightMetadataBytes(b []byte) (map[string]json.RawMessage, int, error) {
 	}
 
 	if formatVersion == 4 {
+		// Validate locations first so map iteration order cannot change the error.
 		for key, raw := range metadata {
-			switch {
-			case strings.EqualFold(key, "location"):
-				// A decoded string cannot distinguish an omitted location from "".
-				var location *string
-				if err := json.Unmarshal(raw, &location); err != nil {
-					return nil, 0, fmt.Errorf("%w: location: %w", ErrInvalidMetadata, err)
-				}
-				if location != nil && !locationScheme.MatchString(*location) {
-					return nil, 0, fmt.Errorf("%w: location must be absolute: %q", ErrInvalidMetadata, *location)
-				}
-			case strings.EqualFold(key, "snapshots"):
-				var snapshots []json.RawMessage
-				if json.Unmarshal(raw, &snapshots) == nil && len(snapshots) > 0 {
-					return nil, 0, fmt.Errorf("%w: reading snapshots of format version 4 tables", iceberg.ErrNotImplemented)
-				}
+			if !strings.EqualFold(key, "location") {
+				continue
+			}
+			// A decoded string cannot distinguish an omitted location from "".
+			var location *string
+			if err := json.Unmarshal(raw, &location); err != nil {
+				return nil, 0, fmt.Errorf("%w: location: %w", ErrInvalidMetadata, err)
+			}
+			if location != nil && !locationScheme.MatchString(*location) {
+				return nil, 0, fmt.Errorf("%w: location must be absolute: %q", ErrInvalidMetadata, *location)
+			}
+		}
+		for key, raw := range metadata {
+			var snapshots []json.RawMessage
+			if strings.EqualFold(key, "snapshots") && json.Unmarshal(raw, &snapshots) == nil && len(snapshots) > 0 {
+				return nil, 0, fmt.Errorf("%w: reading snapshots of format version 4 tables", iceberg.ErrNotImplemented)
 			}
 		}
 	}
