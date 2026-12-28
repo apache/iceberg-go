@@ -838,12 +838,13 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 	// A non-replayable commit never rebases its branch, so it fails unless
 	// the branch head is still the one it was built on. A branch created
 	// from main was built on main's head, so assert that too: a resume would
-	// otherwise rebuild the branch on main's new head.
+	// otherwise rebuild the branch on main's new head. This is stricter than
+	// Java, which asserts only the target ref and re-plans on retry.
 	pinned := co.pinnedRefs
 	if co.noReplay {
 		pinned = maps.Clone(pinned)
 		if pinned == nil {
-			pinned = make(map[string]struct{}, 2)
+			pinned = make(map[string]struct{}, 1)
 		}
 		pinned[co.branch] = struct{}{}
 		if createsBranchFromMain(t.metadata, co.branch, updates) {
@@ -852,7 +853,6 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 				mainHead = &head.SnapshotID
 			}
 			reqs = append(slices.Clone(reqs), AssertRefSnapshotID(MainBranch, mainHead))
-			pinned[MainBranch] = struct{}{}
 		}
 	}
 

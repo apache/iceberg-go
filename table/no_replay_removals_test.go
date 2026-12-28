@@ -637,3 +637,57 @@ func TestNonReplayableCommitOnImplicitNewBranchPinsMain(t *testing.T) {
 		})
 	}
 }
+
+// With main still empty, one transaction can write a deletion vector on a new
+// branch and then supersede it. That commit must assert that main has no
+// snapshot, so it fails once a peer makes main's first commit.
+func TestNonReplayableCommitOnImplicitNewBranchPinsEmptyMain(t *testing.T) {
+	const branch = "staging"
+
+	stage := func(t *testing.T) (*table.Table, *concurrentTestCatalog, *table.Transaction) {
+		tbl, cat := newNoReplayV3Table(t)
+		tx, err := tbl.NewTransactionOnBranch(branch)
+		require.NoError(t, err)
+		rdr := idRecordReader(t, tbl, 1, 2, 3, 4)
+		defer rdr.Release()
+		require.NoError(t, tx.Append(t.Context(), rdr, nil))
+		require.NoError(t, tx.Delete(t.Context(), iceberg.EqualTo(iceberg.Reference("id"), int64(2)), nil))
+		require.NoError(t, tx.Delete(t.Context(), iceberg.EqualTo(iceberg.Reference("id"), int64(3)), nil))
+
+		return tbl, cat, tx
+	}
+
+	t.Run("main created", func(t *testing.T) {
+		tbl, cat, tx := stage(t)
+		appendRowsOnRef(t, tbl, table.MainBranch, 100)
+
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrCommitFailed)
+		require.NotErrorIs(t, err, table.ErrTransactionUnusable)
+
+		attempts := cat.attempts.Load()
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrTransactionUnusable)
+		require.ErrorIs(t, err, table.ErrCommitFailed)
+		assert.ErrorContains(t, err, `branch "main" was created concurrently`)
+		assert.Equal(t, attempts, cat.attempts.Load(), "the resume must stop before the catalog")
+
+		committed, err := cat.LoadTable(t.Context(), tbl.Identifier())
+		require.NoError(t, err)
+		assert.Nil(t, committed.Metadata().SnapshotByName(branch))
+	})
+
+	t.Run("main still empty", func(t *testing.T) {
+		tbl, _, tx := stage(t)
+		appendRowsOnRef(t, tbl, "other", 100)
+
+		_, err := tx.Commit(t.Context())
+		require.ErrorIs(t, err, table.ErrCommitFailed)
+		require.NotErrorIs(t, err, table.ErrTransactionUnusable)
+
+		committed, err := tx.Commit(t.Context())
+		require.NoError(t, err)
+		assert.Nil(t, committed.CurrentSnapshot(), "main must stay empty")
+		assert.Equal(t, []int64{1, 4}, idsOnRef(t, committed, branch))
+	})
+}
