@@ -419,6 +419,7 @@ for mf, err := range tbl.AllManifests(ctx) {
     fmt.Println(mf.FilePath())
 }
 </code></pre>
+<p>To read snapshots, manifests and files as Arrow records, see <a href="#metadata-tables">Metadata tables</a>.</p>
 <h2 id="reading-data"><a class="header" href="#reading-data">Reading data</a></h2>
 <p><code>(t Table) Scan(opts ...ScanOption) *Scan</code> returns a scan that you can resolve into Arrow data.</p>
 <p>Parquet and Avro data files are readable. Avro scan tasks must cover the
@@ -733,6 +734,8 @@ for _, s := range tbl.Metadata().Snapshots() {
     fmt.Println(s.SnapshotID, s.Summary)
 }
 </code></pre>
+<p>To read snapshots, history and refs as Arrow records, see
+<a href="#metadata-tables">Metadata tables</a>.</p>
 <h3 id="comparing-physical-files-between-snapshots-v1-v3"><a class="header" href="#comparing-physical-files-between-snapshots-v1-v3">Comparing physical files between snapshots (v1-v3)</a></h3>
 <p>Use <code>tbl.DiffSnapshotFiles</code> to compare the live content files
 referenced by two snapshot IDs, including snapshots on different branches:</p>
@@ -861,6 +864,80 @@ reported as issues rather than silently accepted.</p>
 <p>The file uniqueness and manifest requirements come from the
 <a href="https://iceberg.apache.org/spec/#content-file-uniqueness">Iceberg spec</a>
 and <a href="https://iceberg.apache.org/spec/#manifest-lists">manifest list spec</a>.</p>
+<h2 id="metadata-tables"><a class="header" href="#metadata-tables">Metadata tables</a></h2>
+<p>The <code>table/inspect</code> package reads a table's metadata as Arrow records. Each
+metadata table is a function that takes the table and returns an
+<code>array.RecordReader</code>:</p>
+<pre><code class="language-go">import (
+    &quot;github.com/apache/arrow-go/v18/arrow/array&quot;
+    &quot;github.com/apache/iceberg-go/table/inspect&quot;
+)
+
+rr, err := inspect.Snapshots(ctx, tbl)
+if err != nil { /* ... */ }
+defer rr.Release()
+
+for rr.Next() {
+    batch := rr.RecordBatch() // valid until the next call to Next
+    ids := batch.Column(1).(*array.Int64)         // snapshot_id
+    operations := batch.Column(3).(*array.String) // operation
+    for i := range int(batch.NumRows()) {
+        fmt.Println(ids.Value(i), operations.Value(i))
+    }
+}
+if err := rr.Err(); err != nil { /* ... */ }
+</code></pre>
+<p>Column positions follow the table's schema. The matching <code>*Schema</code> function, here
+<code>inspect.SnapshotsSchema()</code>, lists every column with its name and type.</p>
+<p>Always check both the returned error and <code>rr.Err()</code>. <code>Manifests</code> and
+<code>Partitions</code> do all their reading when called, so a failed read comes back from
+the call. The other tables that read manifests or manifest lists also read while
+you iterate, so a failed read can end the loop early.</p>
+<p>In this table, a live file is one whose manifest entry is not marked deleted.</p>
+<div class="table-wrapper"><table><thead><tr><th>Function</th><th>Returns</th></tr></thead><tbody>
+<tr><td><code>Snapshots</code></td><td>One row per snapshot in the table metadata, with its operation and summary.</td></tr>
+<tr><td><code>History</code></td><td>One row per snapshot-log entry: when each snapshot became current, and whether it is an ancestor of the current one.</td></tr>
+<tr><td><code>Refs</code></td><td>One row per branch or tag, with its snapshot and retention settings.</td></tr>
+<tr><td><code>MetadataLogEntries</code></td><td>One row per metadata file in the metadata log, plus the current one.</td></tr>
+<tr><td><code>Manifests</code></td><td>One row per manifest in the current snapshot.</td></tr>
+<tr><td><code>AllManifests</code></td><td>One row per manifest per snapshot that references it, identified by <code>reference_snapshot_id</code>.</td></tr>
+<tr><td><code>Entries</code></td><td>Every manifest entry in the current snapshot, including entries marked deleted.</td></tr>
+<tr><td><code>AllEntries</code></td><td>Every manifest entry reachable from any snapshot, including entries marked deleted.</td></tr>
+<tr><td><code>Files</code></td><td>Live data and delete files in the current snapshot.</td></tr>
+<tr><td><code>DataFiles</code></td><td>Live data files in the current snapshot.</td></tr>
+<tr><td><code>DeleteFiles</code></td><td>Live delete files in the current snapshot: position deletes, equality deletes and deletion vectors.</td></tr>
+<tr><td><code>AllFiles</code></td><td>Live data and delete files reachable from any snapshot.</td></tr>
+<tr><td><code>AllDataFiles</code></td><td>Live data files reachable from any snapshot.</td></tr>
+<tr><td><code>AllDeleteFiles</code></td><td>Live delete files reachable from any snapshot.</td></tr>
+<tr><td><code>Partitions</code></td><td>One row per live partition in the current snapshot, with record, file and delete counts.</td></tr>
+<tr><td><code>PositionDeletes</code></td><td>One row per deleted position in the current snapshot, read from Parquet position-delete files and v3 deletion vectors.</td></tr>
+</tbody></table>
+</div>
+<p>The <code>All*</code> functions cover every snapshot still in the table metadata, so
+expired snapshots are not included. The <code>All*Files</code> functions can list files that
+the current snapshot has already deleted. They and <code>AllEntries</code> read a manifest
+shared by several snapshots once, but a file listed in more than one manifest
+appears more than once.</p>
+<p>REST tables loaded with <code>snapshot-loading-mode=refs</code> can omit snapshots, and
+<code>Snapshots</code> and the <code>All*</code> functions then omit them too. <code>History</code> can report
+older entries as non-ancestors when an intermediate ancestor is missing. Use
+<code>snapshot-loading-mode=all</code> for the full history.</p>
+<p>A reader keeps the table as it was when the function was called. Refreshing
+<code>tbl</code> later does not change what the reader returns.</p>
+<p>Pass <code>inspect.WithAllocator(alloc)</code> to build the records with your own Arrow
+<code>memory.Allocator</code> instead of the default one.</p>
+<p>Each function has a matching <code>*Schema</code> function that returns the Iceberg schema
+without reading the table. The functions for tables with a partition column take
+the partition type, and <code>PositionDeletesSchema</code> also takes the table schema and
+format version:</p>
+<pre><code class="language-go">snapshotsSchema := inspect.SnapshotsSchema()
+spec := tbl.Spec()
+filesSchema := inspect.FilesSchema(spec.PartitionType(tbl.Schema()))
+</code></pre>
+<p>The reader's partition column combines the fields of all partition specs, so it
+can differ from a schema built from the current spec. <code>PositionDeletes</code> also
+assigns new IDs to its partition fields. Use <code>rr.Schema()</code> for the exact Arrow
+schema.</p>
 <h2 id="maintenance"><a class="header" href="#maintenance">Maintenance</a></h2>
 <h3 id="partition-statistics-v1-v3"><a class="header" href="#partition-statistics-v1-v3">Partition statistics (v1-v3)</a></h3>
 <p><code>ComputePartitionStatistics</code> writes a Parquet statistics file for the transaction's
