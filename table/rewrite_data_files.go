@@ -988,6 +988,7 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 	groupsPerCommit := (len(pendingGroups)-1)/maxCommits + 1
 	props := maps.Clone(opts.SnapshotProps)
 	current := t.tbl
+	hasTargetBranch := t.branch != "" && t.branch != MainBranch
 	_, branchExists := snapshotRefByName(current.metadata, t.branch)
 	snapshotID, err := compactionPlanningSnapshotID(pendingGroups)
 	if err != nil {
@@ -1027,6 +1028,10 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 		// earlier batch's retry.
 		if err := sincePlanning.validate(ctx, current, fs, batchGroups); err != nil {
 			if !errors.Is(err, ErrCommitFailed) {
+				if errors.Is(err, ErrTransactionUnusable) && !t.committed {
+					t.unusable = true
+				}
+
 				return result, fmt.Errorf("validate partial rewrite batch %d against its planning snapshot: %w", batchNum, err)
 			}
 
@@ -1037,24 +1042,43 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 					Err:          err,
 				})
 			}
-			if maxFailedCommits > 0 && failedCommits > maxFailedCommits {
-				if errors.Is(err, ErrTransactionUnusable) && !t.committed {
+			if errors.Is(err, ErrTransactionUnusable) {
+				if !t.committed {
 					t.unusable = true
 				}
 
+				return result, fmt.Errorf("validate partial rewrite batch %d against its planning snapshot: %w", batchNum, err)
+			}
+
+			overLimit := maxFailedCommits > 0 && failedCommits > maxFailedCommits
+			var refreshed *Table
+			if hasTargetBranch || (!overLimit && batchEnd < len(pendingGroups)) {
+				var refreshErr error
+				refreshed, refreshErr = refreshPartialRewriteBase(ctx, current, t.branch, branchExists, batchNum)
+				if refreshErr != nil {
+					if errors.Is(refreshErr, ErrTransactionUnusable) {
+						if !t.committed {
+							t.unusable = true
+						}
+
+						return result, refreshErr
+					}
+					if overLimit {
+						limitErr := fmt.Errorf("reject partial rewrite batch %d: %w (maximum failed commits reached)",
+							batchNum, err)
+
+						return result, errors.Join(limitErr, refreshErr)
+					}
+
+					return result, refreshErr
+				}
+			}
+			if overLimit {
 				return result, fmt.Errorf("reject partial rewrite batch %d: %w (maximum failed commits reached)",
 					batchNum, err)
 			}
 			if batchEnd < len(pendingGroups) {
 				previousParent := latestSnapshotForBranch(current.metadata, t.branch)
-				refreshed, refreshErr := refreshPartialRewriteBase(ctx, current, t.branch, branchExists, batchNum)
-				if refreshErr != nil {
-					if errors.Is(refreshErr, ErrTransactionUnusable) && !t.committed {
-						t.unusable = true
-					}
-
-					return result, refreshErr
-				}
 				current = refreshed
 				assignedLineage, err = refreshAssignedLineage(ctx, current, t.branch, previousParent, pendingGroups[batchEnd:], assignedLineage)
 				if err != nil {
@@ -1171,7 +1195,13 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 			// table. Any other failure stops the rewrite. It may be of unknown
 			// commit state, so continuing could apply later batches on stale state.
 			if !errors.Is(err, ErrCommitFailed) {
-				t.committed = true
+				if errors.Is(err, ErrTransactionUnusable) {
+					if !t.committed {
+						t.unusable = true
+					}
+				} else {
+					t.committed = true
+				}
 
 				return result, err
 			}
@@ -1184,9 +1214,56 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 				})
 			}
 			if cleanupErr := cleanupCompactionOutputs(fs, batchResults); cleanupErr != nil {
+				if errors.Is(err, ErrTransactionUnusable) && !t.committed {
+					t.unusable = true
+				}
+
 				return result, errors.Join(err, fmt.Errorf("clean up failed partial rewrite batch outputs: %w", cleanupErr))
 			}
-			if maxFailedCommits > 0 && failedCommits > maxFailedCommits {
+
+			overLimit := maxFailedCommits > 0 && failedCommits > maxFailedCommits
+			var reqErr *requirementError
+			terminalChildErr := errors.Is(err, ErrTransactionUnusable) && errors.As(err, &reqErr)
+			var refreshed *Table
+			if hasTargetBranch || (!overLimit && !terminalChildErr && batchEnd < len(pendingGroups)) {
+				var refreshErr error
+				refreshed, refreshErr = refreshPartialRewriteBase(ctx, current, t.branch, branchExists, batchNum)
+				if refreshErr != nil {
+					if errors.Is(refreshErr, ErrTransactionUnusable) {
+						if !t.committed {
+							t.unusable = true
+						}
+
+						return result, refreshErr
+					}
+					if terminalChildErr {
+						if !t.committed {
+							t.unusable = true
+						}
+
+						return result, errors.Join(err, refreshErr)
+					}
+					if overLimit {
+						if errors.Is(err, ErrTransactionUnusable) && !t.committed {
+							t.unusable = true
+						}
+						limitErr := fmt.Errorf("commit partial rewrite batch %d: %w (maximum failed commits reached)",
+							batchNum, err)
+
+						return result, errors.Join(limitErr, refreshErr)
+					}
+
+					return result, refreshErr
+				}
+			}
+			if terminalChildErr {
+				if !t.committed {
+					t.unusable = true
+				}
+
+				return result, err
+			}
+			if overLimit {
 				if errors.Is(err, ErrTransactionUnusable) && !t.committed {
 					t.unusable = true
 				}
@@ -1194,17 +1271,8 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 				return result, fmt.Errorf("commit partial rewrite batch %d: %w (maximum failed commits reached)",
 					batchNum, err)
 			}
-
 			if batchEnd < len(pendingGroups) {
 				previousParent := latestSnapshotForBranch(current.metadata, t.branch)
-				refreshed, refreshErr := refreshPartialRewriteBase(ctx, current, t.branch, branchExists, batchNum)
-				if refreshErr != nil {
-					if errors.Is(refreshErr, ErrTransactionUnusable) && !t.committed {
-						t.unusable = true
-					}
-
-					return result, refreshErr
-				}
 				current = refreshed
 				assignedLineage, err = refreshAssignedLineage(ctx, current, t.branch, previousParent, pendingGroups[batchEnd:], assignedLineage)
 				if err != nil {

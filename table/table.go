@@ -93,9 +93,9 @@ var ErrCommitRejected = errors.New("commit rejected")
 // deleted, a replaced table, or a staged update that cannot apply after
 // refresh. With snapshot expiry, they also include disabled GC and replanning
 // that changes whether a commit branch other than main is removed. Only the
-// commit branch's head assertion (and, for an implicit new-branch write, an
-// unpinned inherited main head assertion) is rebased. A staged update that cannot
-// apply keeps the builder's error as its cause. Transaction.Commit also
+// commit branch's head assertion is rebased, along with an unpinned main head
+// assertion added by a data rewrite that creates its branch from main. A staged
+// update that cannot apply keeps the builder's error as its cause. Transaction.Commit also
 // returns it, on any attempt, when a delete references data files that are
 // missing (ErrDataFilesMissing), or when a RowDelta, AddDataFiles or
 // AddDataFilesByPath retry detects a duplicate live data file path
@@ -1164,10 +1164,10 @@ func rewriteRefSnapshotRequirements(reqs []Requirement, branch string, fresh Met
 }
 
 // validateNonRebasedRequirements checks the requirements a retry does not
-// rebase. Only unpinned commit-branch assertions (and an unpinned inherited
-// main assertion already rewritten for an implicit new-branch write) pass
-// rebase, so any other requirement that fails against refreshed metadata cannot
-// succeed on retry.
+// rebase. Only unpinned commit-branch assertions (and an unpinned main
+// assertion already rewritten for a data rewrite that creates its branch from
+// main) pass rebase, so any other requirement that fails against refreshed
+// metadata cannot succeed on retry.
 func validateNonRebasedRequirements(reqs []Requirement, branch string, pinned map[string]struct{}, fresh Metadata) error {
 	for _, r := range reqs {
 		if a, ok := r.(*assertRefSnapshotID); ok && a.Ref == branch {
@@ -1266,7 +1266,9 @@ func createsBranchFromMain(meta Metadata, branch string, updates []Update) bool 
 	for _, u := range updates {
 		switch u := u.(type) {
 		case *addSnapshotUpdate:
-			return !exists
+			if !exists {
+				return true
+			}
 		case *setSnapshotRefUpdate:
 			if u.RefName == branch {
 				exists = true
