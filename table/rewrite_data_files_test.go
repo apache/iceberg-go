@@ -2437,6 +2437,8 @@ func TestCompactionPartialProgressRefreshesAfterPreflightFailure(t *testing.T) {
 		require.NoError(t, err)
 		peerV3 := appendRows(t, v3Ready, `[{"id": 9, "data": "e"}]`)
 		require.NotNil(t, peerV3.CurrentSnapshot().FirstRowID)
+		wantRowIDs := readRowIDsByID(t, ctx, peerV3)
+		wantLastUpdatedSeq := readLineageColumnByID(t, ctx, peerV3, iceberg.LastUpdatedSequenceNumberColumnName)
 
 		result, err := limited.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
 			PartialProgress: true,
@@ -2446,6 +2448,8 @@ func TestCompactionPartialProgressRefreshesAfterPreflightFailure(t *testing.T) {
 		require.Len(t, result.FailedGroups, 1)
 		require.Len(t, result.CompletedGroups, 2)
 		require.ElementsMatch(t, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9}, scanIDs(t, result.Table))
+		require.Equal(t, wantRowIDs, readRowIDsByID(t, ctx, result.Table))
+		require.Equal(t, wantLastUpdatedSeq, readLineageColumnByID(t, ctx, result.Table, iceberg.LastUpdatedSequenceNumberColumnName))
 	})
 
 	t.Run("peer-assigned v3 row IDs during batch commit allow remaining batches", func(t *testing.T) {
@@ -2458,9 +2462,12 @@ func TestCompactionPartialProgressRefreshesAfterPreflightFailure(t *testing.T) {
 		require.NoError(t, err)
 		require.Nil(t, v3Ready.CurrentSnapshot().FirstRowID)
 
+		var wantRowIDs, wantLastUpdatedSeq map[int64]int64
 		cat.beforeCommit = func() {
 			peerV3 := appendRows(t, v3Ready, `[{"id": 7, "data": "c"}]`)
 			require.NotNil(t, peerV3.CurrentSnapshot().FirstRowID)
+			wantRowIDs = readRowIDsByID(t, ctx, peerV3)
+			wantLastUpdatedSeq = readLineageColumnByID(t, ctx, peerV3, iceberg.LastUpdatedSequenceNumberColumnName)
 		}
 
 		result, err := v3Ready.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
@@ -2470,8 +2477,11 @@ func TestCompactionPartialProgressRefreshesAfterPreflightFailure(t *testing.T) {
 		require.NoError(t, err)
 		require.Len(t, result.FailedGroups, 1)
 		require.ErrorIs(t, result.FailedGroups[0].Err, table.ErrCommitFailed)
+		require.ErrorContains(t, result.FailedGroups[0].Err, "assigned v3 row IDs")
 		require.Len(t, result.CompletedGroups, 2)
 		require.ElementsMatch(t, []int64{1, 2, 3, 4, 5, 6, 7}, scanIDs(t, result.Table))
+		require.Equal(t, wantRowIDs, readRowIDsByID(t, ctx, result.Table))
+		require.Equal(t, wantLastUpdatedSeq, readLineageColumnByID(t, ctx, result.Table, iceberg.LastUpdatedSequenceNumberColumnName))
 	})
 }
 

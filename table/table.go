@@ -1266,9 +1266,7 @@ func createsBranchFromMain(meta Metadata, branch string, updates []Update) bool 
 	for _, u := range updates {
 		switch u := u.(type) {
 		case *addSnapshotUpdate:
-			if !exists {
-				return true
-			}
+			return !exists
 		case *setSnapshotRefUpdate:
 			if u.RefName == branch {
 				exists = true
