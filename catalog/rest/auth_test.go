@@ -302,3 +302,43 @@ func TestNewOauth2AuthManager_NilSourcePanics(t *testing.T) {
 		NewOAuth2AuthManager(nil)
 	})
 }
+
+func TestOauthError_Error(t *testing.T) {
+	tests := []struct {
+		name string
+		err  oauthError
+		want string
+	}{
+		{
+			name: "code and description",
+			err:  oauthError{code: "invalid_client", desc: "Client revoked."},
+			want: "invalid_client: Client revoked.",
+		},
+		{
+			name: "code description and uri",
+			err:  oauthError{code: "invalid_client", desc: "Client revoked.", uri: "https://example.com/e"},
+			want: "invalid_client: Client revoked. (https://example.com/e)",
+		},
+		{
+			name: "description without code",
+			err:  oauthError{desc: "Client revoked."},
+			want: ErrOAuthError.Error() + ": Client revoked.",
+		},
+		{
+			name: "uri without code",
+			err:  oauthError{uri: "https://example.com/e"},
+			want: ErrOAuthError.Error() + " (https://example.com/e)",
+		},
+		{
+			name: "no fields",
+			err:  oauthError{},
+			want: ErrOAuthError.Error(),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.err.Error())
+			assert.ErrorIs(t, tt.err, ErrOAuthError)
+		})
+	}
+}
