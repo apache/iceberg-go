@@ -80,7 +80,7 @@ func TestChangelogArrowSchemaRejectsReservedName(t *testing.T) {
 	require.NoError(t, err)
 	tbl := New(Identifier{"db", "changelog"}, meta, "metadata.json", nil, nil)
 
-	_, _, _, err = changelogArrowSchema(tbl.NewIncrementalChangelogScan().scan)
+	_, err = changelogArrowSchema(tbl.NewIncrementalChangelogScan().scan)
 	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
 	require.ErrorContains(t, err, ChangelogChangeTypeColumn)
 }
