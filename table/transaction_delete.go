@@ -29,9 +29,9 @@ import (
 	"strings"
 	"sync"
 
+	exprs "github.com/apache/arrow-go/substrait"
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/compute/exprs"
 	"github.com/apache/iceberg-go"
 	iceberginternal "github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/internal/uuid"

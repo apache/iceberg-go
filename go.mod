@@ -26,6 +26,7 @@ require (
 	github.com/Azure/azure-sdk-for-go/sdk/storage/azblob v1.8.4
 	github.com/RoaringBitmap/roaring/v2 v2.33.3
 	github.com/alexflint/go-arg v1.6.1
+	github.com/apache/arrow-go/substrait v0.0.0-20261223200758-602282f9a355
 	github.com/apache/arrow-go/v18 v18.9.0
 	github.com/apache/datasketches-go v0.3.0
 	github.com/apache/thrift v0.25.0
@@ -50,7 +51,7 @@ require (
 	github.com/pierrec/lz4/v4 v4.1.35
 	github.com/pterm/pterm v0.12.85
 	github.com/stretchr/testify v1.12.1
-	github.com/substrait-io/substrait-go/v8 v8.1.1
+	github.com/substrait-io/substrait-go/v9 v9.0.1
 	github.com/twmb/avro v1.11.0
 	github.com/twmb/murmur3 v1.2.2
 	github.com/twpayne/go-geom v1.7.0
@@ -95,7 +96,7 @@ require (
 	github.com/GoogleCloudPlatform/opentelemetry-operations-go/exporter/metric v0.63.0 // indirect
 	github.com/GoogleCloudPlatform/opentelemetry-operations-go/internal/resourcemapping v0.63.0 // indirect
 	github.com/alexflint/go-scalar v1.2.0 // indirect
-	github.com/andybalholm/brotli v1.2.8 // indirect
+	github.com/andybalholm/brotli v1.3.0 // indirect
 	github.com/antlr4-go/antlr/v4 v4.13.1 // indirect
 	github.com/aws/aws-sdk-go-v2/aws/protocol/eventstream v1.7.30 // indirect
 	github.com/aws/aws-sdk-go-v2/feature/ec2/imds v1.20.13 // indirect
@@ -155,7 +156,6 @@ require (
 	github.com/spiffe/go-spiffe/v2 v2.9.0 // indirect
 	github.com/stretchr/objx v0.5.3 // indirect
 	github.com/substrait-io/substrait v0.87.0 // indirect
-	github.com/substrait-io/substrait-protobuf/go v0.85.0 // indirect
 	github.com/tmthrgd/go-hex v0.0.0-20190904060850-447a3041c3bc // indirect
 	github.com/vmihailenco/msgpack/v5 v5.4.1 // indirect
 	github.com/vmihailenco/tagparser/v2 v2.0.0 // indirect

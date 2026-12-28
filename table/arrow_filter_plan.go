@@ -25,11 +25,11 @@ import (
 	"strings"
 	"sync"
 
-	"github.com/apache/arrow-go/v18/arrow/compute/exprs"
+	exprs "github.com/apache/arrow-go/substrait"
 	"github.com/apache/iceberg-go"
 	tblutils "github.com/apache/iceberg-go/table/internal"
 	"github.com/apache/iceberg-go/table/internal/substrait"
-	"github.com/substrait-io/substrait-go/v8/expr"
+	"github.com/substrait-io/substrait-go/v9/expr"
 )
 
 // compiledFileFilterPlan contains immutable work derived from one Iceberg
