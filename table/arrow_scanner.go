@@ -3565,7 +3565,6 @@ func (p *preparedTaskPipeline) buildPipeline(
 				DowncastTimestamp: true,
 				IncludeFieldIDs:   true,
 				UseLargeTypes:     as.useLargeTypes,
-				UseNarrowDecimals: as.useNarrowDecimals,
 				TableProperties:   invariants.tableProperties,
 			}, nil, equalityConstants)
 		})
@@ -3611,10 +3610,9 @@ func (p *preparedTaskPipeline) buildPipeline(
 			defer r.Release()
 
 			return projectToRequestedSchema(ctx, outputSchema, inputSchema, r, SchemaOptions{
-				IncludeFieldIDs:   true,
-				UseLargeTypes:     as.useLargeTypes,
-				UseNarrowDecimals: as.useNarrowDecimals,
-				TableProperties:   invariants.tableProperties,
+				IncludeFieldIDs: true,
+				UseLargeTypes:   as.useLargeTypes,
+				TableProperties: invariants.tableProperties,
 			}, nil, logicalDefaultConstants)
 		})
 		readSchema = outputSchema
