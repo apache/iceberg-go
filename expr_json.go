@@ -95,6 +95,18 @@ type exprNode struct {
 	Values []json.RawMessage `json:"values,omitempty"`
 }
 
+// exprDecodeNode is exprNode for decoding. Its values stay raw, since the spec's
+// set form may carry a {"type":"literals",...} object instead of a list.
+type exprDecodeNode struct {
+	Type   string          `json:"type"`
+	Child  json.RawMessage `json:"child"`
+	Left   json.RawMessage `json:"left"`
+	Right  json.RawMessage `json:"right"`
+	Term   json.RawMessage `json:"term"`
+	Value  json.RawMessage `json:"value"`
+	Values json.RawMessage `json:"values"`
+}
+
 // transformNode is the wire form of a transform term, e.g.
 // {"type":"transform","transform":"bucket[16]","term":"id"}.
 type transformNode struct {
@@ -116,6 +128,11 @@ type transformNode struct {
 // parse into an UnboundTransform. The term resolves its result type against the
 // schema, and a full predicate over a transform term can be bound and evaluated
 // against rows.
+//
+// Predicates are read in both the deprecated term form ({"type":"eq","term":
+// "id","value":34}) and the expressions spec form ({"type":"eq","left":
+// {"type":"reference","name":"id"},"right":34}); MarshalJSON writes the
+// deprecated one.
 func ParseExpr(data []byte, schema *Schema) (BooleanExpression, error) {
 	return parseExpr(json.RawMessage(data), schema, true)
 }
@@ -459,9 +476,13 @@ func decodeExpr(raw json.RawMessage, schema *Schema, caseSensitive bool) (Boolea
 		return nil, fmt.Errorf("%w: cannot parse expression from %s", ErrInvalidArgument, raw)
 	}
 
-	var node exprNode
+	var node exprDecodeNode
 	if err := json.Unmarshal(raw, &node); err != nil {
 		return nil, fmt.Errorf("%w: cannot parse expression: %s", ErrInvalidArgument, err)
+	}
+	// A null values list is treated as absent, as with a nil slice.
+	if bytes.Equal(node.Values, []byte("null")) {
+		node.Values = nil
 	}
 
 	// {"type":"literal","value":<bool>} is an alternate spelling of a constant.
@@ -535,20 +556,24 @@ func firstToken(raw json.RawMessage) (json.Token, error) {
 	return tok, nil
 }
 
-func decodePredicate(op Operation, node exprNode, schema *Schema, caseSensitive bool) (BooleanExpression, error) {
+func decodePredicate(op Operation, node exprDecodeNode, schema *Schema, caseSensitive bool) (BooleanExpression, error) {
+	specForm := len(node.Child) != 0 || len(node.Left) != 0 || len(node.Right) != 0
+	if specForm {
+		if len(node.Term) != 0 {
+			return nil, fmt.Errorf("%w: predicate %s must not have both a term and an operand", ErrInvalidArgument, node.Type)
+		}
+
+		return decodeSpecPredicate(op, node, schema, caseSensitive)
+	}
+
 	term, err := decodeTerm(node.Term)
 	if err != nil {
 		return nil, err
 	}
 
-	// Resolve the field type once; nil means schema-less.
-	var typ Type
-	if schema != nil {
-		bound, err := term.Bind(schema, caseSensitive)
-		if err != nil {
-			return nil, err
-		}
-		typ = bound.Type()
+	typ, err := termFieldType(term, schema, caseSensitive)
+	if err != nil {
+		return nil, err
 	}
 
 	switch {
@@ -578,19 +603,205 @@ func decodePredicate(op Operation, node exprNode, schema *Schema, caseSensitive 
 		if len(node.Value) != 0 {
 			return nil, fmt.Errorf("%w: predicate %s must not have a value", ErrInvalidArgument, node.Type)
 		}
-		lits := make([]Literal, 0, len(node.Values))
-		for _, v := range node.Values {
-			lit, err := decodePredicateValue(v, typ)
-			if err != nil {
-				return nil, err
-			}
-			lits = append(lits, lit)
+		lits, err := decodeLiterals(node.Values, typ)
+		if err != nil {
+			return nil, err
 		}
 
 		return SetPredicate(op, term, lits), nil
 	default:
 		return nil, fmt.Errorf("%w: unsupported predicate operation %s", ErrInvalidArgument, op)
 	}
+}
+
+// termFieldType binds term to schema and returns its type; nil means
+// schema-less.
+func termFieldType(term UnboundTerm, schema *Schema, caseSensitive bool) (Type, error) {
+	if schema == nil {
+		return nil, nil
+	}
+	bound, err := term.Bind(schema, caseSensitive)
+	if err != nil {
+		return nil, err
+	}
+
+	return bound.Type(), nil
+}
+
+// decodeSpecPredicate reads the expressions spec predicate forms:
+// {"type":UNARY_OP,"child":EXPR}, {"type":CMP_OP,"left":EXPR,"right":EXPR} and
+// {"type":SET_OP,"child":EXPR,"values":LITERALS}. Only a named reference
+// compared with literals fits the predicate model; other operands the grammar
+// allows are not implemented.
+func decodeSpecPredicate(op Operation, node exprDecodeNode, schema *Schema, caseSensitive bool) (BooleanExpression, error) {
+	switch {
+	case unaryOps[op]:
+		if len(node.Left) != 0 || len(node.Right) != 0 || len(node.Value) != 0 || node.Values != nil {
+			return nil, fmt.Errorf("%w: unary predicate %s must have only a child", ErrInvalidArgument, node.Type)
+		}
+		ref, err := decodeReferenceOperand(node.Child, node.Type)
+		if err != nil {
+			return nil, err
+		}
+
+		return UnaryPredicate(op, ref), nil
+	case literalOps[op]:
+		if len(node.Left) == 0 || len(node.Right) == 0 {
+			return nil, fmt.Errorf("%w: predicate %s needs a left and a right", ErrInvalidArgument, node.Type)
+		}
+		if len(node.Child) != 0 || len(node.Value) != 0 || node.Values != nil {
+			return nil, fmt.Errorf("%w: predicate %s must have only a left and a right", ErrInvalidArgument, node.Type)
+		}
+		ref, err := decodeReferenceOperand(node.Left, node.Type)
+		if err != nil {
+			return nil, err
+		}
+		isRef, _, err := decodeExprOperand(node.Right)
+		if err != nil {
+			return nil, err
+		}
+		if isRef {
+			return nil, fmt.Errorf("%w: predicate %s with a reference on the right", ErrNotImplemented, node.Type)
+		}
+		typ, err := termFieldType(ref, schema, caseSensitive)
+		if err != nil {
+			return nil, err
+		}
+		lit, err := decodePredicateValue(node.Right, typ)
+		if err != nil {
+			return nil, err
+		}
+
+		return LiteralPredicate(op, ref, lit), nil
+	case setOps[op]:
+		if node.Values == nil {
+			return nil, fmt.Errorf("%w: predicate %s is missing values", ErrInvalidArgument, node.Type)
+		}
+		if len(node.Left) != 0 || len(node.Right) != 0 || len(node.Value) != 0 {
+			return nil, fmt.Errorf("%w: predicate %s must have only a child and values", ErrInvalidArgument, node.Type)
+		}
+		ref, err := decodeReferenceOperand(node.Child, node.Type)
+		if err != nil {
+			return nil, err
+		}
+		typ, err := termFieldType(ref, schema, caseSensitive)
+		if err != nil {
+			return nil, err
+		}
+		lits, err := decodeLiterals(node.Values, typ)
+		if err != nil {
+			return nil, err
+		}
+
+		return SetPredicate(op, ref, lits), nil
+	default:
+		return nil, fmt.Errorf("%w: unsupported predicate operation %s", ErrInvalidArgument, op)
+	}
+}
+
+// decodeReferenceOperand reads an operand that must be a named reference.
+func decodeReferenceOperand(raw json.RawMessage, nodeType string) (Reference, error) {
+	if len(raw) == 0 {
+		return "", fmt.Errorf("%w: predicate %s is missing an operand", ErrInvalidArgument, nodeType)
+	}
+	isRef, ref, err := decodeExprOperand(raw)
+	if err != nil {
+		return "", err
+	}
+	if !isRef {
+		return "", fmt.Errorf("%w: predicate %s over a literal operand", ErrNotImplemented, nodeType)
+	}
+
+	return ref, nil
+}
+
+// decodeExprOperand classifies one spec EXPR operand as a named reference or a
+// literal (a bare value or {"type":"literal",...}). A literal is returned
+// undecoded, since its type depends on the reference it is compared with.
+func decodeExprOperand(raw json.RawMessage) (bool, Reference, error) {
+	tok, err := firstToken(raw)
+	if err != nil {
+		return false, "", fmt.Errorf("%w: cannot parse operand: %s", ErrInvalidArgument, err)
+	}
+	switch tok.(type) {
+	case string, float64, bool:
+		// In the spec grammar a bare value, a string included, is a literal.
+		return false, "", nil
+	}
+	if tok != json.Delim('{') {
+		return false, "", fmt.Errorf("%w: cannot parse operand from %s", ErrInvalidArgument, raw)
+	}
+
+	var operand struct {
+		Type string          `json:"type"`
+		Name *string         `json:"name"`
+		ID   json.RawMessage `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &operand); err != nil {
+		return false, "", fmt.Errorf("%w: cannot parse operand: %s", ErrInvalidArgument, err)
+	}
+	switch operand.Type {
+	case "reference":
+		switch {
+		case operand.Name != nil:
+			return true, Reference(*operand.Name), nil
+		case len(operand.ID) != 0:
+			return false, "", fmt.Errorf("%w: field ID references in expressions", ErrNotImplemented)
+		default:
+			return false, "", fmt.Errorf("%w: reference is missing a name", ErrInvalidArgument)
+		}
+	case "apply":
+		return false, "", fmt.Errorf("%w: apply expressions", ErrNotImplemented)
+	case "literal":
+		return false, "", nil
+	default:
+		return false, "", fmt.Errorf("%w: cannot parse operand with type %q", ErrInvalidArgument, operand.Type)
+	}
+}
+
+// decodeLiterals parses a predicate's values: a JSON list of literals, or the
+// spec's {"type":"literals","values":[...]} object of bare values. As with the
+// literal wrapper, the object's data-type is ignored: the field type decides.
+func decodeLiterals(raw json.RawMessage, typ Type) ([]Literal, error) {
+	var values []json.RawMessage
+	wrapped := false
+	if tok, err := firstToken(raw); err == nil && tok == json.Delim('{') {
+		var obj struct {
+			Type   string            `json:"type"`
+			Values []json.RawMessage `json:"values"`
+		}
+		if err := json.Unmarshal(raw, &obj); err != nil {
+			return nil, fmt.Errorf("%w: cannot parse literals: %s", ErrInvalidArgument, err)
+		}
+		if obj.Type != "literals" {
+			return nil, fmt.Errorf("%w: cannot parse type %q as literals", ErrInvalidArgument, obj.Type)
+		}
+		if obj.Values == nil {
+			return nil, fmt.Errorf("%w: literals is missing values", ErrInvalidArgument)
+		}
+		values, wrapped = obj.Values, true
+	} else if err := json.Unmarshal(raw, &values); err != nil {
+		return nil, fmt.Errorf("%w: cannot parse values: %s", ErrInvalidArgument, err)
+	}
+
+	lits := make([]Literal, 0, len(values))
+	for _, v := range values {
+		var (
+			lit Literal
+			err error
+		)
+		if wrapped {
+			lit, err = decodeValue(v, typ)
+		} else {
+			lit, err = decodePredicateValue(v, typ)
+		}
+		if err != nil {
+			return nil, err
+		}
+		lits = append(lits, lit)
+	}
+
+	return lits, nil
 }
 
 func decodeTerm(raw json.RawMessage) (UnboundTerm, error) {
