@@ -253,6 +253,8 @@ for mf, err := range tbl.AllManifests(ctx) {
 }
 ```
 
+To read snapshots, manifests and files as Arrow records, see [Metadata tables](#metadata-tables).
+
 ## Reading data
 
 `(t Table) Scan(opts ...ScanOption) *Scan` returns a scan that you can resolve into Arrow data.
@@ -677,6 +679,9 @@ for _, s := range tbl.Metadata().Snapshots() {
 }
 ```
 
+To read snapshots, history and refs as Arrow records, see
+[Metadata tables](#metadata-tables).
+
 ### Comparing physical files between snapshots (v1-v3)
 
 Use `tbl.DiffSnapshotFiles` to compare the live content files
@@ -865,9 +870,13 @@ for rr.Next() {
 if err := rr.Err(); err != nil { /* ... */ }
 ```
 
-Always check `rr.Err()` after the loop. Most tables that read manifests do so
-while you iterate, so a failed read ends the loop early instead of failing the
-first call.
+Column positions follow the table's schema. The matching `*Schema` function, here
+`inspect.SnapshotsSchema()`, lists every column with its name and type.
+
+Always check both the returned error and `rr.Err()`. `Manifests` and
+`Partitions` do all their reading when called, so a failed read comes back from
+the call. The other tables that read manifests or manifest lists also read while
+you iterate, so a failed read can end the loop early.
 
 In this table, a live file is one whose manifest entry is not marked deleted.
 
@@ -897,7 +906,8 @@ shared by several snapshots once, but a file listed in more than one manifest
 appears more than once.
 
 REST tables loaded with `snapshot-loading-mode=refs` can omit snapshots, and
-`Snapshots` and the `All*` functions then omit them too. Use
+`Snapshots` and the `All*` functions then omit them too. `History` can report
+older entries as non-ancestors when an intermediate ancestor is missing. Use
 `snapshot-loading-mode=all` for the full history.
 
 A reader keeps the table as it was when the function was called. Refreshing
