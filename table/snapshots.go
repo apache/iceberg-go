@@ -300,29 +300,37 @@ type Snapshot struct {
 	AddedRows         *int64   `json:"added-rows,omitempty"`   // V3: Number of rows added by this snapshot
 	KeyID             *string  `json:"key-id,omitempty"`       // V3: Manifest list encryption key ID
 
+	// v4 stays unexported until v1, because the v4 spec can still change.
+	// UnmarshalJSON and MarshalJSON read and write it.
+	v4 snapshotV4Fields
+}
+
+// snapshotV4Fields are the snapshot fields added in v4. They have a type of
+// their own so that both snapshot decoders can embed it.
+type snapshotV4Fields struct {
 	// RootManifest is the location of the snapshot's root manifest, which
 	// replaces the manifest list in V4. It is kept as stored and may be relative
 	// to the table location.
 	RootManifest         string              `json:"root-manifest,omitempty"`
-	RootSizeInBytes      *int64              `json:"root-size-in-bytes,omitempty"`     // V4: Size of the root manifest file
-	EncryptedKeyMetadata *string             `json:"encrypted-key-metadata,omitempty"` // V4: Base64 key metadata of the root manifest
-	EncryptedByID        *string             `json:"encrypted-by-id,omitempty"`        // V4: ID of the key that encrypts EncryptedKeyMetadata
-	ConstraintStatuses   *ConstraintStatuses `json:"constraint-statuses,omitempty"`    // V4: Status of the table's constraints
+	RootSizeInBytes      *int64              `json:"root-size-in-bytes,omitempty"`     // Size of the root manifest file
+	EncryptedKeyMetadata *string             `json:"encrypted-key-metadata,omitempty"` // Base64 key metadata of the root manifest
+	EncryptedByID        *string             `json:"encrypted-by-id,omitempty"`        // ID of the key that encrypts EncryptedKeyMetadata
+	ConstraintStatuses   *constraintStatuses `json:"constraint-statuses,omitempty"`    // Status of the table's constraints
 }
 
-// ConstraintStatuses lists, for each status, the IDs of the constraints that
+// constraintStatuses lists, for each status, the IDs of the constraints that
 // have it for a snapshot. A constraint in none of the lists is unvalidated, and
 // an ID that is not one of the table's constraints must be ignored.
-type ConstraintStatuses struct {
+type constraintStatuses struct {
 	Validated   []int `json:"validated,omitzero"`
 	Valid       []int `json:"valid,omitzero"`
 	Invalid     []int `json:"invalid,omitzero"`
 	Unvalidated []int `json:"unvalidated,omitzero"`
 }
 
-// Equals reports whether both values list the same constraint IDs in the same
+// equals reports whether both values list the same constraint IDs in the same
 // order. A nil list equals an empty one.
-func (c *ConstraintStatuses) Equals(other *ConstraintStatuses) bool {
+func (c *constraintStatuses) equals(other *constraintStatuses) bool {
 	if c == nil || other == nil {
 		return c == other
 	}
@@ -333,12 +341,12 @@ func (c *ConstraintStatuses) Equals(other *ConstraintStatuses) bool {
 		slices.Equal(c.Unvalidated, other.Unvalidated)
 }
 
-func (c *ConstraintStatuses) clone() *ConstraintStatuses {
+func (c *constraintStatuses) clone() *constraintStatuses {
 	if c == nil {
 		return nil
 	}
 
-	return &ConstraintStatuses{
+	return &constraintStatuses{
 		Validated:   slices.Clone(c.Validated),
 		Valid:       slices.Clone(c.Valid),
 		Invalid:     slices.Clone(c.Invalid),
@@ -358,7 +366,7 @@ func (s *Snapshot) checkManifestSource() error {
 	}
 
 	hasOlderSource := s.ManifestList != "" || s.ManifestLocations != nil
-	if s.RootManifest == "" {
+	if s.v4.RootManifest == "" {
 		switch {
 		case !hasOlderSource:
 			return invalid("requires manifest-list or manifests")
@@ -372,7 +380,7 @@ func (s *Snapshot) checkManifestSource() error {
 	switch {
 	case hasOlderSource:
 		return invalid("has both root-manifest and manifest-list or manifests")
-	case s.RootSizeInBytes == nil || *s.RootSizeInBytes <= 0:
+	case s.v4.RootSizeInBytes == nil || *s.v4.RootSizeInBytes <= 0:
 		return invalid("with root-manifest requires a positive root-size-in-bytes")
 	case s.SequenceNumber <= 0:
 		return invalid("with root-manifest requires a positive sequence-number")
@@ -382,7 +390,7 @@ func (s *Snapshot) checkManifestSource() error {
 		return invalid("with root-manifest requires a non-negative first-row-id")
 	case s.AddedRows == nil || *s.AddedRows < 0:
 		return invalid("with root-manifest requires a non-negative added-rows")
-	case s.EncryptedByID != nil && s.EncryptedKeyMetadata == nil:
+	case s.v4.EncryptedByID != nil && s.v4.EncryptedKeyMetadata == nil:
 		return invalid("has encrypted-by-id without encrypted-key-metadata")
 	}
 
@@ -390,8 +398,8 @@ func (s *Snapshot) checkManifestSource() error {
 }
 
 func (s *Snapshot) hasV4Fields() bool {
-	return s.RootManifest != "" || s.RootSizeInBytes != nil || s.EncryptedKeyMetadata != nil ||
-		s.EncryptedByID != nil || s.ConstraintStatuses != nil
+	return s.v4.RootManifest != "" || s.v4.RootSizeInBytes != nil || s.v4.EncryptedKeyMetadata != nil ||
+		s.v4.EncryptedByID != nil || s.v4.ConstraintStatuses != nil
 }
 
 // checkNoV4Fields rejects v4 snapshot fields in a table before v4.
@@ -415,6 +423,7 @@ func (s *Snapshot) UnmarshalJSON(data []byte) error {
 		SnapshotID  *int64 `json:"snapshot-id"`
 		TimestampMs *int64 `json:"timestamp-ms"`
 		*Alias
+		snapshotV4Fields
 	}{Alias: &next}
 
 	if err := json.Unmarshal(data, &aux); err != nil {
@@ -428,6 +437,7 @@ func (s *Snapshot) UnmarshalJSON(data []byte) error {
 	}
 	// The pointer fields shadow Alias, so json.Unmarshal does not populate next.
 	next.SnapshotID, next.TimestampMs = *aux.SnapshotID, *aux.TimestampMs
+	next.v4 = aux.snapshotV4Fields
 
 	if err := (*Snapshot)(&next).checkManifestSource(); err != nil {
 		return err
@@ -450,7 +460,10 @@ func (s Snapshot) MarshalJSON() ([]byte, error) {
 		s.ManifestLocations = nil
 	}
 
-	data, err := json.Marshal((*Alias)(&s))
+	data, err := json.Marshal(struct {
+		*Alias
+		snapshotV4Fields
+	}{(*Alias)(&s), s.v4})
 	if err != nil {
 		return nil, err
 	}
@@ -491,8 +504,8 @@ func (s Snapshot) String() string {
 	}
 
 	source := "manifest_list=" + s.ManifestList
-	if s.RootManifest != "" {
-		source = "root_manifest=" + s.RootManifest
+	if s.v4.RootManifest != "" {
+		source = "root_manifest=" + s.v4.RootManifest
 	}
 
 	return fmt.Sprintf("%sid=%d%s%s, sequence_number=%d, timestamp_ms=%d, %s",
@@ -536,11 +549,11 @@ func (s Snapshot) Equals(other Snapshot) bool {
 		s.TimestampMs == other.TimestampMs &&
 		s.ManifestList == other.ManifestList &&
 		manifestLocationsEqual &&
-		s.RootManifest == other.RootManifest &&
-		int64PointerEqual(s.RootSizeInBytes, other.RootSizeInBytes) &&
-		stringPointerEqual(s.EncryptedKeyMetadata, other.EncryptedKeyMetadata) &&
-		stringPointerEqual(s.EncryptedByID, other.EncryptedByID) &&
-		s.ConstraintStatuses.Equals(other.ConstraintStatuses) &&
+		s.v4.RootManifest == other.v4.RootManifest &&
+		int64PointerEqual(s.v4.RootSizeInBytes, other.v4.RootSizeInBytes) &&
+		stringPointerEqual(s.v4.EncryptedKeyMetadata, other.v4.EncryptedKeyMetadata) &&
+		stringPointerEqual(s.v4.EncryptedByID, other.v4.EncryptedByID) &&
+		s.v4.ConstraintStatuses.equals(other.v4.ConstraintStatuses) &&
 		s.Summary.Equals(other.Summary)
 }
 
@@ -563,9 +576,9 @@ func (s Snapshot) ValidateRowLineage() error {
 // manifests yet, and an empty result would make the snapshot's live files look
 // unreferenced to callers that delete files.
 func (s Snapshot) Manifests(ctx context.Context, fio iceio.IO) (_ []iceberg.ManifestFile, err error) {
-	if s.RootManifest != "" {
+	if s.v4.RootManifest != "" {
 		return nil, fmt.Errorf("%w: reading root manifest %q of snapshot %d",
-			iceberg.ErrNotImplemented, s.RootManifest, s.SnapshotID)
+			iceberg.ErrNotImplemented, s.v4.RootManifest, s.SnapshotID)
 	}
 	if s.ManifestList != "" {
 		f, err := fio.Open(ctx, s.ManifestList)

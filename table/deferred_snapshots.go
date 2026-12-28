@@ -244,27 +244,19 @@ type deferredSnapshotFields struct {
 	AddedRows         *int64          `json:"added-rows,omitempty"`
 	KeyID             *string         `json:"key-id,omitempty"`
 
-	RootManifest         string              `json:"root-manifest,omitempty"`
-	RootSizeInBytes      *int64              `json:"root-size-in-bytes,omitempty"`
-	EncryptedKeyMetadata *string             `json:"encrypted-key-metadata,omitempty"`
-	EncryptedByID        *string             `json:"encrypted-by-id,omitempty"`
-	ConstraintStatuses   *ConstraintStatuses `json:"constraint-statuses,omitempty"`
+	snapshotV4Fields
 }
 
 // checkManifestSource applies the rules of the eager decoder. Manifests and
 // summary stay undecoded, so only their presence is passed on.
 func (s deferredSnapshotFields) checkManifestSource(formatVersion int) error {
 	snapshot := Snapshot{
-		SnapshotID:           *s.SnapshotID,
-		SequenceNumber:       s.SequenceNumber,
-		ManifestList:         s.ManifestList,
-		FirstRowID:           s.FirstRowID,
-		AddedRows:            s.AddedRows,
-		RootManifest:         s.RootManifest,
-		RootSizeInBytes:      s.RootSizeInBytes,
-		EncryptedKeyMetadata: s.EncryptedKeyMetadata,
-		EncryptedByID:        s.EncryptedByID,
-		ConstraintStatuses:   s.ConstraintStatuses,
+		SnapshotID:     *s.SnapshotID,
+		SequenceNumber: s.SequenceNumber,
+		ManifestList:   s.ManifestList,
+		FirstRowID:     s.FirstRowID,
+		AddedRows:      s.AddedRows,
+		v4:             s.snapshotV4Fields,
 	}
 	// A present, non-null manifests array is valid even when it is empty.
 	if rawJSONPresent(s.ManifestLocations) {

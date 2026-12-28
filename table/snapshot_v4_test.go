@@ -214,16 +214,16 @@ func TestV4SnapshotEqualsAndClone(t *testing.T) {
 	// Each edit goes through the clone's pointers and slices, so it also shows
 	// that the clone shares none of them with the source.
 	for name, edit := range map[string]func(*Snapshot){
-		"root manifest": func(s *Snapshot) { s.RootManifest = "other" },
-		"root size":     func(s *Snapshot) { *s.RootSizeInBytes++ },
-		"key metadata":  func(s *Snapshot) { *s.EncryptedKeyMetadata = "other" },
-		"key ID":        func(s *Snapshot) { *s.EncryptedByID = "other" },
-		"validated":     func(s *Snapshot) { s.ConstraintStatuses.Validated[0] = 9 },
-		"valid":         func(s *Snapshot) { s.ConstraintStatuses.Valid[0] = 9 },
-		"invalid":       func(s *Snapshot) { s.ConstraintStatuses.Invalid = []int{9} },
-		"unvalidated":   func(s *Snapshot) { s.ConstraintStatuses.Unvalidated[0] = 9 },
-		"no root size":  func(s *Snapshot) { s.RootSizeInBytes = nil },
-		"no statuses":   func(s *Snapshot) { s.ConstraintStatuses = nil },
+		"root manifest": func(s *Snapshot) { s.v4.RootManifest = "other" },
+		"root size":     func(s *Snapshot) { *s.v4.RootSizeInBytes++ },
+		"key metadata":  func(s *Snapshot) { *s.v4.EncryptedKeyMetadata = "other" },
+		"key ID":        func(s *Snapshot) { *s.v4.EncryptedByID = "other" },
+		"validated":     func(s *Snapshot) { s.v4.ConstraintStatuses.Validated[0] = 9 },
+		"valid":         func(s *Snapshot) { s.v4.ConstraintStatuses.Valid[0] = 9 },
+		"invalid":       func(s *Snapshot) { s.v4.ConstraintStatuses.Invalid = []int{9} },
+		"unvalidated":   func(s *Snapshot) { s.v4.ConstraintStatuses.Unvalidated[0] = 9 },
+		"no root size":  func(s *Snapshot) { s.v4.RootSizeInBytes = nil },
+		"no statuses":   func(s *Snapshot) { s.v4.ConstraintStatuses = nil },
 	} {
 		t.Run(name, func(t *testing.T) {
 			clone := cloneSnapshot(source)

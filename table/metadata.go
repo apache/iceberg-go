@@ -2931,19 +2931,19 @@ func cloneSnapshot(snapshot Snapshot) Snapshot {
 		value := *snapshot.KeyID
 		clone.KeyID = &value
 	}
-	if snapshot.RootSizeInBytes != nil {
-		value := *snapshot.RootSizeInBytes
-		clone.RootSizeInBytes = &value
+	if snapshot.v4.RootSizeInBytes != nil {
+		value := *snapshot.v4.RootSizeInBytes
+		clone.v4.RootSizeInBytes = &value
 	}
-	if snapshot.EncryptedKeyMetadata != nil {
-		value := *snapshot.EncryptedKeyMetadata
-		clone.EncryptedKeyMetadata = &value
+	if snapshot.v4.EncryptedKeyMetadata != nil {
+		value := *snapshot.v4.EncryptedKeyMetadata
+		clone.v4.EncryptedKeyMetadata = &value
 	}
-	if snapshot.EncryptedByID != nil {
-		value := *snapshot.EncryptedByID
-		clone.EncryptedByID = &value
+	if snapshot.v4.EncryptedByID != nil {
+		value := *snapshot.v4.EncryptedByID
+		clone.v4.EncryptedByID = &value
 	}
-	clone.ConstraintStatuses = snapshot.ConstraintStatuses.clone()
+	clone.v4.ConstraintStatuses = snapshot.v4.ConstraintStatuses.clone()
 	if snapshot.Summary != nil {
 		clone.Summary = &Summary{
 			Operation:  snapshot.Summary.Operation,
