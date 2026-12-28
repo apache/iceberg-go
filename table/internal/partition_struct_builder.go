@@ -22,7 +22,6 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
-	"github.com/apache/arrow-go/v18/arrow/decimal"
 	"github.com/apache/arrow-go/v18/arrow/scalar"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/internal/uuid"
@@ -203,22 +202,13 @@ func PartitionValueScalar(value any, typ iceberg.Type, arrowType arrow.DataType)
 
 		return nil, fmt.Errorf("unsupported UUID partition value %T", value)
 	case iceberg.DecimalType:
-		var val128 decimal.Decimal128
 		switch value := value.(type) {
 		case iceberg.DecimalLiteral:
-			val128 = value.Val
+			return scalar.NewDecimal128Scalar(value.Val, arrowType), nil
 		case iceberg.Decimal:
-			val128 = value.Val
+			return scalar.NewDecimal128Scalar(value.Val, arrowType), nil
 		default:
 			return nil, fmt.Errorf("unsupported decimal partition value %T", value)
-		}
-		switch arrowType.(type) {
-		case *arrow.Decimal32Type:
-			return scalar.NewDecimal32Scalar(decimal.Decimal32(int64(val128.LowBits())), arrowType), nil
-		case *arrow.Decimal64Type:
-			return scalar.NewDecimal64Scalar(decimal.Decimal64(int64(val128.LowBits())), arrowType), nil
-		default:
-			return scalar.NewDecimal128Scalar(val128, arrowType), nil
 		}
 	}
 
