@@ -1005,3 +1005,16 @@ func TestDecodePartitionLogicalMetadata(t *testing.T) {
 		})
 	}
 }
+
+func TestDecodeScanTasksAcceptsSpecFormResidual(t *testing.T) {
+	t.Parallel()
+
+	metadata := newScanTaskDecoderMetadata()
+	wire := validScanTasksWire()
+	wire.FileScanTasks[0].ResidualFilter = json.RawMessage(`{"type":"eq","left":{"type":"reference","name":"id"},"right":34}`)
+
+	tasks, err := DecodeScanTasks(wire, metadata, metadata.schema, iceberg.AlwaysTrue{})
+	require.NoError(t, err)
+	require.Len(t, tasks, 1)
+	assert.True(t, tasks[0].Residual.Equals(iceberg.EqualTo(iceberg.Reference("id"), int64(34))))
+}
