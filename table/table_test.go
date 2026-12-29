@@ -1196,7 +1196,6 @@ func (t *TableWritingTestSuite) TestNarrowDecimalChangelog() {
 		table.ScanOptionArrowUseNarrowDecimals: "true",
 	})
 
-	// Raw changelog scan
 	rawSchema, rawRecords, err := tbl.NewIncrementalChangelogScan(opts).ToArrowRecords(t.ctx)
 	t.Require().NoError(err)
 	t.Equal(arrow.DECIMAL32, rawSchema.Field(0).Type.ID())
@@ -1218,7 +1217,6 @@ func (t *TableWritingTestSuite) TestNarrowDecimalChangelog() {
 	t.Equal([]string{"1234567890.12", "-9876543210.34"}, tableColumnStrings(rawTbl, 1))
 	t.Equal([]string{"123456789012345.67", "<null>"}, tableColumnStrings(rawTbl, 2))
 
-	// Normalized changelog scan
 	normSchema, normRecords, err := tbl.NewIncrementalChangelogScan(opts).ToNormalizedArrowRecords(
 		t.ctx,
 		table.ChangelogNormalizationOptions{},
