@@ -35,6 +35,7 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/codec"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 	"github.com/apache/iceberg-go/table/compaction"
@@ -2419,6 +2420,107 @@ func TestCompactionPartialProgressRefreshesAfterPreflightFailure(t *testing.T) {
 		require.Empty(t, result.CompletedGroups)
 	})
 
+	t.Run("table UUID replacement during refresh marks parent unusable", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 3)
+		cat.beforeCommit = nil
+		cat.advanceMetadataLocation = true
+		latest := appendRows(t, planned, `[{"id": 7, "data": "c"}]`)
+		latest = appendRows(t, latest, `[{"id": 8, "data": "d"}]`)
+
+		catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+		limited, err := catalog.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+		_ = appendRows(t, latest, `[{"id": 9, "data": "e"}]`)
+
+		catalog.afterFullLoad = func() {
+			_, _, replaceErr := cat.CommitTable(ctx, planned.Identifier(), nil, []table.Update{
+				table.NewAssignUUIDUpdate(uuid.New()),
+			})
+			require.NoError(t, replaceErr)
+		}
+
+		tx := limited.NewTransaction()
+		result, err := tx.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+			PartialProgress: true,
+			MaxCommits:      3,
+		})
+		require.ErrorIs(t, err, table.ErrTransactionUnusable)
+		require.ErrorIs(t, err, table.ErrInvalidMetadata)
+		require.NotErrorIs(t, err, table.ErrCommitFailed)
+		require.Len(t, result.FailedGroups, 1)
+		require.Empty(t, result.CompletedGroups)
+
+		_, commitErr := tx.Commit(ctx)
+		require.ErrorIs(t, commitErr, table.ErrTransactionUnusable)
+	})
+
+	t.Run("table UUID replacement during refs-only preflight marks parent unusable", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 3)
+		cat.beforeCommit = nil
+		cat.advanceMetadataLocation = true
+		latest := appendRows(t, planned, `[{"id": 7, "data": "c"}]`)
+		_ = appendRows(t, latest, `[{"id": 8, "data": "d"}]`)
+
+		catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+		limited, err := catalog.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+
+		_, _, err = cat.CommitTable(ctx, planned.Identifier(), nil, []table.Update{
+			table.NewAssignUUIDUpdate(uuid.New()),
+		})
+		require.NoError(t, err)
+
+		tx := limited.NewTransaction()
+		result, err := tx.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+			PartialProgress: true,
+			MaxCommits:      3,
+		})
+		require.ErrorIs(t, err, table.ErrTransactionUnusable)
+		require.ErrorIs(t, err, table.ErrInvalidMetadata)
+		require.NotErrorIs(t, err, table.ErrCommitFailed)
+		require.Empty(t, result.FailedGroups)
+		require.Empty(t, result.CompletedGroups)
+
+		_, commitErr := tx.Commit(ctx)
+		require.ErrorIs(t, commitErr, table.ErrTransactionUnusable)
+	})
+
+	t.Run("peer deletes main on batch commit failure with retries disabled stops and marks parent unusable", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2)
+		cat.beforeCommit = nil
+
+		cfgTx := planned.NewTransaction()
+		require.NoError(t, cfgTx.SetProperties(iceberg.Properties{table.CommitNumRetriesKey: "0"}))
+		noRetries, err := cfgTx.Commit(ctx)
+		require.NoError(t, err)
+
+		cat.beforeCommit = func() {
+			_, _, removeErr := cat.CommitTable(ctx, planned.Identifier(), nil, []table.Update{
+				table.NewRemoveSnapshotRefUpdate(table.MainBranch),
+			})
+			require.NoError(t, removeErr)
+		}
+		attemptsBefore := cat.attempts.Load()
+
+		tx := noRetries.NewTransaction()
+		result, err := tx.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+			PartialProgress: true,
+			MaxCommits:      2,
+		})
+		require.ErrorIs(t, err, table.ErrTransactionUnusable)
+		require.ErrorIs(t, err, table.ErrCommitFailed)
+		require.ErrorContains(t, err, "deleted concurrently")
+		require.Empty(t, result.CompletedGroups)
+		require.Len(t, result.FailedGroups, 1)
+		require.Equal(t, attemptsBefore+2, cat.attempts.Load(), "must stop before attempting batch 2")
+
+		_, commitErr := tx.Commit(ctx)
+		require.ErrorIs(t, commitErr, table.ErrTransactionUnusable)
+	})
+
 	t.Run("peer-assigned v3 row IDs across preflight refresh allow remaining batches", func(t *testing.T) {
 		ctx := t.Context()
 		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 3)
@@ -2450,6 +2552,74 @@ func TestCompactionPartialProgressRefreshesAfterPreflightFailure(t *testing.T) {
 		require.ElementsMatch(t, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9}, scanIDs(t, result.Table))
 		require.Equal(t, wantRowIDs, readRowIDsByID(t, ctx, result.Table))
 		require.Equal(t, wantLastUpdatedSeq, readLineageColumnByID(t, ctx, result.Table, iceberg.LastUpdatedSequenceNumberColumnName))
+	})
+
+	t.Run("v2-planned groups on initially v3 refs-only table preserve row lineage after preflight refresh", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 3)
+		cat.beforeCommit = nil
+		cat.advanceMetadataLocation = true
+		upTx := planned.NewTransaction()
+		require.NoError(t, upTx.UpgradeFormatVersion(3))
+		v3Ready, err := upTx.Commit(ctx)
+		require.NoError(t, err)
+		v3Assigned := appendRows(t, v3Ready, `[{"id": 7, "data": "c"}]`)
+		v3Assigned = appendRows(t, v3Assigned, `[{"id": 8, "data": "d"}]`)
+		require.NotNil(t, v3Assigned.CurrentSnapshot().FirstRowID)
+
+		catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+		limited, err := catalog.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+		require.Len(t, limited.Metadata().Snapshots(), 1)
+		require.NotNil(t, limited.CurrentSnapshot().FirstRowID)
+
+		peerV3 := appendRows(t, v3Assigned, `[{"id": 9, "data": "e"}]`)
+		require.NotNil(t, peerV3.CurrentSnapshot().FirstRowID)
+		wantRowIDs := readRowIDsByID(t, ctx, peerV3)
+		wantLastUpdatedSeq := readLineageColumnByID(t, ctx, peerV3, iceberg.LastUpdatedSequenceNumberColumnName)
+
+		result, err := limited.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+			PartialProgress: true,
+			MaxCommits:      3,
+		})
+		require.NoError(t, err)
+		require.Len(t, result.FailedGroups, 1)
+		require.ErrorIs(t, result.FailedGroups[0].Err, table.ErrCommitFailed)
+		require.ErrorContains(t, result.FailedGroups[0].Err, "metadata revision")
+		require.Len(t, result.CompletedGroups, 2)
+		require.ElementsMatch(t, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9}, scanIDs(t, result.Table))
+		require.Equal(t, wantRowIDs, readRowIDsByID(t, ctx, result.Table))
+		require.Equal(t, wantLastUpdatedSeq, readLineageColumnByID(t, ctx, result.Table, iceberg.LastUpdatedSequenceNumberColumnName))
+	})
+
+	t.Run("v3-planned groups with missing task first row ID still fail after preflight refresh", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedDeletionVector, 3)
+		cat.beforeCommit = nil
+		cat.advanceMetadataLocation = true
+		require.NotNil(t, planned.CurrentSnapshot().FirstRowID)
+		for i := 1; i < len(groups); i++ {
+			for j := range groups[i].Tasks {
+				groups[i].Tasks[j].FirstRowID = nil
+			}
+		}
+
+		latest := appendRows(t, planned, `[{"id": 7, "data": "c"}]`)
+		latest = appendRows(t, latest, `[{"id": 8, "data": "d"}]`)
+		catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+		limited, err := catalog.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+		require.Len(t, limited.Metadata().Snapshots(), 1)
+		_ = appendRows(t, latest, `[{"id": 9, "data": "e"}]`)
+
+		result, err := limited.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+			PartialProgress: true,
+			MaxCommits:      3,
+		})
+		require.ErrorIs(t, err, table.ErrInvalidOperation)
+		require.ErrorContains(t, err, "first row ID")
+		require.Len(t, result.FailedGroups, 1)
+		require.Empty(t, result.CompletedGroups)
 	})
 
 	t.Run("peer-assigned v3 row IDs during batch commit allow remaining batches", func(t *testing.T) {

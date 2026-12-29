@@ -373,13 +373,19 @@ func (t *Table) refresh(ctx context.Context, fullHistory bool) error {
 	return nil
 }
 
+type tableUUIDChangedError struct{ err error }
+
+func (e *tableUUIDChangedError) Error() string { return e.err.Error() }
+
+func (e *tableUUIDChangedError) Unwrap() error { return e.err }
+
 func validateTableUUID(identifier Identifier, expected, actual uuid.UUID) error {
 	if expected == (uuid.UUID{}) || actual == (uuid.UUID{}) || expected == actual {
 		return nil
 	}
 
-	return fmt.Errorf("%w: table %s UUID changed during refresh or commit: expected %s, got %s; load a new table handle",
-		ErrInvalidMetadata, strings.Join(identifier, "."), expected, actual)
+	return &tableUUIDChangedError{err: fmt.Errorf("%w: table %s UUID changed during refresh or commit: expected %s, got %s; load a new table handle",
+		ErrInvalidMetadata, strings.Join(identifier, "."), expected, actual)}
 }
 
 // AppendTable is a shortcut for NewTransaction().AppendTable() and then committing the transaction
