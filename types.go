@@ -349,7 +349,25 @@ func (n *NestedField) Equals(other NestedField) bool {
 		n.Type.Equals(other.Type)
 }
 
+func (n *NestedField) validateGeoDefaults() error {
+	switch n.Type.(type) {
+	case GeometryType, *GeometryType, GeographyType, *GeographyType:
+		if n.InitialDefault != nil {
+			return fmt.Errorf("%w: %s field %q (id: %d) must have null initial-default", ErrInvalidSchema, n.Type, n.Name, n.ID)
+		}
+		if n.WriteDefault != nil {
+			return fmt.Errorf("%w: %s field %q (id: %d) must have null write-default", ErrInvalidSchema, n.Type, n.Name, n.ID)
+		}
+	}
+
+	return nil
+}
+
 func (n NestedField) MarshalJSON() ([]byte, error) {
+	if err := n.validateGeoDefaults(); err != nil {
+		return nil, err
+	}
+
 	var initialDefault, writeDefault *any
 	if n.InitialDefault != nil {
 		value, err := defaultValueToJSON(n.Type, n.InitialDefault)
@@ -644,6 +662,9 @@ func (n *NestedField) UnmarshalJSON(b []byte) error {
 		InitialDefault: initialDefault, WriteDefault: writeDefault,
 	}
 	if err := validateUnknownField(field); err != nil {
+		return err
+	}
+	if err := field.validateGeoDefaults(); err != nil {
 		return err
 	}
 	*n = field

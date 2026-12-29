@@ -1465,6 +1465,43 @@ func TestGetInt64(t *testing.T) {
 		"default int64(math.MaxInt64) must not be truncated")
 }
 
+func TestGeospatialDefaultsJSON(t *testing.T) {
+	geom, err := iceberg.GeometryTypeOf("srid:4326")
+	require.NoError(t, err)
+	geog, err := iceberg.GeographyTypeOf("OGC:CRS84", "karney")
+	require.NoError(t, err)
+
+	for _, typ := range []iceberg.Type{iceberg.GeometryType{}, iceberg.GeographyType{}, &geom, &geog} {
+		t.Run(typ.String(), func(t *testing.T) {
+			const point = "POINT (30 10)"
+			for _, key := range []string{"initial-default", "write-default"} {
+				input := fmt.Sprintf(`{"id":1,"name":"location","type":%q,"required":false,"%s":%q}`, typ, key, point)
+				var decoded iceberg.NestedField
+				err := json.Unmarshal([]byte(input), &decoded)
+				require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+				require.ErrorContains(t, err, key)
+
+				field := iceberg.NestedField{ID: 1, Name: "location", Type: typ}
+				if key == "initial-default" {
+					field.InitialDefault = point
+				} else {
+					field.WriteDefault = point
+				}
+				_, err = json.Marshal(field)
+				require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+				require.ErrorContains(t, err, key)
+			}
+
+			input := fmt.Sprintf(`{"id":1,"name":"location","type":%q,"required":true,"initial-default":null,"write-default":null}`, typ)
+			var field iceberg.NestedField
+			require.NoError(t, json.Unmarshal([]byte(input), &field))
+			data, err := json.Marshal(field)
+			require.NoError(t, err)
+			assert.JSONEq(t, fmt.Sprintf(`{"id":1,"name":"location","type":%q,"required":true}`, typ), string(data))
+		})
+	}
+}
+
 func TestGeometryType(t *testing.T) {
 	t.Run("default CRS", func(t *testing.T) {
 		geom := iceberg.GeometryType{}
