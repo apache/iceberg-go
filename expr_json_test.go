@@ -686,6 +686,16 @@ func TestUnmarshalExpressionLiteralWrapperErrors(t *testing.T) {
 	}
 }
 
+// TestUnmarshalExpressionDeprecatedLiteralsObject checks that the deprecated
+// set form reads a literals object, decoding with its data-type when there is
+// no schema.
+func TestUnmarshalExpressionDeprecatedLiteralsObject(t *testing.T) {
+	got, err := iceberg.ParseExpr([]byte(`{"type":"in","term":"a","values":{"type":"literals","values":[1,2],"data-type":"int"}}`), nil)
+	require.NoError(t, err)
+	want := iceberg.IsIn(iceberg.Reference("a"), int32(1), int32(2))
+	assert.Truef(t, want.Equals(got), "want %s, got %s", want, got)
+}
+
 // TestUnmarshalExpressionFixedLength rejects a fixed value whose decoded length
 // doesn't match the column's declared length.
 func TestUnmarshalExpressionFixedLength(t *testing.T) {
@@ -764,4 +774,117 @@ func TestUnboundTransformRejectsWrappedReference(t *testing.T) {
 	_, err := term.Bind(schema, true)
 	require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
 	require.ErrorContains(t, err, "transform terms must wrap a direct reference")
+}
+
+// TestUnmarshalExpressionSpecForms checks that the predicate forms of the
+// expressions spec's JSON grammar parse the same as their deprecated twins.
+func TestUnmarshalExpressionSpecForms(t *testing.T) {
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "i", Type: iceberg.PrimitiveTypes.Int32},
+		iceberg.NestedField{ID: 2, Name: "d", Type: iceberg.PrimitiveTypes.Date},
+	)
+
+	tests := []struct {
+		name       string
+		schema     *iceberg.Schema
+		spec       string
+		deprecated string
+	}{
+		{"is-null", nil, `{"type":"is-null","child":{"type":"reference","name":"x"}}`, `{"type":"is-null","term":"x"}`},
+		{"not-null", nil, `{"type":"not-null","child":{"type":"reference","name":"x"}}`, `{"type":"not-null","term":"x"}`},
+		{"is-nan", nil, `{"type":"is-nan","child":{"type":"reference","name":"x"}}`, `{"type":"is-nan","term":"x"}`},
+		{"not-nan", nil, `{"type":"not-nan","child":{"type":"reference","name":"x"}}`, `{"type":"not-nan","term":"x"}`},
+		{"lt", nil, `{"type":"lt","left":{"type":"reference","name":"x"},"right":5}`, `{"type":"lt","term":"x","value":5}`},
+		{"lt-eq", nil, `{"type":"lt-eq","left":{"type":"reference","name":"x"},"right":5}`, `{"type":"lt-eq","term":"x","value":5}`},
+		{"gt", nil, `{"type":"gt","left":{"type":"reference","name":"x"},"right":5}`, `{"type":"gt","term":"x","value":5}`},
+		{"gt-eq", nil, `{"type":"gt-eq","left":{"type":"reference","name":"x"},"right":5}`, `{"type":"gt-eq","term":"x","value":5}`},
+		{"eq", nil, `{"type":"eq","left":{"type":"reference","name":"x"},"right":"a"}`, `{"type":"eq","term":"x","value":"a"}`},
+		{"not-eq", nil, `{"type":"not-eq","left":{"type":"reference","name":"x"},"right":1.5}`, `{"type":"not-eq","term":"x","value":1.5}`},
+		{"starts-with", nil, `{"type":"starts-with","left":{"type":"reference","name":"x"},"right":"ab"}`, `{"type":"starts-with","term":"x","value":"ab"}`},
+		{"not-starts-with", nil, `{"type":"not-starts-with","left":{"type":"reference","name":"x"},"right":"ab"}`, `{"type":"not-starts-with","term":"x","value":"ab"}`},
+		{
+			"right as literal", nil,
+			`{"type":"eq","left":{"type":"reference","name":"x"},"right":{"type":"literal","value":true}}`,
+			`{"type":"eq","term":"x","value":true}`,
+		},
+		{"in list", nil, `{"type":"in","child":{"type":"reference","name":"x"},"values":[1,2]}`, `{"type":"in","term":"x","values":[1,2]}`},
+		{"not-in list", nil, `{"type":"not-in","child":{"type":"reference","name":"x"},"values":["a","b"]}`, `{"type":"not-in","term":"x","values":["a","b"]}`},
+		{
+			"in literals", nil,
+			`{"type":"in","child":{"type":"reference","name":"x"},"values":{"type":"literals","values":[1,2],"data-type":"long"}}`,
+			`{"type":"in","term":"x","values":[1,2]}`,
+		},
+		{
+			"not-in literals", nil,
+			`{"type":"not-in","child":{"type":"reference","name":"x"},"values":{"type":"literals","values":["a"]}}`,
+			`{"type":"not-in","term":"x","values":["a"]}`,
+		},
+		{
+			"value takes the field type", schema,
+			`{"type":"eq","left":{"type":"reference","name":"d"},"right":"2022-08-14"}`,
+			`{"type":"eq","term":"d","value":"2022-08-14"}`,
+		},
+		{
+			"literals take the field type", schema,
+			`{"type":"in","child":{"type":"reference","name":"i"},"values":{"type":"literals","values":[1,2],"data-type":"string"}}`,
+			`{"type":"in","term":"i","values":[1,2]}`,
+		},
+		{
+			"inside and/not", nil,
+			`{"type":"and","left":{"type":"not","child":{"type":"is-null","child":{"type":"reference","name":"x"}}},"right":{"type":"gt","left":{"type":"reference","name":"y"},"right":1}}`,
+			`{"type":"and","left":{"type":"not","child":{"type":"is-null","term":"x"}},"right":{"type":"gt","term":"y","value":1}}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			want, err := iceberg.ParseExpr([]byte(tt.deprecated), tt.schema)
+			require.NoError(t, err)
+			got, err := iceberg.ParseExpr([]byte(tt.spec), tt.schema)
+			require.NoError(t, err)
+			assert.Truef(t, want.Equals(got), "want %s, got %s", want, got)
+		})
+	}
+
+	t.Run("date literal", func(t *testing.T) {
+		got, err := iceberg.ParseExpr([]byte(`{"type":"eq","left":{"type":"reference","name":"d"},"right":"2022-08-14"}`), schema)
+		require.NoError(t, err)
+		want := iceberg.LiteralPredicate(iceberg.OpEQ, iceberg.Reference("d"), mustLit(t, "2022-08-14", iceberg.PrimitiveTypes.Date))
+		assert.Truef(t, want.Equals(got), "want %s, got %s", want, got)
+	})
+}
+
+// TestUnmarshalExpressionSpecFormsNotImplemented checks that forms the grammar
+// allows but the predicate model can't hold report ErrNotImplemented, and that
+// malformed input is still ErrInvalidArgument.
+func TestUnmarshalExpressionSpecFormsNotImplemented(t *testing.T) {
+	for name, input := range map[string]string{
+		"id reference":    `{"type":"is-null","child":{"type":"reference","id":1}}`,
+		"apply child":     `{"type":"is-null","child":{"type":"apply","function":"f","arguments":[]}}`,
+		"literal on left": `{"type":"lt","left":5,"right":{"type":"reference","name":"x"}}`,
+		"two references":  `{"type":"eq","left":{"type":"reference","name":"x"},"right":{"type":"reference","name":"y"}}`,
+		"bare string":     `{"type":"is-null","child":"x"}`,
+		"in over id":      `{"type":"in","child":{"type":"reference","id":1},"values":[1]}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := iceberg.ParseExpr([]byte(input), nil)
+			require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+		})
+	}
+
+	for name, input := range map[string]string{
+		"term and child":     `{"type":"is-null","term":"x","child":{"type":"reference","name":"x"}}`,
+		"missing right":      `{"type":"eq","left":{"type":"reference","name":"x"}}`,
+		"left with value":    `{"type":"eq","left":{"type":"reference","name":"x"},"right":1,"value":1}`,
+		"in missing values":  `{"type":"in","child":{"type":"reference","name":"x"}}`,
+		"wrapped literals":   `{"type":"in","child":{"type":"reference","name":"x"},"values":{"type":"literals","values":[{"type":"literal","value":1}]}}`,
+		"transform child":    `{"type":"is-null","child":{"type":"transform","transform":"identity","term":"x"}}`,
+		"nameless reference": `{"type":"is-null","child":{"type":"reference"}}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := iceberg.ParseExpr([]byte(input), nil)
+			require.ErrorIs(t, err, iceberg.ErrInvalidArgument)
+			require.NotErrorIs(t, err, iceberg.ErrNotImplemented)
+		})
+	}
 }
