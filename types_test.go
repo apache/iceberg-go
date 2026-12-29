@@ -2195,7 +2195,9 @@ func TestSchemaStoresPrimitivePointersAsValues(t *testing.T) {
 			fromValues := iceberg.NewSchema(0, fields(tt.value)...)
 
 			assert.Equal(t, tt.value, fromPointers.Field(0).Type)
-			assert.True(t, fromPointers.Equals(fromValues))
+			// A value type does not equal a pointer, so the values must be on the left
+			// for a pointer left in a nested field to fail the comparison.
+			assert.True(t, fromValues.Equals(fromPointers))
 		})
 	}
 }

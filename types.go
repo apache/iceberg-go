@@ -723,7 +723,7 @@ func (m *MapType) deref() Type {
 // normalizeType stores composite types, variants and primitive types as values.
 // Visitors and type switches match value types, so retaining a pointer would
 // break schema traversal. A nil primitive pointer has no value to store, so it is
-// kept for validation to reject.
+// kept unchanged. Schema validation does not reject it.
 func normalizeType(t Type) Type {
 	if p, ok := t.(compositePointer); ok {
 		return p.deref()

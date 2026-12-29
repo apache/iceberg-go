@@ -210,6 +210,8 @@ func hasPrefixFold(s, prefix string) bool {
 type Transform interface {
 	fmt.Stringer
 	encoding.TextMarshaler
+	// CanTransform reports whether the transform accepts the source type.
+	// Types taken from a schema field arrive by value, e.g. StringType, not *StringType.
 	CanTransform(t Type) bool
 	ResultType(t Type) Type
 	PreservesOrder() bool
