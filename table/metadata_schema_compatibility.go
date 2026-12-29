@@ -159,6 +159,12 @@ func checkSchemaCompatibility(sc *iceberg.Schema, formatVersion int) error {
 			})
 		}
 
+		if formatVersion >= defaultValuesMinFormatVersion && (field.InitialDefault != nil || field.WriteDefault != nil) {
+			if err := validateTimestampDefaultOffsets(field, colName); err != nil {
+				return err
+			}
+		}
+
 		switch field.Type.(type) {
 		case iceberg.GeometryType, *iceberg.GeometryType, iceberg.GeographyType, *iceberg.GeographyType:
 			if field.InitialDefault != nil || field.WriteDefault != nil {
@@ -184,6 +190,39 @@ func checkSchemaCompatibility(sc *iceberg.Schema, formatVersion int) error {
 	}
 
 	return nil
+}
+
+// Appendix D distinguishes local timestamps from instants. Only flag a
+// mismatch when the value parses as the opposite form, so a Java timestamp
+// with an expanded year can still pass through unchanged.
+func validateTimestampDefaultOffsets(field iceberg.NestedField, colName string) error {
+	var opposite iceberg.Type
+	var rule string
+	switch field.Type.(type) {
+	case iceberg.TimestampType, *iceberg.TimestampType, iceberg.TimestampNsType, *iceberg.TimestampNsType:
+		opposite, rule = iceberg.TimestampTzType{}, "must not include a zone offset"
+	case iceberg.TimestampTzType, *iceberg.TimestampTzType, iceberg.TimestampTzNsType, *iceberg.TimestampTzNsType:
+		opposite, rule = iceberg.TimestampType{}, "requires a zone offset"
+	default:
+		return nil
+	}
+
+	check := func(name string, value any) error {
+		s, ok := value.(string)
+		if !ok {
+			return nil
+		}
+		if _, err := iceberg.StringLiteral(s).To(opposite); err == nil {
+			return fmt.Errorf("%w: %s for %s (%s) %s", iceberg.ErrInvalidSchema, name, colName, field.Type, rule)
+		}
+
+		return nil
+	}
+	if err := check("initial-default", field.InitialDefault); err != nil {
+		return err
+	}
+
+	return check("write-default", field.WriteDefault)
 }
 
 // validateNoReservedFieldIDs rejects user-supplied schemas that assign field IDs
