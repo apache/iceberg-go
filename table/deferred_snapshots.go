@@ -555,6 +555,19 @@ func decodeMetadataWithRawSnapshots(normalized []byte, formatVersion int) (Metad
 		rawSnapshots = aux.SnapshotList
 
 		return next, rawSnapshots, nil
+	case 4:
+		next := initMetadataV4Deser()
+		type alias metadataV4
+		aux := struct {
+			*alias
+			SnapshotList json.RawMessage `json:"snapshots"`
+		}{alias: (*alias)(next)}
+		if err := json.Unmarshal(normalized, &aux); err != nil {
+			return nil, nil, err
+		}
+		rawSnapshots = aux.SnapshotList
+
+		return next, rawSnapshots, nil
 	default:
 		return nil, nil, ErrInvalidMetadataFormatVersion
 	}
@@ -567,6 +580,8 @@ func finishDeferredMetadataUnmarshal(metadata Metadata) error {
 	case *metadataV2:
 		return typed.finishUnmarshal()
 	case *metadataV3:
+		return typed.finishUnmarshal()
+	case *metadataV4:
 		return typed.finishUnmarshal()
 	default:
 		return fmt.Errorf("%w: unsupported metadata implementation %T", ErrInvalidMetadata, metadata)
@@ -662,6 +677,8 @@ func commonMetadataOf(metadata Metadata) *commonMetadata {
 	case *metadataV2:
 		return &typed.commonMetadata
 	case *metadataV3:
+		return &typed.commonMetadata
+	case *metadataV4:
 		return &typed.commonMetadata
 	default:
 		return nil
