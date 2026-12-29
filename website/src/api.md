@@ -1086,7 +1086,7 @@ When iceberg-go converts an Iceberg schema to Arrow (e.g. for the scanner output
 | `long` | `arrow.PrimitiveTypes.Int64` |
 | `float` | `arrow.PrimitiveTypes.Float32` |
 | `double` | `arrow.PrimitiveTypes.Float64` |
-| `decimal(p, s)` | `arrow.Decimal128Type{Precision: p, Scale: s}` |
+| `decimal(p, s)` | `arrow.Decimal128Type{Precision: p, Scale: s}` (or `Decimal32Type` / `Decimal64Type` if `UseNarrowDecimals`) |
 | `date` | `arrow.FixedWidthTypes.Date32` |
 | `time` | `arrow.FixedWidthTypes.Time64us` |
 | `timestamp` | `&arrow.TimestampType{Unit: arrow.Microsecond}` (no zone) |
@@ -1105,6 +1105,7 @@ When iceberg-go converts an Iceberg schema to Arrow (e.g. for the scanner output
 Helpers in [`table/arrow_utils.go`](https://github.com/apache/iceberg-go/blob/main/table/arrow_utils.go):
 
 - `SchemaToArrowSchema(sc *iceberg.Schema, nameMapping NameMapping, useLargeTypes, includeRowLineage bool) (*arrow.Schema, error)`
+- `SchemaToArrowSchemaWithOptions(sc *iceberg.Schema, opts ArrowSchemaOptions) (*arrow.Schema, error)` (supports `UseNarrowDecimals` for `Decimal32` when `p <= 9` and `Decimal64` when `10 <= p <= 18`; per-scan via `arrow.use_narrow_decimals`)
 - `VisitArrowSchema[T](sc *arrow.Schema, visitor ArrowSchemaVisitor[T]) (T, error)`
 
 For a writer-side schema (Arrow → Iceberg), the scanner and writers handle conversion automatically as long as your Arrow schema is compatible with the table schema.
