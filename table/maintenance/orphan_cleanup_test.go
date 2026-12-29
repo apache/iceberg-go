@@ -283,11 +283,13 @@ func TestCleanupWithoutTableLocation(t *testing.T) {
 	meta, err := table.ParseMetadataString(input)
 	require.NoError(t, err)
 
-	const location = "mem://bucket/table"
+	const location = "s3://warehouse/db/tbl"
 	const metadataPath = location + "/metadata/v1.metadata.json"
 	const orphan = location + "/data/orphan.parquet"
-	const unrelated = "mem://bucket/other/data/file.parquet"
-	fs := iceio.NewMemFS()
+	const unrelated = "s3://warehouse/other/data/file.parquet"
+	bucket := memblob.OpenBucket(nil)
+	t.Cleanup(func() { require.NoError(t, bucket.Close()) })
+	fs := blobfs.New(ctx, bucket, blobfs.DefaultObjectLocationExtractor("warehouse", schemes.S3...))
 	for _, path := range []string{metadataPath, orphan, unrelated} {
 		require.NoError(t, fs.WriteFile(ctx, path, []byte("file")))
 	}
@@ -308,10 +310,32 @@ func TestCleanupWithoutTableLocation(t *testing.T) {
 	}
 	require.Zero(t, fsCalls.Load())
 
-	t.Run("purge requires a location for the directory walk", func(t *testing.T) {
+	t.Run("cleanup rejects bare keys for a metadata URI", func(t *testing.T) {
+		for _, key := range []string{"warehouse/db/tbl", "db/tbl"} {
+			opts := []OrphanCleanupOption{WithCleanupLocation(key), WithCleanupFilesOlderThan(0)}
+			_, err := PlanOrphanFiles(ctx, tbl, opts...)
+			require.ErrorIs(t, err, iceberg.ErrInvalidArgument, key)
+			result, err := DeleteOrphanFiles(ctx, tbl, opts...)
+			require.ErrorIs(t, err, iceberg.ErrInvalidArgument, key)
+			require.Empty(t, result.DeletedFiles)
+		}
+		require.Zero(t, fsCalls.Load())
+	})
+
+	t.Run("purge removes referenced metadata without a directory walk", func(t *testing.T) {
 		listable := &mockListableIO{root: "untouched"}
 		tbl := table.New(table.Identifier{"db", "t"}, meta, metadataPath, testFSF(listable), nil)
-		require.ErrorIs(t, PurgeFiles(ctx, tbl), table.ErrInvalidOperation)
+		require.NoError(t, PurgeFiles(ctx, tbl))
+		require.Equal(t, "untouched", listable.root)
+		require.Equal(t, []string{metadataPath}, listable.removed)
+	})
+
+	t.Run("both table and metadata locations missing", func(t *testing.T) {
+		listable := &mockListableIO{root: "untouched"}
+		tbl := table.New(table.Identifier{"db", "t"}, meta, "", testFSF(listable), nil)
+		_, err := PlanOrphanFiles(ctx, tbl, WithCleanupLocation(location))
+		require.ErrorIs(t, err, table.ErrInvalidOperation)
+		require.NoError(t, PurgeFiles(ctx, tbl))
 		require.Equal(t, "untouched", listable.root)
 		require.Empty(t, listable.removed)
 	})
