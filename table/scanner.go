@@ -530,6 +530,7 @@ type Scan struct {
 	identifier           Identifier
 	metadata             Metadata
 	metadataLocation     string
+	snapshotHistory      *scanSnapshotHistory
 	ioF                  FSysF
 	manifestCache        *snapshotManifestCache
 	manifestContentCache *manifestContentCache
@@ -656,16 +657,28 @@ func (scan *Scan) UseRef(name string) (*Scan, error) {
 
 // ResolveSnapshot resolves the snapshot selected by this scan. Live scans use
 // the table's current snapshot; explicit snapshot IDs and as-of timestamps
-// must resolve to an existing snapshot.
+// must resolve to an existing snapshot. A miss in refs-only metadata can
+// return [ErrSnapshotHistoryIncomplete] until scan execution loads history.
 func (scan *Scan) ResolveSnapshot() (*Snapshot, error) {
+	return scan.resolveSnapshot(nil)
+}
+
+func (scan *Scan) resolveSnapshotForExecution(ctx context.Context) (*Snapshot, error) {
+	return scan.resolveSnapshot(func() error { return scan.snapshotHistory.load(ctx) })
+}
+
+func (scan *Scan) resolveSnapshot(loadHistory func() error) (*Snapshot, error) {
 	if scan.selectorErr != nil {
 		return nil, scan.selectorErr
 	}
 
 	if scan.snapshotID != nil {
-		snap := scan.metadata.SnapshotByID(*scan.snapshotID)
+		snap, err := scan.lookupSnapshot(*scan.snapshotID, loadHistory)
+		if err != nil {
+			return nil, err
+		}
 		if snap == nil {
-			return nil, fmt.Errorf("%w: snapshot not found: %d", ErrInvalidOperation, *scan.snapshotID)
+			return nil, fmt.Errorf("%w: %w: %d", ErrInvalidOperation, ErrSnapshotNotFound, *scan.snapshotID)
 		}
 
 		return snap, nil
@@ -677,7 +690,10 @@ func (scan *Scan) ResolveSnapshot() (*Snapshot, error) {
 			return nil, fmt.Errorf("no snapshot found for timestamp %d", *scan.asOfTimestamp)
 		}
 
-		snap := scan.metadata.SnapshotByID(entry.SnapshotID)
+		snap, err := scan.lookupSnapshot(entry.SnapshotID, loadHistory)
+		if err != nil {
+			return nil, err
+		}
 		if snap == nil {
 			return nil, fmt.Errorf("%w: snapshot log references unknown snapshot %d", ErrInvalidMetadata, entry.SnapshotID)
 		}
@@ -686,6 +702,30 @@ func (scan *Scan) ResolveSnapshot() (*Snapshot, error) {
 	}
 
 	return scan.metadata.CurrentSnapshot(), nil
+}
+
+func (scan *Scan) lookupSnapshot(id int64, loadHistory func() error) (*Snapshot, error) {
+	snap := scan.metadata.SnapshotByID(id)
+	if snap != nil || scan.snapshotHistory == nil {
+		return snap, nil
+	}
+	full := scan.snapshotHistory.metadata.Load()
+	if full == nil && loadHistory != nil {
+		if err := loadHistory(); err != nil {
+			return nil, err
+		}
+		full = scan.snapshotHistory.metadata.Load()
+	}
+	if full == nil {
+		return nil, fmt.Errorf("%w: %w for snapshot %d", ErrInvalidOperation, ErrSnapshotHistoryIncomplete, id)
+	}
+
+	return (*full).SnapshotByID(id), nil
+}
+
+func (scan *Scan) mayNeedSnapshotHistory() bool {
+	return (scan.snapshotID != nil || scan.asOfTimestamp != nil) &&
+		scan.snapshotHistory != nil && scan.snapshotHistory.metadata.Load() == nil
 }
 
 // Snapshot returns the snapshot selected by this scan. It returns nil when an
@@ -1651,14 +1691,15 @@ func (scan *Scan) planFiles(ctx context.Context, projectScanColumns bool) ([]Fil
 	if scan.selectorErr != nil {
 		return nil, scan.selectorErr
 	}
-
-	if scan.asOfTimestamp != nil {
-		snapshot, err := scan.ResolveSnapshot()
+	if scan.asOfTimestamp != nil || scan.mayNeedSnapshotHistory() {
+		snapshot, err := scan.resolveSnapshotForExecution(ctx)
 		if err != nil {
 			return nil, err
 		}
-		scan.snapshotID = &snapshot.SnapshotID
-		scan.asOfTimestamp = nil
+		if scan.asOfTimestamp != nil {
+			scan.snapshotID = &snapshot.SnapshotID
+			scan.asOfTimestamp = nil
+		}
 	}
 
 	mode, err := scan.effectivePlanningMode()
@@ -2496,6 +2537,11 @@ func (scan *Scan) arrowScanForTasks(ctx context.Context, tasks []FileScanTask) (
 
 	if scan.selectorErr != nil {
 		return nil, nil, nil, scan.selectorErr
+	}
+	if scan.mayNeedSnapshotHistory() {
+		if _, err := scan.resolveSnapshotForExecution(ctx); err != nil {
+			return nil, nil, nil, err
+		}
 	}
 	var boundFilter iceberg.BooleanExpression
 
