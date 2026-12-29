@@ -358,7 +358,13 @@ func (n NestedField) MarshalJSON() ([]byte, error) {
 		}
 		initialDefault = &value
 	}
-	if n.WriteDefault != nil {
+	if internal.IsWriteDefaultExpression(n.WriteDefault) {
+		value, err := writeDefaultExpressionJSON(n.WriteDefault)
+		if err != nil {
+			return nil, fmt.Errorf("write-default for field %q: %w", n.Name, err)
+		}
+		writeDefault = &value
+	} else if n.WriteDefault != nil {
 		value, err := defaultValueToJSON(n.Type, n.WriteDefault)
 		if err != nil {
 			return nil, fmt.Errorf("write-default for field %q: %w", n.Name, err)
@@ -379,6 +385,21 @@ func (n NestedField) MarshalJSON() ([]byte, error) {
 		ID:   n.ID, Name: n.Name, Required: n.Required, Doc: n.Doc,
 		InitialDefault: initialDefault, WriteDefault: writeDefault,
 	})
+}
+
+// writeDefaultExpressionJSON writes a write-default value expression in the
+// expressions spec form.
+func writeDefaultExpressionJSON(value any) (any, error) {
+	raw, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
+	}
+	e, err := parseWriteDefaultExpression(raw)
+	if err != nil {
+		return nil, err
+	}
+
+	return writeValueExpr(e)
 }
 
 func defaultValueToJSON(typ Type, value any) (any, error) {
@@ -636,6 +657,11 @@ func (n *NestedField) UnmarshalJSON(b []byte) error {
 	writeDefault, err := decodeNestedFieldDefault(aux.WriteDefault, aux.Type.Type, true)
 	if err != nil {
 		return fmt.Errorf("invalid write-default for field %q: %w", aux.Name, err)
+	}
+	if internal.IsWriteDefaultExpression(writeDefault) {
+		if _, err := parseWriteDefaultExpression(aux.WriteDefault); err != nil {
+			return fmt.Errorf("invalid write-default for field %q: %w: %w", aux.Name, ErrInvalidSchema, err)
+		}
 	}
 
 	field := NestedField{
