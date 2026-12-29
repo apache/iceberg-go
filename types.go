@@ -350,14 +350,14 @@ func (n *NestedField) Equals(other NestedField) bool {
 }
 
 func (n *NestedField) validateGeoDefaults() error {
-	switch n.Type.(type) {
-	case GeometryType, *GeometryType, GeographyType, *GeographyType:
-		if n.InitialDefault != nil {
-			return fmt.Errorf("%w: %s field %q (id: %d) must have null initial-default", ErrInvalidSchema, n.Type, n.Name, n.ID)
-		}
-		if n.WriteDefault != nil {
-			return fmt.Errorf("%w: %s field %q (id: %d) must have null write-default", ErrInvalidSchema, n.Type, n.Name, n.ID)
-		}
+	if !IsGeospatialType(n.Type) {
+		return nil
+	}
+	if n.InitialDefault != nil {
+		return fmt.Errorf("%w: %s field %q (id: %d) must have null initial-default", ErrInvalidSchema, n.Type, n.Name, n.ID)
+	}
+	if n.WriteDefault != nil {
+		return fmt.Errorf("%w: %s field %q (id: %d) must have null write-default", ErrInvalidSchema, n.Type, n.Name, n.ID)
 	}
 
 	return nil
@@ -1538,6 +1538,16 @@ func (VariantType) Equals(other Type) bool {
 
 func (VariantType) Type() string   { return "variant" }
 func (VariantType) String() string { return "variant" }
+
+// IsGeospatialType reports whether t is a geometry or geography type.
+func IsGeospatialType(t Type) bool {
+	switch t.(type) {
+	case GeometryType, *GeometryType, GeographyType, *GeographyType:
+		return true
+	default:
+		return false
+	}
+}
 
 // DefaultGeoCRS is the CRS of the geometry and geography types when no CRS is
 // given; a Parquet GEOMETRY or GEOGRAPHY logical type without a CRS means the

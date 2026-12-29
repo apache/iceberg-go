@@ -1466,6 +1466,19 @@ func TestGetInt64(t *testing.T) {
 }
 
 func TestGeospatialDefaultsJSON(t *testing.T) {
+	t.Run("nested geometry", func(t *testing.T) {
+		const input = `{"type":"struct","fields":[
+			{"id":1,"name":"event","required":false,"type":{"type":"struct","fields":[
+				{"id":2,"name":"location","required":false,"type":"geometry","initial-default":"POINT (30 10)"}
+			]}}
+		]}`
+		var schema iceberg.Schema
+		err := json.Unmarshal([]byte(input), &schema)
+		require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+		require.ErrorContains(t, err, "location")
+		require.ErrorContains(t, err, "initial-default")
+	})
+
 	geom, err := iceberg.GeometryTypeOf("srid:4326")
 	require.NoError(t, err)
 	geog, err := iceberg.GeographyTypeOf("OGC:CRS84", "karney")
