@@ -1046,8 +1046,8 @@ func (s StringLiteral) To(typ Type) (Literal, error) {
 	case DateType:
 		d, err := parseISODate(string(s))
 		if err != nil {
-			return nil, fmt.Errorf("%w: casting '%s' to %s - %s",
-				ErrBadCast, s, typ, err.Error())
+			return nil, fmt.Errorf("%w: casting '%s' to %s - %w",
+				ErrBadCast, s, typ, err)
 		}
 
 		return DateLiteral(d), nil

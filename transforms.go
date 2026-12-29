@@ -385,7 +385,7 @@ func (IdentityTransform) ToHumanString(typ Type, val any) string {
 	case bool:
 		return strconv.FormatBool(v)
 	case Date:
-		return v.ToTime().Format("2006-01-02")
+		return humanDay(v)
 	case Time:
 		tm := v.ToTime()
 		micros := tm.Nanosecond() / 1000
@@ -1395,18 +1395,21 @@ func (DayTransform) Apply(value Optional[Literal]) (out Optional[Literal]) {
 	return out
 }
 
+// humanDay matches Java's TransformUtil.humanDay for partition paths.
+// Only formatISODate adds a '+' above year 9999 for literals and defaults.
+func humanDay(d Date) string {
+	return d.ToTime().Format("2006-01-02")
+}
+
 func (DayTransform) ToHumanString(_ Type, val any) string {
-	var days int32
 	switch v := val.(type) {
 	case Date:
-		days = int32(v)
+		return humanDay(v)
 	case int32:
-		days = v
+		return humanDay(Date(v))
 	default:
 		return "null"
 	}
-
-	return Date(days).ToTime().Format("2006-01-02")
 }
 
 func (t DayTransform) Project(name string, pred BoundPredicate) (UnboundPredicate, error) {
