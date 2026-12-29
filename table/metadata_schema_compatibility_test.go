@@ -271,18 +271,19 @@ func TestNewMetadataTimestampDefaultOffsets(t *testing.T) {
 func TestAddSchemaTimestampDefaultOffsets(t *testing.T) {
 	builder, err := NewMetadataBuilder(3)
 	require.NoError(t, err)
-	schema := func(value string) *iceberg.Schema {
+	schema := func(typ iceberg.Type, value string) *iceberg.Schema {
 		return iceberg.NewSchema(0, iceberg.NestedField{
 			ID: 1, Name: "event", Type: iceberg.NewStructType(iceberg.NestedField{
-				ID: 2, Name: "at", Type: iceberg.TimestampTzType{}, WriteDefault: value,
+				ID: 2, Name: "at", Type: typ, WriteDefault: value,
 			}),
 		})
 	}
 
-	err = builder.AddSchema(schema("2017-11-16T22:31:08"))
+	err = builder.AddSchema(schema(iceberg.TimestampTzType{}, "2017-11-16T22:31:08"))
 	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
 	require.ErrorContains(t, err, "write-default for event.at")
-	require.NoError(t, builder.AddSchema(schema("+10000-01-01T00:00:00+00:00")))
+	require.NoError(t, builder.AddSchema(schema(iceberg.TimestampTzType{}, "+10000-01-01T00:00:00+00:00")))
+	require.NoError(t, builder.AddSchema(schema(iceberg.TimestampType{}, "+10000-01-01T00:00:00")))
 }
 
 func TestV3TypePointerSchemaCompatibility(t *testing.T) {

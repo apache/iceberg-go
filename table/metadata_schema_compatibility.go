@@ -150,6 +150,12 @@ func checkSchemaCompatibility(sc *iceberg.Schema, formatVersion int) error {
 				iceberg.ErrInvalidSchema, colName, field.ID)
 		}
 
+		if formatVersion >= defaultValuesMinFormatVersion && (field.InitialDefault != nil || field.WriteDefault != nil) {
+			if err := validateTimestampDefaultOffsets(field, colName); err != nil {
+				return err
+			}
+		}
+
 		minFormatVersion := minFormatVersionForType(field.Type)
 		if formatVersion < minFormatVersion {
 			problems = append(problems, IncompatibleField{
@@ -157,12 +163,6 @@ func checkSchemaCompatibility(sc *iceberg.Schema, formatVersion int) error {
 				ColName:         colName,
 				UnsupportedType: &UnsupportedType{MinFormatVersion: minFormatVersion},
 			})
-		}
-
-		if formatVersion >= defaultValuesMinFormatVersion && (field.InitialDefault != nil || field.WriteDefault != nil) {
-			if err := validateTimestampDefaultOffsets(field, colName); err != nil {
-				return err
-			}
 		}
 
 		switch field.Type.(type) {
@@ -192,9 +192,10 @@ func checkSchemaCompatibility(sc *iceberg.Schema, formatVersion int) error {
 	return nil
 }
 
-// Appendix D distinguishes local timestamps from instants. Only flag a
-// mismatch when the value parses as the opposite form, so a Java timestamp
-// with an expanded year can still pass through unchanged.
+// validateTimestampDefaultOffsets checks the offset rules in Appendix D.
+// It rejects a local timestamp that parses as zoned, and vice versa.
+// Go cannot parse expanded years in either form, so those defaults pass
+// through unchanged even when the offset is wrong.
 func validateTimestampDefaultOffsets(field iceberg.NestedField, colName string) error {
 	var opposite iceberg.Type
 	var rule string
