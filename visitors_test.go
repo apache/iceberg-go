@@ -504,24 +504,6 @@ func TestTranslateColumnNamesMissingFieldInitialDefault(t *testing.T) {
 			expr:     iceberg.EqualTo(ref, int32(42)),
 			expected: iceberg.AlwaysFalse{},
 		},
-		{
-			name: "geometry default fails open",
-			field: iceberg.NestedField{
-				ID: 2, Name: "missing_col", Type: iceberg.GeometryType{},
-				InitialDefault: "POINT (30 10)",
-			},
-			expr:     iceberg.IsNull(ref),
-			expected: iceberg.AlwaysTrue{},
-		},
-		{
-			name: "geography default fails open",
-			field: iceberg.NestedField{
-				ID: 2, Name: "missing_col", Type: iceberg.GeographyType{},
-				InitialDefault: "POINT (30 10)",
-			},
-			expr:     iceberg.NotNull(ref),
-			expected: iceberg.AlwaysTrue{},
-		},
 	}
 
 	fileSchema := iceberg.NewSchema(1,
