@@ -1242,6 +1242,30 @@ func (t *TableWritingTestSuite) TestNarrowDecimalChangelog() {
 	t.Equal([]string{"-12.34", "56.78"}, tableColumnStrings(normTbl, 0))
 	t.Equal([]string{"1234567890.12", "-9876543210.34"}, tableColumnStrings(normTbl, 1))
 	t.Equal([]string{"123456789012345.67", "<null>"}, tableColumnStrings(normTbl, 2))
+
+	filteredSchema, filteredRecords, err := tbl.NewIncrementalChangelogScan(
+		opts,
+		table.WithRowFilter(iceberg.GreaterThan(iceberg.Reference("d7"), "0.00")),
+	).ToNormalizedArrowRecords(t.ctx, table.ChangelogNormalizationOptions{})
+	t.Require().NoError(err)
+	t.Equal(arrow.DECIMAL32, filteredSchema.Field(0).Type.ID())
+	t.Equal(arrow.DECIMAL64, filteredSchema.Field(1).Type.ID())
+	t.Equal(arrow.DECIMAL128, filteredSchema.Field(2).Type.ID())
+
+	var filteredBatches []arrow.RecordBatch
+	for batch, err := range filteredRecords {
+		t.Require().NoError(err)
+		filteredBatches = append(filteredBatches, batch)
+	}
+	filteredTbl := array.NewTableFromRecords(filteredSchema, filteredBatches)
+	for _, b := range filteredBatches {
+		b.Release()
+	}
+	defer filteredTbl.Release()
+	t.EqualValues(1, filteredTbl.NumRows())
+	t.Equal([]string{"56.78"}, tableColumnStrings(filteredTbl, 0))
+	t.Equal([]string{"-9876543210.34"}, tableColumnStrings(filteredTbl, 1))
+	t.Equal([]string{"<null>"}, tableColumnStrings(filteredTbl, 2))
 }
 
 func (t *TableWritingTestSuite) TestAddFilesValidUpcast() {

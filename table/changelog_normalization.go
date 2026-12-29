@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"math"
 	"slices"
 
@@ -115,6 +116,12 @@ func (s *IncrementalChangelogScan) ToNormalizedArrowRecords(ctx context.Context,
 	readScan.selectedFields = []string{"*"}
 	readScan.rowFilter = iceberg.AlwaysTrue{}
 	readScan.limit = -1
+	if useNarrowDecimals {
+		// Keep the intermediate read on Decimal128 so the post-normalization row
+		// filter below matches Iceberg decimal types; only projectNormalizedChangelog narrows.
+		readScan.options = maps.Clone(s.scan.options)
+		delete(readScan.options, ScanOptionArrowUseNarrowDecimals)
+	}
 	_, rowID := requested.FindFieldByID(iceberg.RowIDFieldID)
 	_, sequence := requested.FindFieldByID(iceberg.LastUpdatedSequenceNumberFieldID)
 	readScan.includeRowLineage = rowID || sequence
