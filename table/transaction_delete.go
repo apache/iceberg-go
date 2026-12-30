@@ -166,6 +166,10 @@ func (t *Transaction) performCopyOnWriteDeletion(ctx context.Context, operation 
 	removed := append(slices.Clip(filesToDelete), rewritten...)
 	if len(removed) > 0 {
 		t.addValidator(rewriteValidator(removed))
+		// Every deletion vector this path removes leaves with a file in
+		// removed, which the validator above covers, so the commit may
+		// replay on a CAS conflict.
+		updater.markRemovedDVsValidated()
 	}
 
 	return updater, wfs, nil
@@ -244,6 +248,29 @@ func (t *Transaction) performMergeOnReadDeletion(ctx context.Context, snapshotPr
 
 	for _, df := range filesToDelete {
 		dvs.removeDataFile(updater, df)
+	}
+
+	// On v3, every dropped data file takes its deletion vector with it. Reject
+	// any concurrent deletion vector added for a dropped file so a replay
+	// cannot leave a peer's DV stranded on a removed file. Because this check
+	// only inspects deletion vectors (not equality deletes), it is safe to run
+	// over every dropped v3 file, including files that had no DV at planning
+	// time.
+	//
+	// Only a delete that drops whole files and nothing else opts into replay
+	// here; a delete that also partially deletes a file stays non-replayable
+	// conservatively when it removes a DV.
+	if meta.formatVersion >= 3 && len(filesToDelete) > 0 {
+		droppedPaths := make(map[string]struct{}, len(filesToDelete))
+		for _, df := range filesToDelete {
+			droppedPaths[df.FilePath()] = struct{}{}
+		}
+		t.addValidator(func(cc *conflictContext) error {
+			return validateNoConcurrentDVs(cc, droppedPaths, "reload the table and retry the delete")
+		})
+		if len(withPartialDeletions) == 0 {
+			updater.markRemovedDVsValidated()
+		}
 	}
 
 	if len(withPartialDeletions) > 0 {
@@ -338,10 +365,12 @@ func WithDeleteCaseInsensitive() DeleteOption {
 // On a v3 table, every data file the delete removes or rewrites takes its deletion vector with it.
 // A merge-on-read delete replaces the existing deletion vector of a file it deletes rows from.
 //
-// A commit that removes a deletion vector, or that drops v2 position delete files because the first deletion
-// vector of a file replaces them, is not replayed: if another writer commits first, it fails with ErrCommitFailed
-// instead of refreshing and retrying. On a table upgraded from v2 the first delete after the upgrade can hit
-// this, so reload the table and run the delete again.
+// A merge-on-read delete that removes a deletion vector while also deleting part of a file, or that drops
+// v2 position delete files because the first deletion vector of a file replaces them, is not replayed:
+// if another writer commits first, it fails with ErrCommitFailed instead of refreshing and retrying.
+// On a table upgraded from v2 the first delete after the upgrade can hit this, so reload the table and
+// run the delete again. Copy-on-write deletes and merge-on-read deletes that only drop whole files still
+// replay when removing a deletion vector together with its data file.
 //
 // The concurrency parameter controls the level of parallelism for manifest processing and file rewriting and
 // can be overridden using the WithOverwriteConcurrency option. Defaults to runtime.GOMAXPROCS(0).
@@ -569,7 +598,8 @@ type liveDeletionVectors map[string]iceberg.ManifestEntry
 
 // removeDataFile removes df and, as the spec requires, the deletion vector that references it.
 //
-// Removing a deletion vector makes the commit non-replayable (see snapshotProducer.commitManifests).
+// Removing a deletion vector makes the commit non-replayable unless the caller also registers a
+// validator covering df and marks the producer (see snapshotProducer.dvRemovalsReplayable).
 // Position and equality delete files are left alone, since they can still apply to other files.
 func (dvs liveDeletionVectors) removeDataFile(updater *snapshotProducer, df iceberg.DataFile) {
 	updater.deleteDataFile(df)

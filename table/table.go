@@ -412,9 +412,6 @@ func (t Table) Append(ctx context.Context, rdr array.RecordReader, snapshotProps
 // New data from the provided table is written to the table regardless of the filter.
 //
 // On a v3 table, every data file the overwrite removes or rewrites takes its deletion vector with it.
-// A commit that removes a deletion vector is not replayed: if another writer commits first,
-// it fails with ErrCommitFailed instead of refreshing and retrying.
-// Reload the table and run the overwrite again.
 //
 // The batchSize parameter refers to the batch size for reading the input data, not the batch size for writes.
 // The concurrency parameter controls the level of parallelism for manifest processing and file rewriting and
@@ -445,9 +442,6 @@ func (t Table) OverwriteTable(ctx context.Context, tbl arrow.Table, batchSize in
 // New data from the provided RecordReader is written to the table regardless of the filter.
 //
 // On a v3 table, every data file the overwrite removes or rewrites takes its deletion vector with it.
-// A commit that removes a deletion vector is not replayed: if another writer commits first,
-// it fails with ErrCommitFailed instead of refreshing and retrying.
-// Reload the table and run the overwrite again.
 //
 // The concurrency parameter controls the level of parallelism for manifest processing and file rewriting and
 // can be overridden using the WithOverwriteConcurrency option. Defaults to runtime.GOMAXPROCS(0).
@@ -478,10 +472,12 @@ func (t Table) Overwrite(ctx context.Context, rdr array.RecordReader, snapshotPr
 // On a v3 table, every data file the delete removes or rewrites takes its deletion vector with it.
 // A merge-on-read delete replaces the existing deletion vector of a file it deletes rows from.
 //
-// A commit that removes a deletion vector, or that drops v2 position delete files because the first deletion
-// vector of a file replaces them, is not replayed: if another writer commits first, it fails with ErrCommitFailed
-// instead of refreshing and retrying. On a table upgraded from v2 the first delete after the upgrade can hit
-// this, so reload the table and run the delete again.
+// A merge-on-read delete that removes a deletion vector while also deleting part of a file, or that drops
+// v2 position delete files because the first deletion vector of a file replaces them, is not replayed:
+// if another writer commits first, it fails with ErrCommitFailed instead of refreshing and retrying.
+// On a table upgraded from v2 the first delete after the upgrade can hit this, so reload the table and
+// run the delete again. Copy-on-write deletes and merge-on-read deletes that only drop whole files still
+// replay when removing a deletion vector together with its data file.
 //
 // The concurrency parameter controls the level of parallelism for manifest processing and file rewriting and
 // can be overridden using the WithOverwriteConcurrency option. Defaults to runtime.GOMAXPROCS(0).
@@ -669,8 +665,8 @@ type commitOpts struct {
 
 	// noReplay makes a CAS conflict terminal: doCommit returns the
 	// ErrCommitFailed error instead of entering refresh-and-replay.
-	// Set for commits carrying delete-file removals; see the flag site in
-	// snapshotProducer.commitManifests for the rationale.
+	// Set for commits carrying delete-file removals that a replay could
+	// get wrong; see the flag site in snapshotProducer.commitManifests.
 	noReplay bool
 
 	// pinnedRefs names refs whose assertions guard the commit and must
