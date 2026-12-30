@@ -111,7 +111,7 @@ type CreateTableCmd struct {
 	Schema        string `arg:"--schema" help:"table schema in JSON"`
 	InferSchema   string `arg:"--infer-schema" help:"infer schema from a local data file (parquet)"`
 	Properties    string `arg:"--properties" help:"table properties as key=value pairs"`
-	PartitionSpec string `arg:"--partition-spec" help:"partition spec as comma-separated field names"`
+	PartitionSpec string `arg:"--partition-spec" help:"comma-separated partition fields: a column name, or year/month/day/hour/bucket[N]/truncate[W] wrapping one, e.g. day(ts),bucket[16](id)"`
 	SortOrder     string `arg:"--sort-order" help:"sort order as field:direction[:null-order]"`
 	LocationURI   string `arg:"--location-uri" help:"location URI for the table"`
 }

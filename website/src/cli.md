@@ -117,7 +117,18 @@ iceberg --uri http://localhost:8181 list
 
 **Create table**
 
-Note: only the identity transform is supported for `--partition-spec` at this moment.
+`--partition-spec` takes comma-separated fields. A bare column name is an identity
+partition; `year`, `month`, `day`, `hour`, `bucket[N]` and `truncate[W]` wrap a
+column name. Quote the value so the shell leaves the parentheses and brackets alone:
+
+```shell
+iceberg create table default.events \
+        --schema '[{"id":1,"name":"event_time","type":"timestamp","required":false},{"id":2,"name":"customer_id","type":"long","required":false},{"id":3,"name":"region","type":"string","required":false}]' \
+        --partition-spec 'day(event_time),bucket[16](customer_id),region' \
+        --catalog rest \
+        --uri http://localhost:8181
+```
+
 ```shell
 # Create a simple table with REST catalog and object store
 iceberg create table default.table-1 \
