@@ -386,7 +386,7 @@ func (t *Transaction) Delete(ctx context.Context, filter iceberg.BooleanExpressi
 		return err
 	}
 
-	return t.publishPlanning(base, planning, updates, reqs)
+	return t.publishSnapshot(ctx, base, planning, updates, reqs)
 }
 
 // classifyFilesForDeletions classifies existing data files based on the provided filter.

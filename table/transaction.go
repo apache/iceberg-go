@@ -200,7 +200,9 @@ func (t *Transaction) planningTransaction() (*MetadataBuilder, *Transaction, err
 
 // publishPlanning merges updates, requirements, validators and replay state
 // staged on a private planning transaction into t under t.mx, then applies the
-// producer's updates atomically.
+// producer's updates atomically. It fails with ErrCommitFailed, staging nothing,
+// if t changed since planningTransaction in a way the plan did not account for.
+// Operations that write manifests must use publishSnapshot instead.
 func (t *Transaction) publishPlanning(base *MetadataBuilder, planning *Transaction, updates []Update, reqs []Requirement) error {
 	if err := t.checkNotNil(); err != nil {
 		return err
@@ -211,6 +213,9 @@ func (t *Transaction) publishPlanning(base *MetadataBuilder, planning *Transacti
 	defer t.mx.Unlock()
 	if err := t.checkUsable(); err != nil {
 		return err
+	}
+	if t.planningStaleLocked(base, planning) {
+		return fmt.Errorf("%w: transaction changed while the operation was being planned; run the operation again", ErrCommitFailed)
 	}
 
 	updates = slices.Concat(planning.meta.updates[len(base.updates):], updates)
@@ -230,6 +235,31 @@ func (t *Transaction) publishPlanning(base *MetadataBuilder, planning *Transacti
 	t.noReplay = t.noReplay || planning.noReplay
 
 	return nil
+}
+
+// publishSnapshot is publishPlanning for operations that wrote manifests. If
+// publishing fails, it removes the manifests and manifest lists of the
+// snapshots staged since planning started. Data files are left in place.
+func (t *Transaction) publishSnapshot(ctx context.Context, base *MetadataBuilder, planning *Transaction, updates []Update, reqs []Requirement) error {
+	err := t.publishPlanning(base, planning, updates, reqs)
+	if err == nil {
+		return nil
+	}
+
+	for _, u := range slices.Concat(planning.meta.updates[len(base.updates):], updates) {
+		if added, ok := u.(*addSnapshotUpdate); ok && added.written != nil {
+			err = errors.Join(err, added.written.removeStaged(ctx))
+		}
+	}
+
+	return err
+}
+
+// planningStaleLocked reports whether t changed since planning was copied from
+// it, other than by property edits the plan does not depend on. The caller
+// must hold t.mx.
+func (t *Transaction) planningStaleLocked(base *MetadataBuilder, planning *Transaction) bool {
+	return t.tbl != planning.tbl || !rewriteMetadataCompatible(base, t.meta)
 }
 
 func (t *Transaction) apply(updates []Update, reqs []Requirement) error {
@@ -514,15 +544,7 @@ func (t *Transaction) commitRewrite(ctx context.Context, base *MetadataBuilder, 
 	}
 	defer func() {
 		if err != nil {
-			cleanupCtx := context.WithoutCancel(ctx)
-			for path := range updater.written.staged {
-				if removeErr := updater.io.Remove(cleanupCtx, path); removeErr != nil {
-					err = errors.Join(err, fmt.Errorf("remove unstaged rewrite manifest %s: %w", path, removeErr))
-				}
-			}
-			if removeErr := updater.io.Remove(cleanupCtx, updater.written.stagedList); removeErr != nil {
-				err = errors.Join(err, fmt.Errorf("remove unstaged rewrite manifest list: %w", removeErr))
-			}
+			err = errors.Join(err, updater.written.removeStaged(ctx))
 		}
 	}()
 
@@ -531,7 +553,7 @@ func (t *Transaction) commitRewrite(ctx context.Context, base *MetadataBuilder, 
 	if err := t.checkRewriteParentLocked(parent); err != nil {
 		return err
 	}
-	if t.tbl != planning.tbl || !rewriteMetadataCompatible(base, t.meta) {
+	if t.planningStaleLocked(base, planning) {
 		return fmt.Errorf("%w: transaction metadata changed while staging the rewrite; replan the replacement", ErrCommitFailed)
 	}
 
@@ -1290,7 +1312,7 @@ func (t *Transaction) Append(ctx context.Context, rdr array.RecordReader, snapsh
 		return err
 	}
 
-	return t.publishPlanning(base, planning, updates, reqs)
+	return t.publishSnapshot(ctx, base, planning, updates, reqs)
 }
 
 // ReplaceDataFilesByPath replaces data files identified by their storage paths.
@@ -1420,7 +1442,7 @@ func (t *Transaction) ReplaceDataFilesByPath(ctx context.Context, filesToDelete,
 		planning.validators = append(planning.validators, rewriteValidator(markedForDeletion))
 	}
 
-	return t.publishPlanning(base, planning, updates, reqs)
+	return t.publishSnapshot(ctx, base, planning, updates, reqs)
 }
 
 type partitionValidationField struct {
@@ -2026,7 +2048,7 @@ func (t *Transaction) AddDataFiles(ctx context.Context, dataFiles []iceberg.Data
 		return err
 	}
 
-	return t.publishPlanning(base, planning, updates, reqs)
+	return t.publishSnapshot(ctx, base, planning, updates, reqs)
 }
 
 // ReplaceDataFiles replaces files using pre-built DataFile objects.
@@ -2788,7 +2810,7 @@ func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string
 		return err
 	}
 
-	return t.publishPlanning(base, planning, updates, reqs)
+	return t.publishSnapshot(ctx, base, planning, updates, reqs)
 }
 
 // OverwriteTable overwrites the table data using an Arrow Table.
@@ -2947,7 +2969,7 @@ func (t *Transaction) Overwrite(ctx context.Context, rdr array.RecordReader, sna
 		return err
 	}
 
-	return t.publishPlanning(base, planning, updates, reqs)
+	return t.publishSnapshot(ctx, base, planning, updates, reqs)
 }
 
 func (t *Transaction) Scan(opts ...ScanOption) (*Scan, error) {

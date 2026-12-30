@@ -479,7 +479,7 @@ func (t *Transaction) RewriteManifests(ctx context.Context, opts ...RewriteManif
 	if err != nil {
 		return nil, err
 	}
-	if err := t.publishPlanning(base, planning, updates, reqs); err != nil {
+	if err := t.publishSnapshot(ctx, base, planning, updates, reqs); err != nil {
 		return nil, err
 	}
 

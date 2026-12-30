@@ -367,7 +367,7 @@ func (rd *RowDelta) Commit(ctx context.Context) error {
 		return staged.validate(cc, referenced)
 	})
 
-	return rd.txn.publishPlanning(base, planning, updates, reqs)
+	return rd.txn.publishSnapshot(ctx, base, planning, updates, reqs)
 }
 
 // referencedDataFiles returns the distinct data files that this delta's

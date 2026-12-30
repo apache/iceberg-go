@@ -68,6 +68,7 @@ type producerImpl interface {
 // snapshot and each rebuild. Staged manifests are deleted only after a commit
 // lands, and a failed commit deletes only what its rebuilds wrote.
 type writtenManifests struct {
+	io           iceio.WriteFileIO
 	stagedList   string
 	staged       map[string]struct{}
 	unreferenced []string
@@ -100,6 +101,23 @@ func (w *writtenManifests) rebuild(referenced []string) {
 		}
 		w.rebuilt[path] = struct{}{}
 	}
+}
+
+// removeStaged deletes the manifests and manifest list of a snapshot that was
+// never staged on its transaction, so nothing can reference them.
+func (w *writtenManifests) removeStaged(ctx context.Context) error {
+	ctx = context.WithoutCancel(ctx)
+	var err error
+	for path := range w.staged {
+		if removeErr := w.io.Remove(ctx, path); removeErr != nil {
+			err = errors.Join(err, fmt.Errorf("remove unstaged manifest %s: %w", path, removeErr))
+		}
+	}
+	if removeErr := w.io.Remove(ctx, w.stagedList); removeErr != nil {
+		err = errors.Join(err, fmt.Errorf("remove unstaged manifest list %s: %w", w.stagedList, removeErr))
+	}
+
+	return err
 }
 
 // uncommitted returns the recorded manifests that the committed snapshot,
@@ -1777,6 +1795,7 @@ func (sp *snapshotProducer) commitManifests(ctx context.Context, newManifests, a
 	if err != nil {
 		return nil, nil, err
 	}
+	sp.written.io = sp.io
 	sp.written.stage(manifestListFilePath, sp.writtenPaths(newManifests), sp.writtenPaths(addedContent))
 
 	snapshot := Snapshot{

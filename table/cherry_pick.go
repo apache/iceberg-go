@@ -264,5 +264,5 @@ func (t *Transaction) CherryPickSnapshot(ctx context.Context, snapshotID int64, 
 		return err
 	}
 
-	return t.publishPlanning(base, planning, nil, nil)
+	return t.publishSnapshot(ctx, base, planning, nil, nil)
 }
