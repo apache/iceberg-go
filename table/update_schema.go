@@ -407,7 +407,9 @@ func (u *UpdateSchema) addColumn(path []string, fieldType iceberg.Type, doc stri
 	fullName := strings.Join(path, ".")
 
 	switch t := fieldType.(type) {
-	case iceberg.ListType, iceberg.MapType, iceberg.StructType, iceberg.VariantType, *iceberg.VariantType:
+	case iceberg.ListType, iceberg.MapType, iceberg.StructType,
+		iceberg.VariantType, *iceberg.VariantType,
+		iceberg.VectorType, *iceberg.VectorType:
 		if defaultValue != nil {
 			return fmt.Errorf("default values are not supported for %s", t)
 		}

@@ -302,6 +302,8 @@ func primitiveTypeValue(sourceType Type) Type {
 		return primitiveTypeValueOf(source)
 	case *GeographyType:
 		return primitiveTypeValueOf(source)
+	case *VectorType:
+		return primitiveTypeValueOf(source)
 	}
 
 	return sourceType
@@ -327,7 +329,7 @@ func (IdentityTransform) String() string { return "identity" }
 
 func (IdentityTransform) CanTransform(t Type) bool {
 	switch t.(type) {
-	case GeometryType, GeographyType, VariantType:
+	case GeometryType, GeographyType, VariantType, VectorType, *VectorType:
 		return false
 	}
 	_, ok := t.(PrimitiveType)

@@ -191,11 +191,12 @@ func ndvFields(schema *iceberg.Schema, columns []string) ([]iceberg.NestedField,
 // ndvSketchable reports whether values of typ can be hashed into a sketch.
 // Geometry and geography are primitive, but Iceberg defines no single-value
 // serialization for their values (only for their bounds), so there is no
-// encoding shared with other implementations to hash. Unknown columns hold
+// encoding shared with other implementations to hash. Vectors have no
+// single-value serialization or data-file support yet. Unknown columns hold
 // only nulls and are read as an Arrow Null array, so there is nothing to hash.
 func ndvSketchable(typ iceberg.Type) bool {
 	switch typ.(type) {
-	case iceberg.GeometryType, iceberg.GeographyType, iceberg.UnknownType:
+	case iceberg.GeometryType, iceberg.GeographyType, iceberg.UnknownType, iceberg.VectorType:
 		return false
 	case iceberg.PrimitiveType:
 		return true
