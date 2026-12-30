@@ -4415,7 +4415,7 @@ func (s *SqliteCatalogTestSuite) TestViewCatalogVersionAndOptions() {
 	s.ErrorIs(err, view.ErrInvalidViewMetadata)
 }
 
-func (s *SqliteCatalogTestSuite) TestCreateViewDefaultsCatalogWithoutMutatingVersion() {
+func (s *SqliteCatalogTestSuite) TestCreateViewLeavesDefaultCatalogUnset() {
 	ctx := context.Background()
 	cat := s.getCatalogSqlite()
 	identifier := table.Identifier{databaseName(), "view"}
@@ -4428,10 +4428,10 @@ func (s *SqliteCatalogTestSuite) TestCreateViewDefaultsCatalogWithoutMutatingVer
 	}
 	created, err := cat.CreateView(ctx, identifier, version, tableSchemaNested)
 	s.Require().NoError(err)
-	s.Equal(cat.Name(), created.CurrentVersion().DefaultCatalog)
+	s.Empty(created.CurrentVersion().DefaultCatalog)
 	s.Empty(version.DefaultCatalog)
 
 	loaded, err := cat.LoadView(ctx, identifier)
 	s.Require().NoError(err)
-	s.Equal(cat.Name(), loaded.CurrentVersion().DefaultCatalog)
+	s.Empty(loaded.CurrentVersion().DefaultCatalog)
 }

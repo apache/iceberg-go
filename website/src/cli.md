@@ -184,7 +184,7 @@ The following options are available:
 | `--sql` | SQL query defining the view (required) |
 | `--dialect` | SQL dialect of the view definition (required) |
 | `--default-namespace` | Default namespace for resolving references; defaults to the view's own namespace |
-| `--default-catalog` | Explicit default catalog for resolving references in the view SQL; unset by default for REST catalogs. SQL catalogs retain their existing behavior of defaulting to the configured catalog name. |
+| `--default-catalog` | Default catalog for resolving references in the view SQL. Unset by default, which per the view spec means the view's own catalog. Set it for Trino if the SQL has table names without a catalog. |
 | `--properties` | View properties as key=value pairs |
 | `--location-uri` | Location URI for the view |
 
@@ -201,6 +201,8 @@ iceberg list --views my_db
 ```sh
 iceberg describe view my_db.daily_events
 ```
+
+The `view` keyword is optional: `iceberg describe my_db.daily_events` also finds a view when no table or namespace has that name.
 
 **Drop a view**
 

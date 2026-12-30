@@ -191,7 +191,7 @@ func TestSQLViewUsesCatalogIOPropertiesWithIsolatedRegistry(t *testing.T) {
 	require.Equal(t, "persisted", loaded.Properties()["view-prop"])
 	require.NotContains(t, loaded.Properties(), "storage-secret")
 	require.Equal(t, version.Representations, loaded.Metadata().CurrentVersion().Representations)
-	require.Equal(t, "isolated", loaded.Metadata().CurrentVersion().DefaultCatalog)
+	require.Empty(t, loaded.Metadata().CurrentVersion().DefaultCatalog)
 	require.Empty(t, version.DefaultCatalog, "catalog defaults must not modify the caller's version")
 	updated, err := cat.UpdateView(t.Context(), ident, nil, []view.Update{
 		view.NewSetPropertiesUpdate(iceberg.Properties{"updated": "true"}),

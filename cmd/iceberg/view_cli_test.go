@@ -62,13 +62,14 @@ func TestViewCommandsThroughMain(t *testing.T) {
 	}
 
 	run("create", "namespace", "db")
+	run("create", "namespace", "other")
 
 	createOutput := run(
 		"create", "view", "db.v",
 		"--schema", `[{"id":1,"name":"id","required":false,"type":"int"}]`,
 		"--sql", "SELECT 1 AS id",
 		"--dialect", "spark",
-		"--default-namespace", "db",
+		"--default-namespace", "other",
 		"--default-catalog", "analytics",
 	)
 	assert.Contains(t, createOutput, "View db.v created successfully")
@@ -81,8 +82,10 @@ func TestViewCommandsThroughMain(t *testing.T) {
 	assert.Contains(t, describeOutput, "spark")
 	assert.Contains(t, describeOutput, "Default catalog")
 	assert.Contains(t, describeOutput, "analytics")
-	assert.Contains(t, describeOutput, "Default namespace")
-	assert.Contains(t, describeOutput, "db")
+	assert.Regexp(t, `Default namespace[^\n]*other`, describeOutput)
+
+	// describe without the "view" keyword falls back to views.
+	assert.Contains(t, run("describe", "db.v"), "SELECT 1 AS id")
 
 	dropOutput := run("drop", "view", "db.v")
 	assert.Contains(t, dropOutput, "View db.v dropped successfully")

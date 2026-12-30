@@ -1093,6 +1093,24 @@ func describe(ctx context.Context, output Output, cat catalog.Catalog, id string
 		}
 	}
 
+	if !isNS && !isTbl && entityType == "any" && len(ident) > 1 {
+		if views, ok := catalog.As[catalog.ViewCatalog](cat); ok {
+			v, err := views.LoadView(ctx, ident)
+			if err == nil {
+				output.DescribeView(v)
+
+				return
+			}
+
+			if !errors.Is(err, catalog.ErrNoSuchView) {
+				output.Error(err)
+				osExit(1)
+
+				return
+			}
+		}
+	}
+
 	if !isNS && !isTbl {
 		// Only reachable for "any" with a multi-part identifier, so the
 		// table lookup is the last one that failed.

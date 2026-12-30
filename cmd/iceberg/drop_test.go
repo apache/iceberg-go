@@ -329,6 +329,23 @@ func TestRunDropView(t *testing.T) {
 	assert.NoError(t, out.lastErr)
 }
 
+func TestRunDropViewUnsupportedCatalog(t *testing.T) {
+	cat := &mockCatalogForDrop{catalogType: catalog.Hadoop}
+	cmd := &DropCmd{
+		View: &DropViewCmd{Identifier: "db.v"},
+	}
+
+	var out errCapture
+	exitCode := captureExit(func() {
+		runDrop(context.Background(), &out, cat, cmd)
+	})
+
+	assert.Equal(t, 1, exitCode)
+	require.Error(t, out.lastErr)
+	assert.Contains(t, out.lastErr.Error(), "does not support view operations")
+	assert.False(t, cat.dropCalled)
+}
+
 func TestRunDropViewError(t *testing.T) {
 	expectedErr := errors.New("view drop failed")
 	cat := &mockViewCatalogForDrop{

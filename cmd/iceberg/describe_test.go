@@ -153,6 +153,25 @@ func TestRunDescribeView(t *testing.T) {
 	assert.NoError(t, out.lastErr)
 }
 
+func TestRunDescribeFallsBackToView(t *testing.T) {
+	loadedView := &view.View{}
+	cat := &mockViewCatalogForDescribe{
+		mockCatalogForDescribe: &mockCatalogForDescribe{
+			mockCatalogForDrop: mockCatalogForDrop{catalogType: catalog.SQL},
+			nsErr:              catalog.ErrNoSuchNamespace,
+			tblErr:             catalog.ErrNoSuchTable,
+		},
+		loadedView: loadedView,
+	}
+
+	var out describeViewOutput
+	runDescribe(context.Background(), &out, cat, &DescribeCmd{Identifier: "db.v"})
+
+	assert.True(t, cat.loadViewCalled)
+	assert.Same(t, loadedView, out.describedView)
+	assert.NoError(t, out.lastErr)
+}
+
 func TestRunDescribeViewError(t *testing.T) {
 	expectedErr := catalog.ErrNoSuchView
 
