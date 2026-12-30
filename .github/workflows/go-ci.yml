@@ -109,6 +109,15 @@ jobs:
         ref: a078c0f33d5beb828250c6b06ff6bab33eea7f55
         path: .iceberg-verification
         persist-credentials: false
+    - name: Check out single-value verification fixtures
+      id: single-value-verification-checkout
+      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.5'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: laskoviymishka/iceberg-verification
+        ref: c041ecda4438c0deb821d609b403b3bfa6db6fbf
+        path: .iceberg-verification-single-value
+        persist-credentials: false
     - name: Read iceberg-verification reference tables
       if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.5'
       env:
@@ -120,7 +129,9 @@ jobs:
       if: ${{ !cancelled() && steps.verification-checkout.outcome == 'success' }}
       env:
         ICEBERG_VERIFICATION_DIR: ${{ github.workspace }}/.iceberg-verification
-      run: go test -v -run '^TestVerification(Types|Schema|PartitionTransforms)$' .
+      run: |
+        go test -v -run '^TestVerification(Types|Schema|PartitionTransforms)$' .
+        ICEBERG_VERIFICATION_DIR="${{ github.workspace }}/.iceberg-verification-single-value" go test -v -run '^TestVerificationSingleValue$' .
     - name: Save Go module and build cache
       if: github.ref == 'refs/heads/main'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
