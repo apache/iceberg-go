@@ -23,6 +23,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"maps"
 	"math"
 	"slices"
 
@@ -93,10 +94,13 @@ func (s *IncrementalChangelogScan) ToNormalizedArrowRecords(ctx context.Context,
 	if opts.MaxBufferedRows == 0 {
 		opts.MaxBufferedRows = 1_000_000
 	}
-	outSchema, useLargeTypes, err := changelogArrowSchema(s.scan)
+	schemaInfo, err := changelogArrowSchema(s.scan)
 	if err != nil {
 		return nil, nil, err
 	}
+	outSchema := schemaInfo.schema
+	useLargeTypes := schemaInfo.useLargeTypes
+	useNarrowDecimals := schemaInfo.useNarrowDecimals
 	requested, err := s.scan.Projection()
 	if err != nil {
 		return nil, nil, err
@@ -112,6 +116,12 @@ func (s *IncrementalChangelogScan) ToNormalizedArrowRecords(ctx context.Context,
 	readScan.selectedFields = []string{"*"}
 	readScan.rowFilter = iceberg.AlwaysTrue{}
 	readScan.limit = -1
+	if useNarrowDecimals {
+		// Keep the intermediate read on Decimal128 so the post-normalization row
+		// filter below matches Iceberg decimal types; only projectNormalizedChangelog narrows.
+		readScan.options = maps.Clone(s.scan.options)
+		delete(readScan.options, ScanOptionArrowUseNarrowDecimals)
+	}
 	_, rowID := requested.FindFieldByID(iceberg.RowIDFieldID)
 	_, sequence := requested.FindFieldByID(iceberg.LastUpdatedSequenceNumberFieldID)
 	readScan.includeRowLineage = rowID || sequence
@@ -121,7 +131,7 @@ func (s *IncrementalChangelogScan) ToNormalizedArrowRecords(ctx context.Context,
 	if err != nil {
 		return nil, nil, err
 	}
-	_, _, err = changelogArrowSchema(&readScan)
+	_, err = changelogArrowSchema(&readScan)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -216,6 +226,7 @@ func (s *IncrementalChangelogScan) ToNormalizedArrowRecords(ctx context.Context,
 					}
 					out, err := projectNormalizedChangelog(ctx, rec, outSchema, requested, fullProjection, SchemaOptions{
 						UseLargeTypes:      useLargeTypes,
+						UseNarrowDecimals:  useNarrowDecimals,
 						FormatVersion:      version,
 						TableProperties:    props,
 						dictionaryFieldIDs: dictionaryFieldIDs,

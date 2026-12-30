@@ -42,6 +42,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/compute"
+	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/apache/iceberg-go"
@@ -936,6 +937,333 @@ func (t *TableWritingTestSuite) TestScanWithOptionsAliasing() {
 	defer result.Release()
 
 	t.True(t.arrSchema.Equal(result.Schema()))
+}
+
+func (t *TableWritingTestSuite) TestNarrowDecimalAppendAndScan() {
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "d7", Type: iceberg.MustDecimalTypeOf(7, 2)},
+		iceberg.NestedField{ID: 2, Name: "d15", Type: iceberg.MustDecimalTypeOf(15, 2)},
+		iceberg.NestedField{ID: 3, Name: "d20", Type: iceberg.MustDecimalTypeOf(20, 2)},
+	)
+	narrowSchema, err := table.SchemaToArrowSchemaWithOptions(sc, table.ArrowSchemaOptions{
+		UseNarrowDecimals: true,
+	})
+	t.Require().NoError(err)
+	t.Equal(arrow.DECIMAL32, narrowSchema.Field(0).Type.ID())
+	t.Equal(arrow.DECIMAL64, narrowSchema.Field(1).Type.ID())
+	t.Equal(arrow.DECIMAL128, narrowSchema.Field(2).Type.ID())
+
+	partSpec := iceberg.NewPartitionSpec(
+		iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "d7_id", Transform: iceberg.IdentityTransform{}},
+	)
+
+	for _, tc := range []struct {
+		name string
+		spec iceberg.PartitionSpec
+	}{
+		{"unpartitioned", *iceberg.UnpartitionedSpec},
+		{"partitioned", partSpec},
+	} {
+		t.Run(tc.name, func() {
+			ident := table.Identifier{"default", "test_narrow_decimal_" + tc.name + "_v" + strconv.Itoa(t.formatVersion)}
+			tbl := t.createTable(ident, t.formatVersion, tc.spec, sc)
+
+			rec, _, err := array.RecordFromJSON(memory.DefaultAllocator, narrowSchema, strings.NewReader(`[
+				{"d7": "-12.34", "d15": "1234567890.12", "d20": "123456789012345.67"},
+				{"d7": "56.78", "d15": "-9876543210.34", "d20": null}
+			]`))
+			t.Require().NoError(err)
+			defer rec.Release()
+
+			inTbl := array.NewTableFromRecords(narrowSchema, []arrow.RecordBatch{rec})
+			defer inTbl.Release()
+
+			tx := tbl.NewTransaction()
+			t.Require().NoError(tx.AppendTable(t.ctx, inTbl, 100, nil))
+			tbl, err = tx.Commit(t.ctx)
+			t.Require().NoError(err)
+
+			defTbl, err := tbl.Scan().ToArrowTable(t.ctx)
+			t.Require().NoError(err)
+			defer defTbl.Release()
+			t.EqualValues(2, defTbl.NumRows())
+			for i := range 3 {
+				t.Equal(arrow.DECIMAL128, defTbl.Schema().Field(i).Type.ID(), "default col %d", i)
+			}
+			t.Equal([]string{"-12.34", "56.78"}, tableColumnStrings(defTbl, 0))
+			t.Equal([]string{"1234567890.12", "-9876543210.34"}, tableColumnStrings(defTbl, 1))
+			t.Equal([]string{"123456789012345.67", "<null>"}, tableColumnStrings(defTbl, 2))
+
+			narrowScan, err := tbl.Scan(table.WithOptions(iceberg.Properties{
+				table.ScanOptionArrowUseNarrowDecimals: "true",
+			})).ToArrowTable(t.ctx)
+			t.Require().NoError(err)
+			defer narrowScan.Release()
+			t.EqualValues(2, narrowScan.NumRows())
+			t.Equal(arrow.DECIMAL32, narrowScan.Schema().Field(0).Type.ID())
+			t.Equal(arrow.DECIMAL64, narrowScan.Schema().Field(1).Type.ID())
+			t.Equal(arrow.DECIMAL128, narrowScan.Schema().Field(2).Type.ID())
+			t.Equal([]string{"-12.34", "56.78"}, tableColumnStrings(narrowScan, 0))
+			t.Equal([]string{"1234567890.12", "-9876543210.34"}, tableColumnStrings(narrowScan, 1))
+			t.Equal([]string{"123456789012345.67", "<null>"}, tableColumnStrings(narrowScan, 2))
+
+			filteredScan, err := tbl.Scan(
+				table.WithRowFilter(iceberg.GreaterThan(iceberg.Reference("d7"), iceberg.Decimal{Val: decimal128.FromI64(0), Scale: 2})),
+				table.WithOptions(iceberg.Properties{
+					table.ScanOptionArrowUseNarrowDecimals: "true",
+				}),
+			).ToArrowTable(t.ctx)
+			t.Require().NoError(err)
+			defer filteredScan.Release()
+			t.EqualValues(1, filteredScan.NumRows())
+			t.Equal(arrow.DECIMAL32, filteredScan.Schema().Field(0).Type.ID())
+			t.Equal([]string{"56.78"}, tableColumnStrings(filteredScan, 0))
+			t.Equal([]string{"-9876543210.34"}, tableColumnStrings(filteredScan, 1))
+			t.Equal([]string{"<null>"}, tableColumnStrings(filteredScan, 2))
+		})
+	}
+}
+
+func tableColumnStrings(tbl arrow.Table, colIdx int) []string {
+	col := tbl.Column(colIdx)
+	var out []string
+	for _, chunk := range col.Data().Chunks() {
+		for i := range chunk.Len() {
+			if chunk.IsNull(i) {
+				out = append(out, "<null>")
+			} else {
+				out = append(out, chunk.ValueStr(i))
+			}
+		}
+	}
+
+	return out
+}
+
+func (t *TableWritingTestSuite) TestNarrowDecimalScanFilterWithEqualityDelete() {
+	if t.formatVersion < 2 {
+		t.T().Skip("equality deletes require format version >= 2")
+	}
+
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "d", Type: iceberg.MustDecimalTypeOf(7, 2), Required: true},
+	)
+	ident := table.Identifier{"default", "test_narrow_decimal_eq_delete_v" + strconv.Itoa(t.formatVersion)}
+	tbl := t.createTable(ident, t.formatVersion, *iceberg.UnpartitionedSpec, sc)
+
+	arrSchema, err := table.SchemaToArrowSchema(sc, nil, false, false)
+	t.Require().NoError(err)
+	rec, _, err := array.RecordFromJSON(memory.DefaultAllocator, arrSchema, strings.NewReader(`[
+		{"id": 1, "d": "1.00"},
+		{"id": 2, "d": "3.00"},
+		{"id": 3, "d": "5.00"}
+	]`))
+	t.Require().NoError(err)
+	defer rec.Release()
+	inTbl := array.NewTableFromRecords(arrSchema, []arrow.RecordBatch{rec})
+	defer inTbl.Release()
+
+	tx := tbl.NewTransaction()
+	t.Require().NoError(tx.AppendTable(t.ctx, inTbl, 100, nil))
+	tbl, err = tx.Commit(t.ctx)
+	t.Require().NoError(err)
+
+	// Add a column that does not exist in the written data file, then commit an
+	// equality delete keyed on that column.
+	tx = tbl.NewTransaction()
+	t.Require().NoError(tx.UpdateSchema(true, false).
+		AddColumn([]string{"tag"}, iceberg.PrimitiveTypes.String, "", false, nil).
+		Commit())
+	tbl, err = tx.Commit(t.ctx)
+	t.Require().NoError(err)
+
+	delSchema, err := table.SchemaToArrowSchema(iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 3, Name: "tag", Type: iceberg.PrimitiveTypes.String, Required: false},
+	), nil, false, false)
+	t.Require().NoError(err)
+	delRec, _, err := array.RecordFromJSON(memory.DefaultAllocator, delSchema, strings.NewReader(`[{"tag": "drop"}]`))
+	t.Require().NoError(err)
+	defer delRec.Release()
+
+	tx = tbl.NewTransaction()
+	t.Require().NoError(tx.CommitEqualityDeletes(t.ctx, []int{3}, func(yield func(arrow.RecordBatch, error) bool) {
+		yield(delRec, nil)
+	}, nil))
+	tbl, err = tx.Commit(t.ctx)
+	t.Require().NoError(err)
+
+	res, err := tbl.Scan(
+		table.WithRowFilter(iceberg.GreaterThan(iceberg.Reference("d"), iceberg.Decimal{Val: decimal128.FromI64(200), Scale: 2})),
+		table.WithOptions(iceberg.Properties{
+			table.ScanOptionArrowUseNarrowDecimals: "true",
+		}),
+	).ToArrowTable(t.ctx)
+	t.Require().NoError(err)
+	defer res.Release()
+
+	t.EqualValues(2, res.NumRows())
+	t.Equal(arrow.DECIMAL32, res.Schema().Field(1).Type.ID())
+	t.Equal([]string{"3", "5"}, tableColumnStrings(res, 1))
+}
+
+func (t *TableWritingTestSuite) TestNarrowDecimalScanFilterWithNestedInitialDefault() {
+	if t.formatVersion < 3 {
+		t.T().Skip("non-null initial defaults require format version >= 3")
+	}
+
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "amt", Type: iceberg.MustDecimalTypeOf(7, 2), Required: true},
+		iceberg.NestedField{
+			ID:   2,
+			Name: "loc",
+			Type: iceberg.NewStructType(
+				iceberg.NestedField{ID: 3, Name: "city", Type: iceberg.PrimitiveTypes.String, Required: false},
+			),
+			Required: false,
+		},
+	)
+	ident := table.Identifier{"default", "test_narrow_decimal_nested_default_v" + strconv.Itoa(t.formatVersion)}
+	tbl := t.createTable(ident, t.formatVersion, *iceberg.UnpartitionedSpec, sc)
+
+	arrSchema, err := table.SchemaToArrowSchema(sc, nil, false, false)
+	t.Require().NoError(err)
+	rec, _, err := array.RecordFromJSON(memory.DefaultAllocator, arrSchema, strings.NewReader(`[
+		{"amt": "1.50", "loc": {"city": "Berlin"}},
+		{"amt": "3.50", "loc": {"city": "Munich"}}
+	]`))
+	t.Require().NoError(err)
+	defer rec.Release()
+	inTbl := array.NewTableFromRecords(arrSchema, []arrow.RecordBatch{rec})
+	defer inTbl.Release()
+
+	tx := tbl.NewTransaction()
+	t.Require().NoError(tx.AppendTable(t.ctx, inTbl, 100, nil))
+	tbl, err = tx.Commit(t.ctx)
+	t.Require().NoError(err)
+
+	tx = tbl.NewTransaction()
+	t.Require().NoError(tx.UpdateSchema(true, false).
+		AddColumn([]string{"loc", "country"}, iceberg.PrimitiveTypes.String, "", false, iceberg.StringLiteral("DE")).
+		Commit())
+	tbl, err = tx.Commit(t.ctx)
+	t.Require().NoError(err)
+
+	filter := iceberg.NewAnd(
+		iceberg.EqualTo(iceberg.Reference("loc.country"), "DE"),
+		iceberg.GreaterThan(iceberg.Reference("amt"), iceberg.Decimal{Val: decimal128.FromI64(200), Scale: 2}),
+	)
+	res, err := tbl.Scan(
+		table.WithRowFilter(filter),
+		table.WithOptions(iceberg.Properties{
+			table.ScanOptionArrowUseNarrowDecimals: "true",
+		}),
+	).ToArrowTable(t.ctx)
+	t.Require().NoError(err)
+	defer res.Release()
+
+	t.EqualValues(1, res.NumRows())
+	t.Equal(arrow.DECIMAL32, res.Schema().Field(0).Type.ID())
+	t.Equal([]string{"3.5"}, tableColumnStrings(res, 0))
+}
+
+func (t *TableWritingTestSuite) TestNarrowDecimalChangelog() {
+	sc := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "d7", Type: iceberg.MustDecimalTypeOf(7, 2), Required: true},
+		iceberg.NestedField{ID: 2, Name: "d15", Type: iceberg.MustDecimalTypeOf(15, 2), Required: true},
+		iceberg.NestedField{ID: 3, Name: "d20", Type: iceberg.MustDecimalTypeOf(20, 2), Required: false},
+	)
+	ident := table.Identifier{"default", "test_narrow_decimal_changelog_v" + strconv.Itoa(t.formatVersion)}
+	tbl := t.createTable(ident, t.formatVersion, *iceberg.UnpartitionedSpec, sc)
+
+	arrSchema, err := table.SchemaToArrowSchema(sc, nil, false, false)
+	t.Require().NoError(err)
+	rec, _, err := array.RecordFromJSON(memory.DefaultAllocator, arrSchema, strings.NewReader(`[
+		{"d7": "-12.34", "d15": "1234567890.12", "d20": "123456789012345.67"},
+		{"d7": "56.78", "d15": "-9876543210.34", "d20": null}
+	]`))
+	t.Require().NoError(err)
+	defer rec.Release()
+	inTbl := array.NewTableFromRecords(arrSchema, []arrow.RecordBatch{rec})
+	defer inTbl.Release()
+
+	tx := tbl.NewTransaction()
+	t.Require().NoError(tx.AppendTable(t.ctx, inTbl, 100, nil))
+	tbl, err = tx.Commit(t.ctx)
+	t.Require().NoError(err)
+
+	opts := table.WithOptions(iceberg.Properties{
+		table.ScanOptionArrowUseNarrowDecimals: "true",
+	})
+
+	rawSchema, rawRecords, err := tbl.NewIncrementalChangelogScan(opts).ToArrowRecords(t.ctx)
+	t.Require().NoError(err)
+	t.Equal(arrow.DECIMAL32, rawSchema.Field(0).Type.ID())
+	t.Equal(arrow.DECIMAL64, rawSchema.Field(1).Type.ID())
+	t.Equal(arrow.DECIMAL128, rawSchema.Field(2).Type.ID())
+
+	var rawBatches []arrow.RecordBatch
+	for batch, err := range rawRecords {
+		t.Require().NoError(err)
+		rawBatches = append(rawBatches, batch)
+	}
+	rawTbl := array.NewTableFromRecords(rawSchema, rawBatches)
+	for _, b := range rawBatches {
+		b.Release()
+	}
+	defer rawTbl.Release()
+	t.EqualValues(2, rawTbl.NumRows())
+	t.Equal([]string{"-12.34", "56.78"}, tableColumnStrings(rawTbl, 0))
+	t.Equal([]string{"1234567890.12", "-9876543210.34"}, tableColumnStrings(rawTbl, 1))
+	t.Equal([]string{"123456789012345.67", "<null>"}, tableColumnStrings(rawTbl, 2))
+
+	normSchema, normRecords, err := tbl.NewIncrementalChangelogScan(opts).ToNormalizedArrowRecords(
+		t.ctx,
+		table.ChangelogNormalizationOptions{},
+	)
+	t.Require().NoError(err)
+	t.Equal(arrow.DECIMAL32, normSchema.Field(0).Type.ID())
+	t.Equal(arrow.DECIMAL64, normSchema.Field(1).Type.ID())
+	t.Equal(arrow.DECIMAL128, normSchema.Field(2).Type.ID())
+
+	var normBatches []arrow.RecordBatch
+	for batch, err := range normRecords {
+		t.Require().NoError(err)
+		normBatches = append(normBatches, batch)
+	}
+	normTbl := array.NewTableFromRecords(normSchema, normBatches)
+	for _, b := range normBatches {
+		b.Release()
+	}
+	defer normTbl.Release()
+	t.EqualValues(2, normTbl.NumRows())
+	t.Equal([]string{"-12.34", "56.78"}, tableColumnStrings(normTbl, 0))
+	t.Equal([]string{"1234567890.12", "-9876543210.34"}, tableColumnStrings(normTbl, 1))
+	t.Equal([]string{"123456789012345.67", "<null>"}, tableColumnStrings(normTbl, 2))
+
+	filteredSchema, filteredRecords, err := tbl.NewIncrementalChangelogScan(
+		opts,
+		table.WithRowFilter(iceberg.GreaterThan(iceberg.Reference("d7"), "0.00")),
+	).ToNormalizedArrowRecords(t.ctx, table.ChangelogNormalizationOptions{})
+	t.Require().NoError(err)
+	t.Equal(arrow.DECIMAL32, filteredSchema.Field(0).Type.ID())
+	t.Equal(arrow.DECIMAL64, filteredSchema.Field(1).Type.ID())
+	t.Equal(arrow.DECIMAL128, filteredSchema.Field(2).Type.ID())
+
+	var filteredBatches []arrow.RecordBatch
+	for batch, err := range filteredRecords {
+		t.Require().NoError(err)
+		filteredBatches = append(filteredBatches, batch)
+	}
+	filteredTbl := array.NewTableFromRecords(filteredSchema, filteredBatches)
+	for _, b := range filteredBatches {
+		b.Release()
+	}
+	defer filteredTbl.Release()
+	t.EqualValues(1, filteredTbl.NumRows())
+	t.Equal([]string{"56.78"}, tableColumnStrings(filteredTbl, 0))
+	t.Equal([]string{"-9876543210.34"}, tableColumnStrings(filteredTbl, 1))
+	t.Equal([]string{"<null>"}, tableColumnStrings(filteredTbl, 2))
 }
 
 func (t *TableWritingTestSuite) TestAddFilesValidUpcast() {

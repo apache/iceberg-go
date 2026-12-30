@@ -36,6 +36,7 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/arrow-go/v18/arrow/bitutil"
 	"github.com/apache/arrow-go/v18/arrow/compute"
+	"github.com/apache/arrow-go/v18/arrow/decimal"
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/arrow-go/v18/arrow/memory"
@@ -624,6 +625,7 @@ type convertToArrow struct {
 	metadata           map[string]string
 	includeFieldIDs    bool
 	useLargeTypes      bool
+	useNarrowDecimals  bool
 	tableProperties    iceberg.Properties
 	dictionaryFieldIDs set[int]
 }
@@ -695,9 +697,17 @@ func (c convertToArrow) VisitFixed(f iceberg.FixedType) arrow.Field {
 }
 
 func (c convertToArrow) VisitDecimal(d iceberg.DecimalType) arrow.Field {
-	return arrow.Field{Type: &arrow.Decimal128Type{
-		Precision: int32(d.Precision()), Scale: int32(d.Scale()),
-	}}
+	p, s := int32(d.Precision()), int32(d.Scale())
+	if c.useNarrowDecimals {
+		if p <= 9 {
+			return arrow.Field{Type: &arrow.Decimal32Type{Precision: p, Scale: s}}
+		}
+		if p <= 18 {
+			return arrow.Field{Type: &arrow.Decimal64Type{Precision: p, Scale: s}}
+		}
+	}
+
+	return arrow.Field{Type: &arrow.Decimal128Type{Precision: p, Scale: s}}
 }
 
 func (c convertToArrow) VisitBoolean() arrow.Field {
@@ -820,10 +830,11 @@ var _ iceberg.SchemaVisitorPerPrimitiveType[arrow.Field] = convertToArrow{}
 
 // ArrowSchemaOptions controls conversion from an Iceberg schema or type to Arrow.
 type ArrowSchemaOptions struct {
-	Metadata        map[string]string
-	IncludeFieldIDs bool
-	UseLargeTypes   bool
-	TableProperties iceberg.Properties
+	Metadata          map[string]string
+	IncludeFieldIDs   bool
+	UseLargeTypes     bool
+	UseNarrowDecimals bool
+	TableProperties   iceberg.Properties
 
 	dictionaryFieldIDs set[int]
 }
@@ -848,6 +859,7 @@ func SchemaToArrowSchemaWithOptions(sc *iceberg.Schema, opts ArrowSchemaOptions)
 		metadata:           opts.Metadata,
 		includeFieldIDs:    opts.IncludeFieldIDs,
 		useLargeTypes:      opts.UseLargeTypes,
+		useNarrowDecimals:  opts.UseNarrowDecimals,
 		tableProperties:    opts.TableProperties,
 		dictionaryFieldIDs: opts.dictionaryFieldIDs,
 	})
@@ -876,6 +888,7 @@ func TypeToArrowTypeWithOptions(t iceberg.Type, opts ArrowSchemaOptions) (arrow.
 		convertToArrow{
 			includeFieldIDs:    opts.IncludeFieldIDs,
 			useLargeTypes:      opts.UseLargeTypes,
+			useNarrowDecimals:  opts.UseNarrowDecimals,
 			tableProperties:    opts.TableProperties,
 			dictionaryFieldIDs: opts.dictionaryFieldIDs,
 		})
@@ -1025,18 +1038,27 @@ func defaultToScalar(v any, t iceberg.Type, dt arrow.DataType) scalar.Scalar {
 		}
 		panic(fmt.Errorf("write-default uuid: unsupported value type %T (%v)", v, v))
 	case iceberg.DecimalType:
+		var val128 decimal128.Num
 		switch val := v.(type) {
 		case iceberg.Decimal:
-			return scalar.NewDecimal128Scalar(val.Val, dt)
+			val128 = val.Val
 		case string:
 			n, err := decimal128.FromString(val, int32(typ.Precision()), int32(typ.Scale()))
 			if err != nil {
 				panic(fmt.Errorf("write-default decimal(p=%d, s=%d): cannot parse string %q: %w", typ.Precision(), typ.Scale(), val, err))
 			}
-
-			return scalar.NewDecimal128Scalar(n, dt)
+			val128 = n
+		default:
+			panic(fmt.Errorf("write-default decimal: unsupported value type %T (%v)", v, v))
 		}
-		panic(fmt.Errorf("write-default decimal: unsupported value type %T (%v)", v, v))
+		switch dt.(type) {
+		case *arrow.Decimal32Type:
+			return scalar.NewDecimal32Scalar(decimal.Decimal32(int64(val128.LowBits())), dt)
+		case *arrow.Decimal64Type:
+			return scalar.NewDecimal64Scalar(decimal.Decimal64(int64(val128.LowBits())), dt)
+		default:
+			return scalar.NewDecimal128Scalar(val128, dt)
+		}
 	case iceberg.BinaryType, iceberg.FixedType:
 		switch val := v.(type) {
 		case []byte:
@@ -1111,6 +1133,7 @@ type arrowProjectionVisitor struct {
 	includeFieldIDs      bool
 	downcastNsTimestamp  bool
 	useLargeTypes        bool
+	useNarrowDecimals    bool
 	useWriteDefault      bool
 	allowMissingRequired bool
 	dictionaryFieldIDs   set[int]
@@ -1124,6 +1147,7 @@ func (a *arrowProjectionVisitor) typeToArrowType(t iceberg.Type) arrow.DataType 
 	return retOrPanic(TypeToArrowTypeWithOptions(t, ArrowSchemaOptions{
 		IncludeFieldIDs:    a.includeFieldIDs,
 		UseLargeTypes:      a.useLargeTypes,
+		UseNarrowDecimals:  a.useNarrowDecimals,
 		TableProperties:    a.tableProperties,
 		dictionaryFieldIDs: a.dictionaryFieldIDs,
 	}))
@@ -1560,6 +1584,7 @@ type SchemaOptions struct {
 	FormatVersion        int
 	IncludeFieldIDs      bool
 	UseLargeTypes        bool
+	UseNarrowDecimals    bool
 	UseWriteDefault      bool
 	AllowMissingRequired bool
 	TableProperties      iceberg.Properties
@@ -1605,6 +1630,7 @@ func projectToRequestedSchema(ctx context.Context, requested, fileSchema *iceber
 			includeFieldIDs:      opts.IncludeFieldIDs,
 			downcastNsTimestamp:  opts.DowncastTimestamp,
 			useLargeTypes:        opts.UseLargeTypes,
+			useNarrowDecimals:    opts.UseNarrowDecimals,
 			useWriteDefault:      opts.UseWriteDefault,
 			allowMissingRequired: opts.AllowMissingRequired,
 			dictionaryFieldIDs:   opts.dictionaryFieldIDs,
