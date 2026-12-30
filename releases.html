@@ -380,6 +380,9 @@
 <li>
 <p><strong>Copy-on-write deletes that rewrite files commit an <code>overwrite</code> snapshot.</strong> A copy-on-write <code>Delete</code> that writes the kept rows of a data file into a new file now commits a snapshot with the operation <code>overwrite</code> instead of <code>delete</code>, as Java does. This includes every such delete on v1 tables, which always use copy-on-write. A delete that only drops whole files and every merge-on-read delete still commit <code>delete</code>. The new operation shows in <code>iceberg snapshots</code>, the inspect snapshots table and <code>CommitReport</code>. A Spark streaming read of the table that sets only <code>streaming-skip-delete-snapshots</code> now stops at these snapshots. Set <code>streaming-skip-overwrite-snapshots</code> too, as for copy-on-write deletes written by Java.</p>
 </li>
+<li>
+<p><strong>An Avro data file with an invalid decimal type fails with <code>ErrInvalidSchema</code>.</strong> Reading an Avro data file whose schema declares a decimal wider than 38 digits, the maximum in the Iceberg spec, returned an error that matched <code>ErrNotImplemented</code>. It now matches <code>ErrInvalidSchema</code>, like the UUID and fixed-size checks in that reader.</p>
+</li>
 </ul>
 <h3 id="v080-compatibility-notes"><a class="header" href="#v080-compatibility-notes">v0.8.0 compatibility notes</a></h3>
 <ul>
