@@ -1237,7 +1237,9 @@ func planExpiration(meta *MetadataBuilder, cfg expireSnapshotsCfg, nowMs int64) 
 	// Only add the update if there are actually snapshots to delete
 	if len(snapsToDelete) > 0 {
 		removal := NewRemoveSnapshotsUpdate(snapsToDelete, cfg.postCommit)
-		removal.expired = captureExpired(snapsToDelete, lookup, slices.Values(meta.statisticsList), slices.Values(meta.partitionStatsList))
+		if cfg.postCommit {
+			removal.expired = captureExpired(snapsToDelete, lookup, slices.Values(meta.statisticsList), slices.Values(meta.partitionStatsList))
+		}
 		updates = append(updates, removal)
 	}
 
