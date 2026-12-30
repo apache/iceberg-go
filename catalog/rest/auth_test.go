@@ -320,6 +320,11 @@ func TestOauthError_Error(t *testing.T) {
 			want: "invalid_client: Client revoked. (https://example.com/e)",
 		},
 		{
+			name: "code and uri",
+			err:  oauthError{code: "invalid_client", uri: "https://example.com/e"},
+			want: "invalid_client (https://example.com/e)",
+		},
+		{
 			name: "description without code",
 			err:  oauthError{desc: "Client revoked."},
 			want: ErrOAuthError.Error() + ": Client revoked.",
