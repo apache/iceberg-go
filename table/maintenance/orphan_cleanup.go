@@ -348,6 +348,9 @@ func rejectPlanOption(cfg *orphanCleanupConfig, name string) {
 // table, or load it with [table.FullSnapshotHistoryLoader]'s
 // LoadTableWithFullSnapshotHistory. Refresh keeps such a load complete, so
 // cleanup works even when a server override forces refs mode.
+// Files under a path segment starting with "_" or "." (for example
+// _delta_log or .hoodie) are never treated as orphans, except directories
+// named after a partition field.
 func DeleteOrphanFiles(ctx context.Context, tbl *table.Table, opts ...OrphanCleanupOption) (OrphanCleanupResult, error) {
 	cfg := newOrphanCleanupConfig(opts...)
 	if cfg.validationErr != nil {
@@ -496,6 +499,9 @@ func planOrphanFiles(ctx context.Context, tbl *table.Table, cfg *orphanCleanupCo
 	if scanLocation == "" {
 		return OrphanCleanupPlan{}, fmt.Errorf("%w: orphan cleanup requires a table location or WithCleanupLocation", table.ErrInvalidOperation)
 	}
+	// Downstream normalization resolves bare-key locations against the effective
+	// cleanup root, so keep cfg in sync with the location this plan will walk.
+	cfg.location = scanLocation
 
 	fs, err := tbl.FS(ctx)
 	if err != nil {
@@ -507,6 +513,7 @@ func planOrphanFiles(ctx context.Context, tbl *table.Table, cfg *orphanCleanupCo
 	var referencedFiles map[string]bool
 	var scannedFiles []scannedFile
 	cutoff := time.Now().Add(-cfg.olderThan)
+	partitionNames := partitionFieldNames(tbl)
 
 	g, gctx := errgroup.WithContext(ctx)
 	g.Go(func() error {
@@ -522,6 +529,9 @@ func planOrphanFiles(ctx context.Context, tbl *table.Table, cfg *orphanCleanupCo
 				return gctx.Err()
 			}
 			if info.IsDir() || !info.ModTime().Before(cutoff) {
+				return nil
+			}
+			if isHiddenPath(path, scanLocation, partitionNames) {
 				return nil
 			}
 			scannedFiles = append(scannedFiles, scannedFile{path: path, size: info.Size()})
@@ -824,6 +834,108 @@ func (b *referencePathBatch) flush() {
 	b.paths = b.paths[:0]
 }
 
+// partitionFieldNames returns the names of all partition fields across every
+// partition spec of the table.
+func partitionFieldNames(tbl *table.Table) map[string]struct{} {
+	names := make(map[string]struct{})
+	for _, spec := range tbl.Metadata().PartitionSpecs() {
+		for _, field := range spec.Fields() {
+			names[field.Name] = struct{}{}
+		}
+	}
+
+	return names
+}
+
+// isHiddenPath reports whether path, relative to root, has a segment that
+// starts with "_" or ".". Such files belong to other tools (for example
+// _delta_log or .hoodie) and are never treated as orphans. A directory
+// named after a partition field, such as "_part=1" or ".x=1", is not hidden.
+// This matches Java's PartitionAwareHiddenPathFilter.
+func isHiddenPath(path, root string, partitionNames map[string]struct{}) bool {
+	rel := relativeToRoot(path, root)
+	segments := strings.Split(rel, "/")
+	for i, segment := range segments {
+		if segment == "" {
+			continue
+		}
+		if i < len(segments)-1 {
+			if name, _, found := strings.Cut(segment, "="); found {
+				if _, ok := partitionNames[name]; ok {
+					continue
+				}
+			}
+		}
+		if strings.HasPrefix(segment, ".") || strings.HasPrefix(segment, "_") {
+			return true
+		}
+	}
+
+	return false
+}
+
+// relativeToRoot returns path relative to root, comparing only the URL path
+// so that differing schemes or authorities for the same location still match.
+func relativeToRoot(path, root string) string {
+	pathPart := urlPath(path)
+	rootPart := strings.TrimSuffix(urlRootPath(root), "/")
+	if rootPart != "" && strings.HasPrefix(pathPart, rootPart+"/") {
+		return strings.TrimPrefix(pathPart, rootPart+"/")
+	}
+	// A bare-key location ("bucket/_wh/tbl") keeps the bucket in the root,
+	// while the object walker yields keys without it (see blobfs
+	// DefaultObjectLocationExtractor). Drop that leading segment and retry,
+	// otherwise nothing prefix-matches and every file looks hidden.
+	if !strings.Contains(root, "://") && !strings.HasPrefix(root, "file:/") {
+		if _, rest, found := strings.Cut(rootPart, "/"); found && rest != "" &&
+			strings.HasPrefix(pathPart, rest+"/") {
+			return strings.TrimPrefix(pathPart, rest+"/")
+		}
+	}
+
+	return strings.TrimPrefix(pathPart, "/")
+}
+
+// urlPath returns the path of raw without its scheme and authority. It also
+// accepts Hadoop-style "file:/path" locations, turns Windows separators into
+// slashes, and collapses repeated slashes and cleans the result, so it matches
+// the cleaned paths that LocalFS yields while walking (see io/local.go
+// localPath).
+//
+// It deliberately does not unescape: object stores keep keys raw, so decoding
+// them here would turn a key like "data/%5Ffoo.parquet" into "_foo.parquet"
+// and hide a file that is not hidden. Roots go through urlRootPath instead.
+func urlPath(raw string) string {
+	raw = strings.ReplaceAll(raw, `\`, "/")
+	switch {
+	case strings.Contains(raw, "://"):
+		_, rest, _ := strings.Cut(raw, "://")
+		if _, p, ok := strings.Cut(rest, "/"); ok {
+			raw = "/" + p
+		} else {
+			return ""
+		}
+	case strings.HasPrefix(raw, "file:/"):
+		raw = strings.TrimPrefix(raw, "file:")
+	}
+	for strings.Contains(raw, "//") {
+		raw = strings.ReplaceAll(raw, "//", "/")
+	}
+
+	return pathpkg.Clean(raw)
+}
+
+// urlRootPath is urlPath for a cleanup root. LocalFS walks the decoded path
+// (see io/local.go localPath), so the root is unescaped to match it.
+func urlRootPath(raw string) string {
+	cleaned := urlPath(raw)
+	if unescaped, err := url.PathUnescape(cleaned); err == nil {
+		return unescaped
+	}
+
+	return cleaned
+}
+
 func walkDirectory(ctx context.Context, fsys io.IO, root string, fn func(path string, info stdfs.FileInfo) error) error {
 	if listable, ok := fsys.(io.ListableIO); ok {
 		return listable.WalkDir(ctx, root, func(path string, d stdfs.DirEntry, err error) error {
@@ -1121,7 +1233,43 @@ func normalizeFilePathWithConfig(path string, cfg *orphanCleanupConfig) string {
 	return normalizeNonURLPath(path)
 }
 
+// bareKeyBucketPrefix returns the leading "bucket/" segment of a bare-key
+// location ("my-bucket/_wh/tbl"), or "" when the location is not one: URL,
+// file: and absolute or relative local paths all address files directly.
+func bareKeyBucketPrefix(location string) string {
+	if location == "" || strings.Contains(location, "://") ||
+		strings.HasPrefix(strings.ToLower(location), "file:") {
+		return ""
+	}
+	cleaned := urlPath(location)
+	if cleaned == "" || strings.HasPrefix(cleaned, "/") || strings.HasPrefix(cleaned, ".") {
+		return ""
+	}
+	if bucket, _, found := strings.Cut(cleaned, "/"); found {
+		return bucket + "/"
+	}
+
+	return ""
+}
+
 func normalizedFilePathAliases(path string, cfg *orphanCleanupConfig) []string {
+	aliases := normalizedFilePathAliasesInner(path, cfg)
+	// A bare-key location keeps the bucket in every reference, while the
+	// object walker yields keys without it. Add the bucket-prefixed form so a
+	// walked key still matches the reference that owns it; without it every
+	// referenced file under such a location looks like an orphan.
+	if cfg != nil {
+		if prefix := bareKeyBucketPrefix(cfg.location); prefix != "" {
+			for _, alias := range slices.Clone(aliases) {
+				aliases = append(aliases, prefix+strings.TrimPrefix(alias, "/"))
+			}
+		}
+	}
+
+	return aliases
+}
+
+func normalizedFilePathAliasesInner(path string, cfg *orphanCleanupConfig) []string {
 	normalized := normalizeFilePathWithConfig(path, cfg)
 	aliases := []string{normalized}
 	appendAlias := func(alias string) {
