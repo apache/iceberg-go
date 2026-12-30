@@ -52,6 +52,8 @@ func TestConformance(t *testing.T) {
 	catalogtest.RunCatalogTests(t, catalogtest.Config{
 		SupportsNamespaceProperties: true,
 		SupportsRenameTable:         true,
+		SupportsNestedNamespaces:    true,
+		SupportsCustomTableLocation: true,
 		NewCatalog: func(t *testing.T) catalog.Catalog {
 			return newCatalog(t, resttest.NewServer(t).URL)
 		},
@@ -64,6 +66,8 @@ func TestConformanceWithPrefix(t *testing.T) {
 	catalogtest.RunCatalogTests(t, catalogtest.Config{
 		SupportsNamespaceProperties: true,
 		SupportsRenameTable:         true,
+		SupportsNestedNamespaces:    true,
+		SupportsCustomTableLocation: true,
 		NewCatalog: func(t *testing.T) catalog.Catalog {
 			return newCatalog(t, resttest.NewServer(t, resttest.WithPrefix("warehouses/wh1")).URL)
 		},

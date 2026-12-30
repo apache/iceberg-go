@@ -122,7 +122,7 @@ func (s *server) createTable(w http.ResponseWriter, r *http.Request, ns []string
 	}
 
 	staged, err := internal.CreateStagedTable(r.Context(), s.catalogProps(), s.namespacePropsLocked,
-		ident(ns, req.Name), req.Schema, opts...)
+		ident(ns, req.Name), req.Schema, nil, opts...)
 	if err != nil {
 		writeError(w, r, http.StatusBadRequest, typeBadRequest, err.Error())
 
@@ -317,7 +317,7 @@ func (s *server) commitTable(w http.ResponseWriter, r *http.Request, ns []string
 	}
 
 	staged, err := internal.UpdateAndStageTable(r.Context(), s.catalogProps(), current, id,
-		req.Requirements, req.Updates, nil)
+		req.Requirements, req.Updates, nil, nil)
 	switch {
 	case errors.Is(err, table.ErrCommitFailed):
 		writeError(w, r, http.StatusConflict, typeCommitFailed, err.Error())
