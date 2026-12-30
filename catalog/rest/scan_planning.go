@@ -476,7 +476,7 @@ func planIOFromCredentials(creds []StorageCredential, location string, baseProps
 		ioRegistry:  registry,
 		mu:          semaphore.NewWeighted(1),
 		location:    location,
-		props:       maps.Clone(baseProps),
+		baseProps:   maps.Clone(baseProps),
 		credentials: slices.Clone(creds),
 		// fetchCreds stays nil: a plan's creds can't be renewed via the
 		// table-credentials endpoint, so an expiry is fatal, not a re-fetch.

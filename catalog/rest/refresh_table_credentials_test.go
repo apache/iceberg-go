@@ -20,6 +20,7 @@ package rest_test
 import (
 	"context"
 	"encoding/json"
+	stdfs "io/fs"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -527,13 +528,19 @@ func TestRefreshTableCredentialsNoCredentialsVended(t *testing.T) {
 // TestRefreshTableCredentialsPrefixMismatch pins that credentials are resolved
 // against the table's metadata location: a credential for some other prefix
 // must not be applied.
+// TestRefreshTableCredentialsPrefixMismatch checks that a credential which does
+// not cover the metadata location is still used for the files it does cover.
 func TestRefreshTableCredentialsPrefixMismatch(t *testing.T) {
 	const scheme = "restcreds-mismatch"
 
+	rec := &ioPropsRecorder{}
+	rec.register(t, scheme)
+
 	cat := newCredsTestCatalog(t, credsCatalogOpts{
+		defaults: map[string]string{"s3.access-key-id": "catalog-key"},
 		creds: func(w http.ResponseWriter, _ *http.Request) {
 			assert.NoError(t, json.NewEncoder(w).Encode(storageCredentialsBody(
-				scheme+"://warehouse/other-database/other-table",
+				scheme+"://warehouse/database/table/data/",
 				map[string]string{"s3.access-key-id": "vended-key"},
 			)))
 		},
@@ -543,8 +550,105 @@ func TestRefreshTableCredentialsPrefixMismatch(t *testing.T) {
 
 	refreshed, err := cat.RefreshTableCredentials(context.Background(), tbl)
 	require.NoError(t, err)
-	assert.Same(t, tbl, refreshed,
-		"a server that vends a different prefix credential should leave the table as-is")
+
+	fs, err := refreshed.FS(context.Background())
+	require.NoError(t, err)
+	_, err = fs.Open(context.Background(), scheme+"://warehouse/database/table/data/a.parquet")
+	require.ErrorIs(t, err, stdfs.ErrNotExist)
+	assert.Equal(t, "vended-key", rec.lastLoad(t)["s3.access-key-id"])
+	_, err = fs.Open(context.Background(), refreshed.MetadataLocation())
+	require.ErrorIs(t, err, stdfs.ErrNotExist)
+	assert.Equal(t, "catalog-key", rec.lastLoad(t)["s3.access-key-id"])
+}
+
+// TestLoadTableSelectsStorageCredentialPerPath covers a load-table response
+// whose credentials split the table between a metadata and a data prefix.
+func TestLoadTableSelectsStorageCredentialPerPath(t *testing.T) {
+	const scheme = "restcreds-per-path"
+
+	metadataPrefix := scheme + "://warehouse/database/table/metadata/"
+	dataPrefix := scheme + "://warehouse/database/table/data/"
+	credential := func(prefix, key string) map[string]any {
+		return map[string]any{"prefix": prefix, "config": map[string]string{"s3.access-key-id": key}}
+	}
+
+	for _, tc := range []struct {
+		name         string
+		creds        []any
+		wantMetadata string
+		wantData     string
+	}{
+		{
+			name:         "one credential per prefix",
+			creds:        []any{credential(metadataPrefix, "metadata-key"), credential(dataPrefix, "data-key")},
+			wantMetadata: "metadata-key",
+			wantData:     "data-key",
+		},
+		{
+			name:         "only the data prefix",
+			creds:        []any{credential(dataPrefix, "data-key")},
+			wantMetadata: "catalog-key",
+			wantData:     "data-key",
+		},
+		{
+			name:         "one credential that covers the metadata location",
+			creds:        []any{credential(metadataPrefix, "metadata-key")},
+			wantMetadata: "metadata-key",
+			wantData:     "metadata-key",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var (
+				mu   sync.Mutex
+				keys = make(map[string]string)
+			)
+			iceio.Register(scheme, func(_ context.Context, _ *url.URL, props map[string]string) (iceio.IO, error) {
+				return keyRecordingFS{MemFS: iceio.NewMemFS(), record: func(name string) {
+					mu.Lock()
+					defer mu.Unlock()
+					keys[name] = props["s3.access-key-id"]
+				}}, nil
+			})
+			defer iceio.Unregister(scheme)
+
+			cat := newCredsTestCatalog(t, credsCatalogOpts{
+				defaults: map[string]string{"s3.access-key-id": "catalog-key"},
+				loadTable: func(w http.ResponseWriter, _ *http.Request) {
+					assert.NoError(t, json.NewEncoder(w).Encode(map[string]any{
+						"metadata-location":   metadataPrefix + "00000-a.metadata.json",
+						"metadata":            json.RawMessage(strings.ReplaceAll(exampleTableMetadataNoSnapshotV1, "s3://", scheme+"://")),
+						"storage-credentials": tc.creds,
+					}))
+				},
+			})
+
+			tbl, err := cat.LoadTable(context.Background(), catalog.ToIdentifier("db", "tbl"))
+			require.NoError(t, err)
+			fs, err := tbl.FS(context.Background())
+			require.NoError(t, err)
+			writable, ok := fs.(iceio.WriteFileIO)
+			require.True(t, ok, "a table IO must stay writable")
+			require.NoError(t, writable.WriteFile(context.Background(), metadataPrefix+"m.avro", nil))
+			require.NoError(t, writable.WriteFile(context.Background(), dataPrefix+"a.parquet", nil))
+
+			assert.Equal(t, map[string]string{
+				metadataPrefix + "m.avro": tc.wantMetadata,
+				dataPrefix + "a.parquet":  tc.wantData,
+			}, keys)
+		})
+	}
+}
+
+// keyRecordingFS reports the name of every file written through it.
+type keyRecordingFS struct {
+	*iceio.MemFS
+	record func(name string)
+}
+
+func (k keyRecordingFS) WriteFile(ctx context.Context, name string, content []byte) error {
+	k.record(name)
+
+	return k.MemFS.WriteFile(ctx, name, content)
 }
 
 func TestRefreshTableCredentialsEndpointNotAdvertised(t *testing.T) {

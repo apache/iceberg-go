@@ -20,8 +20,11 @@ package rest
 import (
 	"context"
 	"errors"
+	"fmt"
+	stdfs "io/fs"
 	"maps"
 	"net/url"
+	"slices"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -37,14 +40,27 @@ import (
 	"golang.org/x/sync/semaphore"
 )
 
+// newTestRefresher builds a refresher whose fetchCreds vends one credential that
+// covers every location. A nil fetchCreds makes the refresher non-renewable.
 func newTestRefresher(fetchCreds func(ctx context.Context, ident []string) (iceberg.Properties, error)) *vendedCredentialRefresher {
-	return &vendedCredentialRefresher{
+	r := &vendedCredentialRefresher{
 		mu:         semaphore.NewWeighted(1),
 		identifier: []string{"db", "tbl"},
 		location:   "file:///tmp/test",
 		props:      iceberg.Properties{},
-		fetchCreds: fetchCreds,
 	}
+	if fetchCreds != nil {
+		r.fetchCreds = func(ctx context.Context, ident []string) ([]StorageCredential, error) {
+			config, err := fetchCreds(ctx, ident)
+			if err != nil {
+				return nil, err
+			}
+
+			return []StorageCredential{{Config: config}}, nil
+		}
+	}
+
+	return r
 }
 
 func TestVendedCredsCachedIOReturnedWhenNotExpired(t *testing.T) {
@@ -296,7 +312,7 @@ func TestVendedCredsExpiresAtFrom(t *testing.T) {
 	t.Parallel()
 
 	now := time.Now()
-	refreshable := func(context.Context, []string) (iceberg.Properties, error) {
+	refreshable := func(context.Context, []string) ([]StorageCredential, error) {
 		return nil, nil
 	}
 
@@ -1516,4 +1532,408 @@ func TestVendedCredsPrefixScopedIODoesNotInheritCallerCancellation(t *testing.T)
 
 	require.NoError(t, r.close())
 	require.ErrorIs(t, fs.ctx(0).Err(), context.Canceled, "close ends the context its filesystems were opened with")
+}
+
+func TestNeedsPrefixScopedIO(t *testing.T) {
+	const metadataLoc = "s3://bucket/tbl/metadata/v1.metadata.json"
+
+	wholeTable := StorageCredential{Prefix: "s3://bucket/tbl"}
+	metadata := StorageCredential{Prefix: "s3://bucket/tbl/metadata/"}
+	data := StorageCredential{Prefix: "s3://bucket/tbl/data/"}
+
+	assert.False(t, needsPrefixScopedIO(nil, metadataLoc))
+	assert.False(t, needsPrefixScopedIO([]StorageCredential{wholeTable}, metadataLoc))
+	assert.False(t, needsPrefixScopedIO([]StorageCredential{metadata}, metadataLoc))
+	assert.True(t, needsPrefixScopedIO([]StorageCredential{data}, metadataLoc))
+	assert.True(t, needsPrefixScopedIO([]StorageCredential{metadata, data}, metadataLoc))
+}
+
+// scopedFS is one filesystem opened through registerScopedFSScheme. It serves a
+// single bucket and records which paths each operation was called with.
+type scopedFS struct {
+	*iceio.MemFS
+	bucket string
+	key    string
+
+	mu  sync.Mutex
+	ops []string
+}
+
+func (s *scopedFS) record(op, name string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.ops = append(s.ops, op+" "+name)
+
+	parsed, err := url.Parse(name)
+	if err != nil {
+		return err
+	}
+	if parsed.Host != s.bucket {
+		return fmt.Errorf("filesystem for %s cannot serve %s", s.bucket, name)
+	}
+
+	return nil
+}
+
+func (s *scopedFS) WriteFile(ctx context.Context, name string, content []byte) error {
+	if err := s.record("write", name); err != nil {
+		return err
+	}
+
+	return s.MemFS.WriteFile(ctx, name, content)
+}
+
+func (s *scopedFS) Create(ctx context.Context, name string) (iceio.FileWriter, error) {
+	if err := s.record("create", name); err != nil {
+		return nil, err
+	}
+
+	return s.MemFS.Create(ctx, name)
+}
+
+func (s *scopedFS) WalkDir(ctx context.Context, root string, fn stdfs.WalkDirFunc) error {
+	if err := s.record("walk", root); err != nil {
+		return err
+	}
+
+	return s.MemFS.WalkDir(ctx, root, fn)
+}
+
+// bulkScopedFS adds bulk deletion to scopedFS.
+type bulkScopedFS struct{ *scopedFS }
+
+func (s bulkScopedFS) DeleteFiles(_ context.Context, paths []string) ([]string, error) {
+	for _, path := range paths {
+		if err := s.record("bulk", path); err != nil {
+			return nil, err
+		}
+	}
+
+	return paths, nil
+}
+
+// scopedFSRecorder keeps every filesystem that was opened, keyed by the access
+// key and the bucket it was opened with.
+type scopedFSRecorder struct {
+	mu     sync.Mutex
+	opened map[string]*scopedFS
+}
+
+func registerScopedFSScheme(t *testing.T, scheme string, bulk bool) *scopedFSRecorder {
+	t.Helper()
+
+	rec := &scopedFSRecorder{opened: make(map[string]*scopedFS)}
+	iceio.Register(scheme, func(_ context.Context, parsed *url.URL, props map[string]string) (iceio.IO, error) {
+		fs := &scopedFS{MemFS: iceio.NewMemFS(), bucket: parsed.Host, key: props[iceio.S3AccessKeyID]}
+		rec.mu.Lock()
+		defer rec.mu.Unlock()
+		rec.opened[fs.key+"@"+fs.bucket] = fs
+		if bulk {
+			return bulkScopedFS{fs}, nil
+		}
+
+		return fs, nil
+	})
+	t.Cleanup(func() { iceio.Unregister(scheme) })
+
+	return rec
+}
+
+// ops returns the recorded operations per filesystem, sorted within each one.
+func (r *scopedFSRecorder) ops() map[string][]string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	out := make(map[string][]string, len(r.opened))
+	for name, fs := range r.opened {
+		out[name] = slices.Sorted(slices.Values(fs.ops))
+	}
+
+	return out
+}
+
+func scopedTestCredentials(scheme string) []StorageCredential {
+	return []StorageCredential{
+		{Prefix: scheme + "://meta/tbl/", Config: iceberg.Properties{iceio.S3AccessKeyID: "meta-key"}},
+		{Prefix: scheme + "://data/tbl/", Config: iceberg.Properties{iceio.S3AccessKeyID: "data-key"}},
+		{Prefix: scheme + "://data/tbl/private/", Config: iceberg.Properties{iceio.S3AccessKeyID: "private-key"}},
+	}
+}
+
+func TestPrefixScopedIOSelectsCredentialForEveryOperation(t *testing.T) {
+	const scheme = "prefix-scoped-ops-test"
+	rec := registerScopedFSScheme(t, scheme, true)
+	ctx := context.Background()
+
+	p := newPrefixScopedIO(ctx, iceberg.Properties{iceio.S3AccessKeyID: "base-key"}, scopedTestCredentials(scheme))
+
+	metadata := scheme + "://meta/tbl/v1.metadata.json"
+	data := scheme + "://data/tbl/a.parquet"
+	private := scheme + "://data/tbl/private/b.parquet"
+	other := scheme + "://other/c.parquet"
+
+	require.NoError(t, p.WriteFile(ctx, metadata, []byte("metadata")))
+	writer, err := p.Create(ctx, data)
+	require.NoError(t, err)
+	_, err = writer.Write([]byte("data"))
+	require.NoError(t, err)
+	require.NoError(t, writer.Close())
+	require.NoError(t, p.WriteFile(ctx, private, []byte("private")))
+	require.NoError(t, p.WriteFile(ctx, other, []byte("other")))
+
+	content, err := p.ReadFile(ctx, data)
+	require.NoError(t, err)
+	assert.Equal(t, "data", string(content))
+	info, err := p.Stat(ctx, private)
+	require.NoError(t, err)
+	assert.Equal(t, int64(len("private")), info.Size())
+
+	var walked []string
+	require.NoError(t, p.WalkDir(ctx, scheme+"://meta/tbl/", func(path string, d stdfs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() {
+			walked = append(walked, path)
+		}
+
+		return err
+	}))
+	assert.Equal(t, []string{metadata}, walked)
+
+	paths := []string{metadata, data, private, other}
+	deleted, err := p.DeleteFiles(ctx, paths)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, paths, deleted)
+
+	assert.Equal(t, map[string][]string{
+		"meta-key@meta":    {"bulk " + metadata, "walk " + scheme + "://meta/tbl/", "write " + metadata},
+		"data-key@data":    {"bulk " + data, "create " + data},
+		"private-key@data": {"bulk " + private, "write " + private},
+		"base-key@other":   {"bulk " + other, "write " + other},
+	}, rec.ops())
+}
+
+func TestPrefixScopedIODeleteFilesWithoutBulkSupport(t *testing.T) {
+	const scheme = "prefix-scoped-nobulk-test"
+	registerScopedFSScheme(t, scheme, false)
+	ctx := context.Background()
+
+	p := newPrefixScopedIO(ctx, nil, scopedTestCredentials(scheme))
+	existing := scheme + "://data/tbl/a.parquet"
+	missing := scheme + "://meta/tbl/missing.avro"
+	require.NoError(t, p.WriteFile(ctx, existing, []byte("x")))
+
+	deleted, err := p.DeleteFiles(ctx, []string{existing, missing})
+	require.NoError(t, err, "a missing file counts as deleted")
+	assert.ElementsMatch(t, []string{existing, missing}, deleted)
+	_, err = p.Open(ctx, existing)
+	require.ErrorIs(t, err, stdfs.ErrNotExist)
+}
+
+func TestPrefixScopedIODeleteFilesKeepsGoingAfterFailedGroup(t *testing.T) {
+	const scheme = "prefix-scoped-partial-test"
+	registerScopedFSScheme(t, scheme, true)
+	ctx := context.Background()
+
+	creds := scopedTestCredentials(scheme)
+	creds[0].Config[keyS3TokenExpiresAtMs] = strconv.FormatInt(time.Now().Add(-time.Hour).UnixMilli(), 10)
+	p := newPrefixScopedIO(ctx, nil, creds)
+
+	data := scheme + "://data/tbl/a.parquet"
+	deleted, err := p.DeleteFiles(ctx, []string{scheme + "://meta/tbl/m.avro", data})
+	require.ErrorIs(t, err, ErrVendedCredentialsExpired)
+	assert.Equal(t, []string{data}, deleted)
+
+	deleted, err = p.DeleteFiles(ctx, nil)
+	require.NoError(t, err)
+	assert.Empty(t, deleted)
+}
+
+type readOnlyIO struct{ fs *iceio.MemFS }
+
+func (r readOnlyIO) Open(ctx context.Context, name string) (iceio.File, error) {
+	return r.fs.Open(ctx, name)
+}
+
+func (r readOnlyIO) Remove(ctx context.Context, name string) error { return r.fs.Remove(ctx, name) }
+
+func TestPrefixScopedIOWithMinimalFilesystem(t *testing.T) {
+	const scheme = "prefix-scoped-minimal-test"
+	ctx := context.Background()
+	location := scheme + "://bucket/a.txt"
+
+	fs := iceio.NewMemFS()
+	require.NoError(t, fs.WriteFile(ctx, location, []byte("abc")))
+	iceio.Register(scheme, func(context.Context, *url.URL, map[string]string) (iceio.IO, error) {
+		return readOnlyIO{fs}, nil
+	})
+	defer iceio.Unregister(scheme)
+
+	p := newPrefixScopedIO(ctx, nil, nil)
+	content, err := p.ReadFile(ctx, location)
+	require.NoError(t, err)
+	assert.Equal(t, "abc", string(content))
+	info, err := p.Stat(ctx, location)
+	require.NoError(t, err)
+	assert.Equal(t, int64(3), info.Size())
+
+	_, err = p.Create(ctx, location)
+	require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+	require.ErrorIs(t, p.WriteFile(ctx, location, nil), iceberg.ErrNotImplemented)
+	require.ErrorIs(t, p.WalkDir(ctx, location, nil), iceberg.ErrNotImplemented)
+}
+
+// TestVendedCredsRenewsAllScopedCredentials checks that a refreshable per-path
+// IO is renewed before the first of its credentials expires, and that the
+// renewal replaces every credential and not only the one for the metadata.
+func TestVendedCredsRenewsAllScopedCredentials(t *testing.T) {
+	const scheme = "vended-scoped-renew-test"
+	registerScopedFSScheme(t, scheme, true)
+
+	now := time.Now()
+	vend := func(suffix string, metaTTL, dataTTL time.Duration) []StorageCredential {
+		expiry := func(ttl time.Duration) string { return strconv.FormatInt(now.Add(ttl).UnixMilli(), 10) }
+
+		return []StorageCredential{
+			{Prefix: scheme + "://meta/", Config: iceberg.Properties{
+				iceio.S3AccessKeyID: "meta-" + suffix, keyS3TokenExpiresAtMs: expiry(metaTTL),
+			}},
+			{Prefix: scheme + "://data/", Config: iceberg.Properties{
+				iceio.S3AccessKeyID: "data-" + suffix, keyS3TokenExpiresAtMs: expiry(dataTTL),
+			}},
+		}
+	}
+
+	var fetched []StorageCredential
+	fetches := 0
+	first := vend("1", 3*time.Hour, time.Hour)
+	r := &vendedCredentialRefresher{
+		mu:          semaphore.NewWeighted(1),
+		location:    scheme + "://meta/v1.metadata.json",
+		props:       iceberg.Properties{iceio.S3AccessKeyID: "meta-1"},
+		vended:      first[0].Config,
+		baseProps:   iceberg.Properties{iceio.S3AccessKeyID: "base"},
+		credentials: first,
+		fetchCreds: func(context.Context, []string) ([]StorageCredential, error) {
+			fetches++
+
+			return fetched, nil
+		},
+		nowFunc: func() time.Time { return now },
+	}
+	keyFor := func(location string) string {
+		t.Helper()
+		loaded, err := r.loadFS(context.Background())
+		require.NoError(t, err)
+		p, ok := loaded.(*prefixScopedIO)
+		if !ok {
+			return loaded.(bulkScopedFS).key
+		}
+		fs, err := p.filesystemFor(location)
+		require.NoError(t, err)
+
+		return fs.(bulkScopedFS).key
+	}
+	data, metadata, other := scheme+"://data/a", scheme+"://meta/a", scheme+"://other/a"
+
+	assert.Equal(t, "data-1", keyFor(data))
+	assert.Equal(t, "base", keyFor(other), "a path without a credential uses the base properties")
+	assert.Equal(t, 0, fetches)
+
+	// The data credential is the first one to expire.
+	now = now.Add(56 * time.Minute)
+	assert.Equal(t, "data-1", keyFor(data), "a response without credentials keeps the ones in use")
+	assert.Equal(t, 1, fetches)
+	assert.Equal(t, "data-1", keyFor(data))
+	assert.Equal(t, 1, fetches, "a response without credentials must not cause a fetch on every load")
+
+	// Half of the four minutes left on the data credential.
+	now = now.Add(2*time.Minute + time.Second)
+	fetched = vend("2", 3*time.Hour, 3*time.Hour)
+	assert.Equal(t, "data-2", keyFor(data))
+	assert.Equal(t, "meta-2", keyFor(metadata))
+	assert.Equal(t, 2, fetches)
+
+	// A renewal can also change how many credentials the table has.
+	now = now.Add(3 * time.Hour)
+	fetched = vend("3", 3*time.Hour, 3*time.Hour)[:1]
+	assert.Equal(t, "meta-3", keyFor(metadata))
+	assert.Equal(t, "meta-3", keyFor(data), "one credential for the metadata location serves the whole table")
+	assert.Equal(t, 3, fetches)
+
+	now = now.Add(3 * time.Hour)
+	fetched = vend("4", 3*time.Hour, 3*time.Hour)
+	assert.Equal(t, "data-4", keyFor(data))
+	assert.Equal(t, "base", keyFor(other))
+	assert.Equal(t, 4, fetches)
+}
+
+func TestVendedCredsScopedCredentialsWithoutExpiryUseDefaultTTL(t *testing.T) {
+	t.Parallel()
+
+	now := time.Now()
+	r := newTestRefresher(func(context.Context, []string) (iceberg.Properties, error) { return nil, nil })
+	r.nowFunc = func() time.Time { return now }
+	r.credentials = []StorageCredential{{Prefix: "s3://a/"}, {Prefix: "s3://b/"}}
+
+	_, err := r.loadFS(context.Background())
+	require.NoError(t, err)
+	assert.Equal(t, now.Add(defaultVendedCredentialsTTL), r.expiresAt)
+}
+
+func TestVendedCredsBacksOffWhileScopedCredentialsAreExpired(t *testing.T) {
+	const scheme = "vended-scoped-backoff-test"
+	registerScopedFSScheme(t, scheme, true)
+
+	now := time.Now()
+	vend := func(expiresAt time.Time) []StorageCredential {
+		return []StorageCredential{
+			{Prefix: scheme + "://meta/", Config: iceberg.Properties{}},
+			{Prefix: scheme + "://data/", Config: iceberg.Properties{
+				keyS3TokenExpiresAtMs: strconv.FormatInt(expiresAt.UnixMilli(), 10),
+			}},
+		}
+	}
+	stale := vend(now.Add(-time.Minute))
+
+	for _, tt := range []struct {
+		name    string
+		fetched []StorageCredential
+	}{
+		{"response without credentials", nil},
+		{"response with an expired credential", stale},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			now, fetched, fetches := now, tt.fetched, 0
+			r := &vendedCredentialRefresher{
+				mu:          semaphore.NewWeighted(1),
+				location:    scheme + "://meta/v1.metadata.json",
+				credentials: stale,
+				fetchCreds: func(context.Context, []string) ([]StorageCredential, error) {
+					fetches++
+
+					return fetched, nil
+				},
+				nowFunc: func() time.Time { return now },
+			}
+			load := func() {
+				t.Helper()
+				_, err := r.loadFS(context.Background())
+				require.NoError(t, err)
+			}
+
+			load()
+			assert.Equal(t, 0, fetches)
+			load()
+			assert.Equal(t, 1, fetches, "credentials that were expired at table load are renewed on the next load")
+			load()
+			assert.Equal(t, 1, fetches, "no second fetch at the same time")
+
+			now = now.Add(vendedCredentialsRetryTTL/2 + time.Second)
+			fetched = vend(now.Add(time.Hour))
+			load()
+			assert.Equal(t, 2, fetches)
+			load()
+			assert.Equal(t, 2, fetches)
+			assert.Equal(t, now.Add(time.Hour).UnixMilli(), r.expiresAt.UnixMilli())
+		})
+	}
 }
