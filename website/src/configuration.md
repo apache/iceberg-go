@@ -454,6 +454,8 @@ A REST catalog can also vend `adls.token` as a storage credential. The token car
 > only ever read as a user-assigned managed identity ID, and only when step 5 is
 > selected.
 
+To set the HTTP client, retry policy or other `azcore.ClientOptions` of the storage client, load the FileIO or table with a context from `azure.WithClientOptions`.
+
 Tuning properties:
 
 | Key (constant) | Purpose |

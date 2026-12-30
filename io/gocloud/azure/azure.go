@@ -157,7 +157,7 @@ func newAdlsLocation(adlsURI *url.URL) (*adlsLocation, error) {
 
 // Construct a Azure bucket from a URL
 func createAzureBucket(ctx context.Context, parsed *url.URL, props map[string]string) (*blob.Bucket, error) {
-	return createAzureBucketWithOptions(ctx, parsed, props, productionAzureCredentialFactories(), nil)
+	return createAzureBucketWithOptions(ctx, parsed, props, productionAzureCredentialFactories(), clientOptionsFromContext(ctx))
 }
 
 func createAzureBucketWithOptions(
