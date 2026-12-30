@@ -168,6 +168,7 @@ type Table struct {
 	hasScanPlanningDirective bool
 	savedConfig              iceberg.Properties
 	snapshotHistoryRefsOnly  bool
+	scanSnapshotHistory      *scanSnapshotHistory
 	reporter                 metrics.Reporter
 	// reporterSet records whether a caller injected a reporter via
 	// WithMetricsReporter. It distinguishes an explicit reporter (including an
@@ -338,6 +339,12 @@ func (t *Table) Refresh(ctx context.Context) error {
 		if err := validateTableUUID(t.identifier, t.metadata.TableUUID(), fresh.metadata.TableUUID()); err != nil {
 			return err
 		}
+	}
+	// Keep history already loaded for this revision when the catalog still
+	// reports the same metadata location in refs mode.
+	if t.scanSnapshotHistory == nil || fresh.scanSnapshotHistory == nil ||
+		t.metadataLocation == "" || t.metadataLocation != fresh.metadataLocation {
+		t.scanSnapshotHistory = fresh.scanSnapshotHistory
 	}
 
 	t.metadata = fresh.metadata
@@ -1661,6 +1668,7 @@ func (t Table) Scan(opts ...ScanOption) *Scan {
 		identifier:           slices.Clone(t.identifier),
 		metadata:             t.metadata,
 		metadataLocation:     t.metadataLocation,
+		snapshotHistory:      t.scanSnapshotHistory,
 		ioF:                  t.fsF,
 		manifestCache:        t.manifestCache,
 		manifestContentCache: t.manifestContentCache,

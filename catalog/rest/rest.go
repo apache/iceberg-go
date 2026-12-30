@@ -1588,6 +1588,9 @@ func (r *Catalog) RefreshTableCredentials(ctx context.Context, tbl *table.Table)
 		table.WithScanPlanningDirectiveFrom(tbl),
 		table.WithSnapshotHistoryLimitedToRefsFrom(tbl),
 	}
+	if tbl.SnapshotHistoryLimitedToRefs() {
+		opts = append(opts, table.WithScanSnapshotHistoryLoader(r.loadScanSnapshotHistory))
+	}
 	// Keep a reporter the caller set on the table rather than reverting it to
 	// the catalog default, as Refresh does.
 	if reporter := tbl.MetricsReporter(); !metrics.IsNop(reporter) {
@@ -2059,8 +2062,8 @@ func (r *Catalog) RegisterTable(ctx context.Context, identifier table.Identifier
 // LoadTable loads a table from the catalog. It implements [catalog.Catalog].
 // When snapshot-loading-mode is set to "refs" in the catalog properties, only
 // snapshots referenced by a named branch or tag are included in the response.
-// Callers that need to time-travel to an unreferenced snapshot should use
-// snapshot-loading-mode "all" or omit the property entirely.
+// Historical scans load missing snapshots on demand. Callers that know they
+// need the full history can use [Catalog.LoadTableWithFullSnapshotHistory].
 func (r *Catalog) LoadTable(ctx context.Context, identifier table.Identifier) (*table.Table, error) {
 	return r.loadTableWithMode(ctx, identifier, r.snapshotMode)
 }
@@ -2076,32 +2079,14 @@ func (r *Catalog) LoadTableWithFullSnapshotHistory(ctx context.Context, identifi
 }
 
 func (r *Catalog) loadTableWithMode(ctx context.Context, identifier table.Identifier, mode SnapshotMode) (*table.Table, error) {
-	if err := r.endpoints.check(endpointLoadTable); err != nil {
-		return nil, err
-	}
-
-	identPath, err := r.tableIdentifierPath(identifier)
-	if err != nil {
-		return nil, err
-	}
-
-	path, err := identPath.objectReqPath(endpointLoadTable)
-	if err != nil {
-		return nil, err
-	}
-
 	var etag string
 	opts := []reqOption{withResponseHeaders(func(h http.Header) { etag = h.Get("ETag") })}
-	if mode != "" {
-		opts = append(opts, withQueryParams(url.Values{"snapshots": {string(mode)}}))
-	}
 	cached, hit := r.tables.get(identifier, mode)
 	if hit {
 		opts = append(opts, withIfNoneMatch(cached.etag))
 	}
 
-	ret, err := doGet[loadTableResponse](ctx, r.baseURI, path,
-		r.cl, map[int]error{http.StatusNotFound: catalog.ErrNoSuchTable}, opts...)
+	ret, err := r.requestLoadTable(ctx, identifier, mode, opts...)
 	switch {
 	case errors.Is(err, errNotModified):
 		ret = cached.rsp
@@ -2121,9 +2106,47 @@ func (r *Catalog) loadTableWithMode(ctx context.Context, identifier table.Identi
 	vended := resolveStorageCredentials(ret.StorageCredentials, ret.MetadataLoc)
 	mergeVendedCredentials(config, vended, ret.MetadataLoc)
 
-	return r.tableFromResponse(ctx, identifier, ret.Metadata, ret.MetadataLoc, config, scanPlanningConfig, credsVended, vended, ret.Labels, table.WithSavedConfig(saved),
+	tableOpts := []table.Option{
+		table.WithSavedConfig(saved),
 		table.WithScanPlanningDirective(r.scanPlanningDirective(ctx, identifier, ret.Config)),
-		table.WithSnapshotHistoryLimitedToRefs(mode == SnapshotModeRefs))
+		table.WithSnapshotHistoryLimitedToRefs(mode == SnapshotModeRefs),
+	}
+	if mode == SnapshotModeRefs {
+		tableOpts = append(tableOpts, table.WithScanSnapshotHistoryLoader(r.loadScanSnapshotHistory))
+	}
+
+	return r.tableFromResponse(ctx, identifier, ret.Metadata, ret.MetadataLoc, config, scanPlanningConfig, credsVended, vended, ret.Labels, tableOpts...)
+}
+
+func (r *Catalog) loadScanSnapshotHistory(ctx context.Context, identifier table.Identifier) (table.Metadata, string, error) {
+	// The loaded table shares this response among its scans. Keeping it out
+	// of the catalog cache preserves the cached refs response for LoadTable.
+	ret, err := r.requestLoadTable(ctx, identifier, SnapshotModeAll)
+	if err != nil {
+		return nil, "", err
+	}
+
+	return ret.Metadata, ret.MetadataLoc, nil
+}
+
+func (r *Catalog) requestLoadTable(ctx context.Context, identifier table.Identifier, mode SnapshotMode, opts ...reqOption) (loadTableResponse, error) {
+	if err := r.endpoints.check(endpointLoadTable); err != nil {
+		return loadTableResponse{}, err
+	}
+	identPath, err := r.tableIdentifierPath(identifier)
+	if err != nil {
+		return loadTableResponse{}, err
+	}
+	path, err := identPath.objectReqPath(endpointLoadTable)
+	if err != nil {
+		return loadTableResponse{}, err
+	}
+	if mode != "" {
+		opts = append(opts, withQueryParams(url.Values{"snapshots": {string(mode)}}))
+	}
+
+	return doGet[loadTableResponse](ctx, r.baseURI, path, r.cl,
+		map[int]error{http.StatusNotFound: catalog.ErrNoSuchTable}, opts...)
 }
 
 func (r *Catalog) UpdateTable(ctx context.Context, ident table.Identifier, requirements []table.Requirement, updates []table.Update) (*table.Table, error) {
