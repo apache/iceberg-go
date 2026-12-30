@@ -150,6 +150,12 @@ func checkSchemaCompatibility(sc *iceberg.Schema, formatVersion int) error {
 				iceberg.ErrInvalidSchema, colName, field.ID)
 		}
 
+		if formatVersion >= defaultValuesMinFormatVersion && (field.InitialDefault != nil || field.WriteDefault != nil) {
+			if err := validateTimestampDefaultOffsets(field, colName); err != nil {
+				return err
+			}
+		}
+
 		minFormatVersion := minFormatVersionForType(field.Type)
 		if formatVersion < minFormatVersion {
 			problems = append(problems, IncompatibleField{
@@ -184,6 +190,40 @@ func checkSchemaCompatibility(sc *iceberg.Schema, formatVersion int) error {
 	}
 
 	return nil
+}
+
+// validateTimestampDefaultOffsets checks the offset rules in Appendix D.
+// It rejects a local timestamp that parses as zoned, and vice versa.
+// Go cannot parse expanded years in either form, so those defaults pass
+// through unchanged even when the offset is wrong.
+func validateTimestampDefaultOffsets(field iceberg.NestedField, colName string) error {
+	var opposite iceberg.Type
+	var rule string
+	switch field.Type.(type) {
+	case iceberg.TimestampType, *iceberg.TimestampType, iceberg.TimestampNsType, *iceberg.TimestampNsType:
+		opposite, rule = iceberg.TimestampTzType{}, "must not include a zone offset"
+	case iceberg.TimestampTzType, *iceberg.TimestampTzType, iceberg.TimestampTzNsType, *iceberg.TimestampTzNsType:
+		opposite, rule = iceberg.TimestampType{}, "requires a zone offset"
+	default:
+		return nil
+	}
+
+	check := func(name string, value any) error {
+		s, ok := value.(string)
+		if !ok {
+			return nil
+		}
+		if _, err := iceberg.StringLiteral(s).To(opposite); err == nil {
+			return fmt.Errorf("%w: %s for %s (%s) %s", iceberg.ErrInvalidSchema, name, colName, field.Type, rule)
+		}
+
+		return nil
+	}
+	if err := check("initial-default", field.InitialDefault); err != nil {
+		return err
+	}
+
+	return check("write-default", field.WriteDefault)
 }
 
 // validateNoReservedFieldIDs rejects user-supplied schemas that assign field IDs
