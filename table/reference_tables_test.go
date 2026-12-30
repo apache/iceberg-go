@@ -19,9 +19,11 @@ package table_test
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
+	"math/big"
 	"os"
 	"path/filepath"
 	"slices"
@@ -32,7 +34,9 @@ import (
 
 	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/extensions"
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 	"github.com/stretchr/testify/require"
@@ -96,7 +100,14 @@ func TestReferenceTables(t *testing.T) {
 				snapshotID, err := strconv.ParseInt(snap.SnapshotID, 10, 64)
 				require.NoError(t, err)
 
-				scan := tbl.Scan(table.WithSnapshotID(snapshotID))
+				opts := []table.ScanOption{table.WithSnapshotID(snapshotID)}
+				lineage, err := referenceRowsCarryLineage(snap.Rows)
+				require.NoError(t, err)
+				if lineage {
+					opts = append(opts, table.WithRowLineage())
+				}
+
+				scan := tbl.Scan(opts...)
 				schema, err := scan.Projection()
 				require.NoError(t, err)
 				fields := schema.Fields()
@@ -137,10 +148,30 @@ func readReferenceJSON(t *testing.T, path string, v any) {
 	require.NoError(t, json.Unmarshal(data, v), path)
 }
 
-// The canonical form of a value, for both sides: long as a decimal string,
-// int and timestamptz (microseconds since epoch) as int64, double as float64,
-// string as string, struct as a map keyed by field ID, list as a slice, and map
-// as key/value pairs sorted by key. Rows are compared as its JSON encoding.
+// referenceRowsCarryLineage reports whether the expected rows hold the row
+// lineage columns, which a scan returns only when asked for them.
+func referenceRowsCarryLineage(rows []json.RawMessage) (bool, error) {
+	for _, raw := range rows {
+		var row map[string]json.RawMessage
+		if err := json.Unmarshal(raw, &row); err != nil {
+			return false, err
+		}
+		if _, ok := row[strconv.Itoa(iceberg.RowIDFieldID)]; ok {
+			return true, nil
+		}
+	}
+
+	return false, nil
+}
+
+// The canonical form of a value, for both sides: boolean as bool, long as a
+// decimal string, int, date (days since epoch), time (microseconds since
+// midnight), and timestamp and timestamptz (microseconds since epoch) as int64,
+// float and double as float64, decimal as its unscaled value in a decimal
+// string, string as string, uuid as its lowercase hyphenated string, fixed and
+// binary as lowercase hex, struct as a map keyed by field ID, list as a slice,
+// and map as key/value pairs sorted by key. Rows are compared as its JSON
+// encoding.
 
 func expectedReferenceRow(fields []iceberg.NestedField, raw json.RawMessage) (string, error) {
 	dec := json.NewDecoder(bytes.NewReader(raw))
@@ -206,6 +237,105 @@ func expectedReferenceValue(typ iceberg.Type, v any) (any, error) {
 		}
 
 		return ts.UnixMicro(), nil
+	case iceberg.BooleanType:
+		b, ok := v.(bool)
+		if !ok {
+			return nil, fmt.Errorf("boolean must be a JSON boolean, got %v", v)
+		}
+
+		return b, nil
+	case iceberg.Float32Type:
+		num, ok := v.(json.Number)
+		if !ok {
+			return nil, fmt.Errorf("float must be a JSON number, got %v", v)
+		}
+
+		return strconv.ParseFloat(num.String(), 32)
+	case iceberg.DecimalType:
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("decimal must be a JSON string, got %v", v)
+		}
+		unscaled, ok := new(big.Rat).SetString(s)
+		if !ok {
+			return nil, fmt.Errorf("decimal %q is not a number", s)
+		}
+		pow := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(typ.Scale())), nil)
+		unscaled.Mul(unscaled, new(big.Rat).SetInt(pow))
+		if !unscaled.IsInt() {
+			return nil, fmt.Errorf("decimal %q has more than %d fractional digits", s, typ.Scale())
+		}
+
+		return unscaled.Num().String(), nil
+	case iceberg.DateType:
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("date must be a JSON string, got %v", v)
+		}
+		d, err := time.Parse(time.DateOnly, s)
+		if err != nil {
+			return nil, err
+		}
+
+		return d.Unix() / (24 * 60 * 60), nil
+	case iceberg.TimeType:
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("time must be a JSON string, got %v", v)
+		}
+		tm, err := time.Parse("2006-01-02T15:04:05.000000", "1970-01-01T"+s)
+		if err != nil {
+			return nil, err
+		}
+
+		return tm.UnixMicro(), nil
+	case iceberg.TimestampType:
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("timestamp must be a JSON string, got %v", v)
+		}
+		ts, err := time.Parse("2006-01-02T15:04:05.000000", s)
+		if err != nil {
+			return nil, err
+		}
+
+		return ts.UnixMicro(), nil
+	case iceberg.UUIDType:
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("uuid must be a JSON string, got %v", v)
+		}
+		id, err := uuid.Parse(s)
+		if err != nil {
+			return nil, err
+		}
+
+		return id.String(), nil
+	case iceberg.FixedType:
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("fixed must be a JSON string, got %v", v)
+		}
+		b, err := hex.DecodeString(s)
+		if err != nil {
+			return nil, err
+		}
+		if len(b) != typ.Len() {
+			return nil, fmt.Errorf("%s holds %d bytes", typ, len(b))
+		}
+
+		return hex.EncodeToString(b), nil
+	case iceberg.BinaryType:
+		s, ok := v.(string)
+		if !ok {
+			return nil, fmt.Errorf("binary must be a JSON string, got %v", v)
+		}
+		b, err := hex.DecodeString(s)
+		if err != nil {
+			return nil, err
+		}
+
+		return hex.EncodeToString(b), nil
 	case iceberg.StructType:
 		obj, ok := v.(map[string]any)
 		if !ok {
@@ -349,6 +479,77 @@ func arrowReferenceValue(typ iceberg.Type, arr arrow.Array, i int) (any, error) 
 		}
 
 		return a.Value(i).ToTime(dt.Unit).UnixMicro(), nil
+	case iceberg.BooleanType:
+		a, ok := arr.(*array.Boolean)
+		if !ok {
+			return nil, fmt.Errorf("boolean read as %s", arr.DataType())
+		}
+
+		return a.Value(i), nil
+	case iceberg.Float32Type:
+		a, ok := arr.(*array.Float32)
+		if !ok {
+			return nil, fmt.Errorf("float read as %s", arr.DataType())
+		}
+
+		return float64(a.Value(i)), nil
+	case iceberg.DecimalType:
+		a, ok := arr.(*array.Decimal128)
+		if !ok {
+			return nil, fmt.Errorf("decimal read as %s", arr.DataType())
+		}
+		if dt := a.DataType().(*arrow.Decimal128Type); int(dt.Scale) != typ.Scale() {
+			return nil, fmt.Errorf("%s read as %s", typ, dt)
+		}
+
+		return a.Value(i).BigInt().String(), nil
+	case iceberg.DateType:
+		a, ok := arr.(*array.Date32)
+		if !ok {
+			return nil, fmt.Errorf("date read as %s", arr.DataType())
+		}
+
+		return int64(a.Value(i)), nil
+	case iceberg.TimeType:
+		a, ok := arr.(*array.Time64)
+		if !ok {
+			return nil, fmt.Errorf("time read as %s", arr.DataType())
+		}
+		dt := a.DataType().(*arrow.Time64Type)
+
+		return a.Value(i).ToTime(dt.Unit).UnixMicro(), nil
+	case iceberg.TimestampType:
+		a, ok := arr.(*array.Timestamp)
+		if !ok {
+			return nil, fmt.Errorf("timestamp read as %s", arr.DataType())
+		}
+		dt := a.DataType().(*arrow.TimestampType)
+		if dt.TimeZone != "" {
+			return nil, fmt.Errorf("timestamp read as %s, with a time zone", dt)
+		}
+
+		return a.Value(i).ToTime(dt.Unit).UnixMicro(), nil
+	case iceberg.UUIDType:
+		a, ok := arr.(*extensions.UUIDArray)
+		if !ok {
+			return nil, fmt.Errorf("uuid read as %s", arr.DataType())
+		}
+
+		return a.Value(i).String(), nil
+	case iceberg.FixedType:
+		a, ok := arr.(*array.FixedSizeBinary)
+		if !ok || len(a.Value(i)) != typ.Len() {
+			return nil, fmt.Errorf("%s read as %s", typ, arr.DataType())
+		}
+
+		return hex.EncodeToString(a.Value(i)), nil
+	case iceberg.BinaryType:
+		a, ok := arr.(interface{ Value(int) []byte })
+		if !ok {
+			return nil, fmt.Errorf("binary read as %s", arr.DataType())
+		}
+
+		return hex.EncodeToString(a.Value(i)), nil
 	case iceberg.StructType:
 		a, ok := arr.(*array.Struct)
 		if !ok || a.NumField() != typ.NumFields() {
