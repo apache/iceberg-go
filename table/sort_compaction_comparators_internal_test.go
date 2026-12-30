@@ -261,6 +261,8 @@ func TestRowComparatorBreaksTiesOnLaterKeys(t *testing.T) {
 type listExtensionType struct{ arrow.ExtensionBase }
 
 func (*listExtensionType) ArrayType() reflect.Type {
+	// Only used to resolve a comparator: NewExtensionData needs a type that
+	// embeds array.ExtensionArrayBase, so no array can be built from this.
 	return reflect.TypeFor[array.ExtensionArrayBase]()
 }
 
@@ -288,6 +290,7 @@ func TestRowComparatorRejectsUnsupportedKeyType(t *testing.T) {
 		want string
 	}{
 		{"list", list, "cannot sort by values of type list"},
+		{"decimal64", &arrow.Decimal64Type{Precision: 10, Scale: 2}, "cannot sort by values of type decimal64"},
 		{
 			"struct", arrow.StructOf(arrow.Field{Name: "x", Type: arrow.PrimitiveTypes.Int64}),
 			"cannot sort by values of type struct",
