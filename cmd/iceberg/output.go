@@ -21,7 +21,9 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -69,6 +71,17 @@ func snapshotSchemaText(schemaID *int) string {
 	return strconv.Itoa(*schemaID)
 }
 
+// propertyRows returns one row per property, sorted by key so that the output
+// does not change between runs.
+func propertyRows(props iceberg.Properties) [][]string {
+	rows := make([][]string, 0, len(props))
+	for _, k := range slices.Sorted(maps.Keys(props)) {
+		rows = append(rows, []string{k, props[k]})
+	}
+
+	return rows
+}
+
 func (textOutput) Identifiers(idlist []table.Identifier) {
 	data := pterm.TableData{[]string{"IDs"}}
 	for _, ids := range idlist {
@@ -84,9 +97,7 @@ func (textOutput) Identifiers(idlist []table.Identifier) {
 
 func (t textOutput) DescribeTable(tbl *table.Table) {
 	propData := pterm.TableData{{"key", "value"}}
-	for k, v := range tbl.Metadata().Properties() {
-		propData = append(propData, []string{k, v})
-	}
+	propData = append(propData, propertyRows(tbl.Metadata().Properties())...)
 	propTable := pterm.DefaultTable.
 		WithHasHeader(true).
 		WithHeaderRowSeparator("-").
@@ -221,9 +232,7 @@ func (t textOutput) PlannedFiles(tbl *table.Table, tasks []table.FileScanTask) {
 
 func (textOutput) DescribeProperties(props iceberg.Properties) {
 	data := pterm.TableData{[]string{"Key", "Value"}}
-	for k, v := range props {
-		data = append(data, []string{k, v})
-	}
+	data = append(data, propertyRows(props)...)
 
 	pterm.DefaultTable.
 		WithBoxed(true).
