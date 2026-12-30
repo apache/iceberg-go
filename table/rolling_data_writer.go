@@ -179,6 +179,11 @@ func newWriterFactory(rootLocation string, args recordWritingArgs, meta *Metadat
 	}
 	f.format = format
 
+	f.fileSchema, err = omitUnknownFields(f.fileSchema)
+	if err != nil {
+		return nil, err
+	}
+
 	invariants, err := buildDataWriterInvariants(dataWriterInvariantParams{
 		meta:       meta,
 		fileSchema: f.fileSchema,

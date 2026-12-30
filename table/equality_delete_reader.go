@@ -1235,6 +1235,16 @@ func readEqualityDeleteFile(ctx context.Context, fs iceio.IO, tableSchema *icebe
 		fieldRefsByID = resolveArrowFieldsByID(fileSchema, fieldIDs)
 	}
 
+	// Writers omit unknown columns, so a key column can be missing from a file
+	// that has field IDs. Its values are null, as for any other missing column.
+	var missingKeys []arrow.Field
+	if hasFieldIDs {
+		projectedSchema, missingKeys, err = addMissingEqualityKeys(projectedSchema, fieldRefsByID, tableSchema, fieldIDs)
+		if err != nil {
+			return nil, nil, err
+		}
+	}
+
 	// Resolve projected field paths from field IDs.
 	colNames = make([]string, len(fieldIDs))
 	fieldRefs := make([]arrowFieldRef, len(fieldIDs))
@@ -1285,6 +1295,11 @@ func readEqualityDeleteFile(ctx context.Context, fs iceio.IO, tableSchema *icebe
 
 		rec := recRdr.RecordBatch()
 		processErr := func() error {
+			if len(missingKeys) > 0 {
+				rec = appendNullColumns(ctx, rec, projectedSchema, missingKeys)
+				defer rec.Release()
+			}
+
 			encoders, release, err := makeArrowFieldEncodersWithTypes(
 				ctx, rec, fieldRefs, fieldIDs, colNames, sourceTypes, fieldTypes, dataFile.FilePath())
 			if err != nil {
@@ -1322,6 +1337,50 @@ func readEqualityDeleteFile(ctx context.Context, fs iceio.IO, tableSchema *icebe
 	}
 
 	return keys, colNames, nil
+}
+
+// addMissingEqualityKeys appends a top-level field to schema for each optional
+// key column that the delete file does not have, and records its position in
+// refs. It returns the new schema and the appended fields. Required columns and
+// columns with an initial default are left out, so resolving them still fails.
+func addMissingEqualityKeys(schema *arrow.Schema, refs arrowFieldRefsByID, tableSchema *iceberg.Schema, fieldIDs []int) (*arrow.Schema, []arrow.Field, error) {
+	var missing []arrow.Field
+	for _, fieldID := range fieldIDs {
+		if len(refs[fieldID]) > 0 {
+			continue
+		}
+		field, ok := tableSchema.FindFieldByID(fieldID)
+		if !ok || field.Required || field.InitialDefault != nil {
+			continue
+		}
+		dt, err := TypeToArrowType(field.Type, false, false)
+		if err != nil {
+			return nil, nil, err
+		}
+
+		refs[fieldID] = []arrowFieldRef{{path: []int{schema.NumFields() + len(missing)}}}
+		missing = append(missing, arrow.Field{Name: field.Name, Type: dt, Nullable: true})
+	}
+	if len(missing) == 0 {
+		return schema, nil, nil
+	}
+
+	metadata := schema.Metadata()
+
+	return arrow.NewSchema(append(schema.Fields(), missing...), &metadata), missing, nil
+}
+
+// appendNullColumns returns rec with an all-null column added for each of
+// fields. The caller must release the result.
+func appendNullColumns(ctx context.Context, rec arrow.RecordBatch, schema *arrow.Schema, fields []arrow.Field) arrow.RecordBatch {
+	columns := slices.Clone(rec.Columns())
+	for _, field := range fields {
+		nulls := array.MakeArrayOfNull(compute.GetAllocator(ctx), field.Type, int(rec.NumRows()))
+		defer nulls.Release()
+		columns = append(columns, nulls)
+	}
+
+	return array.NewRecordBatch(schema, columns, rec.NumRows())
 }
 
 // bufPutUint16 writes a uint16 in big-endian without allocating.
@@ -1449,6 +1508,11 @@ func withNullGuard(arr arrow.Array, enc colEncoder) colEncoder {
 // values directly from the raw typed backing slice when possible.
 func makeColEncoder(arr arrow.Array) colEncoder {
 	switch a := arr.(type) {
+	case *array.Null:
+		// IsNull returns false for this type because it has no validity bitmap.
+		return func(buf *bytes.Buffer, _ int) {
+			buf.WriteByte(0)
+		}
 	case *array.Int8:
 		vals := a.Int8Values()
 

@@ -159,6 +159,94 @@ func buildDataWriterInvariants(p dataWriterInvariantParams) (dataWriterInvariant
 	}, nil
 }
 
+// omitUnknownFields returns sc without its unknown fields at any level. The
+// spec says unknown columns are not stored in data files, and readers return
+// null for a column that a file does not have. A schema without unknown fields
+// is returned as is.
+//
+// Like Java, it returns an error when nothing would be left to write for a
+// struct, a list element, a map value or the whole schema. Dropping such a
+// field would lose which rows had a null struct, list or map.
+func omitUnknownFields(sc *iceberg.Schema) (*iceberg.Schema, error) {
+	fields, err := omitUnknownFromFields(sc.Fields(), "")
+	if err != nil {
+		return nil, err
+	}
+	if len(fields) == 0 && sc.NumFields() > 0 {
+		return nil, fmt.Errorf("%w: cannot write data files for a schema with only unknown columns",
+			iceberg.ErrInvalidSchema)
+	}
+
+	pruned := iceberg.NewSchemaWithIdentifiers(sc.ID, sc.IdentifierFieldIDs(), fields...)
+	if pruned.Equals(sc) {
+		return sc, nil
+	}
+
+	return pruned, nil
+}
+
+func omitUnknownFromFields(fields []iceberg.NestedField, prefix string) ([]iceberg.NestedField, error) {
+	result := make([]iceberg.NestedField, 0, len(fields))
+	for _, field := range fields {
+		if _, ok := field.Type.(iceberg.UnknownType); ok {
+			continue
+		}
+
+		var err error
+		if field.Type, err = omitUnknownFromType(field.Type, prefix+field.Name); err != nil {
+			return nil, err
+		}
+		result = append(result, field)
+	}
+
+	return result, nil
+}
+
+func omitUnknownFromType(typ iceberg.Type, path string) (iceberg.Type, error) {
+	switch t := typ.(type) {
+	case iceberg.StructType:
+		children := t.Fields()
+		fields, err := omitUnknownFromFields(children, path+".")
+		if err != nil {
+			return nil, err
+		}
+		if len(fields) == 0 && len(children) > 0 {
+			return nil, fmt.Errorf("%w: cannot write struct %s with only unknown fields to data files",
+				iceberg.ErrInvalidSchema, path)
+		}
+
+		return iceberg.NewStructType(fields...), nil
+	case iceberg.ListType:
+		if _, ok := t.Element().(iceberg.UnknownType); ok {
+			return nil, fmt.Errorf("%w: cannot write list %s with unknown elements to data files",
+				iceberg.ErrInvalidSchema, path)
+		}
+		element, err := omitUnknownFromType(t.Element(), path+".element")
+		if err != nil {
+			return nil, err
+		}
+
+		return iceberg.NewListType(t.ElementID(), element, t.ElementRequired()), nil
+	case iceberg.MapType:
+		if _, ok := t.ValueType().(iceberg.UnknownType); ok {
+			return nil, fmt.Errorf("%w: cannot write map %s with unknown values to data files",
+				iceberg.ErrInvalidSchema, path)
+		}
+		key, err := omitUnknownFromType(t.KeyType(), path+".key")
+		if err != nil {
+			return nil, err
+		}
+		value, err := omitUnknownFromType(t.ValueType(), path+".value")
+		if err != nil {
+			return nil, err
+		}
+
+		return iceberg.NewMapType(t.KeyID(), key, t.ValueID(), value, t.ValueRequired()), nil
+	default:
+		return typ, nil
+	}
+}
+
 type dataFileWriterOption func(writer *defaultDataFileWriter)
 
 func withFormat(format tblutils.FileFormat) dataFileWriterOption {
@@ -238,6 +326,11 @@ func newDataFileWriter(rootLocation string, fs io.WriteFileIO, meta *MetadataBui
 	w.fileFormat = fileFormat
 	if w.format == nil {
 		w.format = format
+	}
+
+	w.fileSchema, err = omitUnknownFields(w.fileSchema)
+	if err != nil {
+		return nil, err
 	}
 
 	w.invariants, err = buildDataWriterInvariants(dataWriterInvariantParams{
