@@ -34,7 +34,7 @@ iceberg.EqualTo(iceberg.Reference("status"), "active")
 iceberg.NotEqualTo(iceberg.Reference("retries"), int32(0))
 ```
 
-`EqualTo[T]` and `NotEqualTo[T]` are generic over `LiteralType` (`bool`, `int32`, `int64`, `float32`, `float64`, `string`, `[]byte`, plus a few iceberg-specific types). The value's type must be in that set - bare `int` literals are not, so use `int32(0)` / `int64(0)` explicitly. They wrap `LiteralPredicate(OpEQ, ...)` and `LiteralPredicate(OpNEQ, ...)` (`predicates.go:83-91`).
+`EqualTo[T]` and `NotEqualTo[T]` are generic over `LiteralType` (`bool`, `int32`, `int64`, `float32`, `float64`, `string`, `[]byte`, plus a few iceberg-specific types). The value's type must be in that set - bare `int` literals are not, so use `int32(0)` / `int64(0)` explicitly. They wrap `LiteralPredicate(OpEQ, ...)` and `LiteralPredicate(OpNEQ, ...)` (`EqualTo` and `NotEqualTo` in `predicates.go`).
 
 ## Comparison
 
@@ -45,7 +45,7 @@ iceberg.GreaterThan(iceberg.Reference("created_at"), int64(1700000000))
 iceberg.GreaterThanEqual(iceberg.Reference("score"), int32(50))
 ```
 
-Operators: `OpLT`, `OpLTEQ`, `OpGT`, `OpGTEQ` (`exprs.go:47-50`). Constructors at `predicates.go:98-124`.
+Operators: `OpLT`, `OpLTEQ`, `OpGT`, `OpGTEQ` (`Operation` constants in `exprs.go`). Constructors: `LessThan`, `LessThanEqual`, `GreaterThan` and `GreaterThanEqual` in `predicates.go`.
 
 ## Set membership
 
@@ -59,7 +59,7 @@ iceberg.NotIn(iceberg.Reference("status"), "deleted", "archived")
 - Zero values - reduces to `AlwaysFalse{}` (for `IsIn`) or `AlwaysTrue{}` (for `NotIn`).
 - One value - reduces to `EqualTo` / `NotEqualTo`.
 
-See `predicates.go:55-78`.
+See `IsIn` and `NotIn` in `predicates.go`.
 
 ## Null checks
 
@@ -68,7 +68,7 @@ iceberg.IsNull(iceberg.Reference("deleted_at"))
 iceberg.NotNull(iceberg.Reference("user_id"))
 ```
 
-These wrap `UnaryPredicate(OpIsNull, ...)` and `UnaryPredicate(OpNotNull, ...)`. Both panic if the term is `nil` (`predicates.go:23-32`).
+These wrap `UnaryPredicate(OpIsNull, ...)` and `UnaryPredicate(OpNotNull, ...)`. Both panic if the term is `nil` (`IsNull` and `NotNull` in `predicates.go`).
 
 ## NaN checks (float / double columns only)
 
@@ -86,7 +86,7 @@ iceberg.StartsWith(iceberg.Reference("path"), "/var/log/")
 iceberg.NotStartsWith(iceberg.Reference("name"), "tmp_")
 ```
 
-Operators `OpStartsWith` and `OpNotStartsWith` (`exprs.go:53-54`). The value must be a `string`.
+Operators `OpStartsWith` and `OpNotStartsWith` (`Operation` constants in `exprs.go`). The value must be a `string`.
 
 ## Variant extraction
 
@@ -126,7 +126,7 @@ for _, clause := range userClauses {
 
 ## Operator reference
 
-The full operator set is the `Operation` enum at `exprs.go:34-62`:
+The full operator set is the `Operation` enum in `exprs.go`:
 
 | Operator | Constant | Convenience builder |
 |---|---|---|

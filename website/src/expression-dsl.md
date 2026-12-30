@@ -33,7 +33,7 @@ iceberg.NewOr(a, b, c, d)         // a OR b OR c OR d
 iceberg.NewNot(a)                 // NOT a
 ```
 
-`NewAnd` and `NewOr` accept two required arguments plus a variadic tail (`exprs.go:226`, `exprs.go:287`). They simplify automatically:
+`NewAnd` and `NewOr` accept two required arguments plus a variadic tail (`NewAnd` and `NewOr` in `exprs.go`). They simplify automatically:
 
 - `NewAnd(x, AlwaysTrue{})` reduces to `x`.
 - `NewAnd(x, AlwaysFalse{})` reduces to `AlwaysFalse{}`.
@@ -54,8 +54,8 @@ Both satisfy `BooleanExpression`. Use them as the identity element when composin
 
 A *term* is the left-hand side of a predicate. Iceberg-go has two flavors:
 
-- `Reference("column_name")` - an unbound term that names a column (`exprs.go:373`). Typing happens at bind time, when the expression is matched against a schema. This is what you almost always want.
-- `BoundReference` - the resolved form, produced by `Reference.Bind(schema, caseSensitive)` (`exprs.go:389`). You only encounter these when writing custom expression visitors.
+- `Reference("column_name")` - an unbound term that names a column (`Reference` in `exprs.go`). Typing happens at bind time, when the expression is matched against a schema. This is what you almost always want.
+- `BoundReference` - the resolved form, produced by `Reference.Bind(schema, caseSensitive)` (`Reference.Bind` in `exprs.go`). You only encounter these when writing custom expression visitors.
 - `Extract(ref, path, typ)` - a variant sub-path term that navigates a member-selector path (`$.a.b` or `$['a']['b']`; no array indexing or wildcards) into a `variant` column and casts the leaf to `typ` (`variant_extract.go`). Use it inside any predicate builder to filter on a field within a variant. See [Row Filter Syntax](./row-filter-syntax.md#variant-extraction).
 
 The interfaces are:
@@ -66,11 +66,11 @@ type UnboundTerm interface { Term; ... }           // pre-bind
 type BoundTerm interface { Term; Ref() BoundReference; ... }
 ```
 
-(`exprs.go:317-348`)
+(`Term`, `UnboundTerm` and `BoundTerm` in `exprs.go`)
 
 ## Predicates
 
-A *predicate* applies an `Operation` to one or more terms. `BooleanExpression` is the shared interface (`exprs.go:123`).
+A *predicate* applies an `Operation` to one or more terms. `BooleanExpression` is the shared interface (`BooleanExpression` in `exprs.go`).
 
 ### Convenience builders (recommended)
 
@@ -93,7 +93,7 @@ lits := []iceberg.Literal{iceberg.NewLiteral("a"), iceberg.NewLiteral("b")}
 pred := iceberg.SetPredicate(iceberg.OpIn, iceberg.Reference("col"), lits)
 ```
 
-`UnaryPredicate` lives at `exprs.go:534`. `LiteralPredicate` and `SetPredicate` live in the same file.
+`UnaryPredicate` lives in `exprs.go`. `LiteralPredicate` and `SetPredicate` live in the same file.
 
 ## Negation
 
@@ -104,7 +104,7 @@ op := iceberg.OpEQ
 op.Negate()  // -> OpNEQ
 ```
 
-(`exprs.go:65-98`. `OpNot`, `OpAnd`, and `OpOr` panic on direct negation - negate the wrapping expression instead.)
+(`Operation.Negate` in `exprs.go`. `OpNot`, `OpAnd`, and `OpOr` panic on direct negation - negate the wrapping expression instead.)
 
 ```go
 expr := iceberg.EqualTo(iceberg.Reference("status"), "active")
@@ -115,7 +115,7 @@ inverted := expr.Negate()  // equivalent to NotEqualTo(...)
 
 Most user code stops at constructing the unbound expression - the scan pipeline handles binding, projection, and evaluation internally. If you are writing a custom visitor:
 
-- `(Reference).Bind(schema, caseSensitive)` returns a `BoundTerm` (`exprs.go:389`).
+- `(Reference).Bind(schema, caseSensitive)` returns a `BoundTerm` (`Reference.Bind` in `exprs.go`).
 - `BoundExpression`s expose `Ref()`, `Type()`, and (for terms) the underlying `accessor` for evaluating against a `StructLike` row.
 
 For projection, evaluation, and visitor patterns, see `visitors.go` and the scan internals in `table/scanner.go`.
