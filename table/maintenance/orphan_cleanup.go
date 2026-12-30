@@ -23,6 +23,7 @@
 package maintenance
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -104,8 +105,12 @@ const defaultPurgeMaxConcurrency = 32
 // DeleteOrphanFiles, PlanOrphanFiles, and ExecuteOrphanCleanup.
 type OrphanCleanupOption func(*orphanCleanupConfig)
 
-// WithCleanupLocation sets the location to scan for orphan files. Defaults to
-// the table's data location.
+// WithCleanupLocation sets the location to scan for orphan files. It defaults
+// to the table location. Use the same path form as the table location.
+// When the table location is unset, supply a scan root in the same form as
+// the metadata file location. Planning distinguishes URIs, absolute paths
+// and relative paths independently of scheme and authority. A mismatch
+// returns iceberg.ErrInvalidArgument.
 func WithCleanupLocation(location string) OrphanCleanupOption {
 	return func(cfg *orphanCleanupConfig) {
 		rejectPlanOption(cfg, "WithCleanupLocation")
@@ -299,7 +304,7 @@ func newExecutionOrphanCleanupConfig(opts ...OrphanCleanupOption) *orphanCleanup
 
 func newOrphanCleanupConfigWithMode(executingPlan bool, opts ...OrphanCleanupOption) *orphanCleanupConfig {
 	cfg := &orphanCleanupConfig{
-		location:           "",             // empty means use table's data location
+		location:           "",             // empty means use the table location
 		olderThan:          72 * time.Hour, // 3 days ago
 		dryRun:             false,
 		deleteFunc:         nil,
@@ -484,16 +489,24 @@ type referencedFileIndex struct {
 }
 
 func planOrphanFiles(ctx context.Context, tbl *table.Table, cfg *orphanCleanupConfig) (OrphanCleanupPlan, error) {
+	scanLocation := cfg.location
+	if scanLocation == "" {
+		scanLocation = tbl.Location()
+	} else if err := checkCleanupLocationForm(scanLocation, cmp.Or(tbl.Location(), tbl.MetadataLocation())); err != nil {
+		return OrphanCleanupPlan{}, err
+	}
+	// Some filesystems interpret an empty walk root as the entire bucket.
+	if scanLocation == "" {
+		return OrphanCleanupPlan{}, fmt.Errorf("%w: orphan cleanup requires a table location or WithCleanupLocation", table.ErrInvalidOperation)
+	}
+	// Downstream normalization resolves bare-key locations against the effective
+	// cleanup root, so keep cfg in sync with the location this plan will walk.
+	cfg.location = scanLocation
+
 	fs, err := tbl.FS(ctx)
 	if err != nil {
 		return OrphanCleanupPlan{}, fmt.Errorf("failed to get filesystem: %w", err)
 	}
-
-	scanLocation := cfg.location
-	if scanLocation == "" {
-		scanLocation = tbl.Metadata().Location()
-	}
-	cfg.location = scanLocation
 
 	// Run the S3 walk and referenced-file collection concurrently.
 	// Each goroutine owns its variable exclusively — no shared writes.
@@ -545,6 +558,50 @@ func planOrphanFiles(ctx context.Context, tbl *table.Table, cfg *orphanCleanupCo
 	plan.metadataLocation = tbl.MetadataLocation()
 
 	return plan, nil
+}
+
+// A walk returns paths in its root's form. A bare key cannot match a live
+// metadata URI, so a mismatched root can make live files look orphaned.
+// Java accepts a relative local path only because Hadoop qualifies listed paths.
+func checkCleanupLocationForm(cleanupLocation, referenceLocation string) error {
+	cleanupForm, err := locationForm(cleanupLocation)
+	if err != nil {
+		return fmt.Errorf("%w: cleanup location: %w", iceberg.ErrInvalidArgument, err)
+	}
+	if referenceLocation == "" {
+		return fmt.Errorf("%w: validating the cleanup path requires a table or metadata location", table.ErrInvalidOperation)
+	}
+	referenceForm, err := locationForm(referenceLocation)
+	if err != nil {
+		return fmt.Errorf("reference location %q: %w", referenceLocation, err)
+	}
+	if cleanupForm != referenceForm {
+		return fmt.Errorf("%w: cleanup location %q is %s, but reference location %q is %s",
+			iceberg.ErrInvalidArgument, cleanupLocation, cleanupForm, referenceLocation, referenceForm)
+	}
+
+	return nil
+}
+
+// locationForm reports whether location is a URI, an absolute path or a
+// relative path. A file: URI counts as the path it names, because LocalFS
+// lists it as plain paths.
+func locationForm(location string) (string, error) {
+	localPath := location
+	if strings.HasPrefix(strings.ToLower(location), "file:") {
+		fileURI, err := fileuri.Parse(location)
+		if err != nil {
+			return "", err
+		}
+		localPath = fileURI.LocalPathForOS()
+	} else if _, ok := splitURLPath(location); ok {
+		return "a URI", nil
+	}
+	if filepath.IsAbs(localPath) {
+		return "an absolute path", nil
+	}
+
+	return "a relative path", nil
 }
 
 // findOrphanFiles defers building the URI alias index until it is needed.
@@ -625,15 +682,18 @@ func getReferencedFiles(ctx context.Context, tbl *table.Table, fs io.IO, maxConc
 	for entry := range metadata.PreviousFiles() {
 		referenced[entry.MetadataFile] = false
 	}
-	referenced[tbl.MetadataLocation()] = false
-
-	// Add version hint file (for Hadoop-style tables)
-	// Following Java's ReachableFileUtil.versionHintLocation() logic:
-	versionHintPath, err := versionHintLocation(metadata.Location())
-	if err != nil {
-		return nil, fmt.Errorf("failed to build version hint path: %w", err)
+	if path := tbl.MetadataLocation(); path != "" {
+		referenced[path] = false
 	}
-	referenced[versionHintPath] = false
+
+	// Hadoop-style tables store the version hint under the table root.
+	if location := metadata.Location(); location != "" {
+		versionHintPath, err := versionHintLocation(location)
+		if err != nil {
+			return nil, fmt.Errorf("failed to build version hint path: %w", err)
+		}
+		referenced[versionHintPath] = false
+	}
 
 	for sf := range metadata.Statistics() {
 		// Guard against malformed metadata; statistics-path is required per spec.
@@ -1630,6 +1690,8 @@ func pathPrefix(path string) (scheme, authority string, ok bool) {
 // the catalog entry may already be gone, so a full reload is impossible. A
 // location walk removes files under the table root when GC is enabled; paths
 // outside that root omitted by refs-only metadata may remain for later cleanup.
+// With an unset table location, purge uses only the files referenced by
+// metadata. With GC disabled, purge removes metadata and preserves data files.
 func PurgeFiles(ctx context.Context, tbl *table.Table) error {
 	gcEnabled := table.IsGCEnabled(tbl.Properties())
 
@@ -1640,12 +1702,11 @@ func PurgeFiles(ctx context.Context, tbl *table.Table) error {
 
 	var errs []error
 	fileSet := make(map[string]string)
-	location := tbl.Metadata().Location()
 
 	// 1. Walk the table location directory tree to capture all local files
 	// Only walk the directory if gc.enabled=true to prevent accidental deletion
 	// of unreferenced branched data files.
-	if gcEnabled {
+	if location := tbl.Location(); gcEnabled && location != "" {
 		if listable, ok := fs.(io.ListableIO); ok {
 			walkErr := listable.WalkDir(ctx, location, func(path string, d stdfs.DirEntry, err error) error {
 				if err := ctx.Err(); err != nil {

@@ -23,7 +23,6 @@ import (
 	"fmt"
 	iofs "io/fs"
 	"iter"
-	"log/slog"
 	"maps"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -32,6 +31,122 @@ import (
 	iceio "github.com/apache/iceberg-go/io"
 	tblutils "github.com/apache/iceberg-go/table/internal"
 )
+
+func compactionPlanningSnapshotID(groups []CompactionTaskGroup) (*int64, error) {
+	var snapshots compactionPlanningSnapshots
+	for _, group := range groups {
+		for _, task := range group.Tasks {
+			if err := snapshots.add(task.PlanningSnapshotID); err != nil {
+				return nil, err
+			}
+		}
+	}
+
+	return snapshots.resolve(nil)
+}
+
+func compactionSourceFiles(groups []CompactionTaskGroup) ([]iceberg.DataFile, error) {
+	var files []iceberg.DataFile
+	for _, group := range groups {
+		for _, task := range group.Tasks {
+			if task.File == nil {
+				return nil, fmt.Errorf("%w: compaction task has no data file", ErrInvalidOperation)
+			}
+			files = append(files, task.File)
+		}
+	}
+
+	return files, nil
+}
+
+// rewriteConflictsSincePlanning records added deletes and removed data paths
+// since planning. Each validation checks only the snapshots committed since
+// the previous check, then applies accumulated changes to the current batch.
+type rewriteConflictsSincePlanning struct {
+	checkedSnapshotID *int64
+	branch            string
+	deletes           []addedDelete
+	sourcePaths       map[string]struct{}
+	removedPaths      map[string]int64
+}
+
+func (d *rewriteConflictsSincePlanning) validate(ctx context.Context, current *Table, fs iceio.IO, groups []CompactionTaskGroup) error {
+	if err := d.advance(ctx, current, fs); err != nil {
+		return err
+	}
+	if len(d.deletes) == 0 && len(d.removedPaths) == 0 {
+		return nil
+	}
+
+	files, err := compactionSourceFiles(groups)
+	if err != nil {
+		return err
+	}
+	for _, file := range files {
+		if snapshotID, ok := d.removedPaths[file.FilePath()]; ok {
+			return rewriteSourceRemoved(snapshotID, file.FilePath())
+		}
+	}
+	if len(d.deletes) == 0 {
+		return nil
+	}
+	rewritten, err := newRewrittenFileSet(files)
+	if err != nil {
+		return err
+	}
+	for _, added := range d.deletes {
+		if err := rewritten.conflict(added); err != nil {
+			return err
+		}
+	}
+
+	return nil
+}
+
+// advance records changes up to the branch head before checking a batch.
+func (d *rewriteConflictsSincePlanning) advance(ctx context.Context, current *Table, fs iceio.IO) error {
+	// The rewrite validator binds no filters, so case sensitivity is moot.
+	head := latestSnapshotForBranch(current.metadata, d.branch)
+	cc, err := newConflictContextAt(ctx, current.metadata, d.branch, head, d.checkedSnapshotID, fs, true)
+	if errors.Is(err, ErrCommitDiverged) && current.snapshotHistoryRefsOnly && head != nil {
+		full, loadErr := current.loadFullSnapshotHistory(ctx, errSnapshotHistoryIncompleteForRewrite, ErrCommitFailed)
+		if loadErr != nil {
+			return loadErr
+		}
+		cc, err = newConflictContextAt(ctx, full.metadata, d.branch, head, d.checkedSnapshotID, fs, true)
+	}
+	if err != nil {
+		return err
+	}
+	deletes := d.deletes
+	err = cc.forEachAddedEntry(iceberg.ManifestContentDeletes, func(snap Snapshot, e iceberg.ManifestEntry) error {
+		added, err := newAddedDelete(snap, e.DataFile())
+		if err != nil {
+			return err
+		}
+		deletes = append(deletes, added)
+
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	if err := cc.forEachRemovedDataFile(func(snapshotID int64, path string) error {
+		if _, ok := d.sourcePaths[path]; ok {
+			if d.removedPaths == nil {
+				d.removedPaths = make(map[string]int64)
+			}
+			d.removedPaths[path] = snapshotID
+		}
+
+		return nil
+	}); err != nil {
+		return err
+	}
+	d.checkedSnapshotID, d.deletes = &head.SnapshotID, deletes
+
+	return nil
+}
 
 // RewriteResult summarizes a completed compaction.
 type RewriteResult struct {
@@ -74,9 +189,9 @@ type RewriteResult struct {
 	// partial-progress mode.
 	CompletedGroups []CompactionGroupResult
 
-	// FailedGroups contains groups whose batch failed to commit, or was
-	// rejected because a delete for one of its files was committed after
-	// planning. A partial rewrite can return both completed and failed groups.
+	// FailedGroups contains groups whose batch failed with a commit conflict
+	// or was rejected during validation against the planning snapshot.
+	// A partial rewrite can return both completed and failed groups.
 	FailedGroups []CompactionGroupFailure
 }
 
@@ -140,8 +255,8 @@ type CompactionTaskGroup struct {
 //
 // A distributed coordinator aggregates results from N workers and
 // applies them to a [RewriteFiles] builder via [RewriteFiles.ApplyResult]
-// to commit a single atomic snapshot. Each field is plain data
-// ([]iceberg.DataFile values plus scalars) — callers serialize the
+// to commit a single atomic snapshot. Each field is plain data.
+// Callers serialize the
 // contained DataFiles across process boundaries themselves; the
 // typical pattern is to have the worker write a manifest containing
 // the new files and ship the manifest path to the coordinator, which
@@ -150,6 +265,11 @@ type CompactionGroupResult struct {
 	// PartitionKey mirrors [CompactionTaskGroup.PartitionKey] for
 	// display/logging on the coordinator.
 	PartitionKey string
+
+	// PlanningSnapshotID records which snapshot supplied the worker's scan
+	// tasks. Preserve it when transferring results to a coordinator.
+	// Nil means the tasks did not carry a planning snapshot ID.
+	PlanningSnapshotID *int64
 
 	// OldDataFiles are the data files this group replaces.
 	OldDataFiles []iceberg.DataFile
@@ -174,6 +294,15 @@ type CompactionGroupResult struct {
 	// BytesAfter is the sum of [iceberg.DataFile.FileSizeBytes] across
 	// NewDataFiles.
 	BytesAfter int64
+
+	// PreservedRowLineage reports that the worker handled v3 row lineage,
+	// preserving existing values or allowing legacy rows to inherit new ones.
+	// Preserve it when transferring results to a coordinator.
+	PreservedRowLineage bool
+
+	// SourceRowLineage records the effective lineage used to read each v3
+	// source file, keyed by file path. Preserve it with the worker result.
+	SourceRowLineage map[string]CompactionSourceRowLineage
 }
 
 // RewriteDataFilesOptions bundles the per-rewrite knobs for
@@ -183,10 +312,10 @@ type RewriteDataFilesOptions struct {
 	// batches. When false (the default), every group is staged in a single
 	// atomic rewrite snapshot.
 	//
-	// Partial progress checks each batch against the delete files committed
-	// since the transaction's starting snapshot, so the groups must be planned
-	// from the transaction's table. Deletes committed between an older
-	// planning snapshot and that starting snapshot are not detected.
+	// Partial progress checks each batch for deletes committed since the
+	// groups' planning snapshot, as recorded by [Scan.PlanFiles]. For manually
+	// constructed tasks without a snapshot ID, plan from the transaction's
+	// table so its starting snapshot is the correct validation boundary.
 	PartialProgress bool
 
 	// MaxCommits bounds the number of catalog snapshots produced in
@@ -200,7 +329,9 @@ type RewriteDataFilesOptions struct {
 	// their data files was committed after the groups were planned. Zero (the
 	// default) and negative values allow unlimited failures. Failures within
 	// the bound are returned in RewriteResult.FailedGroups without making the
-	// operation return an error.
+	// operation return an error. A catalog error while refreshing the table
+	// after a failed batch stops the rewrite and is returned regardless of
+	// this bound.
 	MaxFailedCommits int
 
 	// SnapshotProps are added to the rewrite snapshot's summary.
@@ -258,13 +389,15 @@ func WithCompactionTargetFileSize(size int64) CompactionGroupOption {
 // WithCompactionScanConcurrency sets the scan concurrency used when
 // reading the group's tasks. Forwarded to [Table.Scan] as
 // [WithMaxConcurrency]. Zero (the default) means runtime.GOMAXPROCS.
-// The scan runs min(n, number of tasks) workers, so the worker count
-// multiplies the read-side term of the memory bound stated on
+// For bin-pack compaction on Parquet files with n > 1, the scan may run
+// up to n workers across row groups even when the group has fewer than n
+// tasks; otherwise it runs min(n, number of tasks) workers. The worker
+// count multiplies the read-side term of the memory bound stated on
 // [WithCompactionArrowBatchSize]. For bin-pack compaction, multiple
-// workers interleave batches from different input files in completion
-// order, which can widen compacted row-group min/max statistics and
-// weaken pruning on naturally ordered inputs (such as time-ordered
-// appends or writer-sorted files). Pass
+// workers interleave batches from different input files and Parquet row
+// groups in completion order, which can widen compacted row-group
+// min/max statistics and weaken pruning on naturally ordered inputs
+// (such as time-ordered appends or writer-sorted files). Pass
 // WithCompactionScanConcurrency(1) to preserve input order.
 func WithCompactionScanConcurrency(n int) CompactionGroupOption {
 	return func(c *compactionGroupConfig) {
@@ -474,6 +607,10 @@ func (binPackStrategy) writeOptions() []WriteRecordOption { return nil }
 // here. Distributed coordinators stage worker results via
 // [ExecuteCompactionGroup] and commit them via [Transaction.NewRewrite]
 // + [RewriteFiles.ApplyResult] + [RewriteFiles.Commit] instead.
+//
+// Plan all groups from the same snapshot. Tasks from [Scan.PlanFiles] carry
+// this ID so the rewrite can detect deletes committed before the transaction
+// began. If supplying tasks without an ID, plan from the transaction's table.
 func (t *Transaction) RewriteDataFiles(ctx context.Context, groups []CompactionTaskGroup, opts RewriteDataFilesOptions) (_ *RewriteResult, err error) {
 	if opts.PartialProgress {
 		return t.rewriteDataFilesPartial(ctx, groups, opts)
@@ -495,13 +632,35 @@ func (t *Transaction) RewriteDataFiles(ctx context.Context, groups []CompactionT
 	if err != nil {
 		return nil, err
 	}
+	snapshotID, err := compactionPlanningSnapshotID(groups)
+	if err != nil {
+		return nil, err
+	}
+	snapshotID = planning.rewriteStartSnapshotID(snapshotID)
+	checkedHead := planning.planningSnapshot(planning.meta)
+	if snapshotID != nil {
+		files, err := compactionSourceFiles(groups)
+		if err != nil {
+			return nil, err
+		}
+		if err := planning.validateRewriteFromSnapshot(ctx, checkedHead, snapshotID, files); err != nil {
+			return nil, fmt.Errorf("validate compaction from planning snapshot: %w", err)
+		}
+	}
+
 	staged, err := planning.StagedTable()
 	if err != nil {
+		return nil, err
+	}
+	if err := validateCompactionPlanLineage(ctx, staged.Table, t.branch, groups); err != nil {
 		return nil, err
 	}
 
 	result := &RewriteResult{}
 	rewrite := t.NewRewrite(opts.SnapshotProps)
+	if checkedHead != nil {
+		rewrite.validatedPlanHeadID = &checkedHead.SnapshotID
+	}
 	stagedDeleteFiles := make(map[string]struct{})
 	var outputs []CompactionGroupResult
 	defer func() {
@@ -526,7 +685,7 @@ func (t *Transaction) RewriteDataFiles(ctx context.Context, groups []CompactionT
 			continue
 		}
 
-		gr, err := ExecuteCompactionGroup(ctx, staged.Table, group, opts.GroupOptions...)
+		gr, err := executeCompactionGroup(ctx, staged.Table, t.branch, group, opts.GroupOptions...)
 		if len(gr.NewDataFiles) > 0 {
 			outputs = append(outputs, gr)
 		}
@@ -604,17 +763,27 @@ func (t *Transaction) RewriteDataFiles(ctx context.Context, groups []CompactionT
 // source file in full; partial ranges or residual filters would otherwise
 // silently discard rows when the original task is replaced.
 //
+// On a v3 table, each task must carry its inherited data sequence number.
+// Once the table has assigned row IDs, standalone workers also require the
+// inherited first row ID. Use a local scan plan where the catalog allows it
+// and preserve [CompactionGroupResult.SourceRowLineage] in worker results.
+//
 // In-process callers should prefer [Transaction.RewriteDataFiles],
 // which drives this and the commit step in one call.
 //
 // Tunables are exposed via [CompactionGroupOption]. Bin-pack groups from
 // older specs use the fanout writer to split rows by the current spec.
 func ExecuteCompactionGroup(ctx context.Context, tbl *Table, group CompactionTaskGroup, opts ...CompactionGroupOption) (CompactionGroupResult, error) {
+	return executeCompactionGroup(ctx, tbl, "", group, opts...)
+}
+
+func executeCompactionGroup(ctx context.Context, tbl *Table, branch string, group CompactionTaskGroup, opts ...CompactionGroupOption) (CompactionGroupResult, error) {
 	if len(group.Tasks) == 0 {
 		return CompactionGroupResult{PartitionKey: group.PartitionKey}, nil
 	}
 
 	seenFiles := make(map[string]struct{}, len(group.Tasks))
+	var planningSnapshots compactionPlanningSnapshots
 	for _, task := range group.Tasks {
 		if task.File == nil {
 			return CompactionGroupResult{}, fmt.Errorf("%w: compaction task has no data file", ErrInvalidOperation)
@@ -632,6 +801,13 @@ func ExecuteCompactionGroup(ctx context.Context, tbl *Table, group CompactionTas
 		if task.Residual != nil && !task.Residual.Equals(iceberg.AlwaysTrue{}) {
 			return CompactionGroupResult{}, fmt.Errorf("%w: compaction task for %q has a residual row filter", ErrInvalidOperation, path)
 		}
+		if err := planningSnapshots.add(task.PlanningSnapshotID); err != nil {
+			return CompactionGroupResult{}, err
+		}
+	}
+	snapshotID, err := planningSnapshots.resolve(nil)
+	if err != nil {
+		return CompactionGroupResult{}, err
 	}
 
 	cfg := compactionGroupConfig{}
@@ -658,36 +834,16 @@ func ExecuteCompactionGroup(ctx context.Context, tbl *Table, group CompactionTas
 		scanOpts = append(scanOpts, WithArrowBatchSize(cfg.arrowBatchSize))
 	}
 
-	// Preserve row lineage only when every source file in the group carries
-	// it. A mixed group (some files with FirstRowID, some without — e.g.
-	// legacy files on a v3 table) would otherwise produce one output where
-	// post-lineage rows have explicit _row_id values and pre-lineage rows
-	// have nulls, which violates the per-file uniqueness/coverage
-	// invariant the v3 spec requires. Row IDs are assigned lazily during
-	// the first v3 manifest-list write after a v1/v2->v3 upgrade, so mixed
-	// groups are expected during migration; for now we degrade gracefully
-	// and do not preserve lineage for the surviving rows.
-	preserveLineage := tbl.metadata.FormatVersion() >= 3 && allTasksHaveRowLineage(group.Tasks)
+	if err := validateCompactionRowLineage(tbl.metadata, branch, group.Tasks); err != nil {
+		return CompactionGroupResult{}, err
+	}
+	isV3 := tbl.metadata.FormatVersion() >= 3
+	// Before the first v3 snapshot on a branch, both lineage columns are
+	// null. Omit them so rewritten legacy rows inherit the output file's
+	// first row ID and sequence number. Validation above rejects mixed groups.
+	preserveLineage := isV3 && group.Tasks[0].FirstRowID != nil
 	if preserveLineage {
 		scanOpts = append(scanOpts, WithRowLineage())
-	} else if tbl.metadata.FormatVersion() >= 3 {
-		// Drop lineage for the whole mixed group. Warn only when at least one
-		// source file already carried lineage; all-legacy groups fall through
-		// silently because there is no lineage to lose.
-		var lineageFiles, legacyFiles int
-		for _, t := range group.Tasks {
-			if t.FirstRowID != nil {
-				lineageFiles++
-			} else {
-				legacyFiles++
-			}
-		}
-		if lineageFiles > 0 {
-			slog.Warn("compaction group has mixed row lineage; dropping _row_id on output",
-				"partition_key", group.PartitionKey,
-				"lineage_files", lineageFiles,
-				"legacy_files", legacyFiles)
-		}
 	}
 
 	arrowSchema, records, err := strategy.records(ctx, tbl.Scan(scanOpts...), group.Tasks)
@@ -747,35 +903,33 @@ func ExecuteCompactionGroup(ctx context.Context, tbl *Table, group CompactionTas
 	}
 
 	oldFiles := make([]iceberg.DataFile, 0, len(group.Tasks))
+	var sourceLineage map[string]CompactionSourceRowLineage
+	if isV3 {
+		sourceLineage = make(map[string]CompactionSourceRowLineage, len(group.Tasks))
+	}
 	for _, task := range group.Tasks {
 		oldFiles = append(oldFiles, task.File)
+		if isV3 {
+			lineage := CompactionSourceRowLineage{DataSequenceNumber: *task.DataSequenceNumber}
+			if task.FirstRowID != nil {
+				lineage.FirstRowID = new(*task.FirstRowID)
+			}
+			sourceLineage[task.File.FilePath()] = lineage
+		}
 	}
 
 	return CompactionGroupResult{
 		PartitionKey:        group.PartitionKey,
+		PlanningSnapshotID:  snapshotID,
 		OldDataFiles:        oldFiles,
 		NewDataFiles:        newFiles,
 		SafePosDeletes:      CollectSafePositionDeletes(group.Tasks),
 		SafeDeletionVectors: CollectSafeDeletionVectors(group.Tasks),
 		BytesBefore:         group.TotalSizeBytes,
 		BytesAfter:          bytesAfter,
+		PreservedRowLineage: isV3,
+		SourceRowLineage:    sourceLineage,
 	}, nil
-}
-
-// allTasksHaveRowLineage returns true iff every task in the group has a
-// non-nil FirstRowID — i.e. every source file already carries v3 row lineage.
-// It returns false for an empty task slice.
-func allTasksHaveRowLineage(tasks []FileScanTask) bool {
-	if len(tasks) == 0 {
-		return false
-	}
-	for _, t := range tasks {
-		if t.FirstRowID == nil {
-			return false
-		}
-	}
-
-	return true
 }
 
 // rewriteDataFilesPartial executes groups and commits them in durable batches.
@@ -784,7 +938,8 @@ func allTasksHaveRowLineage(tasks []FileScanTask) bool {
 // file in the batch before they are removed. A later batch can fail without
 // rolling back snapshots already committed for earlier batches. Each batch is
 // also checked against every delete committed since the groups were planned,
-// since an earlier batch's retry can make those snapshots part of its base.
+// since an earlier batch's retry or post-conflict refresh can make those
+// snapshots part of its base.
 func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []CompactionTaskGroup, opts RewriteDataFilesOptions) (*RewriteResult, error) {
 	if err := t.checkNotNil(); err != nil {
 		return nil, err
@@ -832,8 +987,22 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 	groupsPerCommit := (len(pendingGroups)-1)/maxCommits + 1
 	props := maps.Clone(opts.SnapshotProps)
 	current := t.tbl
-	sincePlanning := deletesSincePlanning{checked: t.tbl.Metadata(), branch: t.branch}
+	snapshotID, err := compactionPlanningSnapshotID(pendingGroups)
+	if err != nil {
+		return result, err
+	}
+	snapshotID = t.rewriteStartSnapshotID(snapshotID)
+	sources, err := compactionSourceFiles(pendingGroups)
+	if err != nil {
+		return result, err
+	}
+	sincePlanning := rewriteConflictsSincePlanning{
+		checkedSnapshotID: snapshotID,
+		branch:            t.branch,
+		sourcePaths:       rewriteSourcePaths(sources),
+	}
 	failedCommits := 0
+	var assignedLineage map[string]CompactionSourceRowLineage
 
 	for batchStart := 0; batchStart < len(pendingGroups); batchStart += groupsPerCommit {
 		if err := ctx.Err(); err != nil {
@@ -851,14 +1020,11 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 			return result, fmt.Errorf("open table IO for partial rewrite batch: %w", err)
 		}
 
-		// The groups were planned against the starting table, but an earlier
-		// batch's refresh-and-replay retry can commit on top of peer
-		// snapshots. Those snapshots then form this batch's base, so its
-		// commit-time validator never sees them, while its planned tasks lack
-		// any delete files they added. Rewriting anyway would write the deleted
-		// rows back and then drop those deletes as dead.
-		if err := sincePlanning.validate(ctx, current.Metadata(), fs, batchGroups); err != nil {
-			if !errors.Is(err, ErrConflictingDeleteFiles) {
+		// The batch's commit validator starts at the transaction base. Check
+		// history before that point as well, including changes absorbed by an
+		// earlier batch's retry.
+		if err := sincePlanning.validate(ctx, current, fs, batchGroups); err != nil {
+			if !errors.Is(err, ErrCommitFailed) {
 				return result, fmt.Errorf("validate partial rewrite batch %d against its planning snapshot: %w", batchNum, err)
 			}
 
@@ -896,7 +1062,13 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 				return result, cleanupBatch(err)
 			}
 
-			gr, err := ExecuteCompactionGroup(ctx, current, group, opts.GroupOptions...)
+			if assignedLineage != nil {
+				group, err = refreshCompactionRowIDs(group, assignedLineage)
+				if err != nil {
+					return result, cleanupBatch(err)
+				}
+			}
+			gr, err := executeCompactionGroup(ctx, current, t.branch, group, opts.GroupOptions...)
 			if err != nil {
 				return result, cleanupBatch(err, gr)
 			}
@@ -950,12 +1122,14 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 		}
 		newDataFiles := make([]iceberg.DataFile, 0)
 		oldDataFiles := make([]iceberg.DataFile, 0, len(rewrittenFiles))
+		sourceLineage := make(map[string]CompactionSourceRowLineage)
 		for _, gr := range batchResults {
 			oldDataFiles = append(oldDataFiles, gr.OldDataFiles...)
 			newDataFiles = append(newDataFiles, gr.NewDataFiles...)
+			maps.Copy(sourceLineage, gr.SourceRowLineage)
 		}
 		if err := groupTxn.ReplaceFiles(ctx, oldDataFiles, newDataFiles, deletesToRemove,
-			props, withRewriteSemantics()); err != nil {
+			props, withRewriteSemantics(), withCompactionSourceRowLineage(sourceLineage)); err != nil {
 			return result, cleanupBatch(fmt.Errorf("stage partial rewrite batch: %w", err))
 		}
 
@@ -995,10 +1169,37 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 					batchNum, err)
 			}
 
+			if batchEnd < len(pendingGroups) {
+				refreshed := *current
+				if refreshErr := refreshed.Refresh(ctx); refreshErr != nil {
+					return result, fmt.Errorf("refresh table after failed partial rewrite batch %d: %w",
+						batchNum, refreshErr)
+				}
+				current = &refreshed
+			}
+
 			continue
 		}
 
+		previousParent := latestSnapshotForBranch(current.metadata, t.branch)
 		recordCommittedRewriteBatch(result, next, batchResults, deadPositionDeletes, safeDVs, &current, t)
+		if batchEnd < len(pendingGroups) && previousParent != nil && previousParent.FirstRowID == nil {
+			newHead := latestSnapshotForBranch(next.metadata, t.branch)
+			if newHead != nil && newHead.FirstRowID != nil {
+				paths := make(map[string]struct{})
+				for _, group := range pendingGroups[batchEnd:] {
+					for _, task := range group.Tasks {
+						if task.File != nil && task.FirstRowID == nil {
+							paths[task.File.FilePath()] = struct{}{}
+						}
+					}
+				}
+				assignedLineage, err = readCompactionSourceLineage(ctx, fs, newHead, paths)
+				if err != nil {
+					return result, fmt.Errorf("read first row IDs assigned by compaction: %w", err)
+				}
+			}
+		}
 	}
 
 	return result, nil
@@ -1079,67 +1280,8 @@ func rewriteValidatorWithReferencedDataFiles(
 			return err
 		}
 
-		return validateNoNewDeletesForRewrittenFiles(cc, rewrittenFiles)
+		return validateRewriteConflicts(cc, rewrittenFiles)
 	}
-}
-
-// deletesSincePlanning collects the delete files committed on a branch since
-// the groups were planned. Each validate call reads only the snapshots
-// committed since the previous call, so a partial rewrite reads every
-// snapshot's manifests once rather than once per batch.
-type deletesSincePlanning struct {
-	// checked is the metadata the collected deletes run up to. It starts as
-	// the metadata the groups were planned from.
-	checked Metadata
-	branch  string
-	deletes []addedDelete
-}
-
-// validate collects the deletes committed between d.checked and current,
-// then returns ErrConflictingDeleteFiles when any delete committed since
-// planning could apply to a data file in groups.
-func (d *deletesSincePlanning) validate(ctx context.Context, current Metadata, fs iceio.IO, groups []CompactionTaskGroup) error {
-	// The rewrite validator binds no filters, so case sensitivity is moot.
-	cc, err := newConflictContext(ctx, d.checked, current, d.branch, fs, true)
-	if err != nil {
-		return err
-	}
-	deletes := d.deletes
-	err = cc.forEachAddedEntry(iceberg.ManifestContentDeletes, func(snap Snapshot, e iceberg.ManifestEntry) error {
-		added, err := newAddedDelete(snap, e.DataFile())
-		if err != nil {
-			return err
-		}
-		deletes = append(deletes, added)
-
-		return nil
-	})
-	if err != nil {
-		return err
-	}
-	d.checked, d.deletes = current, deletes
-
-	if len(d.deletes) == 0 {
-		return nil
-	}
-
-	var files []iceberg.DataFile
-	for _, group := range groups {
-		for _, task := range group.Tasks {
-			files = append(files, task.File)
-		}
-	}
-	rewritten, err := newRewrittenFileSet(files)
-	if err != nil {
-		return err
-	}
-	for _, added := range d.deletes {
-		if err := rewritten.conflict(added); err != nil {
-			return err
-		}
-	}
-
-	return nil
 }
 
 // CollectSafePositionDeletes returns position delete files from the

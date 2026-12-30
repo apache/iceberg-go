@@ -206,10 +206,9 @@ func TestV3MergeOnReadUpgradeAfterSpecEvolutionKeepsPositionDeletes(t *testing.T
 	}
 }
 
-// A delete whose filter passes file-level metrics but matches no row still writes the DV seeded
-// with the v2 positions. The file-scoped position delete file is dropped in the same commit, so
-// without that DV its deletes would be lost.
-func TestV3MergeOnReadUpgradeSeedOnlyDeletionVector(t *testing.T) {
+// A delete that passes file-level metrics but matches no row keeps the
+// legacy position delete file until a replacement DV is needed.
+func TestV3MergeOnReadUpgradeKeepsLegacyDeletesWithoutNewRows(t *testing.T) {
 	tbl := appendRows(t, newMergeOnReadTestTableVersion(t, "2"), abcde)
 	tbl = deleteID(t, tbl, 1)
 	tbl = upgradeToV3(t, tbl)
@@ -219,6 +218,6 @@ func TestV3MergeOnReadUpgradeSeedOnlyDeletionVector(t *testing.T) {
 	require.NoError(t, err)
 
 	assert.Equal(t, []int64{2, 3, 4, 5}, idsInTable(t, tbl))
-	assert.Equal(t, 1, liveDVCount(t, tbl), "the seeded DV must be written even with no new positions")
-	assert.Zero(t, livePositionDeleteFiles(t, tbl))
+	assert.Zero(t, liveDVCount(t, tbl), "an empty delete needs no replacement DV")
+	assert.Equal(t, 1, livePositionDeleteFiles(t, tbl), "the original deletes must remain live")
 }

@@ -57,6 +57,7 @@ func (i inspector) allManifests(ctx context.Context) (array.RecordReader, error)
 		bldr := array.NewRecordBuilder(i.alloc, arrowSchema)
 		defer bldr.Release()
 
+		summaryFields := manifestSummaryFieldCache{metadata: i.tbl.Metadata()}
 		rows := 0
 		emitted := false
 		chunk := make([]iceberg.ManifestFile, 0, tblutils.RecordBatchSize)
@@ -99,7 +100,7 @@ func (i inspector) allManifests(ctx context.Context) (array.RecordReader, error)
 			// filled to RecordBatchSize across snapshot boundaries.
 			referenceSnapshotID := snapshot.SnapshotID
 			appendChunk := func() bool {
-				if err := i.appendManifestRows(ctx, bldr, slices.Values(chunk), &referenceSnapshotID); err != nil {
+				if err := appendManifestRows(ctx, bldr, slices.Values(chunk), &referenceSnapshotID, &summaryFields); err != nil {
 					yieldError(fmt.Errorf("inspect all manifests: snapshot %d: %w", snapshot.SnapshotID, err))
 
 					return false

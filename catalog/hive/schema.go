@@ -68,7 +68,7 @@ func icebergTypeToHiveType(typ iceberg.Type) string {
 		return fmt.Sprintf("decimal(%d,%d)", t.Precision(), t.Scale())
 	case iceberg.FixedType:
 		return fmt.Sprintf("binary(%d)", t.Len())
-	case *iceberg.StructType:
+	case iceberg.StructType:
 		var fieldStrings []string
 		for _, field := range t.Fields() {
 			fieldStrings = append(fieldStrings,
@@ -76,9 +76,9 @@ func icebergTypeToHiveType(typ iceberg.Type) string {
 		}
 
 		return fmt.Sprintf("struct<%s>", strings.Join(fieldStrings, ","))
-	case *iceberg.ListType:
+	case iceberg.ListType:
 		return fmt.Sprintf("array<%s>", icebergTypeToHiveType(t.ElementField().Type))
-	case *iceberg.MapType:
+	case iceberg.MapType:
 		keyField := t.KeyField()
 		valueField := t.ValueField()
 

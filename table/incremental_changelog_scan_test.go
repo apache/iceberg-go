@@ -23,8 +23,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 
@@ -512,9 +514,9 @@ func incrementalChangelogDivergentTable(t *testing.T) *Table {
 
 	baseTimestamp := base.LastUpdatedMillis()
 	snapshots := []*Snapshot{
-		{SnapshotID: 1, TimestampMs: baseTimestamp + 1, SequenceNumber: 1, Summary: &Summary{Operation: OpAppend}},
-		{SnapshotID: 2, ParentSnapshotID: new(int64(1)), TimestampMs: baseTimestamp + 2, SequenceNumber: 2, Summary: &Summary{Operation: OpAppend}},
-		{SnapshotID: 3, ParentSnapshotID: new(int64(1)), TimestampMs: baseTimestamp + 3, SequenceNumber: 3, Summary: &Summary{Operation: OpAppend}},
+		{SnapshotID: 1, TimestampMs: baseTimestamp + 1, SequenceNumber: 1, ManifestList: "mem://default/changelog-divergent/metadata/snap-1.avro", Summary: &Summary{Operation: OpAppend}},
+		{SnapshotID: 2, ParentSnapshotID: new(int64(1)), TimestampMs: baseTimestamp + 2, SequenceNumber: 2, ManifestList: "mem://default/changelog-divergent/metadata/snap-2.avro", Summary: &Summary{Operation: OpAppend}},
+		{SnapshotID: 3, ParentSnapshotID: new(int64(1)), TimestampMs: baseTimestamp + 3, SequenceNumber: 3, ManifestList: "mem://default/changelog-divergent/metadata/snap-3.avro", Summary: &Summary{Operation: OpAppend}},
 	}
 	for _, snapshot := range snapshots {
 		require.NoError(t, builder.AddSnapshot(snapshot))
@@ -915,7 +917,7 @@ func TestIncrementalChangelogScanPlansDeletionVectors(t *testing.T) {
 	data := newTestDataFile(t, spec, "mem://default/changelog-dv/data.parquet", map[int]any{1000: int32(1)})
 	posDelete := newTestPosDeleteFileForSpec(t, spec,
 		"mem://default/changelog-dv/pos.parquet", map[int]any{1000: int32(1)}, data.FilePath())
-	dv := newChangelogDeletionVector(t, spec, "mem://default/changelog-dv/dv.puffin", data.FilePath())
+	dv := newChangelogDeletionVector(t, spec, "mem://default/changelog-dv/dv.puffin", data.FilePath(), dataFilePartition(data))
 	tbl := writeChangelogScanTable(t, "changelog-dv", []changelogScanStep{
 		{
 			operation: OpAppend,
@@ -940,6 +942,30 @@ func TestIncrementalChangelogScanPlansDeletionVectors(t *testing.T) {
 	require.Equal(t, []string{dv.FilePath()}, changelogFilePaths(rows.AddedDeletes()))
 	require.Equal(t, []string{posDelete.FilePath()}, changelogFilePaths(rows.ExistingDeletes()))
 	require.Empty(t, rows.ScanTask().DeletionVectorFiles)
+}
+
+func TestIncrementalChangelogScanRejectsMismatchedDeletionVectorPartition(t *testing.T) {
+	spec := partitionedSpec()
+	data := newTestDataFile(t, spec, "mem://default/changelog-dv-mismatch/data.parquet",
+		map[int]any{1000: int32(1)})
+	dv := newChangelogDeletionVector(t, spec, "mem://default/changelog-dv-mismatch/dv.puffin",
+		data.FilePath(), map[int]any{1000: int32(2)})
+	tbl := writeChangelogScanTable(t, "changelog-dv-mismatch", []changelogScanStep{
+		{
+			operation: OpAppend,
+			data:      []iceberg.ManifestEntry{changelogManifestEntry(iceberg.EntryStatusADDED, 1, 1, data)},
+		},
+		{
+			operation:       OpDelete,
+			manifestVersion: 3,
+			deletes:         []iceberg.ManifestEntry{changelogManifestEntry(iceberg.EntryStatusADDED, 2, 2, dv)},
+		},
+	})
+
+	_, err := tbl.NewIncrementalChangelogScan().PlanFiles(t.Context())
+	require.ErrorIs(t, err, ErrInvalidMetadata)
+	require.ErrorContains(t, err, dv.FilePath())
+	require.ErrorContains(t, err, data.FilePath())
 }
 
 func TestIncrementalChangelogScanAppliesExistingDeletesToRemovedFiles(t *testing.T) {
@@ -1035,6 +1061,360 @@ func TestIncrementalChangelogScanFiltersDeletedRowsByPartition(t *testing.T) {
 	require.Len(t, deleted, 1)
 	require.Equal(t, partOne.FilePath(), deleted[0].ScanTask().File.FilePath())
 	require.Equal(t, []string{deleteOne.FilePath()}, changelogFilePaths(deleted[0].AddedDeletes()))
+}
+
+func TestIncrementalChangelogScanSkipsDataManifestsOutsideAddedDeletes(t *testing.T) {
+	spec := partitionedSpec()
+	partOne := newTestDataFile(t, spec, "mem://default/changelog-manifest-prune/data-1.parquet", map[int]any{1000: int32(1)})
+	partTwo := newTestDataFile(t, spec, "mem://default/changelog-manifest-prune/data-2.parquet", map[int]any{1000: int32(2)})
+
+	cases := []struct {
+		name   string
+		delete iceberg.DataFile
+	}{
+		{
+			name: "equality",
+			delete: newChangelogEqDelete(t, spec,
+				"mem://default/changelog-manifest-prune/eq.parquet", map[int]any{1000: int32(1)}),
+		},
+		{
+			name: "position",
+			delete: newTestPosDeleteFileForSpec(t, spec,
+				"mem://default/changelog-manifest-prune/pos.parquet", map[int]any{1000: int32(1)}, partOne.FilePath()),
+		},
+		{
+			name: "position without a file",
+			delete: newChangelogPosDelete(t, spec,
+				"mem://default/changelog-manifest-prune/pos-partition.parquet", map[int]any{1000: int32(1)}),
+		},
+		{
+			name: "deletion vector",
+			delete: newChangelogPartitionDeletionVector(t, spec,
+				"mem://default/changelog-manifest-prune/dv.puffin", partOne.FilePath(), map[int]any{1000: int32(1)}),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			version := 2
+			if tc.delete.FileFormat() == iceberg.PuffinFile {
+				version = 3
+			}
+			location := "changelog-manifest-prune-" + strings.ReplaceAll(tc.name, " ", "-")
+			tbl := writeChangelogScanTable(t, location, []changelogScanStep{
+				{
+					operation: OpAppend,
+					data:      []iceberg.ManifestEntry{changelogManifestEntry(iceberg.EntryStatusADDED, 1, 1, partOne)},
+				},
+				{
+					operation: OpAppend,
+					data:      []iceberg.ManifestEntry{changelogManifestEntry(iceberg.EntryStatusADDED, 2, 2, partTwo)},
+				},
+				{
+					operation:       OpDelete,
+					manifestVersion: version,
+					deletes:         []iceberg.ManifestEntry{changelogManifestEntry(iceberg.EntryStatusADDED, 3, 3, tc.delete)},
+				},
+			})
+			opened := wrapChangelogOpens(t, tbl)
+
+			tasks, err := tbl.NewIncrementalChangelogScan().
+				FromSnapshotExclusive(2).
+				ToSnapshot(3).
+				PlanFiles(context.Background())
+			require.NoError(t, err)
+			require.Len(t, tasks, 1)
+			rows, ok := tasks[0].(DeletedRowsScanTask)
+			require.True(t, ok)
+			require.Equal(t, partOne.FilePath(), rows.ScanTask().File.FilePath())
+			require.Equal(t, []string{tc.delete.FilePath()}, changelogFilePaths(rows.AddedDeletes()))
+
+			paths := opened.opened()
+			require.Contains(t, paths, "mem://default/"+location+"/metadata/data-1.avro")
+			require.NotContains(t, paths, "mem://default/"+location+"/metadata/data-2.avro")
+		})
+	}
+}
+
+// TestIncrementalChangelogScanReadsSkippedManifestForNamedFile covers a
+// position delete and a deletion vector written before #2521 with another
+// partition than the data file they name. That file is in a manifest the
+// partition pruning skips, so planning must read it and agree with a normal
+// scan of the same snapshot: either the delete applies to the named file or
+// planning fails with ErrInvalidMetadata. The DELETE row must not disappear.
+func TestIncrementalChangelogScanReadsSkippedManifestForNamedFile(t *testing.T) {
+	spec := partitionedSpec()
+	partOne := newTestDataFile(t, spec, "mem://default/changelog-named-file/data-1.parquet", map[int]any{1000: int32(1)})
+	partTwo := newTestDataFile(t, spec, "mem://default/changelog-named-file/data-2.parquet", map[int]any{1000: int32(2)})
+
+	cases := []struct {
+		name   string
+		delete iceberg.DataFile
+	}{
+		{
+			name: "position",
+			delete: newTestPosDeleteFileForSpec(t, spec,
+				"mem://default/changelog-named-file/pos.parquet", map[int]any{1000: int32(2)}, partOne.FilePath()),
+		},
+		{
+			name: "deletion vector",
+			delete: newChangelogPartitionDeletionVector(t, spec,
+				"mem://default/changelog-named-file/dv.puffin", partOne.FilePath(), map[int]any{1000: int32(2)}),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			version := 2
+			if tc.delete.FileFormat() == iceberg.PuffinFile {
+				version = 3
+			}
+			location := "changelog-named-file-" + strings.ReplaceAll(tc.name, " ", "-")
+			tbl := writeChangelogScanTable(t, location, []changelogScanStep{
+				{
+					operation: OpAppend,
+					data:      []iceberg.ManifestEntry{changelogManifestEntry(iceberg.EntryStatusADDED, 1, 1, partOne)},
+				},
+				{
+					operation: OpAppend,
+					data:      []iceberg.ManifestEntry{changelogManifestEntry(iceberg.EntryStatusADDED, 2, 2, partTwo)},
+				},
+				{
+					operation:       OpDelete,
+					manifestVersion: version,
+					deletes:         []iceberg.ManifestEntry{changelogManifestEntry(iceberg.EntryStatusADDED, 3, 3, tc.delete)},
+				},
+			})
+			opened := wrapChangelogOpens(t, tbl)
+
+			tasks, err := tbl.NewIncrementalChangelogScan().
+				FromSnapshotExclusive(2).
+				ToSnapshot(3).
+				PlanFiles(context.Background())
+			paths := opened.opened()
+			scanTasks, scanErr := tbl.Scan().PlanFiles(context.Background())
+
+			if scanErr != nil {
+				require.ErrorIs(t, scanErr, ErrInvalidMetadata)
+				require.ErrorIs(t, err, ErrInvalidMetadata)
+				require.Contains(t, paths, "mem://default/"+location+"/metadata/data-1.avro")
+
+				return
+			}
+			require.NoError(t, err)
+
+			var scanned []string
+			for _, task := range scanTasks {
+				if task.File.FilePath() == partOne.FilePath() {
+					scanned = changelogFilePaths(slices.Concat(task.DeleteFiles, task.DeletionVectorFiles))
+				}
+			}
+			require.Equal(t, []string{tc.delete.FilePath()}, scanned)
+
+			require.Len(t, tasks, 1)
+			rows, ok := tasks[0].(DeletedRowsScanTask)
+			require.True(t, ok)
+			require.Equal(t, partOne.FilePath(), rows.ScanTask().File.FilePath())
+			require.Equal(t, []string{tc.delete.FilePath()}, changelogFilePaths(rows.AddedDeletes()))
+			require.Contains(t, paths, "mem://default/"+location+"/metadata/data-1.avro")
+		})
+	}
+}
+
+func TestIncrementalChangelogScanReadsDataManifestsForGlobalEqualityDelete(t *testing.T) {
+	spec := *iceberg.UnpartitionedSpec
+	first := newTestDataFile(t, spec, "mem://default/changelog-global-eq/data-1.parquet", nil)
+	second := newTestDataFile(t, spec, "mem://default/changelog-global-eq/data-2.parquet", nil)
+	eqDelete := newChangelogEqDelete(t, spec, "mem://default/changelog-global-eq/eq.parquet", nil)
+	location := "changelog-global-eq"
+	tbl := writeChangelogScanTableWithSpec(t, location, spec, []changelogScanStep{
+		{
+			operation: OpAppend,
+			data:      []iceberg.ManifestEntry{changelogManifestEntry(iceberg.EntryStatusADDED, 1, 1, first)},
+		},
+		{
+			operation: OpAppend,
+			data:      []iceberg.ManifestEntry{changelogManifestEntry(iceberg.EntryStatusADDED, 2, 2, second)},
+		},
+		{
+			operation: OpDelete,
+			deletes:   []iceberg.ManifestEntry{changelogManifestEntry(iceberg.EntryStatusADDED, 3, 3, eqDelete)},
+		},
+	})
+	opened := wrapChangelogOpens(t, tbl)
+
+	tasks, err := tbl.NewIncrementalChangelogScan().
+		FromSnapshotExclusive(2).
+		ToSnapshot(3).
+		PlanFiles(context.Background())
+	require.NoError(t, err)
+	require.Len(t, tasks, 2)
+
+	got := []string{tasks[0].ScanTask().File.FilePath(), tasks[1].ScanTask().File.FilePath()}
+	require.ElementsMatch(t, []string{first.FilePath(), second.FilePath()}, got)
+	for _, task := range tasks {
+		rows, ok := task.(DeletedRowsScanTask)
+		require.True(t, ok)
+		require.Equal(t, []string{eqDelete.FilePath()}, changelogFilePaths(rows.AddedDeletes()))
+	}
+
+	paths := opened.opened()
+	require.Contains(t, paths, "mem://default/"+location+"/metadata/data-1.avro")
+	require.Contains(t, paths, "mem://default/"+location+"/metadata/data-2.avro")
+}
+
+func TestDataManifestsForAddedDeletes(t *testing.T) {
+	spec := partitionedSpec()
+	schema := simpleSchema()
+	_, fs := createTestTransactionWithMemIO(t, spec)
+	partOne := newTestDataFile(t, spec, "mem://default/changelog-manifest-filter/data-1.parquet", map[int]any{1000: int32(1)})
+	partTwo := newTestDataFile(t, spec, "mem://default/changelog-manifest-filter/data-2.parquet", map[int]any{1000: int32(2)})
+	partThree := newTestDataFile(t, spec, "mem://default/changelog-manifest-filter/data-3.parquet", map[int]any{1000: int32(3)})
+	both := writeChangelogDataManifest(t, fs, spec, schema,
+		"mem://default/changelog-manifest-filter/both.avro", 1, 2, []iceberg.ManifestEntry{
+			changelogManifestEntry(iceberg.EntryStatusADDED, 1, 1, partOne),
+			changelogManifestEntry(iceberg.EntryStatusADDED, 1, 1, partTwo),
+		})
+	onlyThree := writeChangelogDataManifest(t, fs, spec, schema,
+		"mem://default/changelog-manifest-filter/three.avro", 2, 2, []iceberg.ManifestEntry{
+			changelogManifestEntry(iceberg.EntryStatusADDED, 2, 2, partThree),
+		})
+	noSummary := iceberg.NewManifestBuilder(2, "mem://default/changelog-manifest-filter/bare.avro", 8, int32(spec.ID()), 1).
+		Content(iceberg.ManifestContentData).
+		AddedFiles(1).
+		Build()
+	otherSpecManifest := iceberg.NewManifestBuilder(2, "mem://default/changelog-manifest-filter/other-spec.avro", 8, 7, 1).
+		Content(iceberg.ManifestContentData).
+		AddedFiles(1).
+		Build()
+	unpartitioned := iceberg.NewPartitionSpecID(1)
+	unpartitionedManifest := iceberg.NewManifestBuilder(2, "mem://default/changelog-manifest-filter/unpartitioned.avro", 8, int32(unpartitioned.ID()), 1).
+		Content(iceberg.ManifestContentData).
+		AddedFiles(1).
+		Build()
+	otherSpec := iceberg.NewPartitionSpecID(7, iceberg.PartitionField{
+		SourceIDs: []int{1}, FieldID: 1000, Name: "id", Transform: iceberg.IdentityTransform{},
+	})
+	specs := changelogSpecLookup{
+		spec.ID():          &spec,
+		unpartitioned.ID(): &unpartitioned,
+		otherSpec.ID():     &otherSpec,
+	}
+	manifests := []iceberg.ManifestFile{both, onlyThree, noSummary, otherSpecManifest, unpartitionedManifest}
+
+	eqPartOne := changelogManifestEntry(iceberg.EntryStatusADDED, 3, 3, newChangelogEqDelete(t, spec,
+		"mem://default/changelog-manifest-filter/eq.parquet", map[int]any{1000: int32(1)}))
+	require.Equal(t, []string{both.FilePath(), noSummary.FilePath()},
+		changelogManifestPaths(dataManifestsForAddedDeletes(manifests, []iceberg.ManifestEntry{eqPartOne}, specs, schema)))
+
+	posPartThree := changelogManifestEntry(iceberg.EntryStatusADDED, 3, 3, newTestPosDeleteFileForSpec(t, spec,
+		"mem://default/changelog-manifest-filter/pos.parquet", map[int]any{1000: int32(3)}, partThree.FilePath()))
+	require.Equal(t, []string{onlyThree.FilePath(), noSummary.FilePath()},
+		changelogManifestPaths(dataManifestsForAddedDeletes(manifests, []iceberg.ManifestEntry{posPartThree}, specs, schema)))
+
+	globalEq := changelogManifestEntry(iceberg.EntryStatusADDED, 3, 3, newChangelogEqDelete(t, unpartitioned,
+		"mem://default/changelog-manifest-filter/global.parquet", nil))
+	require.Equal(t, changelogManifestPaths(manifests),
+		changelogManifestPaths(dataManifestsForAddedDeletes(manifests, []iceberg.ManifestEntry{globalEq, eqPartOne}, specs, schema)))
+
+	unpartitionedPos := changelogManifestEntry(iceberg.EntryStatusADDED, 3, 3, newTestPosDeleteFileForSpec(t, unpartitioned,
+		"mem://default/changelog-manifest-filter/global-pos.parquet", nil, partOne.FilePath()))
+	require.Equal(t, []string{unpartitionedManifest.FilePath()},
+		changelogManifestPaths(dataManifestsForAddedDeletes(manifests, []iceberg.ManifestEntry{unpartitionedPos}, specs, schema)))
+
+	// A deletion vector with no partition values gives no partition filter,
+	// so every manifest of its spec is kept.
+	pathOnly := changelogManifestEntry(iceberg.EntryStatusADDED, 3, 3, newChangelogDeletionVector(t, spec,
+		"mem://default/changelog-manifest-filter/dv.puffin", partOne.FilePath(), nil))
+	require.Equal(t, []string{both.FilePath(), onlyThree.FilePath(), noSummary.FilePath()},
+		changelogManifestPaths(dataManifestsForAddedDeletes(manifests, []iceberg.ManifestEntry{pathOnly}, specs, schema)))
+
+	otherSpecDelete := changelogManifestEntry(iceberg.EntryStatusADDED, 3, 3, newChangelogEqDelete(t, otherSpec,
+		"mem://default/changelog-manifest-filter/other.parquet", map[int]any{1000: int32(1)}))
+	require.Equal(t, []string{otherSpecManifest.FilePath()},
+		changelogManifestPaths(dataManifestsForAddedDeletes(manifests, []iceberg.ManifestEntry{otherSpecDelete}, specs, schema)))
+
+	require.Equal(t, changelogManifestPaths(manifests),
+		changelogManifestPaths(dataManifestsForAddedDeletes(manifests, nil, specs, schema)))
+}
+
+type changelogSpecLookup map[int]*iceberg.PartitionSpec
+
+func (m changelogSpecLookup) PartitionSpecByID(id int) *iceberg.PartitionSpec {
+	return m[id]
+}
+
+func changelogManifestPaths(manifests []iceberg.ManifestFile) []string {
+	paths := make([]string, len(manifests))
+	for i, manifest := range manifests {
+		paths[i] = manifest.FilePath()
+	}
+
+	return paths
+}
+
+func newChangelogPosDelete(t *testing.T, spec iceberg.PartitionSpec, path string, partition map[int]any) iceberg.DataFile {
+	t.Helper()
+
+	builder, err := iceberg.NewDataFileBuilder(
+		spec, iceberg.EntryContentPosDeletes, path, iceberg.ParquetFile, partition, nil, nil, 1, 1)
+	require.NoError(t, err)
+	file := builder.Build()
+	require.Nil(t, file.ReferencedDataFile())
+
+	return file
+}
+
+func newChangelogPartitionDeletionVector(t *testing.T, spec iceberg.PartitionSpec, path, dataPath string, partition map[int]any) iceberg.DataFile {
+	t.Helper()
+
+	builder, err := iceberg.NewDataFileBuilder(
+		spec, iceberg.EntryContentPosDeletes, path, iceberg.PuffinFile, partition, nil, nil, 1, 1)
+	require.NoError(t, err)
+
+	return builder.ReferencedDataFile(dataPath).ContentOffset(0).ContentSizeInBytes(16).Build()
+}
+
+type recordingOpenIO struct {
+	iceio.IO
+	mu    sync.Mutex
+	paths []string
+}
+
+func (r *recordingOpenIO) Open(ctx context.Context, name string) (iceio.File, error) {
+	r.mu.Lock()
+	r.paths = append(r.paths, name)
+	r.mu.Unlock()
+
+	return r.IO.Open(ctx, name)
+}
+
+func (r *recordingOpenIO) opened() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+
+	out := make([]string, len(r.paths))
+	copy(out, r.paths)
+
+	return out
+}
+
+func wrapChangelogOpens(t *testing.T, tbl *Table) *recordingOpenIO {
+	t.Helper()
+
+	recorder := &recordingOpenIO{}
+	base := tbl.fsF
+	tbl.fsF = func(ctx context.Context) (iceio.IO, error) {
+		fs, err := base(ctx)
+		if err != nil {
+			return nil, err
+		}
+		recorder.IO = fs
+
+		return recorder, nil
+	}
+
+	return recorder
 }
 
 func TestIncrementalChangelogScanAppliesDeletesBySequence(t *testing.T) {
@@ -1239,9 +1619,9 @@ func TestIncrementalChangelogScanKeepsSiblingDeletionVector(t *testing.T) {
 	dataA := newTestDataFile(t, spec, "mem://default/changelog-puffin/a.parquet", map[int]any{1000: int32(1)})
 	dataB := newTestDataFile(t, spec, "mem://default/changelog-puffin/b.parquet", map[int]any{1000: int32(2)})
 	puffin := "mem://default/changelog-puffin/both.puffin"
-	dvA := newSharedDeletionVector(t, spec, puffin, dataA.FilePath(), 0)
-	dvB := newSharedDeletionVector(t, spec, puffin, dataB.FilePath(), 64)
-	rewrittenA := newSharedDeletionVector(t, spec, "mem://default/changelog-puffin/a.puffin", dataA.FilePath(), 0)
+	dvA := newSharedDeletionVector(t, spec, puffin, dataA.FilePath(), dataFilePartition(dataA), 0)
+	dvB := newSharedDeletionVector(t, spec, puffin, dataB.FilePath(), dataFilePartition(dataB), 64)
+	rewrittenA := newSharedDeletionVector(t, spec, "mem://default/changelog-puffin/a.puffin", dataA.FilePath(), dataFilePartition(dataA), 0)
 	later := newTestPosDeleteFileForSpec(t, spec,
 		"mem://default/changelog-puffin/later.parquet", map[int]any{1000: int32(2)}, dataB.FilePath())
 	tbl := writeChangelogScanTable(t, "changelog-puffin", []changelogScanStep{
@@ -1408,8 +1788,8 @@ func TestIncrementalChangelogScanReplaceRewritesDVWhenParentExpired(t *testing.T
 	txn, fs := createTestTransactionWithMemIO(t, spec)
 	schema := simpleSchema()
 	data := newTestDataFile(t, spec, "mem://default/changelog-expired-replace/data.parquet", map[int]any{1000: int32(1)})
-	oldDV := newChangelogDeletionVector(t, spec, "mem://default/changelog-expired-replace/old.puffin", data.FilePath())
-	newDV := newChangelogDeletionVector(t, spec, "mem://default/changelog-expired-replace/new.puffin", data.FilePath())
+	oldDV := newChangelogDeletionVector(t, spec, "mem://default/changelog-expired-replace/old.puffin", data.FilePath(), dataFilePartition(data))
+	newDV := newChangelogDeletionVector(t, spec, "mem://default/changelog-expired-replace/new.puffin", data.FilePath(), dataFilePartition(data))
 	expiredParent := int64(1)
 	replaceID := int64(2)
 	overwriteID := int64(3)
@@ -1665,8 +2045,8 @@ func TestEntriesBeforeDropsRemovedDeleteFiles(t *testing.T) {
 
 func TestKeepNewestDeletionVector(t *testing.T) {
 	spec := partitionedSpec()
-	older := newChangelogDeletionVector(t, spec, "older.puffin", "data.parquet")
-	newer := newChangelogDeletionVector(t, spec, "newer.puffin", "data.parquet")
+	older := newChangelogDeletionVector(t, spec, "older.puffin", "data.parquet", nil)
+	newer := newChangelogDeletionVector(t, spec, "newer.puffin", "data.parquet", nil)
 	pos := changelogTestDataFile(t, "pos.parquet", iceberg.EntryContentPosDeletes, iceberg.ParquetFile)
 	got := keepNewestDeletionVector([]iceberg.ManifestEntry{
 		changelogManifestEntry(iceberg.EntryStatusADDED, 1, 1, older),
@@ -1716,7 +2096,7 @@ func changelogSequenceDelete(t *testing.T, spec iceberg.PartitionSpec, kind, pat
 	case "eq":
 		return newChangelogEqDelete(t, spec, path+".parquet", map[int]any{1000: int32(1)}), 2
 	default:
-		return newChangelogDeletionVector(t, spec, path+".puffin", data.FilePath()), 3
+		return newChangelogDeletionVector(t, spec, path+".puffin", data.FilePath(), dataFilePartition(data)), 3
 	}
 }
 
@@ -1773,17 +2153,23 @@ func newChangelogEqDelete(t *testing.T, spec iceberg.PartitionSpec, path string,
 	return builder.EqualityFieldIDs([]int{1}).Build()
 }
 
-func newChangelogDeletionVector(t *testing.T, spec iceberg.PartitionSpec, path, dataPath string) iceberg.DataFile {
+func newChangelogDeletionVector(t *testing.T, spec iceberg.PartitionSpec, path, dataPath string, partition map[int]any) iceberg.DataFile {
 	t.Helper()
 
-	return newSharedDeletionVector(t, spec, path, dataPath, 0)
+	return newSharedDeletionVector(t, spec, path, dataPath, partition, 0)
 }
 
-func newSharedDeletionVector(t *testing.T, spec iceberg.PartitionSpec, path, dataPath string, offset int64) iceberg.DataFile {
+func newSharedDeletionVector(
+	t *testing.T,
+	spec iceberg.PartitionSpec,
+	path, dataPath string,
+	partition map[int]any,
+	offset int64,
+) iceberg.DataFile {
 	t.Helper()
 
 	builder, err := iceberg.NewDataFileBuilder(
-		spec, iceberg.EntryContentPosDeletes, path, iceberg.PuffinFile, nil, nil, nil, 1, 1)
+		spec, iceberg.EntryContentPosDeletes, path, iceberg.PuffinFile, partition, nil, nil, 1, 1)
 	require.NoError(t, err)
 
 	return builder.ReferencedDataFile(dataPath).ContentOffset(offset).ContentSizeInBytes(16).Build()
@@ -1799,7 +2185,12 @@ type changelogScanStep struct {
 func writeChangelogScanTable(t *testing.T, location string, steps []changelogScanStep) *Table {
 	t.Helper()
 
-	spec := partitionedSpec()
+	return writeChangelogScanTableWithSpec(t, location, partitionedSpec(), steps)
+}
+
+func writeChangelogScanTableWithSpec(t *testing.T, location string, spec iceberg.PartitionSpec, steps []changelogScanStep) *Table {
+	t.Helper()
+
 	txn, fs := createTestTransactionWithMemIO(t, spec)
 	schema := simpleSchema()
 	var manifestList []iceberg.ManifestFile

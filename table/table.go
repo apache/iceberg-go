@@ -20,7 +20,6 @@ package table
 import (
 	"bytes"
 	"cmp"
-	"compress/gzip"
 	"context"
 	"errors"
 	"fmt"
@@ -43,7 +42,6 @@ import (
 	icebergio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/metrics"
 	tblutils "github.com/apache/iceberg-go/table/internal"
-	"github.com/klauspost/compress/zstd"
 	"golang.org/x/sync/errgroup"
 )
 
@@ -184,6 +182,36 @@ type Table struct {
 	snapshotHistoryFull bool
 }
 
+// loadFullSnapshotHistory loads the transaction's existing metadata revision.
+// Loading a newer revision could change the parent of already staged work.
+func (base *Table) loadFullSnapshotHistory(ctx context.Context, incomplete, revisionChanged error) (*Table, error) {
+	loader, ok := base.cat.(FullSnapshotHistoryLoader)
+	if !ok {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidOperation, incomplete)
+	}
+	full, err := loader.LoadTableWithFullSnapshotHistory(ctx, slices.Clone(base.identifier))
+	if err != nil {
+		return nil, fmt.Errorf("%w: load full snapshot history: %w", ErrInvalidOperation, err)
+	}
+	if full.snapshotHistoryRefsOnly {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidOperation, incomplete)
+	}
+	if err := validateTableUUID(base.identifier, base.metadata.TableUUID(), full.metadata.TableUUID()); err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidOperation, err)
+	}
+	if base.metadataLocation == "" || full.metadataLocation == "" {
+		return nil, fmt.Errorf("%w: missing metadata location for full snapshot history", ErrInvalidOperation)
+	}
+	if base.metadataLocation != full.metadataLocation {
+		return nil, fmt.Errorf("%w: could not load full snapshot history for the transaction's metadata revision; reload the table and start a new transaction",
+			revisionChanged)
+	}
+	loaded := base.withMetadata(full.metadata, base.metadataLocation)
+	loaded.snapshotHistoryRefsOnly = false
+
+	return loaded, nil
+}
+
 func (t Table) Equals(other Table) bool {
 	return slices.Equal(t.identifier, other.identifier) &&
 		t.metadataLocation == other.metadataLocation &&
@@ -259,7 +287,10 @@ func (t Table) newBrokenTransaction(branch string, err error) *Transaction {
 // NewTransactionOnBranch creates a transaction that commits to the named
 // branch. Initialization failures and attempts to target a tag are returned
 // immediately instead of being stored in a broken transaction.
-// A missing branch is allowed; its absence is checked at commit time.
+// A missing branch is allowed; its absence is checked at commit time. Unless
+// the transaction first sets it, for example with ReplaceBranchFromRef, the
+// first write starts it from main's head and is checked against concurrent
+// main commits, as on main.
 // Use [NewTransaction] to target the default "main" branch.
 func (t Table) NewTransactionOnBranch(branch string) (*Transaction, error) {
 	for name, ref := range t.metadata.Refs() {
@@ -634,6 +665,8 @@ type commitOpts struct {
 	// against the freshly refreshed catalog state (refresh-and-replay).
 	validators []conflictValidatorFunc
 
+	rewriteNeedsFullHistory bool
+
 	// noReplay makes a CAS conflict terminal: doCommit returns the
 	// ErrCommitFailed error instead of entering refresh-and-replay.
 	// Set for commits carrying delete-file removals; see the flag site in
@@ -669,6 +702,10 @@ func withCommitBranch(branch string) commitOption {
 
 func withCommitValidators(vs ...conflictValidatorFunc) commitOption {
 	return func(o *commitOpts) { o.validators = append(o.validators, vs...) }
+}
+
+func withCommitRewriteFullHistory(needed bool) commitOption {
+	return func(o *commitOpts) { o.rewriteNeedsFullHistory = needed }
 }
 
 func withCommitNoReplay(noReplay bool) commitOption {
@@ -798,15 +835,25 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 	// each of them.
 	attemptBase := co.resumes * int(totalAttempts)
 
-	// A non-replayable commit never rebases its branch, so a resume
-	// fails unless the branch head is still the one it was built on.
+	// A non-replayable commit never rebases its branch, so it fails unless
+	// the branch head is still the one it was built on. A branch created
+	// from main was built on main's head, so assert that too: a resume would
+	// otherwise rebuild the branch on main's new head. This is stricter than
+	// Java, which asserts only the target ref and re-plans on retry.
 	pinned := co.pinnedRefs
-	if co.noReplay && co.resumes > 0 {
+	if co.noReplay {
 		pinned = maps.Clone(pinned)
 		if pinned == nil {
 			pinned = make(map[string]struct{}, 1)
 		}
 		pinned[co.branch] = struct{}{}
+		if createsBranchFromMain(t.metadata, co.branch, updates) {
+			var mainHead *int64
+			if head := t.metadata.SnapshotByName(MainBranch); head != nil {
+				mainHead = &head.SnapshotID
+			}
+			reqs = append(slices.Clone(reqs), AssertRefSnapshotID(MainBranch, mainHead))
+		}
 	}
 
 	// commitStart brackets the commit loop itself (not FS resolution above or
@@ -842,7 +889,8 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 			// just because a peer advanced the head with a
 			// non-conflicting commit.
 			load := t.cat.LoadTable
-			if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok && co.replay.hasExpirationRecords() {
+			needsHistory := co.replay.hasExpirationRecords() || (t.snapshotHistoryRefsOnly && co.rewriteNeedsFullHistory)
+			if loader, ok := t.cat.(FullSnapshotHistoryLoader); ok && needsHistory {
 				load = loader.LoadTableWithFullSnapshotHistory
 			}
 			fresh, refreshErr := load(retryCtx, slices.Clone(t.identifier))
@@ -929,16 +977,19 @@ func (t Table) doCommit(ctx context.Context, updates []Update, reqs []Requiremen
 		// validateDataFilesExist still reads the branch head. Real
 		// divergence detection fires on attempts > 0 once `current` is the post-conflict state.
 		//
-		// Skipped when the branch does not exist on `current` — that
-		// always means "the committer is creating this branch" (e.g.
-		// first commit on a fresh table). There are no concurrent
-		// snapshots on a branch that does not yet exist, and
-		// newConflictContext would otherwise return ErrCommitDiverged.
-		if co.branch != "" && len(co.validators) > 0 && current.SnapshotByName(co.branch) != nil {
+		// A write that creates its branch from main is checked against main,
+		// because replay rebuilds it on main's new head. Otherwise nothing can
+		// conflict on a branch that does not exist yet, and newConflictContext
+		// would return ErrCommitDiverged.
+		validated := co.branch
+		if createsBranchFromMain(current, co.branch, updates) {
+			validated = MainBranch
+		}
+		if co.branch != "" && len(co.validators) > 0 && current.SnapshotByName(validated) != nil {
 			// Most validators use case-sensitive name binding. Filtered
 			// overwrite producers retain their own setting because Delete
 			// and Overwrite allow case-insensitive binding.
-			cc, ccErr := newConflictContext(ctx, t.metadata, current, co.branch, fs, true)
+			cc, ccErr := newConflictContext(ctx, t.metadata, current, validated, fs, true)
 			if ccErr != nil {
 				// ErrCommitDiverged — terminal, do not retry. The
 				// sentinel deliberately does not wrap ErrCommitFailed.
@@ -1195,6 +1246,33 @@ func latestSnapshotForBranch(meta Metadata, branch string) *Snapshot {
 	}
 
 	return meta.CurrentSnapshot()
+}
+
+// createsBranchFromMain reports whether updates, applied to meta, add a
+// snapshot on branch while branch is missing, counting the ref changes staged
+// before it. MetadataBuilder.currentSnapshotForRef then parents that snapshot on main's head.
+func createsBranchFromMain(meta Metadata, branch string, updates []Update) bool {
+	if branch == "" || branch == MainBranch {
+		return false
+	}
+
+	exists := meta.SnapshotByName(branch) != nil
+	for _, u := range updates {
+		switch u := u.(type) {
+		case *addSnapshotUpdate:
+			return !exists
+		case *setSnapshotRefUpdate:
+			if u.RefName == branch {
+				exists = true
+			}
+		case *removeSnapshotRefUpdate:
+			if u.RefName == branch {
+				exists = false
+			}
+		}
+	}
+
+	return false
 }
 
 // stagedSnapshotStillValid reports whether a snapshot built on an earlier
@@ -1488,8 +1566,8 @@ func WithMaxConcurrency(n int) ScanOption {
 	}
 }
 
-// WithOptions sets scan options. Parquet page limits in opts override table
-// properties for this scan without changing saved metadata.
+// WithOptions sets scan options. Parquet reader properties in opts override
+// table properties for this scan without changing saved metadata.
 func WithOptions(opts iceberg.Properties) ScanOption {
 	if opts == nil {
 		return noopOption
@@ -1565,6 +1643,15 @@ func WithArrowBatchSize(n int) ScanOption {
 func WithDictionaryColumns(names ...string) ScanOption {
 	return func(scan *Scan) {
 		scan.dictionaryColumns = slices.Clone(names)
+	}
+}
+
+// WithArrowBufferReuse lets [Scan.ReadTasks] and [Scan.ToArrowRecords] reuse
+// released buffers when using Arrow's Go allocator. Each read can cache up to
+// 8 MiB until iteration ends. Callers can retain record batches after iteration.
+func WithArrowBufferReuse() ScanOption {
+	return func(scan *Scan) {
+		scan.reuseArrowBuffers = true
 	}
 }
 
@@ -1758,8 +1845,8 @@ func NewFromLocation(
 			return nil, err
 		}
 
-		if codec := metadataCompressionCodec(metalocation); codec != "" {
-			rc, err := newDecompressor(bytes.NewReader(data), codec)
+		if codec := internal.MetadataCompressionCodec(metalocation); codec != "" {
+			rc, err := internal.NewMetadataDecompressor(bytes.NewReader(data), codec)
 			if err != nil {
 				return nil, err
 			}
@@ -1782,8 +1869,8 @@ func NewFromLocation(
 		defer internal.CheckedClose(f, &err)
 
 		var r io.Reader = f
-		if codec := metadataCompressionCodec(metalocation); codec != "" {
-			rc, err := newDecompressor(f, codec)
+		if codec := internal.MetadataCompressionCodec(metalocation); codec != "" {
+			rc, err := internal.NewMetadataDecompressor(f, codec)
 			if err != nil {
 				return nil, err
 			}
@@ -1798,31 +1885,4 @@ func NewFromLocation(
 	}
 
 	return New(ident, meta, metalocation, fsysF, cat, opts...), nil
-}
-
-func metadataCompressionCodec(location string) string {
-	switch {
-	case strings.HasSuffix(location, ".gz.metadata.json") || strings.HasSuffix(location, "metadata.json.gz"):
-		return MetadataCompressionCodecGzip
-	case strings.HasSuffix(location, ".zstd.metadata.json") || strings.HasSuffix(location, "metadata.json.zstd"):
-		return MetadataCompressionCodecZstd
-	default:
-		return ""
-	}
-}
-
-func newDecompressor(r io.Reader, codec string) (io.ReadCloser, error) {
-	switch codec {
-	case MetadataCompressionCodecGzip:
-		return gzip.NewReader(r)
-	case MetadataCompressionCodecZstd:
-		dec, err := zstd.NewReader(r)
-		if err != nil {
-			return nil, err
-		}
-
-		return dec.IOReadCloser(), nil
-	default:
-		return nil, fmt.Errorf("unsupported metadata decompression codec: %s", codec)
-	}
 }

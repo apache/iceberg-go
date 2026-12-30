@@ -36,7 +36,6 @@ import (
 	"github.com/apache/arrow-go/v18/arrow/decimal"
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
 	"github.com/apache/iceberg-go"
-	iceberginternal "github.com/apache/iceberg-go/internal"
 	"github.com/twmb/avro/atype"
 	"golang.org/x/sync/errgroup"
 )
@@ -123,13 +122,18 @@ func u64FromBigEndianShifted(buf []byte) uint64 {
 	return binary.BigEndian.Uint64(bytes[:])
 }
 
-func BigEndianToDecimal(buf []byte) (decimal.Decimal128, error) {
-	const (
-		minDecBytes = 1
-		maxDecBytes = 16
-	)
+const (
+	minDecBytes = 1
+	maxDecBytes = 16
+)
 
-	if len(buf) < minDecBytes || len(buf) > maxDecBytes {
+// IsDecimalByteLen reports whether n bytes can hold a big-endian decimal128.
+func IsDecimalByteLen(n int) bool {
+	return n >= minDecBytes && n <= maxDecBytes
+}
+
+func BigEndianToDecimal(buf []byte) (decimal.Decimal128, error) {
+	if !IsDecimalByteLen(len(buf)) {
 		return decimal.Decimal128{},
 			fmt.Errorf("invalid length for conversion to decimal: %d, must be between %d and %d",
 				len(buf), minDecBytes, maxDecBytes)
@@ -220,6 +224,13 @@ type DataFileStatistics struct {
 	// one row group. Key presence blocks partition inference. The value is the
 	// partial aggregate from the other row groups and may be nil.
 	incompleteBounds map[int]StatsAgg
+	// partitionBounds holds complete bounds for columns whose metrics mode
+	// omits bounds. They infer partition values but are not written.
+	partitionBounds map[int]StatsAgg
+	// sourceNullCounts holds the null counts the footer reports for partition
+	// sources, regardless of metrics mode. A row group without a null count
+	// adds nothing, so a positive count proves the file has nulls.
+	sourceNullCounts map[int]int64
 	SplitOffsets     []int64
 	EqualityFieldIDs []int
 	// Variant bounds: serialized variant objects keyed by parent variant field id.
@@ -232,7 +243,7 @@ type DataFileStatistics struct {
 // bounds when inferring a value.
 func (d *DataFileStatistics) PartitionValue(field iceberg.PartitionField, sc *iceberg.Schema) any {
 	sourceID := field.FirstSourceID()
-	agg := d.ColAggs[sourceID]
+	agg := d.sourceBounds(sourceID)
 	if agg == nil {
 		agg = d.incompleteBounds[sourceID]
 	}
@@ -244,13 +255,21 @@ func (d *DataFileStatistics) PartitionValue(field iceberg.PartitionField, sc *ic
 		return nil
 	}
 
-	sourceField, ok := sc.FindFieldByIDRef(field.FirstSourceID(), iceberginternal.SchemaRef{})
+	sourceField, ok := sc.FindFieldByID(field.FirstSourceID())
 	if !ok {
 		panic(fmt.Errorf("%w: could not find source field in schema for %s",
 			iceberg.ErrInvalidSchema, field.String()))
 	}
 
 	return d.partitionValueWithSourceType(field, agg, sourceField.Type)
+}
+
+func (d *DataFileStatistics) sourceBounds(sourceID int) StatsAgg {
+	if agg := d.ColAggs[sourceID]; agg != nil {
+		return agg
+	}
+
+	return d.partitionBounds[sourceID]
 }
 
 func (d *DataFileStatistics) partitionValueWithSourceType(field iceberg.PartitionField, agg StatsAgg, sourceType iceberg.Type) any {
@@ -309,8 +328,7 @@ func (d *DataFileStatistics) ToDataFile(opts DataFileOpts) iceberg.DataFile {
 	if !opts.Spec.Equals(*iceberg.UnpartitionedSpec) {
 		fieldIDToPartitionData = make(map[int]any, opts.Spec.NumFields())
 		for _, field := range opts.Spec.Fields() {
-			sourceField, sourceFieldFound := opts.Schema.FindFieldByIDRef(
-				field.FirstSourceID(), iceberginternal.SchemaRef{})
+			sourceField, sourceFieldFound := opts.Schema.FindFieldByID(field.FirstSourceID())
 			partitionVal, supplied := opts.PartitionValues[field.FieldID]
 			switch {
 			case partitionVal != nil || (supplied && opts.PreserveNullPartitionValues):
@@ -321,8 +339,15 @@ func (d *DataFileStatistics) ToDataFile(opts DataFileOpts) iceberg.DataFile {
 					panic(fmt.Errorf("%w: cannot infer partition field %q (id %d) from incomplete Parquet bounds; supply a partition value",
 						iceberg.ErrInvalidArgument, field.Name, field.FieldID))
 				}
+				agg := d.sourceBounds(field.FirstSourceID())
+				// Bounds cover only non-null values, so a file with nulls and
+				// values spans a null partition and a non-null one.
+				if agg != nil && d.sourceNullCounts[field.FirstSourceID()] > 0 {
+					panic(fmt.Errorf("%w: cannot infer partition field %q (id %d): Parquet file contains both null and non-null values",
+						iceberg.ErrInvalidArgument, field.Name, field.FieldID))
+				}
 				fieldIDToPartitionData[field.FieldID] = d.partitionValueWithSourceType(
-					field, d.ColAggs[field.FirstSourceID()], sourceField.Type)
+					field, agg, sourceField.Type)
 			case field.Transform.PreservesOrder():
 				// Preserve the existing error path for an invalid schema. This branch
 				// is not part of the valid hot path because sourceFieldFound is false.
@@ -463,6 +488,9 @@ type StatisticsCollector struct {
 	IcebergTyp iceberg.PrimitiveType
 	Mode       MetricsMode
 	ColName    string
+	// PartitionSource marks a column that partition inference reads. Its
+	// footer bounds and null counts are read even when Mode omits them.
+	PartitionSource bool
 }
 
 type typedStat[T iceberg.LiteralType] interface {

@@ -720,6 +720,31 @@ func TranslateColumnNames(expr BooleanExpression, fileSchema *Schema) (BooleanEx
 	return res, nil
 }
 
+// TranslateColumnNamesForPruning is TranslateColumnNames for expressions used
+// only to prune files or row groups from statistics. It differs in keeping
+// geospatial bbox predicates, rebuilt over the file's column name, so
+// statistics-based evaluators can use them. Such an expression must never reach
+// the record filter, which has no form for bbox predicates. A bbox over a column
+// missing from the file becomes AlwaysTrue, which keeps the file.
+func TranslateColumnNamesForPruning(expr BooleanExpression, fileSchema *Schema) (BooleanExpression, error) {
+	tr := &scanTranslator{
+		fileSchema: fileSchema,
+		nextID:     fileSchema.HighestFieldID() + 1,
+		byKey:      map[string]int{},
+		keepBBox:   true,
+	}
+
+	res, err := VisitExpr(expr, tr)
+	if err != nil {
+		return nil, err
+	}
+	if len(tr.columns) > 0 {
+		return nil, fmt.Errorf("%w: variant extract terms require TranslateColumnNamesForScan", ErrNotImplemented)
+	}
+
+	return resolveNullColumns(res, false), nil
+}
+
 // VariantExtractColumn describes a synthetic column that materializes one variant extract term for filtering.
 type VariantExtractColumn struct {
 	Term       BoundExtract
@@ -789,6 +814,9 @@ type scanTranslator struct {
 	nameSeq    int
 	byKey      map[string]int
 	columns    []VariantExtractColumn
+	// keepBBox rebuilds bbox predicates instead of collapsing them to AlwaysTrue;
+	// set only for statistics pruning (see TranslateColumnNamesForPruning).
+	keepBBox bool
 }
 
 type defaultValueStruct []any
@@ -910,8 +938,16 @@ func (t *scanTranslator) VisitBound(pred BoundPredicate) BooleanExpression {
 	// A bbox predicate has no substrait/record-filter form; it is evaluated only
 	// during metrics-based file pruning, so the record filter must conservatively
 	// keep every row.
-	if _, ok := pred.(BoundBBoxPredicate); ok {
-		return AlwaysTrue{}
+	if bb, ok := pred.(BoundBBoxPredicate); ok {
+		if !t.keepBBox {
+			return AlwaysTrue{}
+		}
+		name, found := t.fileSchema.FindColumnName(pred.Term().Ref().Field().ID)
+		if !found {
+			return AlwaysTrue{}
+		}
+
+		return &unboundBBoxPredicate{op: pred.Op(), term: Reference(name), bbox: bb.BBox()}
 	}
 
 	var ref Reference
@@ -971,10 +1007,14 @@ func (t *scanTranslator) VisitBound(pred BoundPredicate) BooleanExpression {
 
 		// A file written before the column was promoted from float to double
 		// still holds floats. Compare them without narrowing the literal.
-		if fileField, ok := t.fileSchema.FindFieldByID(pred.Ref().Field().ID); ok &&
-			fileField.Type.Equals(PrimitiveTypes.Float32) &&
-			pred.Ref().Type().Equals(PrimitiveTypes.Float64) {
-			return promotedFloatPredicate(pred, ref)
+		if fileField, ok := t.fileSchema.FindFieldByID(pred.Ref().Field().ID); ok {
+			if fileField.Type.Equals(PrimitiveTypes.Float32) &&
+				pred.Ref().Type().Equals(PrimitiveTypes.Float64) {
+				return promotedFloatPredicate(pred, ref)
+			}
+			if flooredNanosecondColumn(fileField.Type, pred.Ref().Type()) {
+				return flooredTimestampPredicate(pred, ref)
+			}
 		}
 	}
 
@@ -1078,6 +1118,149 @@ func promotedFloatPredicate(pred BoundPredicate, ref Reference) BooleanExpressio
 			return NotIn(ref, exact...)
 		case p.Op() == OpNotIn:
 			return differsFromOne(below, above)
+		}
+	}
+
+	return unbindPredicate(pred, ref)
+}
+
+// flooredNanosecondColumn reports whether a file stores a microsecond column
+// at nanosecond precision, as Spark's INT96 timestamps do. The scan floors
+// such a column to the microsecond, so its filter must compare floored values.
+func flooredNanosecondColumn(fileType, readType Type) bool {
+	switch fileType.(type) {
+	case TimestampNsType:
+		_, ok := readType.(TimestampType)
+
+		return ok
+	case TimestampTzNsType:
+		_, ok := readType.(TimestampTzType)
+
+		return ok
+	}
+
+	return false
+}
+
+// flooredTimestampPredicate rewrites a predicate on a microsecond value v for a
+// file that stores the column in nanoseconds, which the scan floors to the
+// microsecond. A row matches v when its nanoseconds fall in
+// [v*1000, v*1000+999], so the predicate becomes a range over that interval.
+// Comparing the nanoseconds with v*1000 instead would let x > v match a row
+// the scan returns as v. The range form also keeps row-group statistics and
+// dictionary pruning correct, since both see the file's nanoseconds.
+func flooredTimestampPredicate(pred BoundPredicate, ref Reference) BooleanExpression {
+	equals := func(lo, hi TimestampNano) BooleanExpression {
+		return NewAnd(GreaterThanEqual(ref, lo), LessThanEqual(ref, hi))
+	}
+	differs := func(lo, hi TimestampNano) BooleanExpression {
+		return NewOr(LessThan(ref, lo), GreaterThan(ref, hi))
+	}
+	// A literal outside the nanosecond range equals no stored value. These
+	// forms are false (never) or true (always) for every value and NULL for a
+	// NULL row, as the original comparison is, also under NOT.
+	never, always := equals(1, 0), differs(1, 0)
+
+	// bounds returns the nanoseconds that floor to v, or reports v above
+	// (+1) or below (-1) every stored value. The scan floors, so the stored
+	// values span FloorDiv(MinInt64, 1000) to MaxInt64/1000 microseconds, and
+	// the interval of the lowest one is clamped at MinInt64.
+	minMicros := internal.FloorDiv(int64(math.MinInt64), 1000)
+	bounds := func(lit Literal) (lo, hi TimestampNano, outside int, ok bool) {
+		v, isTs := lit.(TimestampLiteral)
+		switch {
+		case !isTs:
+			return 0, 0, 0, false
+		case v > math.MaxInt64/1000:
+			return 0, 0, 1, true
+		case int64(v) < minMicros:
+			return 0, 0, -1, true
+		case int64(v) == minMicros:
+			return math.MinInt64, TimestampNano(v+1)*1000 - 1, 0, true
+		}
+		lo = TimestampNano(v) * 1000
+		if lo > math.MaxInt64-999 {
+			return lo, math.MaxInt64, 0, true
+		}
+
+		return lo, lo + 999, 0, true
+	}
+
+	switch p := pred.(type) {
+	case BoundLiteralPredicate:
+		lo, hi, outside, ok := bounds(p.Literal())
+		if !ok {
+			break
+		}
+		if outside != 0 {
+			switch p.Op() {
+			case OpEQ:
+				return never
+			case OpNEQ:
+				return always
+			case OpLT, OpLTEQ:
+				if outside > 0 {
+					return always
+				}
+
+				return never
+			case OpGT, OpGTEQ:
+				if outside < 0 {
+					return always
+				}
+
+				return never
+			}
+
+			break
+		}
+		switch p.Op() {
+		case OpLT:
+			return LessThan(ref, lo)
+		case OpLTEQ:
+			return LessThanEqual(ref, hi)
+		case OpGT:
+			return GreaterThan(ref, hi)
+		case OpGTEQ:
+			return GreaterThanEqual(ref, lo)
+		case OpEQ:
+			return equals(lo, hi)
+		case OpNEQ:
+			return differs(lo, hi)
+		}
+	case BoundSetPredicate:
+		if p.Op() != OpIn && p.Op() != OpNotIn {
+			break
+		}
+		// A member outside the nanosecond range matches no row, so it is
+		// dropped. When none is left, IN is never true and NOT IN always.
+		var out BooleanExpression
+		for _, m := range boundSetLiteralsForVisit(p).Members() {
+			lo, hi, outside, ok := bounds(m)
+			if !ok {
+				return unbindPredicate(pred, ref)
+			}
+			if outside != 0 {
+				continue
+			}
+			switch {
+			case out == nil && p.Op() == OpIn:
+				out = equals(lo, hi)
+			case out == nil:
+				out = differs(lo, hi)
+			case p.Op() == OpIn:
+				out = NewOr(out, equals(lo, hi))
+			default:
+				out = NewAnd(out, differs(lo, hi))
+			}
+		}
+		switch {
+		case out != nil:
+			return out
+		case p.Op() == OpIn:
+			return never
+		default:
+			return always
 		}
 	}
 

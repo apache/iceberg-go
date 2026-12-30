@@ -39,9 +39,12 @@ type plainStatsDataFile struct {
 
 type publicPartitionDataFile struct {
 	iceberg.DataFile
+	partitionCalls int
 }
 
 func (f *publicPartitionDataFile) Partition() map[int]any {
+	f.partitionCalls++
+
 	return f.DataFile.Partition()
 }
 
@@ -515,4 +518,93 @@ func BenchmarkGetPartitionRecordDataFilePartition(b *testing.B) {
 			})
 		})
 	}
+}
+
+func TestIdentityPartitionConstantsBorrowedPartition(t *testing.T) {
+	schema := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 2, Name: "payload", Type: iceberg.PrimitiveTypes.Binary},
+	)
+	spec := iceberg.NewPartitionSpec(
+		iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "id_part", Transform: iceberg.IdentityTransform{}},
+		iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1001, Name: "payload_part", Transform: iceberg.IdentityTransform{}},
+	)
+	meta, err := NewMetadata(schema, &spec, UnsortedSortOrder, "s3://bucket/table", nil)
+	require.NoError(t, err)
+
+	builder, err := iceberg.NewDataFileBuilder(spec, iceberg.EntryContentData,
+		"s3://bucket/data.parquet", iceberg.ParquetFile,
+		map[int]any{1000: int64(7), 1001: []byte("secret")}, nil, nil, 10, 100)
+	require.NoError(t, err)
+	file := builder.Build()
+
+	gotBuiltIn := identityPartitionConstants(meta, file)
+	assert.Equal(t, map[int]any{1: int64(7), 2: []byte("secret")}, gotBuiltIn)
+	gotBytes := gotBuiltIn[2].([]byte)
+	gotBytes[0] = 'X'
+	assert.Equal(t, []byte("secret"), file.Partition()[1001])
+
+	custom := &publicPartitionDataFile{DataFile: file}
+	gotCustom := identityPartitionConstants(meta, custom)
+	assert.Equal(t, map[int]any{1: int64(7), 2: []byte("secret")}, gotCustom)
+	assert.Equal(t, 1, custom.partitionCalls)
+
+	// Non-identity spec should not fetch the partition map at all.
+	bucketSpec := iceberg.NewPartitionSpec(
+		iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "id_bucket", Transform: iceberg.BucketTransform{NumBuckets: 8}},
+	)
+	bucketMeta, err := NewMetadata(schema, &bucketSpec, UnsortedSortOrder, "s3://bucket/table-bucket", nil)
+	require.NoError(t, err)
+	bucketBuilder, err := iceberg.NewDataFileBuilder(bucketSpec, iceberg.EntryContentData,
+		"s3://bucket/bucket.parquet", iceberg.ParquetFile,
+		map[int]any{1000: int32(3)}, nil, nil, 10, 100)
+	require.NoError(t, err)
+	customBucket := &publicPartitionDataFile{DataFile: bucketBuilder.Build()}
+	assert.Nil(t, identityPartitionConstants(bucketMeta, customBucket))
+	assert.Equal(t, 0, customBucket.partitionCalls)
+}
+
+func BenchmarkIdentityPartitionConstants(b *testing.B) {
+	schema := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64},
+		iceberg.NestedField{ID: 2, Name: "name", Type: iceberg.PrimitiveTypes.String},
+		iceberg.NestedField{ID: 3, Name: "kind", Type: iceberg.PrimitiveTypes.String},
+	)
+	identitySpec := iceberg.NewPartitionSpec(
+		iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "id_part", Transform: iceberg.IdentityTransform{}},
+		iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1001, Name: "name_part", Transform: iceberg.IdentityTransform{}},
+		iceberg.PartitionField{SourceIDs: []int{3}, FieldID: 1002, Name: "kind_part", Transform: iceberg.IdentityTransform{}},
+	)
+	identityMeta, err := NewMetadata(schema, &identitySpec, UnsortedSortOrder, "s3://bucket/table", nil)
+	require.NoError(b, err)
+	identityBuilder, err := iceberg.NewDataFileBuilder(identitySpec, iceberg.EntryContentData,
+		"s3://bucket/data.parquet", iceberg.ParquetFile,
+		map[int]any{1000: int64(1), 1001: "name", 1002: "kind"}, nil, nil, 10, 100)
+	require.NoError(b, err)
+	identityFile := identityBuilder.Build()
+
+	bucketSpec := iceberg.NewPartitionSpec(
+		iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1000, Name: "id_bucket", Transform: iceberg.BucketTransform{NumBuckets: 8}},
+	)
+	bucketMeta, err := NewMetadata(schema, &bucketSpec, UnsortedSortOrder, "s3://bucket/table-bucket", nil)
+	require.NoError(b, err)
+	bucketBuilder, err := iceberg.NewDataFileBuilder(bucketSpec, iceberg.EntryContentData,
+		"s3://bucket/bucket.parquet", iceberg.ParquetFile,
+		map[int]any{1000: int32(3)}, nil, nil, 10, 100)
+	require.NoError(b, err)
+	bucketFile := bucketBuilder.Build()
+
+	b.Run("Identity", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = identityPartitionConstants(identityMeta, identityFile)
+		}
+	})
+
+	b.Run("NonIdentity", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			_ = identityPartitionConstants(bucketMeta, bucketFile)
+		}
+	})
 }

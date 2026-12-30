@@ -198,6 +198,58 @@ func TestBBoxTranslateColumnNames(t *testing.T) {
 	})
 }
 
+// TestBBoxTranslateColumnNamesForPruning covers the pruning variant, which keeps
+// bbox predicates (rebuilt over the file's column name) for statistics
+// evaluators. A column missing from the file must yield AlwaysTrue, never
+// AlwaysFalse, which would drop every row of a file that predates the column.
+func TestBBoxTranslateColumnNamesForPruning(t *testing.T) {
+	sc := geoTestSchema()
+	box := iceberg.BoundingBox{MinX: 0, MinY: 0, MaxX: 10, MaxY: 10}
+	intersects := iceberg.BBoxIntersects(iceberg.Reference("geom"), box)
+
+	for _, tc := range []struct {
+		name string
+		pred iceberg.BooleanExpression
+		op   iceberg.Operation
+	}{
+		{"intersects", intersects, iceberg.OpBBoxIntersects},
+		{"not intersects", intersects.Negate(), iceberg.OpBBoxNotIntersects},
+	} {
+		bound, err := iceberg.BindExpr(sc, tc.pred, true)
+		require.NoError(t, err)
+
+		t.Run(tc.name+"/column present", func(t *testing.T) {
+			out, err := iceberg.TranslateColumnNamesForPruning(bound, sc)
+			require.NoError(t, err)
+			up, ok := out.(iceberg.UnboundPredicate)
+			require.True(t, ok, "bbox predicate must be kept, got %T", out)
+			assert.Equal(t, tc.op, up.Op())
+			assert.Equal(t, iceberg.Reference("geom"), up.Term())
+		})
+
+		t.Run(tc.name+"/column renamed in file", func(t *testing.T) {
+			fileSchema := iceberg.NewSchema(1,
+				iceberg.NestedField{ID: 1, Name: "old_geom", Type: iceberg.GeometryType{}},
+				iceberg.NestedField{ID: 3, Name: "num", Type: iceberg.PrimitiveTypes.Int32})
+			out, err := iceberg.TranslateColumnNamesForPruning(bound, fileSchema)
+			require.NoError(t, err)
+			up, ok := out.(iceberg.UnboundPredicate)
+			require.True(t, ok, "bbox predicate must be kept, got %T", out)
+			assert.Equal(t, tc.op, up.Op())
+			assert.Equal(t, iceberg.Reference("old_geom"), up.Term())
+		})
+
+		t.Run(tc.name+"/column missing from file", func(t *testing.T) {
+			fileSchema := iceberg.NewSchema(1,
+				iceberg.NestedField{ID: 3, Name: "num", Type: iceberg.PrimitiveTypes.Int32})
+			out, err := iceberg.TranslateColumnNamesForPruning(bound, fileSchema)
+			require.NoError(t, err)
+			assert.Equal(t, iceberg.AlwaysTrue{}, out,
+				"a file predating the geo column must be kept, not dropped")
+		})
+	}
+}
+
 // SanitizeExpression must not fail on a bbox predicate: it has no user literal to
 // mask and no REST JSON form, so it collapses to always-true while the rest of
 // the expression sanitizes normally. Covers both the unbound path (how a scan's

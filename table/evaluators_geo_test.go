@@ -257,3 +257,46 @@ func TestScanPrunesDisjointGeometryFile(t *testing.T) {
 	require.Len(t, tasks, 1, "only the overlapping geometry file survives pruning")
 	assert.Equal(t, overlappingPath, tasks[0].File.FilePath())
 }
+
+type fakeGeoBBoxStats struct {
+	valid, hasBBox         bool
+	xmin, ymin, xmax, ymax float64
+}
+
+func (f fakeGeoBBoxStats) Valid() bool          { return f.valid }
+func (f fakeGeoBBoxStats) HasBoundingBox() bool { return f.hasBBox }
+func (f fakeGeoBBoxStats) XMin() float64        { return f.xmin }
+func (f fakeGeoBBoxStats) XMax() float64        { return f.xmax }
+func (f fakeGeoBBoxStats) YMin() float64        { return f.ymin }
+func (f fakeGeoBBoxStats) YMax() float64        { return f.ymax }
+
+// Row-group pruning must only trust Parquet GeospatialStatistics whose bbox is
+// ordered and NaN-free; anything else keeps the row group.
+func TestUsableGeoBBoxXY(t *testing.T) {
+	nan := math.NaN()
+	box := func(xmin, ymin, xmax, ymax float64) fakeGeoBBoxStats {
+		return fakeGeoBBoxStats{valid: true, hasBBox: true, xmin: xmin, ymin: ymin, xmax: xmax, ymax: ymax}
+	}
+
+	tests := []struct {
+		name string
+		gs   fakeGeoBBoxStats
+		want bool
+	}{
+		{"ordered", box(-10, -5, 10, 5), true},
+		{"point", box(1, 2, 1, 2), true},
+		{"invalid", fakeGeoBBoxStats{valid: false, hasBBox: true, xmax: 1, ymax: 1}, false},
+		{"no bbox", fakeGeoBBoxStats{valid: true, hasBBox: false, xmax: 1, ymax: 1}, false},
+		{"antimeridian wraparound", box(170, -5, -170, 5), false},
+		{"inverted y", box(-10, 5, 10, -5), false},
+		{"nan xmin", box(nan, -5, 10, 5), false},
+		{"nan xmax", box(-10, -5, nan, 5), false},
+		{"nan ymin", box(-10, nan, 10, 5), false},
+		{"nan ymax", box(-10, -5, 10, nan), false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, usableGeoBBoxXY(tt.gs))
+		})
+	}
+}

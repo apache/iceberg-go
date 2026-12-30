@@ -1755,3 +1755,100 @@ func TestBlobFileIORemoveFallsBackToDirectoryMarker(t *testing.T) {
 	require.NoError(t, err)
 	assert.False(t, exists)
 }
+
+func TestBlobFileIOWithBatchDeleter(t *testing.T) {
+	t.Parallel()
+
+	ctx := context.Background()
+	extractor := DefaultObjectLocationExtractor("test-bucket", "s3", "s3a")
+
+	t.Run("deduplicates keys, preserves original paths, and handles partial and preprocess errors", func(t *testing.T) {
+		t.Parallel()
+
+		bucket := memblob.OpenBucket(nil)
+		t.Cleanup(func() { require.NoError(t, bucket.Close()) })
+
+		var receivedKeys []string
+		bfs := NewWithOptions(ctx, bucket, extractor, WithBatchDeleter(func(_ context.Context, keys []string) ([]string, error) {
+			receivedKeys = append(receivedKeys, keys...)
+
+			return []string{"data/a.parquet"}, errors.New("denied: data/b.parquet")
+		}))
+
+		deleted, err := bfs.DeleteFiles(ctx, []string{
+			"s3://test-bucket/data/a.parquet",
+			"s3a://test-bucket/data/a.parquet",
+			"s3://other-bucket/data/bad.parquet",
+			"s3://test-bucket/data/b.parquet",
+		})
+		require.Error(t, err)
+		assert.ErrorIs(t, err, ErrUnsupportedObjectAuthority)
+		assert.ErrorContains(t, err, "denied: data/b.parquet")
+		assert.Equal(t, []string{"data/a.parquet", "data/b.parquet"}, receivedKeys)
+		assert.Equal(t, []string{
+			"s3://test-bucket/data/a.parquet",
+			"s3a://test-bucket/data/a.parquet",
+		}, deleted)
+	})
+
+	t.Run("skips batch deleter when no valid paths remain", func(t *testing.T) {
+		t.Parallel()
+
+		bucket := memblob.OpenBucket(nil)
+		t.Cleanup(func() { require.NoError(t, bucket.Close()) })
+
+		called := false
+		bfs := NewWithOptions(ctx, bucket, extractor, WithBatchDeleter(func(_ context.Context, _ []string) ([]string, error) {
+			called = true
+
+			return nil, nil
+		}))
+
+		deleted, err := bfs.DeleteFiles(ctx, nil)
+		require.NoError(t, err)
+		assert.Nil(t, deleted)
+		assert.False(t, called)
+
+		deleted, err = bfs.DeleteFiles(ctx, []string{"s3://other-bucket/data/a.parquet"})
+		require.ErrorIs(t, err, ErrUnsupportedObjectAuthority)
+		assert.Nil(t, deleted)
+		assert.False(t, called)
+	})
+
+	t.Run("nil batch deleter keeps default per-key behavior", func(t *testing.T) {
+		t.Parallel()
+
+		bucket := memblob.OpenBucket(nil)
+		t.Cleanup(func() { require.NoError(t, bucket.Close()) })
+		require.NoError(t, bucket.WriteAll(ctx, "data/file.parquet", []byte("x"), nil))
+
+		bfs := NewWithOptions(ctx, bucket, extractor, nil, WithBatchDeleter(nil))
+		deleted, err := bfs.DeleteFiles(ctx, []string{"s3://test-bucket/data/file.parquet"})
+		require.NoError(t, err)
+		assert.Equal(t, []string{"s3://test-bucket/data/file.parquet"}, deleted)
+
+		exists, err := bucket.Exists(ctx, "data/file.parquet")
+		require.NoError(t, err)
+		assert.False(t, exists)
+	})
+
+	t.Run("rejects delete after Close without calling batch deleter", func(t *testing.T) {
+		t.Parallel()
+
+		bucket := memblob.OpenBucket(nil)
+		called := false
+		bfs := NewWithOptions(ctx, bucket, extractor, WithBatchDeleter(func(_ context.Context, _ []string) ([]string, error) {
+			called = true
+
+			return nil, nil
+		}))
+
+		require.NoError(t, bfs.Close())
+
+		deleted, err := bfs.DeleteFiles(ctx, []string{"s3://test-bucket/data/a.parquet"})
+		require.Error(t, err)
+		assert.Equal(t, gcerrors.FailedPrecondition, gcerrors.Code(err))
+		assert.Nil(t, deleted)
+		assert.False(t, called)
+	})
+}

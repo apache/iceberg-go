@@ -91,19 +91,21 @@ func NewUpdateSpec(t *Transaction, caseSensitive bool) *UpdateSpec {
 	// rather than the frozen table snapshot captured when the transaction began,
 	// so that columns and specs added earlier in the same transaction are
 	// visible immediately.
+	t.mx.Lock()
 	meta, err := t.txnMeta()
+	if err == nil {
+		var stagedMeta Metadata
+		stagedMeta, err = meta.Build() // immutable snapshot
+		if err == nil {
+			us.meta = stagedMeta
+		}
+	}
+	t.mx.Unlock()
 	if err != nil {
 		us.err = err
 
 		return us
 	}
-	stagedMeta, err := meta.Build() // immutable snapshot
-	if err != nil {
-		us.err = err
-
-		return us
-	}
-	us.meta = stagedMeta
 
 	transformToField := make(map[transformKey]iceberg.PartitionField)
 	nameToField := make(map[string]iceberg.PartitionField)
@@ -121,7 +123,7 @@ func NewUpdateSpec(t *Transaction, caseSensitive bool) *UpdateSpec {
 		}] = partitionField
 		nameToField[partitionField.Name] = partitionField
 	}
-	us.schema = stagedMeta.CurrentSchema()
+	us.schema = us.meta.CurrentSchema()
 	us.nameToField = nameToField
 	us.transformToField = transformToField
 	us.lastAssignedFieldId = partitionFieldIDFloor(us.meta.LastPartitionSpecID(), us.meta.PartitionSpecs())
@@ -181,7 +183,10 @@ func (us *UpdateSpec) BuildUpdates() ([]Update, []Requirement, error) {
 		// UpdateSpec.Commit() in the transaction then asserts the same value,
 		// so they collapse to one via the ordinary semantic-key dedupe instead
 		// of reaching the catalog as several contradictory values.
-		requiredLastAssignedPartitionID := us.txn.tbl.Metadata().LastPartitionSpecID()
+		us.txn.mx.Lock()
+		baseMeta := us.txn.tbl.Metadata()
+		us.txn.mx.Unlock()
+		requiredLastAssignedPartitionID := baseMeta.LastPartitionSpecID()
 		if requiredLastAssignedPartitionID == nil {
 			// Mirror the constructor's guard: an unpartitioned table may not
 			// have a last-assigned partition id yet.
@@ -194,7 +199,7 @@ func (us *UpdateSpec) BuildUpdates() ([]Update, []Requirement, error) {
 		// remove-only spec evolutions (which assign no new field ids)
 		// can both pass last-assigned-partition-id, so the default
 		// spec id itself must be pinned.
-		requirements = append(requirements, AssertDefaultSpecID(us.txn.tbl.Metadata().DefaultPartitionSpec()))
+		requirements = append(requirements, AssertDefaultSpecID(baseMeta.DefaultPartitionSpec()))
 	}
 
 	return updates, requirements, nil

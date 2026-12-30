@@ -33,6 +33,10 @@ cargo install mdbook
 mdbook serve
 ```
 
+A local preview or build shows `ICEBERG_GO_VERSION` and dead links on the
+Download page. The Website workflow fills in the release version when it
+publishes the site.
+
 ## Build
 
 ```shell

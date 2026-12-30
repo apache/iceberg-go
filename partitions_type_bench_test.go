@@ -24,7 +24,7 @@ import (
 	"github.com/apache/iceberg-go"
 )
 
-var partitionTypeBenchmarkResult *iceberg.StructType
+var partitionTypeBenchmarkResult iceberg.StructType
 
 func BenchmarkPartitionTypeFieldCount(b *testing.B) {
 	for _, numFields := range []int{0, 1, 3, 20, 100} {

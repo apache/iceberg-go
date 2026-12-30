@@ -2538,7 +2538,7 @@ func writeParentSnapshotWithDeletesManifest(t *testing.T, fs iceio.WriteFileIO, 
 	}
 }
 
-func TestAddDataFilesV3RejectsWithoutFirstRowID(t *testing.T) {
+func TestAddDataFilesV3SucceedsWithoutFirstRowID(t *testing.T) {
 	spec := iceberg.NewPartitionSpec()
 	txn, _ := createTestTransactionWithMemIO(t, spec)
 	txn.meta.formatVersion = 3
@@ -2546,9 +2546,7 @@ func TestAddDataFilesV3RejectsWithoutFirstRowID(t *testing.T) {
 	df := newTestDataFile(t, spec, "file://data.parquet", nil)
 
 	err := txn.AddDataFiles(context.Background(), []iceberg.DataFile{df}, nil)
-	require.Error(t, err)
-	require.ErrorContains(t, err, "missing first_row_id")
-	require.ErrorContains(t, err, "required for v3 tables")
+	require.NoError(t, err)
 }
 
 func TestAddDataFilesV3SucceedsWithFirstRowID(t *testing.T) {

@@ -246,26 +246,31 @@ func (s *Summary) UnmarshalJSON(b []byte) (err error) {
 		return err
 	}
 
-	op, ok := alias[operationKey]
-	if !ok {
+	op, present := alias[operationKey]
+	delete(alias, operationKey)
+
+	return s.setJSONProperties(alias, op, present)
+}
+
+func (s *Summary) setJSONProperties(properties map[string]string, operation string, present bool) error {
+	if !present {
 		// Match Java's compatibility behavior for older snapshots that contain
 		// summary properties but omit the required operation.
 		s.Operation = ""
-		if len(alias) > 0 {
+		if len(properties) > 0 {
 			s.Operation = OpOverwrite
 		}
-		s.Properties = alias
+		s.Properties = properties
 
 		return nil
 	}
 
-	if op == "" {
+	if operation == "" {
 		return fmt.Errorf("%w: found empty operation", ErrInvalidOperation)
 	}
-	s.Operation = Operation(op)
+	s.Operation = Operation(operation)
 
-	delete(alias, operationKey)
-	s.Properties = alias
+	s.Properties = properties
 
 	return nil
 }
@@ -296,6 +301,16 @@ type Snapshot struct {
 	KeyID             *string  `json:"key-id,omitempty"`       // V3: Manifest list encryption key ID
 }
 
+// requireSnapshotManifestSource accepts the legacy v1 manifests array, even when empty.
+// A nil manifests array and an empty manifest-list do not identify any source.
+func requireSnapshotManifestSource(id int64, manifestList string, hasEmbeddedManifests bool) error {
+	if manifestList == "" && !hasEmbeddedManifests {
+		return fmt.Errorf("%w: snapshot %d requires manifest-list or manifests", ErrInvalidMetadata, id)
+	}
+
+	return nil
+}
+
 func (s *Snapshot) UnmarshalJSON(data []byte) error {
 	type Alias Snapshot
 	var next Alias
@@ -320,6 +335,10 @@ func (s *Snapshot) UnmarshalJSON(data []byte) error {
 	}
 	// The pointer fields shadow Alias, so json.Unmarshal does not populate next.
 	next.SnapshotID, next.TimestampMs = *aux.SnapshotID, *aux.TimestampMs
+
+	if err := requireSnapshotManifestSource(next.SnapshotID, next.ManifestList, next.ManifestLocations != nil); err != nil {
+		return err
+	}
 
 	if next.ManifestList != "" {
 		next.ManifestLocations = nil
@@ -656,40 +675,38 @@ func SnapshotLogEntryAsOf(entries iter.Seq[SnapshotLogEntry], timestampMs int64,
 type SnapshotSummaryCollector struct {
 	metrics                          updateMetrics
 	partitionMetrics                 map[string]updateMetrics
-	partitionPathPlans               map[snapshotPartitionPathKey]snapshotPartitionPathPlan
+	partitionPathPlans               map[snapshotPartitionPathKey][]snapshotPartitionPathPlan
 	maxChangedPartitionsForSummaries int
 }
 
-// Spec IDs are unique only within a table. Include schema and spec identity
-// so an independently constructed spec with the same ID cannot reuse a stale
-// formatting plan if the collector is used across table metadata.
+// Spec IDs are unique only within a table, so a collector used across table
+// metadata can see different specs with the same ID. Plans are grouped by
+// schema and spec ID, and a lookup matches the spec itself within the group.
 type snapshotPartitionPathKey struct {
-	schema     *iceberg.Schema
-	specID     int
-	firstField *iceberg.PartitionField
+	schema *iceberg.Schema
+	specID int
 }
 
 type snapshotPartitionPathPlan struct {
-	partitionType *iceberg.StructType
+	spec          iceberg.PartitionSpec
+	partitionType iceberg.StructType
 	pathPlan      partitionPathPlan
 }
 
 // partitionPath reuses schema-dependent formatting state across files in the
-// same snapshot summary. The partition field slice is immutable for the
-// lifetime of its spec, so its first element identifies the spec's layout.
+// same snapshot summary.
 func (s *SnapshotSummaryCollector) partitionPath(partition map[int]any, sc *iceberg.Schema, spec iceberg.PartitionSpec) string {
 	if s.partitionPathPlans == nil {
-		s.partitionPathPlans = make(map[snapshotPartitionPathKey]snapshotPartitionPathPlan)
+		s.partitionPathPlans = make(map[snapshotPartitionPathKey][]snapshotPartitionPathPlan)
 	}
 
-	fields := spec.FieldsRef(internal.PartitionSpecRef{})
 	key := snapshotPartitionPathKey{schema: sc, specID: spec.ID()}
-	if len(fields) > 0 {
-		key.firstField = &fields[0]
-	}
-
-	plan, ok := s.partitionPathPlans[key]
-	if !ok {
+	plans := s.partitionPathPlans[key]
+	i := slices.IndexFunc(plans, func(p snapshotPartitionPathPlan) bool { return p.spec.Equals(spec) })
+	var plan snapshotPartitionPathPlan
+	if i >= 0 {
+		plan = plans[i]
+	} else {
 		partitionType := spec.PartitionType(sc)
 		pathPlan := partitionPathPlan{fields: make([]partitionPathField, 0, partitionType.NumFields())}
 		for i, field := range spec.Fields() {
@@ -702,8 +719,8 @@ func (s *SnapshotSummaryCollector) partitionPath(partition map[int]any, sc *iceb
 			pathPlan.estimatedSize += len(pathField.escapedName) + 20
 		}
 
-		plan = snapshotPartitionPathPlan{partitionType: partitionType, pathPlan: pathPlan}
-		s.partitionPathPlans[key] = plan
+		plan = snapshotPartitionPathPlan{spec: spec, partitionType: partitionType, pathPlan: pathPlan}
+		s.partitionPathPlans[key] = append(plans, plan)
 	}
 
 	return plan.pathPlan.format(borrowedPartitionRecord{partition: partition, partitionType: plan.partitionType})

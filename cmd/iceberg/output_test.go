@@ -24,6 +24,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 	"github.com/pterm/pterm"
@@ -109,7 +110,7 @@ func Test_textOutput_DescribeTable(t *testing.T) {
 			expected: `Table format version │ 2                                   
 Metadata location    │                                     
 Table UUID           │ 9c12d441-03fe-4693-9a96-a0705ddf69c1
-Last updated         │ 1602638573590                       
+Last updated         │ 2020-10-14T01:22:53.590Z` + strings.Repeat(" ", 12) + `
 Sort Order           │ 3: [                                
                      │ 2 asc nulls-first                   
                      │ bucket[4](3) desc nulls-last        
@@ -144,7 +145,7 @@ read.split.target.size │ 134217728
     "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c1",
     "location": "s3://bucket/test/location",
     "last-sequence-number": 0,
-    "last-updated-ms": 1602638573590,
+    "last-updated-ms": 1602638573000,
     "last-column-id": 3,
     "current-schema-id": 0,
     "schemas": [
@@ -178,7 +179,7 @@ read.split.target.size │ 134217728
 			expected: `Table format version │ 2                                   
 Metadata location    │                                     
 Table UUID           │ 9c12d441-03fe-4693-9a96-a0705ddf69c1
-Last updated         │ 1602638573590                       
+Last updated         │ 2020-10-14T01:22:53.000Z` + strings.Repeat(" ", 12) + `
 Sort Order           │ 0: []                               
 Partition Spec       │ []                                  
 
@@ -442,6 +443,7 @@ func Test_textOutput_DescribeTableSnapshotWithoutSchemaID(t *testing.T) {
             "snapshot-id": 100,
             "timestamp-ms": 1602638573590,
             "sequence-number": 1,
+            "manifest-list": "mem://default/table/metadata/snap-100.avro",
             "summary": {"operation": "append"}
         }
     ],
@@ -488,6 +490,7 @@ func Test_textOutput_FilesSnapshotWithoutSchemaID(t *testing.T) {
             "snapshot-id": 100,
             "timestamp-ms": 1602638573590,
             "sequence-number": 1,
+            "manifest-list": "mem://default/table/metadata/snap-100-without-schema-id.avro",
             "summary": {"operation": "append"}
         }
     ],
@@ -499,10 +502,19 @@ func Test_textOutput_FilesSnapshotWithoutSchemaID(t *testing.T) {
 	pterm.SetDefaultOutput(&buf)
 	pterm.DisableColor()
 
-	memFS, err := iceio.LoadFS(context.Background(), nil, "mem://default/table")
-	assert.NoError(t, err)
+	memFS, err := iceio.LoadFS(t.Context(), nil, "mem://default/table")
+	require.NoError(t, err)
 	parsed, err := table.ParseMetadataBytes([]byte(meta))
-	assert.NoError(t, err)
+	require.NoError(t, err)
+
+	// Write this test's own manifest list so it also works in isolation.
+	wfs, ok := memFS.(iceio.WriteFileIO)
+	require.True(t, ok)
+	var manifestList bytes.Buffer
+	sequenceNumber := int64(1)
+	require.NoError(t, iceberg.WriteManifestList(2, &manifestList, 100, nil, &sequenceNumber, 0, nil))
+	require.NoError(t, wfs.WriteFile(t.Context(), parsed.CurrentSnapshot().ManifestList, manifestList.Bytes()))
+
 	tbl := table.New([]string{"db", "events"}, parsed, "", func(_ context.Context) (iceio.IO, error) {
 		return memFS, nil
 	}, nil)

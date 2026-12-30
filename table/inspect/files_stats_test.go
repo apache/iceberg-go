@@ -141,7 +141,7 @@ func TestInspectContentFileBuilderFallsBackToPublicDataFileMetadata(t *testing.T
 
 func withInspectContentFileRecord(
 	t *testing.T,
-	partitionType *iceberg.StructType,
+	partitionType iceberg.StructType,
 	file iceberg.DataFile,
 	check func(arrow.RecordBatch),
 ) {

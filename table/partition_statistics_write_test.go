@@ -42,7 +42,7 @@ import (
 	"github.com/twmb/avro/ocf"
 )
 
-func statsTestPartitionType() *iceberg.StructType {
+func statsTestPartitionType() iceberg.StructType {
 	return iceberg.NewStructType(
 		iceberg.NestedField{ID: 1000, Name: "day", Type: iceberg.PrimitiveTypes.Int32},
 		iceberg.NestedField{ID: 1001, Name: "region", Type: iceberg.PrimitiveTypes.String},
@@ -64,7 +64,7 @@ func TestPartitionStatisticsSchemaV1(t *testing.T) {
 		require.True(t, fields[index].Required)
 	}
 	require.False(t, fields[5].Required)
-	require.Equal(t, 1000, fields[0].Type.(*iceberg.StructType).Field(0).ID)
+	require.Equal(t, 1000, fields[0].Type.(iceberg.StructType).Field(0).ID)
 }
 
 func TestPartitionStatisticValuesNullFirstNumericAndBinary(t *testing.T) {

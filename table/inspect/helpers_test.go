@@ -20,6 +20,7 @@ package inspect
 import (
 	"context"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -92,6 +93,15 @@ func newTestMetadata(m testMetadata) table.Metadata {
 	}
 	if m.SortOrderList == nil {
 		m.SortOrderList = []table.SortOrder{table.UnsortedSortOrder}
+	}
+	// Metadata-only tests do not read manifest lists. Supply a placeholder
+	// when neither source is set, preserving explicit legacy manifests.
+	m.SnapshotList = slices.Clone(m.SnapshotList)
+	for i := range m.SnapshotList {
+		snapshot := &m.SnapshotList[i]
+		if snapshot.ManifestList == "" && snapshot.ManifestLocations == nil {
+			snapshot.ManifestList = "/unused-manifest-list.avro"
+		}
 	}
 	if m.FormatVersion > 1 && m.LastSequenceNumber == nil {
 		var last int64

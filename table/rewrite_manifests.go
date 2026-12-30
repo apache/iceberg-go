@@ -414,16 +414,17 @@ func manifestActiveFiles(ctx context.Context, fs iceio.IO, manifests []iceberg.M
 // nothing on the transaction, so a following Commit is a true no-op; callers
 // can skip it either way.
 func (t *Transaction) RewriteManifests(ctx context.Context, opts ...RewriteManifestsOpt) (*RewriteManifestsResult, error) {
-	meta, err := t.txnMeta()
+	base, planning, err := t.planningTransaction()
 	if err != nil {
 		return nil, err
 	}
+	meta := planning.meta
 
 	// Ask the target branch for its head, not main: the manifests actually
 	// rewritten below come from prod.parentSnapshot(), which resolves the
 	// branch head. A main-only check reports NoOpNoSnapshot for a branch that
 	// has manifests to merge whenever main has no head of its own.
-	if t.planningSnapshot(meta) == nil {
+	if planning.planningSnapshot(meta) == nil {
 		return &RewriteManifestsResult{NoOpReason: NoOpNoSnapshot}, nil
 	}
 
@@ -440,7 +441,7 @@ func (t *Transaction) RewriteManifests(ctx context.Context, opts ...RewriteManif
 		}
 	}
 
-	fs, err := t.tbl.fsF(ctx)
+	fs, err := planning.tbl.fsF(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -449,7 +450,7 @@ func (t *Transaction) RewriteManifests(ctx context.Context, opts ...RewriteManif
 		return nil, ErrWriteIORequired
 	}
 
-	prod := newRewriteManifestsProducer(t, wfs, iceberg.Properties{}, cfg)
+	prod := newRewriteManifestsProducer(planning, wfs, iceberg.Properties{}, cfg)
 	impl, ok := prod.producerImpl.(*rewriteManifests)
 	if !ok {
 		return nil, fmt.Errorf("internal error: unexpected producer type %T", prod.producerImpl)
@@ -478,7 +479,7 @@ func (t *Transaction) RewriteManifests(ctx context.Context, opts ...RewriteManif
 	if err != nil {
 		return nil, err
 	}
-	if err := t.apply(updates, reqs); err != nil {
+	if err := t.publishPlanning(base, planning, updates, reqs); err != nil {
 		return nil, err
 	}
 

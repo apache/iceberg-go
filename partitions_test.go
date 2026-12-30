@@ -1663,6 +1663,33 @@ func TestBindToSchemaPreservesSourceLessVoidTombstone(t *testing.T) {
 	assert.True(t, bound.Equals(decoded))
 }
 
+// v1 keeps a removed partition field as void with its old source ID, and the
+// source column may be dropped later. Java keeps such a field, so BindToSchema
+// keeps it too.
+func TestBindToSchemaPreservesVoidWithDroppedSource(t *testing.T) {
+	schema := iceberg.NewSchema(1,
+		iceberg.NestedField{ID: 1, Name: "s", Type: iceberg.PrimitiveTypes.String, Required: true},
+	)
+
+	spec := iceberg.NewPartitionSpec(
+		iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1000, Name: "old_partition", Transform: iceberg.VoidTransform{}},
+		iceberg.PartitionField{SourceIDs: []int{1}, FieldID: 1001, Name: "s", Transform: iceberg.IdentityTransform{}},
+	)
+	bound, err := spec.BindToSchema(schema, nil, nil)
+	require.NoError(t, err)
+	require.Equal(t, 2, bound.NumFields())
+	assert.Equal(t, []int{2}, bound.Field(0).SourceIDs)
+	assert.Equal(t, 1000, bound.Field(0).FieldID)
+	assert.Equal(t, iceberg.VoidTransform{}, bound.Field(0).Transform)
+
+	// A field that is not void still needs its source column.
+	spec = iceberg.NewPartitionSpec(
+		iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1000, Name: "old_partition", Transform: iceberg.IdentityTransform{}},
+	)
+	_, err = spec.BindToSchema(schema, nil, nil)
+	require.ErrorContains(t, err, "cannot find source column with id: 2 in schema")
+}
+
 // Redundancy is keyed on Transform.Equals rather than the rendered transform
 // name, so a transform whose String() is not injective cannot collide with a
 // distinct one. nonComparableTransform embeds IdentityTransform, so every

@@ -117,7 +117,7 @@ func TestRemoteSigningFileIO(t *testing.T) {
 	ctx := awsconfig.NewContext(t.Context(), shared)
 	props := map[string]string{io.S3EndpointURL: storage.URL, io.S3RemoteSigningEnabled: "true", remotesigning.EndpointProperty: signer.URL, remotesigning.ConfigProperty: settings, "token": "ignored"}
 	parsed, _ := url.Parse("s3://bucket")
-	bucket, err := createS3Bucket(ctx, parsed, props)
+	bucket, _, err := createS3Bucket(ctx, parsed, props)
 	require.NoError(t, err)
 	defer bucket.Close()
 	require.NoError(t, bucket.WriteAll(ctx, "path with space/+key", data, nil))
@@ -357,7 +357,7 @@ func TestRemoteSigningRejectsClientsWithUncontrolledRedirects(t *testing.T) {
 	ctx := awsconfig.NewContext(t.Context(), shared)
 	parsed, err := url.Parse("s3://bucket")
 	require.NoError(t, err)
-	_, err = createS3Bucket(ctx, parsed, props)
+	_, _, err = createS3Bucket(ctx, parsed, props)
 	require.ErrorContains(t, err, "cannot disable redirects")
 	require.Same(t, custom, shared.HTTPClient)
 

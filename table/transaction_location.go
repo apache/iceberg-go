@@ -19,6 +19,7 @@ package table
 
 import (
 	"fmt"
+	"maps"
 	"net/url"
 	"strings"
 
@@ -35,11 +36,12 @@ func (t *Transaction) SetLocation(location string) error {
 	if strings.TrimSpace(location) == "" {
 		return fmt.Errorf("%w: table location must not be empty", iceberg.ErrInvalidArgument)
 	}
-	if _, err := t.txnMeta(); err != nil {
+	_, planning, err := t.planningTransaction()
+	if err != nil {
 		return err
 	}
 
-	current, err := url.Parse(t.tbl.Location())
+	current, err := url.Parse(planning.tbl.Location())
 	if err != nil {
 		return fmt.Errorf("%w: invalid current table location: %v", iceberg.ErrInvalidArgument, err)
 	}
@@ -58,10 +60,19 @@ func (t *Transaction) SetLocation(location string) error {
 // stagedLocationProvider uses the metadata already updated by this transaction,
 // rather than the original table's location and write path properties.
 func (t *Transaction) stagedLocationProvider() (LocationProvider, error) {
-	meta, err := t.txnMeta()
-	if err != nil {
+	if err := t.checkNotNil(); err != nil {
 		return nil, err
 	}
+	t.mx.Lock()
+	meta, err := t.txnMeta()
+	if err != nil {
+		t.mx.Unlock()
 
-	return LoadLocationProvider(meta.loc, meta.props)
+		return nil, err
+	}
+	loc := meta.loc
+	props := maps.Clone(meta.props)
+	t.mx.Unlock()
+
+	return LoadLocationProvider(loc, props)
 }

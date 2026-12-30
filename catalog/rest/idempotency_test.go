@@ -573,15 +573,15 @@ func TestKeyedResendStopsAtExpiry(t *testing.T) {
 			require.NotEmpty(t, attempts()[0].key)
 		}
 	})
-	t.Run("unkeyed commit connection error is unchanged", func(t *testing.T) {
+	t.Run("unkeyed commit loses response without resend", func(t *testing.T) {
 		t.Parallel()
 		c, attempts := newKeyedTestCatalog(t, ``, func(_ int, w http.ResponseWriter, _ *http.Request) {
 			dropConnection(w)
 		})
 		_, _, err := c.CommitTable(t.Context(), id, nil, nil)
-		require.Error(t, err)
-		require.NotErrorIs(t, err, ErrCommitStateUnknown)
+		require.ErrorIs(t, err, ErrCommitStateUnknown)
 		require.Len(t, attempts(), 1)
+		require.Empty(t, attempts()[0].key)
 	})
 }
 

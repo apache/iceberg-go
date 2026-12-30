@@ -22,6 +22,7 @@
 # User Guide
 
 - [Install](./install.md)
+- [Download](./download.md)
 - [Getting Started](./getting-started.md)
 - [Configuration](./configuration.md)
 - [CLI](./cli.md)

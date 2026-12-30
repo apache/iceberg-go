@@ -68,14 +68,8 @@ func TestColumnPathSegmentsContainers(t *testing.T) {
 	t.Parallel()
 
 	schema := NewSchema(0,
-		NestedField{ID: 1, Name: "items", Type: &ListType{
-			elementID: 2,
-			element:   &StructType{fields: []NestedField{{ID: 3, Name: "pay.load", Type: VariantType{}}}},
-		}},
-		NestedField{ID: 4, Name: "attributes", Type: &MapType{
-			keyID: 5, keyType: PrimitiveTypes.String,
-			valueID: 6, valueType: &StructType{fields: []NestedField{{ID: 7, Name: "pay.load", Type: VariantType{}}}},
-		}},
+		NestedField{ID: 1, Name: "items", Type: NewListType(2, newStructType([]NestedField{{ID: 3, Name: "pay.load", Type: VariantType{}}}), false)},
+		NestedField{ID: 4, Name: "attributes", Type: NewMapType(5, PrimitiveTypes.String, 6, newStructType([]NestedField{{ID: 7, Name: "pay.load", Type: VariantType{}}}), false)},
 	)
 	for _, tt := range []struct {
 		id   int
@@ -121,7 +115,7 @@ func TestTranslateColumnNamesForScanNestedSourcePath(t *testing.T) {
 func columnPathTestSchema(names []string) *Schema {
 	field := NestedField{ID: len(names), Name: names[len(names)-1], Type: VariantType{}}
 	for i := len(names) - 2; i >= 0; i-- {
-		field = NestedField{ID: i + 1, Name: names[i], Type: &StructType{fields: []NestedField{field}}}
+		field = NestedField{ID: i + 1, Name: names[i], Type: newStructType([]NestedField{field})}
 	}
 
 	return NewSchema(0, field)

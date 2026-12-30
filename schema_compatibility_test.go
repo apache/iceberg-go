@@ -189,7 +189,7 @@ func TestCompatibilityMissingSchemaField(t *testing.T) {
 	assert.Contains(t, errs[0], "is required, but is missing")
 }
 
-func nestedStruct(fields ...iceberg.NestedField) *iceberg.StructType {
+func nestedStruct(fields ...iceberg.NestedField) iceberg.StructType {
 	return iceberg.NewStructType(fields...)
 }
 

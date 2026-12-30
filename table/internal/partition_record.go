@@ -29,7 +29,7 @@ func (p PartitionRecord) Size() int            { return len(p) }
 func (p PartitionRecord) Get(pos int) any      { return p[pos] }
 func (p PartitionRecord) Set(pos int, val any) { p[pos] = val }
 
-func NewPartitionRecord(partitionData map[int]any, partitionType *iceberg.StructType) PartitionRecord {
+func NewPartitionRecord(partitionData map[int]any, partitionType iceberg.StructType) PartitionRecord {
 	out := make(PartitionRecord, partitionType.NumFields())
 	for i := range partitionType.NumFields() {
 		value := partitionData[partitionType.Field(i).ID]

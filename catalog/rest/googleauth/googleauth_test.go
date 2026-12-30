@@ -36,6 +36,7 @@ import (
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
+	"github.com/apache/iceberg-go/catalog/rest"
 	"github.com/apache/iceberg-go/catalog/rest/googleauth"
 	"github.com/apache/iceberg-go/table"
 	"github.com/stretchr/testify/assert"
@@ -197,6 +198,27 @@ func TestLoadCatalogWithGoogleAuthType(t *testing.T) {
 	assert.Equal(t, []string{"/v1/config", "/v1/namespaces"}, served())
 	assert.Equal(t, []string{googleauth.DefaultScopes}, tokens.requestedScopes(),
 		"one token, with the default scope, serves both the config and the catalog requests")
+}
+
+// oauth2/jwt, which service accounts use, returns the server's OAuth error only
+// as a response body.
+func TestLoadCatalogReportsServiceAccountTokenError(t *testing.T) {
+	tokens := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":"invalid_grant","error_description":"Invalid JWT Signature."}`))
+	}))
+	t.Cleanup(tokens.Close)
+	srv, _ := newRESTServer(t, "unused")
+
+	_, err := catalog.Load(context.Background(), "biglake", iceberg.Properties{
+		"type":                        "rest",
+		"uri":                         srv.URL,
+		"rest.auth.type":              "google",
+		googleauth.CredentialsJSONKey: serviceAccountJSON(t, tokens.URL),
+	})
+	require.ErrorIs(t, err, rest.ErrOAuthError)
+	assert.ErrorContains(t, err, "invalid_grant: Invalid JWT Signature.")
 }
 
 func TestTokenSourceCredentialsPathAndScopes(t *testing.T) {

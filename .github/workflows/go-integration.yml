@@ -66,7 +66,30 @@ jobs:
           restore-keys: |
             go-integration-
 
+      - name: Pull integration images
+        run: |
+          dockerfile=internal/recipe/Dockerfile
+          if [ "${{ matrix.spark.version }}" = "4.0" ]; then
+            dockerfile=internal/recipe/Dockerfile.spark4
+          fi
+          base_image=$(sed -n 's/^FROM //p' "$dockerfile" | head -n 1)
+          retry() {
+            for attempt in 1 2 3; do
+              if "$@"; then
+                return 0
+              fi
+              echo "$* failed (attempt ${attempt}/3), retrying in $((attempt * 15))s" >&2
+              sleep $((attempt * 15))
+            done
+            echo "$* failed after 3 attempts" >&2
+            return 1
+          }
+          retry docker compose -f internal/recipe/docker-compose.yml pull --ignore-buildable
+          retry docker pull "$base_image"
+
       - name: Integration setup (Spark ${{ matrix.spark.version }})
+        env:
+          COMPOSE_UP_FLAGS: --pull never
         run: make ${{ matrix.spark.setup }}
 
       - name: Setup environment variables

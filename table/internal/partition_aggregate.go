@@ -102,7 +102,7 @@ func (t *PartitionAggregateTree) Lookup(record PartitionRecord) *PartitionAggreg
 
 func (t *PartitionAggregateTree) LookupPartition(
 	partition map[int]any,
-	partitionType *iceberg.StructType,
+	partitionType iceberg.StructType,
 ) *PartitionAggregate {
 	node := t
 	for i := range partitionType.NumFields() {
@@ -133,8 +133,8 @@ func (t *PartitionAggregateTree) Insert(record PartitionRecord, aggregate *Parti
 	node.aggregate = aggregate
 }
 
-func CoercePartition(values map[int]any, partitionType *iceberg.StructType) map[int]any {
-	if partitionType == nil || partitionType.NumFields() == 0 {
+func CoercePartition(values map[int]any, partitionType iceberg.StructType) map[int]any {
+	if partitionType.NumFields() == 0 {
 		return nil
 	}
 

@@ -132,7 +132,7 @@ func BenchmarkInspectContentFileAppenderDataFileCollections(b *testing.B) {
 
 func benchmarkAppendInspectContentFiles(
 	b *testing.B,
-	partitionType *iceberg.StructType,
+	partitionType iceberg.StructType,
 	files []iceberg.DataFile,
 ) {
 	b.Helper()
@@ -163,7 +163,7 @@ func benchmarkInspectContentFilesWithStats(
 	b *testing.B,
 	statsWidth int,
 	fileCount int,
-) (*iceberg.StructType, []iceberg.DataFile) {
+) (iceberg.StructType, []iceberg.DataFile) {
 	b.Helper()
 
 	schemaWidth := max(statsWidth, 1)
@@ -227,7 +227,7 @@ func benchmarkInspectContentFilesWithCollections(
 	equalityFieldIDsWidth int,
 	keyMetadataWidth int,
 	fileCount int,
-) (*iceberg.StructType, []iceberg.DataFile) {
+) (iceberg.StructType, []iceberg.DataFile) {
 	b.Helper()
 
 	schemaWidth := max(max(columnSizesWidth, equalityFieldIDsWidth), 1)

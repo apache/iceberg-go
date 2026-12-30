@@ -112,11 +112,12 @@ func (t Table) PlanDanglingDeleteFiles(ctx context.Context) ([]iceberg.DataFile,
 // original table head. The scan is local so an external planner cannot read
 // committed catalog state instead of the staged metadata.
 func (tx *Transaction) PlanDanglingDeleteFiles(ctx context.Context) ([]iceberg.DataFile, error) {
-	meta, err := tx.txnMeta()
+	_, planning, err := tx.planningTransaction()
 	if err != nil {
 		return nil, err
 	}
-	snap := tx.planningSnapshot(meta)
+	meta := planning.meta
+	snap := planning.planningSnapshot(meta)
 	if snap == nil || meta.formatVersion < 2 {
 		return nil, nil
 	}
@@ -125,7 +126,7 @@ func (tx *Transaction) PlanDanglingDeleteFiles(ctx context.Context) ([]iceberg.D
 	if err != nil {
 		return nil, err
 	}
-	view := *tx.tbl
+	view := *planning.tbl
 	view.metadata = built
 	scan := view.Scan(WithScanPlanningMode(ScanPlanningLocal))
 	// Missing branches fork from main, matching Transaction.planningSnapshot.

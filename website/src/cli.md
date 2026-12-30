@@ -60,6 +60,7 @@ Catalog connection flags are global and apply to every subcommand:
 | `--catalog` | Catalog type: `rest` (default), `glue`, `hive`, `hadoop`, `sql`, `dynamodb`. |
 | `--uri` | Catalog URI (REST/Hive), SQL DSN, or DynamoDB endpoint override |
 | `--warehouse` | Warehouse location |
+| `--catalog-property` | Extra catalog property as `key=value` (repeatable; REST catalogs only) |
 | `--dynamodb-table-name` | DynamoDB backing table name (default `iceberg`) |
 | `--credential` | Credentials for the catalog |
 | `--token` | OAuth token (skips OAuth flow) |
@@ -133,7 +134,7 @@ iceberg describe --catalog rest --uri http://localhost:8181 default.table-1
 Table format version │ 2
 Metadata location    │ s3://warehouse/default/table-1/metadata/00000-f0ccaadd-d988-482e-99da-3a37870288fe.metadata.json
 Table UUID           │ 33fa3fac-e638-4335-a085-343c6d9e7de5
-Last updated         │ 1753133512562
+Last updated         │ 2025-07-21T21:31:52.562Z
 Sort Order           │ 1: [
                      │ 1 desc nulls-last
                      │ ]

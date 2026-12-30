@@ -43,12 +43,12 @@ jobs:
         # The PR merge commit plus its first parent, the base branch tip it
         # was merged onto, which is what the API is compared against.
         fetch-depth: 2
-    # The Go version and cache key match go-ci.yml's ubuntu-latest / 1.27.1
+    # The Go version and cache key match go-ci.yml's ubuntu-latest / 1.27.5
     # matrix entry, whose cache main saves; keep them in step when it changes.
     - name: Install Go
       uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
       with:
-        go-version: '1.27.1'
+        go-version: '1.27.5'
         cache: false
     # Reuse the Go job's cache from main; this job never saves one.
     - name: Restore Go module and build cache
@@ -57,9 +57,9 @@ jobs:
         path: |
           ${{ github.workspace }}/.gocache/mod
           ${{ github.workspace }}/.gocache/build
-        key: go-ubuntu-latest-go1.27.1-${{ hashFiles('go.sum') }}
+        key: go-ubuntu-latest-go1.27.5-${{ hashFiles('go.sum') }}
         restore-keys: |
-          go-ubuntu-latest-go1.27.1-
+          go-ubuntu-latest-go1.27.5-
     # The version is pinned once, as APIDIFF_VERSION in the script.
     - name: Install apidiff
       run: |

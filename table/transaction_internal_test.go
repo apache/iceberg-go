@@ -27,6 +27,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
@@ -595,6 +597,21 @@ func TestExpireSnapshotsRejectsRefsOnlySnapshotHistory(t *testing.T) {
 	require.ErrorContains(t, err, "snapshot-loading-mode=all")
 }
 
+func requireSingleSnapshotRemoval(t *testing.T, txn *Transaction) *removeSnapshotsUpdate {
+	t.Helper()
+
+	var removal *removeSnapshotsUpdate
+	for _, update := range txn.meta.updates {
+		if candidate, ok := update.(*removeSnapshotsUpdate); ok {
+			require.Nil(t, removal, "expected a single remove-snapshots update")
+			removal = candidate
+		}
+	}
+	require.NotNil(t, removal, "expected a remove-snapshots update")
+
+	return removal
+}
+
 func TestExpireSnapshotsMaterializesDeferredHistory(t *testing.T) {
 	const historicalID = int64(3051729675574597004)
 
@@ -617,14 +634,9 @@ func TestExpireSnapshotsMaterializesDeferredHistory(t *testing.T) {
 	))
 	assert.True(t, state.isMaterialized(), "expiration must inspect complete deferred history")
 
-	var removal *removeSnapshotsUpdate
-	for _, update := range txn.meta.updates {
-		if candidate, ok := update.(*removeSnapshotsUpdate); ok {
-			removal = candidate
-		}
-	}
-	require.NotNil(t, removal)
+	removal := requireSingleSnapshotRemoval(t, txn)
 	assert.Contains(t, removal.SnapshotIDs, historicalID)
+	assert.Nil(t, removal.expired, "disabled cleanup should only stage snapshot IDs")
 }
 
 func TestExpireSnapshotsCleansUpSnapshotStagedInSameTransaction(t *testing.T) {
@@ -651,6 +663,8 @@ func TestExpireSnapshotsCleansUpSnapshotStagedInSameTransaction(t *testing.T) {
 	s2 := stageAppend("mem://default/table-location/data/s2.parquet", meta.LastUpdatedMillis()-20_000)
 
 	require.NoError(t, txn.ExpireSnapshots(ctx, WithOlderThan(0), WithRetainLast(1)))
+	removal := requireSingleSnapshotRemoval(t, txn)
+	assert.NotNil(t, removal.expired[s1.SnapshotID], "default cleanup should capture the staged snapshot")
 
 	before := slices.Collect(maps.Keys(wfs.files))
 	committed, err := txn.Commit(ctx)
@@ -2582,6 +2596,49 @@ func TestTransactionScanConcurrentWithExpireSnapshots(t *testing.T) {
 		for range n {
 			_, err := txn.Scan()
 			assert.NoError(t, err)
+		}
+	})
+	close(start)
+	wg.Wait()
+}
+
+// Why: ExpireSnapshots swaps t.tbl and t.meta under the transaction lock, and
+// the write paths read them (and stage on the transaction) without it.
+// Condition: Append, SetLocation and ExpireSnapshots run concurrently on one
+// transaction.
+// Assertion: all succeed and no race is reported.
+func TestTransactionWritePathsConcurrentWithExpireSnapshots(t *testing.T) {
+	txn, _ := createTestTransactionWithMemIO(t, *iceberg.UnpartitionedSpec)
+
+	arrowSchema, err := SchemaToArrowSchema(simpleSchema(), nil, false, false)
+	require.NoError(t, err)
+	data, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema,
+		[]string{`[{"id":1}]`})
+	require.NoError(t, err)
+	defer data.Release()
+
+	const n = 500
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	wg.Go(func() {
+		<-start
+		for range n {
+			assert.NoError(t, txn.ExpireSnapshots(t.Context()))
+		}
+	})
+	wg.Go(func() {
+		<-start
+		for range 20 {
+			rdr := array.NewTableReader(data, -1)
+			err := txn.Append(t.Context(), rdr, nil)
+			rdr.Release()
+			assert.NoError(t, err)
+		}
+	})
+	wg.Go(func() {
+		<-start
+		for range n {
+			assert.NoError(t, txn.SetLocation("mem://default/table-location"))
 		}
 	})
 	close(start)

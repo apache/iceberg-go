@@ -25,9 +25,9 @@ import (
 	"github.com/twmb/avro/atype"
 )
 
-func partitionTypeToAvroSchema(t *StructType) (*avro.Schema, error) {
-	fields := make([]avro.SchemaField, len(t.fields))
-	for i, f := range t.fields {
+func partitionTypeToAvroSchema(t StructType) (*avro.Schema, error) {
+	fields := make([]avro.SchemaField, len(t.fieldList()))
+	for i, f := range t.fieldList() {
 		var node avro.SchemaNode
 		switch typ := f.Type.(type) {
 		case Int32Type:
