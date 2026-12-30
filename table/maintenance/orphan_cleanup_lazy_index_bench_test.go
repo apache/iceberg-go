@@ -26,16 +26,16 @@ import (
 // This is the pre-optimization orphan discovery path, kept in a benchmark
 // only so before/after measurements can use the same binary and inputs.
 func findOrphanFilesEagerForBenchmark(
-	scannedFiles []scannedFile, referencedFiles map[string]bool, cfg *orphanCleanupConfig,
+	scannedFiles []OrphanFile, referencedFiles map[string]bool, cfg *orphanCleanupConfig,
 ) (OrphanCleanupPlan, error) {
 	referencedIndex := newReferencedFileIndex(referencedFiles, cfg)
 	plan := OrphanCleanupPlan{orphanFiles: make([]OrphanFile, 0)}
 
 	for _, f := range scannedFiles {
 		// Before: every file was normalized before the raw reference lookup.
-		aliases := normalizedFilePathAliases(f.path, cfg)
+		aliases := normalizedFilePathAliases(f.Path, cfg)
 		normalized := aliases[0]
-		if _, ok := referencedFiles[f.path]; ok {
+		if _, ok := referencedFiles[f.Path]; ok {
 			continue
 		}
 		if _, ok := referencedFiles[normalized]; ok {
@@ -55,9 +55,9 @@ func findOrphanFilesEagerForBenchmark(
 		}
 
 		for _, reference := range referencedIndex.byPath[filePathKey(normalized)] {
-			decision, err := checkPrefixMismatch(reference, f.path, cfg)
+			decision, err := checkPrefixMismatch(reference, f.Path, cfg)
 			if err != nil {
-				return OrphanCleanupPlan{}, fmt.Errorf("failed to identify orphan %s: %w", f.path, err)
+				return OrphanCleanupPlan{}, fmt.Errorf("failed to identify orphan %s: %w", f.Path, err)
 			}
 			if decision == prefixMismatchKeep {
 				matched = true
@@ -69,11 +69,9 @@ func findOrphanFilesEagerForBenchmark(
 			continue
 		}
 
-		plan.orphanFileLocations = append(plan.orphanFileLocations, f.path)
-		plan.orphanFiles = append(plan.orphanFiles, OrphanFile{
-			Path: f.path, SizeBytes: f.size,
-		})
-		plan.totalSizeBytes += f.size
+		plan.orphanFileLocations = append(plan.orphanFileLocations, f.Path)
+		plan.orphanFiles = append(plan.orphanFiles, f)
+		plan.totalSizeBytes += f.SizeBytes
 	}
 
 	return plan, nil
@@ -89,7 +87,7 @@ func BenchmarkFindOrphanFilesLazyIndex(b *testing.B) {
 				}
 
 				references := make(map[string]bool, count)
-				scanned := make([]scannedFile, count)
+				scanned := make([]OrphanFile, count)
 				wantOrphans := 0
 				for i := range scanned {
 					path := fmt.Sprintf("s3://bucket/warehouse/table/data/part-%06d.parquet", i)
@@ -101,12 +99,12 @@ func BenchmarkFindOrphanFilesLazyIndex(b *testing.B) {
 					if scenario == "one-percent-scheme-aliases" && i%100 == 0 {
 						path = "s3a" + path[2:]
 					}
-					scanned[i] = scannedFile{path: path, size: int64(i + 1)}
+					scanned[i] = OrphanFile{Path: path, SizeBytes: int64(i + 1)}
 				}
 
 				for _, implementation := range []struct {
 					name string
-					find func([]scannedFile, map[string]bool, *orphanCleanupConfig) (OrphanCleanupPlan, error)
+					find func([]OrphanFile, map[string]bool, *orphanCleanupConfig) (OrphanCleanupPlan, error)
 				}{
 					{"before", findOrphanFilesEagerForBenchmark},
 					{"after", findOrphanFiles},
