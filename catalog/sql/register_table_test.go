@@ -38,6 +38,7 @@ func localFileURI(p string) string {
 	slashed := filepath.ToSlash(p)
 	if runtime.GOOS == "windows" {
 		u := url.URL{Scheme: "file", Path: "/" + slashed}
+
 		return u.String()
 	}
 
