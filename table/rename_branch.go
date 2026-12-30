@@ -54,60 +54,57 @@ func (t Table) RenameBranch(ctx context.Context, from, to string) (*Table, error
 //
 // Both refs are pinned to their values in the transaction's base metadata.
 // Concurrent source snapshot moves and destination creation fail the commit.
-// Catalogs that validate requirements locally also reject source type changes.
-// REST requirements only compare snapshot IDs, so retention-only changes or
-// type changes with an unchanged ID cannot be detected by the REST catalog.
+// If the source points to a snapshot staged in this transaction, the commit
+// branch is pinned too (and main as well when that branch is newly forked from
+// main). Catalogs that validate requirements locally also reject ref type
+// changes. REST requirements only compare snapshot IDs, so retention-only
+// changes or type changes with an unchanged ID cannot be detected by the REST
+// catalog.
 func (t *Transaction) RenameBranch(from, to string) error {
-	base, planning, err := t.planningTransaction()
-	if err != nil {
-		return err
-	}
-	meta := planning.meta
-	if from == "" || to == "" {
-		return fmt.Errorf("%w: branch names must not be empty", iceberg.ErrInvalidArgument)
-	}
-	if from == to {
-		return fmt.Errorf("%w: source and destination branch names must differ", iceberg.ErrInvalidArgument)
-	}
-	if from == MainBranch || to == MainBranch {
-		return fmt.Errorf("%w: cannot rename or replace the main branch", iceberg.ErrInvalidArgument)
-	}
+	return t.planAndPublishRefOp(func(planning *Transaction) error {
+		meta := planning.meta
+		if from == "" || to == "" {
+			return fmt.Errorf("%w: branch names must not be empty", iceberg.ErrInvalidArgument)
+		}
+		if from == to {
+			return fmt.Errorf("%w: source and destination branch names must differ", iceberg.ErrInvalidArgument)
+		}
+		if from == MainBranch || to == MainBranch {
+			return fmt.Errorf("%w: cannot rename or replace the main branch", iceberg.ErrInvalidArgument)
+		}
 
-	source, ok := meta.refs[from]
-	if !ok {
-		return fmt.Errorf("%w: branch %q does not exist", iceberg.ErrInvalidArgument, from)
-	}
-	if source.Type != BranchRef {
-		return fmt.Errorf("%w: ref %q is a %s, not a branch", iceberg.ErrInvalidArgument, from, source.Type)
-	}
-	if _, exists := meta.refs[to]; exists {
-		return fmt.Errorf("%w: ref %q already exists", iceberg.ErrInvalidArgument, to)
-	}
+		source, err := lookupExistingRef(meta, from, BranchRef)
+		if err != nil {
+			return err
+		}
+		if _, exists := meta.refs[to]; exists {
+			return fmt.Errorf("%w: ref %q already exists", iceberg.ErrInvalidArgument, to)
+		}
 
-	var maxRefAgeMs, maxSnapshotAgeMs int64
-	var minSnapshotsToKeep int
-	if source.MaxRefAgeMs != nil {
-		maxRefAgeMs = *source.MaxRefAgeMs
-	}
-	if source.MaxSnapshotAgeMs != nil {
-		maxSnapshotAgeMs = *source.MaxSnapshotAgeMs
-	}
-	if source.MinSnapshotsToKeep != nil {
-		minSnapshotsToKeep = *source.MinSnapshotsToKeep
-	}
+		var maxRefAgeMs, maxSnapshotAgeMs int64
+		var minSnapshotsToKeep int
+		if source.MaxRefAgeMs != nil {
+			maxRefAgeMs = *source.MaxRefAgeMs
+		}
+		if source.MaxSnapshotAgeMs != nil {
+			maxSnapshotAgeMs = *source.MaxSnapshotAgeMs
+		}
+		if source.MinSnapshotsToKeep != nil {
+			minSnapshotsToKeep = *source.MinSnapshotsToKeep
+		}
 
-	updates := []Update{
-		NewSetSnapshotRefUpdate(to, source.SnapshotID, BranchRef,
-			maxRefAgeMs, maxSnapshotAgeMs, minSnapshotsToKeep),
-		NewRemoveSnapshotRefUpdate(from),
-	}
-	requirements := []Requirement{
-		assertBranchRefSnapshotID(from, planning.baseRefSnapshotID(from)),
-		AssertRefSnapshotID(to, planning.baseRefSnapshotID(to)),
-	}
-	if err := planning.applyPinned(updates, requirements, []string{from, to}); err != nil {
-		return err
-	}
+		updates := []Update{
+			NewSetSnapshotRefUpdate(to, source.SnapshotID, BranchRef,
+				maxRefAgeMs, maxSnapshotAgeMs, minSnapshotsToKeep),
+			NewRemoveSnapshotRefUpdate(from),
+		}
+		requirements := []Requirement{
+			planning.assertBaseRefSnapshotID(from),
+			planning.assertBaseRefSnapshotID(to),
+		}
+		extraReqs, refsToPin := planning.stagedSnapshotPins(source.SnapshotID, from, to)
+		requirements = append(requirements, extraReqs...)
 
-	return t.publishPlanning(base, planning, nil, nil)
+		return planning.applyPinned(updates, requirements, refsToPin)
+	})
 }

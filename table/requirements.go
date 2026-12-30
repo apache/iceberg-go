@@ -283,9 +283,9 @@ func (a *assertTableUuid) Validate(meta Metadata) error {
 
 type assertRefSnapshotID struct {
 	baseRequirement
-	Ref           string `json:"ref"`
-	SnapshotID    *int64 `json:"snapshot-id"`
-	requireBranch bool
+	Ref          string `json:"ref"`
+	SnapshotID   *int64 `json:"snapshot-id"`
+	expectedType RefType
 }
 
 // AssertRefSnapshotID creates a requirement which ensures that the table branch
@@ -300,11 +300,15 @@ func AssertRefSnapshotID(ref string, id *int64) Requirement {
 }
 
 func assertBranchRefSnapshotID(ref string, id *int64) Requirement {
+	return assertRefTypeSnapshotID(ref, id, BranchRef)
+}
+
+func assertRefTypeSnapshotID(ref string, id *int64, expected RefType) Requirement {
 	return &assertRefSnapshotID{
 		baseRequirement: baseRequirement{Type: reqAssertRefSnapshotID},
 		Ref:             ref,
 		SnapshotID:      id,
-		requireBranch:   true,
+		expectedType:    expected,
 	}
 }
 
@@ -323,16 +327,20 @@ func (a *assertRefSnapshotID) Validate(meta Metadata) error {
 	}
 
 	if r != nil {
-		if a.requireBranch && r.Type != BranchRef {
-			return fmt.Errorf("requirement failed: ref %q is a %s; tags cannot be transaction targets", a.Ref, r.Type)
+		if a.SnapshotID != nil && r.SnapshotID != *a.SnapshotID {
+			return requirementFailed("requirement failed: %s %q has changed: expected id %d, found %d", r.Type, a.Ref, *a.SnapshotID, r.SnapshotID)
+		}
+
+		if a.expectedType != "" && r.Type != a.expectedType {
+			if a.expectedType == BranchRef {
+				return fmt.Errorf("requirement failed: ref %q is a %s; tags cannot be transaction targets", a.Ref, r.Type)
+			}
+
+			return fmt.Errorf("requirement failed: ref %q is a %s, expected %s", a.Ref, r.Type, a.expectedType)
 		}
 
 		if a.SnapshotID == nil {
 			return requirementFailed("requirement failed: %s %q was created concurrently", r.Type, a.Ref)
-		}
-
-		if r.SnapshotID != *a.SnapshotID {
-			return requirementFailed("requirement failed: %s %q has changed: expected id %d, found %d", r.Type, a.Ref, *a.SnapshotID, r.SnapshotID)
 		}
 	} else if a.SnapshotID != nil {
 		return requirementFailed("requirement failed: branch or tag %q is missing, expected %d", a.Ref, *a.SnapshotID)

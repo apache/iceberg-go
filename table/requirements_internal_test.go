@@ -64,3 +64,18 @@ func TestAssertBranchRefSnapshotIDRejectsTagWithoutRetry(t *testing.T) {
 	assert.Contains(t, err.Error(), "tags cannot be transaction targets")
 	assert.NotErrorIs(t, err, ErrCommitFailed)
 }
+
+func TestAssertTagRefSnapshotID(t *testing.T) {
+	meta, err := ParseMetadataBytes([]byte(ExampleTableMetadataV2))
+	require.NoError(t, err)
+
+	err = assertRefTypeSnapshotID(MainBranch, new(int64(3055729675574597004)), TagRef).Validate(meta)
+	assert.EqualError(t, err, `requirement failed: ref "main" is a branch, expected tag`)
+	assert.NotErrorIs(t, err, ErrCommitFailed)
+
+	require.NoError(t, assertRefTypeSnapshotID("test", new(int64(3051729675574597004)), TagRef).Validate(meta))
+
+	err = assertRefTypeSnapshotID(MainBranch, new(int64(999)), TagRef).Validate(meta)
+	require.ErrorIs(t, err, ErrCommitFailed)
+	assert.ErrorContains(t, err, "has changed")
+}
