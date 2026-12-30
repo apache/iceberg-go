@@ -1251,13 +1251,18 @@ func (p *ProjectionTestSuite) TestIntTruncateProjection() {
 	schema, spec := p.schema(), p.truncateIntSpec()
 
 	ref, idTrunc := iceberg.Reference("id"), iceberg.Reference("id_trunc")
+	wrapped := iceberg.EqualTo(idTrunc, int64(math.MaxInt64-1))
 	tests := []struct {
 		pred, expected iceberg.BooleanExpression
 	}{
 		{iceberg.NotNull(ref), iceberg.NotNull(idTrunc)},
 		{iceberg.IsNull(ref), iceberg.IsNull(idTrunc)},
-		{iceberg.LessThan(ref, int32(10)), iceberg.LessThanEqual(idTrunc, int64(0))},
-		{iceberg.LessThanEqual(ref, int32(10)), iceberg.LessThanEqual(idTrunc, int64(10))},
+		{iceberg.LessThan(ref, int32(10)), iceberg.NewOr(iceberg.LessThanEqual(idTrunc, int64(0)), wrapped)},
+		{iceberg.LessThanEqual(ref, int32(10)), iceberg.NewOr(iceberg.LessThanEqual(idTrunc, int64(10)), wrapped)},
+		{iceberg.LessThan(ref, int64(math.MinInt64+8)), wrapped},
+		{iceberg.GreaterThan(ref, int64(math.MinInt64)), iceberg.AlwaysTrue{}},
+		{iceberg.GreaterThanEqual(ref, int64(math.MinInt64+1)), iceberg.AlwaysTrue{}},
+		{iceberg.GreaterThan(ref, int64(math.MinInt64+7)), iceberg.GreaterThanEqual(idTrunc, int64(math.MinInt64+8))},
 		{iceberg.GreaterThan(ref, int32(9)), iceberg.GreaterThanEqual(idTrunc, int64(10))},
 		{iceberg.GreaterThanEqual(ref, int32(10)), iceberg.GreaterThanEqual(idTrunc, int64(10))},
 		{iceberg.EqualTo(ref, int32(15)), iceberg.EqualTo(idTrunc, int64(10))},

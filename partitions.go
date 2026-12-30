@@ -87,6 +87,24 @@ func (p PartitionField) HasMultipleSourcesForBuiltInTransform() bool {
 	return hasMultipleSourcesForBuiltInTransform(p.Transform, p.SourceIDs)
 }
 
+// ProjectInclusive projects a predicate on the source column onto this field.
+// It can return a compound expression, or nil when every partition must be kept.
+func (p PartitionField) ProjectInclusive(pred BoundPredicate) (BooleanExpression, error) {
+	// Only project a matching source with a supported number of arguments.
+	if p.HasMultipleSourcesForBuiltInTransform() || !slices.Contains(p.SourceIDs, pred.Ref().Field().ID) {
+		return nil, nil
+	}
+
+	switch t := p.Transform.(type) {
+	case TruncateTransform:
+		return t.projectInclusive(p.Name, pred)
+	case *TruncateTransform:
+		return t.projectInclusive(p.Name, pred)
+	default:
+		return p.Transform.Project(p.Name, pred)
+	}
+}
+
 // EscapedName returns the URL-escaped version of the partition field name.
 // initialize() pre-populates escapedName for specs built through a constructor.
 func (p *PartitionField) EscapedName() string {

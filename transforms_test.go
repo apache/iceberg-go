@@ -1377,7 +1377,7 @@ func TestTruncateTransformDecimal(t *testing.T) {
 	})
 }
 
-func TestTruncateTransformProjectStrictNumericBounds(t *testing.T) {
+func TestTruncateTransformProjectNumericBounds(t *testing.T) {
 	tests := []struct {
 		name      string
 		fieldType iceberg.Type
@@ -1403,6 +1403,21 @@ func TestTruncateTransformProjectStrictNumericBounds(t *testing.T) {
 			fieldType: iceberg.PrimitiveTypes.Int64,
 			predicate: iceberg.LessThan(iceberg.Reference("id"), int64(math.MinInt64)),
 		},
+		{
+			name:      "int32 lower bound truncates below minimum",
+			fieldType: iceberg.PrimitiveTypes.Int32,
+			predicate: iceberg.GreaterThanEqual(iceberg.Reference("id"), int32(math.MinInt32+1)),
+		},
+		{
+			name:      "int64 adjusted lower bound truncates below minimum",
+			fieldType: iceberg.PrimitiveTypes.Int64,
+			predicate: iceberg.GreaterThan(iceberg.Reference("id"), int64(math.MinInt64)),
+		},
+		{
+			name:      "int32 upper bound needs two predicates",
+			fieldType: iceberg.PrimitiveTypes.Int32,
+			predicate: iceberg.LessThan(iceberg.Reference("id"), int32(0)),
+		},
 	}
 
 	for _, tt := range tests {
@@ -1417,6 +1432,22 @@ func TestTruncateTransformProjectStrictNumericBounds(t *testing.T) {
 			assert.Nil(t, projected)
 		})
 	}
+}
+
+func TestTruncateProjectionAlignedWidth(t *testing.T) {
+	schema := iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32})
+	bound, err := iceberg.LessThan(iceberg.Reference("id"), int32(0)).Bind(schema, true)
+	require.NoError(t, err)
+
+	field := iceberg.PartitionField{SourceIDs: []int{1}, Name: "part", Transform: &iceberg.TruncateTransform{Width: 8}}
+	projected, err := field.ProjectInclusive(bound.(iceberg.BoundPredicate))
+	require.NoError(t, err)
+	assert.Equal(t, iceberg.LessThanEqual(iceberg.Reference("part"), int32(-8)), projected)
+
+	field.SourceIDs = []int{2}
+	projected, err = field.ProjectInclusive(bound.(iceberg.BoundPredicate))
+	require.NoError(t, err)
+	assert.Nil(t, projected)
 }
 
 type nonNumericBoundLiteralPredicate struct {
