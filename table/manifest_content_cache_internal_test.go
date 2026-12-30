@@ -482,6 +482,12 @@ func TestManifestContentCacheUsesCatalogIOProperties(t *testing.T) {
 		WithScanPlanningIOProperties(catalogProps),
 		WithSavedConfig(iceberg.Properties{IOManifestCacheEnabledKey: "false"}))
 	require.Nil(t, disabled.manifestContentCache, "saved table settings must override catalog settings")
+
+	rebuilt := New(loaded.identifier, loaded.metadata, loaded.metadataLocation,
+		loaded.fsF, nil, WithScanPlanningIOPropertiesFrom(loaded))
+	require.NotNil(t, rebuilt.manifestContentCache, "rebuilt table must preserve catalog manifest cache settings")
+	require.Equal(t, int64(1048576), rebuilt.manifestContentCache.maxTotalBytes)
+	require.Empty(t, rebuilt.SavedConfig(), "copied FileIO settings must not become saved table config")
 }
 
 func TestManifestContentCacheInvalidNumericConfig(t *testing.T) {
