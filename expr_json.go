@@ -95,6 +95,18 @@ type exprNode struct {
 	Values []json.RawMessage `json:"values,omitempty"`
 }
 
+// exprDecodeNode is exprNode for decoding. Its values stay raw, since the spec's
+// set form may carry a {"type":"literals",...} object instead of a list.
+type exprDecodeNode struct {
+	Type   string          `json:"type"`
+	Child  json.RawMessage `json:"child"`
+	Left   json.RawMessage `json:"left"`
+	Right  json.RawMessage `json:"right"`
+	Term   json.RawMessage `json:"term"`
+	Value  json.RawMessage `json:"value"`
+	Values json.RawMessage `json:"values"`
+}
+
 // transformNode is the wire form of a transform term, e.g.
 // {"type":"transform","transform":"bucket[16]","term":"id"}.
 type transformNode struct {
@@ -116,12 +128,22 @@ type transformNode struct {
 // parse into an UnboundTransform. The term resolves its result type against the
 // schema, and a full predicate over a transform term can be bound and evaluated
 // against rows.
+//
+// Predicates are read in both the deprecated term form ({"type":"eq","term":
+// "id","value":34}) and the expressions spec form ({"type":"eq","left":
+// {"type":"reference","name":"id"},"right":34}); MarshalJSON writes the
+// deprecated one.
 func ParseExpr(data []byte, schema *Schema) (BooleanExpression, error) {
 	return parseExpr(json.RawMessage(data), schema, true)
 }
 
 func parseExpr(raw json.RawMessage, schema *Schema, caseSensitive bool) (BooleanExpression, error) {
-	return decodeExpr(raw, schema, caseSensitive)
+	tree, err := parsePredicate(raw)
+	if err != nil {
+		return nil, err
+	}
+
+	return lowerPredicate(tree, schema, caseSensitive)
 }
 
 // MarshalJSON emits the REST form, so an expression can be used as a "filter"
@@ -442,78 +464,6 @@ func marshalTimestamp(tm time.Time, typ Type) ([]byte, error) {
 	}
 }
 
-func decodeExpr(raw json.RawMessage, schema *Schema, caseSensitive bool) (BooleanExpression, error) {
-	// A bare boolean is AlwaysTrue/AlwaysFalse; anything else is a node object.
-	tok, err := firstToken(raw)
-	if err != nil {
-		return nil, fmt.Errorf("%w: cannot parse expression: %s", ErrInvalidArgument, err)
-	}
-	if b, ok := tok.(bool); ok {
-		if b {
-			return AlwaysTrue{}, nil
-		}
-
-		return AlwaysFalse{}, nil
-	}
-	if d, ok := tok.(json.Delim); !ok || d != '{' {
-		return nil, fmt.Errorf("%w: cannot parse expression from %s", ErrInvalidArgument, raw)
-	}
-
-	var node exprNode
-	if err := json.Unmarshal(raw, &node); err != nil {
-		return nil, fmt.Errorf("%w: cannot parse expression: %s", ErrInvalidArgument, err)
-	}
-
-	// {"type":"literal","value":<bool>} is an alternate spelling of a constant.
-	if node.Type == "literal" {
-		// A missing or null value would unmarshal to false and silently become
-		// AlwaysFalse, turning a corrupt payload into "filter everything out".
-		if len(node.Value) == 0 || bytes.Equal(node.Value, []byte("null")) {
-			return nil, fmt.Errorf("%w: literal expression is missing a boolean value", ErrInvalidArgument)
-		}
-		var bv bool
-		if err := json.Unmarshal(node.Value, &bv); err != nil {
-			return nil, fmt.Errorf("%w: cannot parse literal expression: %s", ErrInvalidArgument, err)
-		}
-		if bv {
-			return AlwaysTrue{}, nil
-		}
-
-		return AlwaysFalse{}, nil
-	}
-
-	op, ok := jsonToOp[node.Type]
-	if !ok {
-		return nil, fmt.Errorf("%w: unknown expression type %q", ErrInvalidArgument, node.Type)
-	}
-
-	switch op {
-	case OpNot:
-		child, err := decodeExpr(node.Child, schema, caseSensitive)
-		if err != nil {
-			return nil, err
-		}
-
-		return NewNot(child), nil
-	case OpAnd, OpOr:
-		left, err := decodeExpr(node.Left, schema, caseSensitive)
-		if err != nil {
-			return nil, err
-		}
-		right, err := decodeExpr(node.Right, schema, caseSensitive)
-		if err != nil {
-			return nil, err
-		}
-		if op == OpAnd {
-			return NewAnd(left, right), nil
-		}
-
-		return NewOr(left, right), nil
-	}
-
-	return decodePredicate(op, node, schema, caseSensitive)
-}
-
 // firstToken returns the first JSON token of raw, used to classify a node
 // without inspecting bytes by hand.
 func firstToken(raw json.RawMessage) (json.Token, error) {
@@ -535,20 +485,16 @@ func firstToken(raw json.RawMessage) (json.Token, error) {
 	return tok, nil
 }
 
-func decodePredicate(op Operation, node exprNode, schema *Schema, caseSensitive bool) (BooleanExpression, error) {
+// decodePredicate reads the deprecated term form of a test.
+func decodePredicate(op Operation, node exprDecodeNode, schema *Schema, caseSensitive bool) (BooleanExpression, error) {
 	term, err := decodeTerm(node.Term)
 	if err != nil {
 		return nil, err
 	}
 
-	// Resolve the field type once; nil means schema-less.
-	var typ Type
-	if schema != nil {
-		bound, err := term.Bind(schema, caseSensitive)
-		if err != nil {
-			return nil, err
-		}
-		typ = bound.Type()
+	typ, err := termFieldType(term, schema, caseSensitive)
+	if err != nil {
+		return nil, err
 	}
 
 	switch {
@@ -578,8 +524,12 @@ func decodePredicate(op Operation, node exprNode, schema *Schema, caseSensitive 
 		if len(node.Value) != 0 {
 			return nil, fmt.Errorf("%w: predicate %s must not have a value", ErrInvalidArgument, node.Type)
 		}
-		lits := make([]Literal, 0, len(node.Values))
-		for _, v := range node.Values {
+		var values []json.RawMessage
+		if err := json.Unmarshal(node.Values, &values); err != nil {
+			return nil, fmt.Errorf("%w: cannot parse values: %s", ErrInvalidArgument, err)
+		}
+		lits := make([]Literal, 0, len(values))
+		for _, v := range values {
 			lit, err := decodePredicateValue(v, typ)
 			if err != nil {
 				return nil, err
@@ -591,6 +541,20 @@ func decodePredicate(op Operation, node exprNode, schema *Schema, caseSensitive 
 	default:
 		return nil, fmt.Errorf("%w: unsupported predicate operation %s", ErrInvalidArgument, op)
 	}
+}
+
+// termFieldType binds term to schema and returns its type; nil means
+// schema-less.
+func termFieldType(term UnboundTerm, schema *Schema, caseSensitive bool) (Type, error) {
+	if schema == nil {
+		return nil, nil
+	}
+	bound, err := term.Bind(schema, caseSensitive)
+	if err != nil {
+		return nil, err
+	}
+
+	return bound.Type(), nil
 }
 
 func decodeTerm(raw json.RawMessage) (UnboundTerm, error) {

@@ -26,6 +26,7 @@ import (
 	"strings"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/internal/fieldids"
 )
 
@@ -110,7 +111,10 @@ func checkSchemaCompatibility(sc *iceberg.Schema, formatVersion int) error {
 		return fmt.Errorf("invalid identifier fields: %w", err)
 	}
 
-	const defaultValuesMinFormatVersion = 3
+	const (
+		defaultValuesMinFormatVersion      = 3
+		defaultExpressionsMinFormatVersion = 4
+	)
 	problems := make([]IncompatibleField, 0)
 
 	if err := validateUnknownTypes(sc); err != nil {
@@ -179,6 +183,12 @@ func checkSchemaCompatibility(sc *iceberg.Schema, formatVersion int) error {
 				Field:          field,
 				ColName:        colName,
 				InvalidDefault: &InvalidDefault{MinFormatVersion: defaultValuesMinFormatVersion},
+			})
+		} else if internal.IsWriteDefaultExpression(field.WriteDefault) && formatVersion < defaultExpressionsMinFormatVersion {
+			problems = append(problems, IncompatibleField{
+				Field:          field,
+				ColName:        colName,
+				InvalidDefault: &InvalidDefault{MinFormatVersion: defaultExpressionsMinFormatVersion},
 			})
 		}
 	}
