@@ -307,7 +307,7 @@ cat, err := sqlcat.NewCatalog(ctx, "default", db, sqlcat.SQLite, iceberg.Propert
 }, sqlcat.WithIORegistry(registry)) // omit option for global FileIO
 ```
 
-Supported dialects: `sqlcat.Postgres`, `sqlcat.MySQL`, `sqlcat.SQLite`, `sqlcat.MSSQL`, `sqlcat.Oracle` (`catalog/sql/sql.go:50`).
+Supported dialects: `sqlcat.Postgres`, `sqlcat.MySQL`, `sqlcat.SQLite`, `sqlcat.MSSQL`, `sqlcat.Oracle` (`SupportedDialect` in `catalog/sql/sql.go`).
 
 SQL view operations require the V1 JDBC catalog schema. To migrate a legacy V0
 catalog, set `jdbc.schema-version=V1`. This one-way migration adds the
@@ -487,8 +487,8 @@ iceberg-go reads only a small set of environment variables directly. AWS / GCP /
 
 | Variable | Purpose | Read at |
 |---|---|---|
-| `GOICEBERG_HOME` | Directory containing `.iceberg-go.yaml`. Defaults to the user's home directory. | `config/config.go:87` |
-| `ICEBERG_SQL_DEBUG` | SQL catalog query logging - `1` (failed queries), `2` (all queries). | `catalog/sql/sql.go:206` |
+| `GOICEBERG_HOME` | Directory containing `.iceberg-go.yaml`. Defaults to the user's home directory. | `fromConfigFiles` in `config/config.go` |
+| `ICEBERG_SQL_DEBUG` | SQL catalog query logging - `1` (failed queries), `2` (all queries). | `NewCatalog` in `catalog/sql/sql.go` |
 | `AWS_S3_ENDPOINT` | Fallback S3 endpoint when `s3.endpoint` is unset. | `io/gocloud/s3/s3.go` |
 
 There is no `PYICEBERG_*`-style env var convention. Use the YAML config file or pass `iceberg.Properties` to overrides programmatically.
