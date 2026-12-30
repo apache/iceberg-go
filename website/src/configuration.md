@@ -363,7 +363,8 @@ All credential and tuning property keys are constants in [`io/config.go`](https:
 When remote signing is disabled, authentication is resolved in this order (`io/gocloud/s3/s3.go`):
 
 1. Static credentials in properties: `s3.access-key-id` + `s3.secret-access-key` (+ optional `s3.session-token`).
-2. The standard AWS SDK v2 default credential chain - environment variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`), `~/.aws/credentials`, container/IAM role.
+2. Catalog or caller-supplied AWS SDK v2 configuration in the context (for example via `glue.WithAWSConfig`, `dynamodb.WithAWSConfig`, or `awsconfig.NewContext`).
+3. The standard AWS SDK v2 default credential chain - environment variables (`AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`, `AWS_SESSION_TOKEN`), `~/.aws/credentials`, container/IAM role.
 
 Tuning properties:
 
