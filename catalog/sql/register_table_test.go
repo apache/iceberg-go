@@ -19,6 +19,7 @@ package sql_test
 
 import (
 	"context"
+	dbsql "database/sql"
 	"net/url"
 	"path/filepath"
 	"runtime"
@@ -135,6 +136,36 @@ func TestRegisterTable(t *testing.T) {
 		assert.ErrorIs(t, err, catalog.ErrViewAlreadyExists)
 	})
 
+	t.Run("existing table with missing metadata returns ErrTableAlreadyExists", func(t *testing.T) {
+		ns := table.Identifier{"reg_existing_tbl_missing_meta"}
+		ident := table.Identifier{"reg_existing_tbl_missing_meta", "tbl"}
+		require.NoError(t, cat.CreateNamespace(ctx, ns, nil))
+
+		_, err := cat.CreateTable(ctx, ident, schema)
+		require.NoError(t, err)
+
+		missingLoc := localFileURI(filepath.Join(t.TempDir(), "does-not-exist.metadata.json"))
+		_, err = registerable.RegisterTable(ctx, ident, missingLoc)
+		assert.ErrorIs(t, err, catalog.ErrTableAlreadyExists)
+	})
+
+	t.Run("existing view with missing metadata returns ErrViewAlreadyExists", func(t *testing.T) {
+		ns := table.Identifier{"reg_existing_view_missing_meta"}
+		viewIdent := table.Identifier{"reg_existing_view_missing_meta", "my_view"}
+		require.NoError(t, cat.CreateNamespace(ctx, ns, nil))
+
+		version, err := view.NewVersionFromSQL(1, 0,
+			view.Representation{SQL: "SELECT 1", Dialect: "spark"}, ns)
+		require.NoError(t, err)
+
+		_, err = cat.CreateView(ctx, viewIdent, version, schema)
+		require.NoError(t, err)
+
+		missingLoc := localFileURI(filepath.Join(t.TempDir(), "does-not-exist.metadata.json"))
+		_, err = registerable.RegisterTable(ctx, viewIdent, missingLoc)
+		assert.ErrorIs(t, err, catalog.ErrViewAlreadyExists)
+	})
+
 	t.Run("register dropped table preserves metadata", func(t *testing.T) {
 		ns := table.Identifier{"reg_roundtrip"}
 		ident := table.Identifier{"reg_roundtrip", "tbl"}
@@ -158,4 +189,65 @@ func TestRegisterTable(t *testing.T) {
 		assert.Equal(t, metadataLoc, loaded.MetadataLocation())
 		assert.Equal(t, origUUID, loaded.Metadata().TableUUID())
 	})
+}
+
+func TestRegisterTableOnV0Schema(t *testing.T) {
+	ctx := context.Background()
+	srcCat, _ := newSQLiteCatalogForRegisterTests(t)
+	srcNS := table.Identifier{"v0_src_ns"}
+	srcIdent := table.Identifier{"v0_src_ns", "src_tbl"}
+	require.NoError(t, srcCat.CreateNamespace(ctx, srcNS, nil))
+
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true},
+		iceberg.NestedField{ID: 2, Name: "data", Type: iceberg.PrimitiveTypes.String, Required: true},
+	)
+	created, err := srcCat.CreateTable(ctx, srcIdent, schema)
+	require.NoError(t, err)
+	metadataLoc := created.MetadataLocation()
+	origUUID := created.Metadata().TableUUID()
+
+	// Create a legacy V0 database (iceberg_tables without iceberg_type).
+	warehouse := t.TempDir()
+	dbPath := filepath.Join(warehouse, "v0-catalog.db")
+	db, err := dbsql.Open(sqliteshim.ShimName, dbPath)
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, db.Close()) })
+
+	_, err = db.Exec(`CREATE TABLE "iceberg_tables" (
+		"catalog_name" VARCHAR NOT NULL,
+		"table_namespace" VARCHAR NOT NULL,
+		"table_name" VARCHAR NOT NULL,
+		"metadata_location" VARCHAR,
+		"previous_metadata_location" VARCHAR,
+		PRIMARY KEY ("catalog_name", "table_namespace", "table_name"))`)
+	require.NoError(t, err)
+
+	_, err = db.Exec(`CREATE TABLE "iceberg_namespace_properties" (
+		"catalog_name" VARCHAR NOT NULL,
+		"namespace" VARCHAR NOT NULL,
+		"property_key" VARCHAR NOT NULL,
+		"property_value" VARCHAR,
+		PRIMARY KEY ("catalog_name", "namespace", "property_key"))`)
+	require.NoError(t, err)
+
+	v0Cat, err := sqlcat.NewCatalog(ctx, "default", db, sqlcat.SQLite, iceberg.Properties{
+		"warehouse": localFileURI(warehouse),
+	})
+	require.NoError(t, err)
+
+	ns := table.Identifier{"v0_ns"}
+	ident := table.Identifier{"v0_ns", "tbl"}
+	require.NoError(t, v0Cat.CreateNamespace(ctx, ns, nil))
+
+	registered, err := v0Cat.RegisterTable(ctx, ident, metadataLoc)
+	require.NoError(t, err)
+	assert.Equal(t, ident, registered.Identifier())
+	assert.Equal(t, metadataLoc, registered.MetadataLocation())
+	assert.Equal(t, origUUID, registered.Metadata().TableUUID())
+
+	loaded, err := v0Cat.LoadTable(ctx, ident)
+	require.NoError(t, err)
+	assert.Equal(t, metadataLoc, loaded.MetadataLocation())
+	assert.Equal(t, origUUID, loaded.Metadata().TableUUID())
 }

@@ -1087,6 +1087,10 @@ func (c *Catalog) RegisterTable(ctx context.Context, identifier table.Identifier
 		return nil, fmt.Errorf("%w: %s", catalog.ErrNoSuchNamespace, ns)
 	}
 
+	if err := c.checkIdentifierAvailableInCatalog(ctx, ns, tblIdent, identifier); err != nil {
+		return nil, err
+	}
+
 	if _, err := table.NewFromLocation(
 		ctx,
 		identifier,
