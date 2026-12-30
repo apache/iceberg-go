@@ -547,7 +547,10 @@ func isRetryableSerializableError(err error) bool {
 		strings.Contains(msg, "ORA-00060")
 }
 
-var _ catalog.Catalog = (*Catalog)(nil)
+var (
+	_ catalog.Catalog             = (*Catalog)(nil)
+	_ catalog.RegisterableCatalog = (*Catalog)(nil)
+)
 
 type Catalog struct {
 	db            *bun.DB
@@ -1058,6 +1061,85 @@ func (c *Catalog) CreateTable(ctx context.Context, ident table.Identifier, sc *i
 	}
 
 	return c.LoadTable(ctx, ident)
+}
+
+// RegisterTable registers an existing Iceberg table in the SQL catalog using
+// the provided metadata file location without writing or removing metadata.
+func (c *Catalog) RegisterTable(ctx context.Context, identifier table.Identifier, metadataLocation string) (*table.Table, error) {
+	if err := catalog.ValidateTableIdentifier(identifier); err != nil {
+		return nil, err
+	}
+
+	// Resolve the reporter before any mutation: this method ends in LoadTable,
+	// so a bad metrics-reporter-impl should fail before inserting the row.
+	reporter, err := c.reporter.Get(c.props)
+	if err != nil {
+		return nil, fmt.Errorf("failed to initialize metrics reporter: %w", err)
+	}
+
+	nsIdent := catalog.NamespaceFromIdent(identifier)
+	tblIdent := catalog.ObjectNameFromIdent(identifier)
+	ns, exists, err := c.resolveListableNamespaceKey(ctx, nsIdent)
+	if err != nil {
+		return nil, err
+	}
+	if !exists {
+		return nil, fmt.Errorf("%w: %s", catalog.ErrNoSuchNamespace, ns)
+	}
+
+	if _, err := table.NewFromLocation(
+		ctx,
+		identifier,
+		metadataLocation,
+		internal.LoadFSFuncWithRegistry(c.ioRegistry, c.props, metadataLocation),
+		c,
+		table.WithMetricsReporter(reporter),
+		table.WithScanPlanningIOProperties(c.props),
+	); err != nil {
+		return nil, fmt.Errorf("failed to read table metadata from %s: %w", metadataLocation, err)
+	}
+
+	err = withSerializableWriteTx(ctx, c.db, func(ctx context.Context, tx bun.Tx) error {
+		exists, err := c.listableNamespaceExistsInTx(ctx, tx, nsIdent, ns)
+		if err != nil {
+			return err
+		}
+		if !exists {
+			return fmt.Errorf("%w: %s", catalog.ErrNoSuchNamespace, ns)
+		}
+
+		if err := c.checkIdentifierAvailable(ctx, tx, ns, tblIdent, identifier); err != nil {
+			return err
+		}
+
+		ins := tx.NewInsert().Model(&sqlIcebergTable{
+			CatalogName:      c.name,
+			TableNamespace:   ns,
+			TableName:        tblIdent,
+			MetadataLocation: sql.NullString{String: metadataLocation, Valid: true},
+			IcebergType:      sql.NullString{String: TableType, Valid: true},
+		})
+		if c.isV0() {
+			ins = ins.ExcludeColumn("iceberg_type")
+		}
+		if _, err := ins.Exec(ctx); err != nil {
+			return fmt.Errorf("failed to register table: %w", err)
+		}
+
+		return nil
+	})
+	if err != nil {
+		if !errors.Is(err, catalog.ErrTableAlreadyExists) && !errors.Is(err, catalog.ErrViewAlreadyExists) {
+			if collisionErr := c.checkIdentifierAvailableInCatalog(ctx, ns, tblIdent, identifier); errors.Is(collisionErr, catalog.ErrTableAlreadyExists) ||
+				errors.Is(collisionErr, catalog.ErrViewAlreadyExists) {
+				err = collisionErr
+			}
+		}
+
+		return nil, err
+	}
+
+	return c.LoadTable(ctx, identifier)
 }
 
 func (c *Catalog) CommitTable(ctx context.Context, ident table.Identifier, reqs []table.Requirement, updates []table.Update) (table.Metadata, string, error) {

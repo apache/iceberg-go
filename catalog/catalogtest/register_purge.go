@@ -30,8 +30,8 @@ import (
 
 // newRegisterableCatalog returns a fresh catalog from cfg and its register
 // capability. It skips the test when the catalog cannot register tables, as
-// the SQL and Hadoop catalogs cannot, or when it reports register as not
-// implemented, as a REST server that does not advertise the endpoint does.
+// the Hadoop catalog cannot, or when it reports register as not implemented,
+// as a REST server that does not advertise the endpoint does.
 func newRegisterableCatalog(t *testing.T, cfg Config) (catalog.Catalog, catalog.RegisterableCatalog) {
 	t.Helper()
 
