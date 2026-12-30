@@ -270,6 +270,107 @@ func TestPlanOrphanFilesRejectsRefsOnlySnapshotHistory(t *testing.T) {
 	}
 }
 
+func TestCleanupWithoutTableLocation(t *testing.T) {
+	ctx := t.Context()
+	const input = `{
+		"format-version": 4, "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c1",
+		"last-sequence-number": 0, "last-updated-ms": 1602638573590, "last-column-id": 0,
+		"next-row-id": 0, "current-schema-id": 0,
+		"schemas": [{"type": "struct", "schema-id": 0, "fields": []}],
+		"default-spec-id": 0, "partition-specs": [{"spec-id": 0, "fields": []}],
+		"last-partition-id": 999, "default-sort-order-id": 0, "sort-orders": [{"order-id": 0, "fields": []}]
+	}`
+	meta, err := table.ParseMetadataString(input)
+	require.NoError(t, err)
+
+	const location = "s3://warehouse/db/tbl"
+	const metadataPath = location + "/metadata/v1.metadata.json"
+	const orphan = location + "/data/orphan.parquet"
+	const unrelated = "s3://warehouse/other/data/file.parquet"
+	bucket := memblob.OpenBucket(nil)
+	t.Cleanup(func() { require.NoError(t, bucket.Close()) })
+	fs := blobfs.New(ctx, bucket, blobfs.DefaultObjectLocationExtractor("warehouse", schemes.S3...))
+	for _, path := range []string{metadataPath, orphan, unrelated} {
+		require.NoError(t, fs.WriteFile(ctx, path, []byte("file")))
+	}
+	var fsCalls atomic.Int32
+	fsF := func(context.Context) (iceio.IO, error) {
+		fsCalls.Add(1)
+
+		return fs, nil
+	}
+	cat := &orphanCleanupTestCatalog{metadata: meta, location: metadataPath, fsF: fsF}
+	tbl := table.New(table.Identifier{"db", "t"}, meta, metadataPath, fsF, cat)
+
+	_, err = PlanOrphanFiles(ctx, tbl)
+	require.ErrorIs(t, err, table.ErrInvalidOperation)
+	for _, dryRun := range []bool{true, false} {
+		_, err = DeleteOrphanFiles(ctx, tbl, WithCleanupDryRun(dryRun))
+		require.ErrorIs(t, err, table.ErrInvalidOperation)
+	}
+	require.Zero(t, fsCalls.Load())
+
+	t.Run("cleanup rejects bare keys for a metadata URI", func(t *testing.T) {
+		for _, key := range []string{"warehouse/db/tbl", "db/tbl"} {
+			opts := []OrphanCleanupOption{WithCleanupLocation(key), WithCleanupFilesOlderThan(0)}
+			_, err := PlanOrphanFiles(ctx, tbl, opts...)
+			require.ErrorIs(t, err, iceberg.ErrInvalidArgument, key)
+			result, err := DeleteOrphanFiles(ctx, tbl, opts...)
+			require.ErrorIs(t, err, iceberg.ErrInvalidArgument, key)
+			require.Empty(t, result.DeletedFiles)
+		}
+		require.Zero(t, fsCalls.Load())
+	})
+
+	t.Run("purge removes referenced metadata without a directory walk", func(t *testing.T) {
+		listable := &mockListableIO{root: "untouched"}
+		tbl := table.New(table.Identifier{"db", "t"}, meta, metadataPath, testFSF(listable), nil)
+		require.NoError(t, PurgeFiles(ctx, tbl))
+		require.Equal(t, "untouched", listable.root)
+		require.Equal(t, []string{metadataPath}, listable.removed)
+	})
+
+	t.Run("both table and metadata locations missing", func(t *testing.T) {
+		listable := &mockListableIO{root: "untouched"}
+		tbl := table.New(table.Identifier{"db", "t"}, meta, "", testFSF(listable), nil)
+		_, err := PlanOrphanFiles(ctx, tbl, WithCleanupLocation(location))
+		require.ErrorIs(t, err, table.ErrInvalidOperation)
+		require.NoError(t, PurgeFiles(ctx, tbl))
+		require.Equal(t, "untouched", listable.root)
+		require.Empty(t, listable.removed)
+	})
+
+	t.Run("purge with GC disabled removes only metadata", func(t *testing.T) {
+		disabled, err := table.ParseMetadataString(strings.Replace(input, `"format-version": 4,`,
+			`"format-version": 4, "properties": {"gc.enabled": "false"},`, 1))
+		require.NoError(t, err)
+		listable := &mockListableIO{root: "untouched"}
+		tbl := table.New(table.Identifier{"db", "t"}, disabled, metadataPath, testFSF(listable), nil)
+		require.NoError(t, PurgeFiles(ctx, tbl))
+		require.Equal(t, "untouched", listable.root)
+		require.Equal(t, []string{metadataPath}, listable.removed)
+	})
+
+	t.Run("purge without directory listing removes referenced metadata", func(t *testing.T) {
+		plain := &mockPlainIO{}
+		tbl := table.New(table.Identifier{"db", "t"}, meta, metadataPath, testFSF(plain), nil)
+		require.NoError(t, PurgeFiles(ctx, tbl))
+		require.Equal(t, []string{metadataPath}, plain.removed)
+	})
+
+	plan, err := PlanOrphanFiles(ctx, tbl, WithCleanupLocation(location), WithCleanupFilesOlderThan(0))
+	require.NoError(t, err)
+	require.Equal(t, []string{orphan}, plan.Files())
+	result, err := ExecuteOrphanCleanup(ctx, tbl, plan)
+	require.NoError(t, err)
+	require.Equal(t, []string{orphan}, result.DeletedFiles)
+	for _, path := range []string{metadataPath, unrelated} {
+		file, err := fs.Open(ctx, path)
+		require.NoError(t, err)
+		require.NoError(t, file.Close())
+	}
+}
+
 func TestPlanOrphanFilesAllowsFullHistoryOnEmptyTable(t *testing.T) {
 	ctx := t.Context()
 	fs := iceio.NewMemFS()

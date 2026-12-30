@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"os"
+	"strings"
 	"testing"
 
 	"github.com/apache/iceberg-go/table"
@@ -273,4 +274,28 @@ func TestJSONOutputRefs(t *testing.T) {
 	output := buf.String()
 	assert.Contains(t, output, `"table":"db.events"`)
 	assert.Contains(t, output, `"refs":[`)
+}
+
+func TestBuildRefEntriesSortsByName(t *testing.T) {
+	names := []string{"a", "b", "c", "d", "e", "f", "g", "h"}
+
+	var refs strings.Builder
+	refs.WriteString(`"refs": {`)
+	for _, name := range names {
+		refs.WriteString(`"` + name + `": {"snapshot-id": 2000000000000000002, "type": "tag"},`)
+	}
+
+	meta, err := table.ParseMetadataBytes([]byte(
+		strings.Replace(snapshotsTestMetadata, `"refs": {`, refs.String(), 1)))
+	require.NoError(t, err)
+
+	tbl := table.New([]string{"db", "events"}, meta, "", nil, nil)
+
+	var got []string
+	for _, e := range buildRefEntries(tbl, "") {
+		got = append(got, e.Name)
+	}
+
+	assert.Subset(t, got, names)
+	assert.IsIncreasing(t, got)
 }

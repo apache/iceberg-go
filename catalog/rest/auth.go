@@ -148,6 +148,9 @@ type oauthError struct {
 
 func (e oauthError) Error() string {
 	msg := e.code
+	if msg == "" {
+		msg = ErrOAuthError.Error()
+	}
 	if e.desc != "" {
 		msg += ": " + e.desc
 	}
