@@ -18,9 +18,11 @@
 package resttest
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/http/httptest"
@@ -85,9 +87,7 @@ func WithProperties(defaults, overrides iceberg.Properties) Option {
 // ways the server does not follow.
 var unsupportedConfigKeys = []string{"prefix", "namespace-separator"}
 
-// NewHandler returns an in-memory REST catalog. It is safe for concurrent use.
-// It panics if an option is invalid.
-func NewHandler(opts ...Option) http.Handler {
+func newHandler(opts ...Option) (*server, error) {
 	s := &server{
 		namespaces: map[string]iceberg.Properties{},
 		tables:     map[string]*tableEntry{},
@@ -96,10 +96,21 @@ func NewHandler(opts ...Option) http.Handler {
 		opt(&s.cfg)
 	}
 	if err := errors.Join(s.cfg.errs...); err != nil {
-		panic(err)
+		return nil, err
 	}
 	if s.cfg.prefix != "" {
 		s.prefixSegments = strings.Split(s.cfg.prefix, "/")
+	}
+
+	return s, nil
+}
+
+// NewHandler returns an in-memory REST catalog. It is safe for concurrent use.
+// It panics if an option is invalid.
+func NewHandler(opts ...Option) http.Handler {
+	s, err := newHandler(opts...)
+	if err != nil {
+		panic(err)
 	}
 
 	return s
@@ -107,12 +118,17 @@ func NewHandler(opts ...Option) http.Handler {
 
 // NewServer starts NewHandler on an httptest server and closes it when the
 // test ends. Unless WithWarehouse is given, the warehouse is a temporary
-// directory owned by t.
+// directory owned by t. Invalid options fail t via t.Fatal instead of
+// panicking.
 func NewServer(t testing.TB, opts ...Option) *httptest.Server {
 	t.Helper()
 
 	opts = append([]Option{WithWarehouse("file://" + t.TempDir())}, opts...)
-	srv := httptest.NewServer(NewHandler(opts...))
+	s, err := newHandler(opts...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(s)
 	t.Cleanup(srv.Close)
 
 	return srv
@@ -187,7 +203,13 @@ func (s *server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	segments = segments[len(s.prefixSegments):]
 
 	if r.Body != nil {
-		r.Body = http.MaxBytesReader(w, r.Body, maxRequestBytes)
+		body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxRequestBytes))
+		if err != nil {
+			writeError(w, r, http.StatusBadRequest, typeBadRequest, "read request body: "+err.Error())
+
+			return
+		}
+		r.Body = io.NopCloser(bytes.NewReader(body))
 	}
 
 	s.mu.Lock()

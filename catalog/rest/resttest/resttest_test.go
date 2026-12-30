@@ -123,6 +123,47 @@ func TestConcurrentSchemaCommitsConflict(t *testing.T) {
 	assert.False(t, ok)
 }
 
+// Many goroutines commit schema changes from the same loaded table at once;
+// the server's commit lock must serialize them so exactly one succeeds and
+// every other writer gets table.ErrCommitFailed.
+func TestConcurrentSchemaCommitsRace(t *testing.T) {
+	ctx := context.Background()
+	cat := newCatalog(t, resttest.NewServer(t).URL)
+	ident, _ := createTable(t, cat, iceberg.Properties{table.CommitNumRetriesKey: "0"})
+
+	const writers = 8
+	txns := make([]*table.Transaction, writers)
+	for i := range writers {
+		tbl, err := cat.LoadTable(ctx, ident)
+		require.NoError(t, err)
+		txns[i] = addColumn(t, tbl, fmt.Sprintf("col_%d", i))
+	}
+
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make([]error, writers)
+	for i := range writers {
+		wg.Go(func() {
+			<-start
+			_, errs[i] = txns[i].Commit(ctx)
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	var succeeded, conflicted int
+	for _, err := range errs {
+		if err == nil {
+			succeeded++
+		} else {
+			require.ErrorIs(t, err, table.ErrCommitFailed)
+			conflicted++
+		}
+	}
+	assert.Equal(t, 1, succeeded)
+	assert.Equal(t, writers-1, conflicted)
+}
+
 // Property updates carry no requirement that a concurrent writer breaks, so
 // many writers committing at once must all land without losing an update.
 func TestConcurrentPropertyCommits(t *testing.T) {
@@ -289,7 +330,8 @@ func TestStagedCreate(t *testing.T) {
 	assert.Equal(t, "yes", loaded.Properties()["staged"])
 	assert.Equal(t, tbl.MetadataLocation(), loaded.MetadataLocation())
 
-	// A second staged create of the same table is rejected by assert-create.
+	// A second staged create of the same table is refused at stage-create:
+	// createTable returns 409 for an existing table before the StageCreate branch.
 	_, err = cat.CreateTable(ctx, ident, catalogtest.Schema,
 		catalog.WithStagedUpdates(table.NewSetPropertiesUpdate(iceberg.Properties{"staged": "again"})))
 	require.ErrorIs(t, err, catalog.ErrTableAlreadyExists)
@@ -413,6 +455,11 @@ func TestSpecErrorResponses(t *testing.T) {
 		{
 			name: "stale commit", method: http.MethodPost, path: "/v1/namespaces/db/tables/t",
 			body:   `{"requirements":[{"type":"assert-current-schema-id","current-schema-id":99}],"updates":[]}`,
+			status: http.StatusConflict, errType: "CommitFailedException",
+		},
+		{
+			name: "assert-create on existing table", method: http.MethodPost, path: "/v1/namespaces/db/tables/t",
+			body:   `{"requirements":[{"type":"assert-create"}],"updates":[]}`,
 			status: http.StatusConflict, errType: "CommitFailedException",
 		},
 		{
