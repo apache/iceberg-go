@@ -102,12 +102,17 @@ func partitionRecordsEqual(left, right partitionRecord) bool {
 	return true
 }
 
+// clonePartitionValue copies values that point into Arrow buffers. Partition values
+// outlive the record they were read from, whose memory may be reused once it is released.
 func clonePartitionValue(value any) any {
-	if bytes, ok := value.([]byte); ok {
-		return slices.Clone(bytes)
+	switch value := value.(type) {
+	case []byte:
+		return slices.Clone(value)
+	case string:
+		return strings.Clone(value)
+	default:
+		return value
 	}
-
-	return value
 }
 
 // NewPartitionedFanoutWriter creates a new PartitionedFanoutWriter with the specified
