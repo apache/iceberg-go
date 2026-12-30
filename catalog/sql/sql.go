@@ -1871,11 +1871,6 @@ func (c *Catalog) CreateView(ctx context.Context, identifier table.Identifier, v
 	}
 	maps.Copy(ioProps, cfg.Properties)
 
-	if version != nil && version.DefaultCatalog == "" {
-		version = version.Clone()
-		version.DefaultCatalog = c.name
-	}
-
 	createdView, err := view.CreateViewFromVersion(ctx, identifier, schema, version, loc, ioProps, cfg.Properties, view.WithIORegistry(c.ioRegistry))
 	if err != nil {
 		return nil, err
