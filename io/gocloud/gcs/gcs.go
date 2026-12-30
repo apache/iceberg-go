@@ -159,12 +159,14 @@ func createGCSBucket(ctx context.Context, parsed *url.URL, props map[string]stri
 		return nil, err
 	}
 
+	transport := transportFromContext(ctx)
+
 	var client *gcp.HTTPClient
 	if creds == nil {
-		client = gcp.NewAnonymousHTTPClient(gcp.DefaultTransport())
+		client = gcp.NewAnonymousHTTPClient(transport)
 	} else {
 		client, err = gcp.NewHTTPClient(
-			gcp.DefaultTransport(),
+			transport,
 			gcp.CredentialsTokenSource(creds),
 		)
 		if err != nil {
