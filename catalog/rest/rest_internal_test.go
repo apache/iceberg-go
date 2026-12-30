@@ -2206,6 +2206,46 @@ func TestFetchConfigTokenOverrideKeepsCallerToken(t *testing.T) {
 	assert.Equal(t, "caller-token", cat.props[keyOauthToken])
 }
 
+func TestNewCatalogFromProperties(t *testing.T) {
+	t.Parallel()
+
+	var configAuthHeader string
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+	mux.HandleFunc("/v1/config", func(w http.ResponseWriter, r *http.Request) {
+		configAuthHeader = r.Header.Get(authorizationHeader)
+		json.NewEncoder(w).Encode(map[string]any{"defaults": map[string]any{}, "overrides": map[string]any{}})
+	})
+
+	props := iceberg.Properties{"uri": srv.URL, keyOauthToken: "property-token"}
+	transport := &countingTransport{base: http.DefaultTransport}
+
+	_, err := NewCatalogFromProperties(context.Background(), "rest", props, WithCustomTransport(transport))
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer property-token", configAuthHeader)
+	assert.Positive(t, transport.requests.Load())
+
+	_, err = NewCatalogFromProperties(context.Background(), "rest", props, WithOAuthToken("option-token"))
+	require.NoError(t, err)
+	assert.Equal(t, "Bearer option-token", configAuthHeader)
+
+	_, err = NewCatalogFromProperties(context.Background(), "rest", props,
+		WithCustomTransport(transport), WithTLSConfig(&tls.Config{}))
+	require.ErrorContains(t, err, "non-nil tlsConfig and transport")
+}
+
+type countingTransport struct {
+	base     http.RoundTripper
+	requests atomic.Int32
+}
+
+func (t *countingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	t.requests.Add(1)
+
+	return t.base.RoundTrip(req)
+}
+
 func TestConfigOverrideHeadersApplyToCatalogRequests(t *testing.T) {
 	t.Parallel()
 

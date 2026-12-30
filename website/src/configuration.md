@@ -72,6 +72,8 @@ Each catalog package exposes its own functional `Option` set. The lists below re
 
 The most option-rich surface. Source: [`catalog/rest/options.go`](https://github.com/apache/iceberg-go/blob/main/catalog/rest/options.go).
 
+`rest.NewCatalog` takes only options, and `catalog.Load` only properties. To combine them, for example to load a catalog from properties with a custom HTTP transport, use `rest.NewCatalogFromProperties`. Options take precedence over properties.
+
 When `GET /v1/config` returns a non-null `idempotency-key-lifetime`, the client
 sends a fresh UUIDv7 `Idempotency-Key` header on namespace, table, view and
 transaction mutations, including create view, and on scan cancellation, plus on
