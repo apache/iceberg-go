@@ -21,6 +21,8 @@
 package blobfs
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -382,7 +384,9 @@ func (bfs *fileIO) WriteFile(ctx context.Context, name string, content []byte) e
 		return &fs.PathError{Op: "write file", Path: name, Err: err}
 	}
 
-	return bfs.WriteAll(ctx, key, content, nil)
+	return bfs.Upload(ctx, key, bytes.NewReader(content), &blob.WriterOptions{
+		ContentType: defaultUploadContentType,
+	})
 }
 
 // Create returns a writer that overwrites the blob stored at name.
@@ -397,17 +401,16 @@ func (bfs *fileIO) Create(ctx context.Context, name string) (icebergio.FileWrite
 	if !fs.ValidPath(key) {
 		return nil, &fs.PathError{Op: "new writer", Path: name, Err: fs.ErrInvalid}
 	}
-
-	bw, err := bfs.NewWriter(ctx, key, nil)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 
 	return &writer{
-			Writer: bw,
-			name:   key,
-		},
-		nil
+		ctx:  ctx,
+		name: key,
+		b:    bfs,
+		buf:  getUploadBuf(),
+	}, nil
 }
 
 // New returns a FileIO backed by bucket,
@@ -959,14 +962,157 @@ func (bfs *fileIO) RemoveAll(ctx context.Context, name string) error {
 	return nil
 }
 
-// writer is the FileWriter returned by Create.
-type writer struct {
-	*blob.Writer
-	name string
-	b    *fileIO
+const (
+	defaultUploadContentType = "application/octet-stream"
+
+	// maxBufferedUploadSize is the maximum size buffered in memory before
+	// spilling to a streaming blob.Writer. Matching the S3 transfer manager's
+	// 16 MiB multipart threshold lets small and medium Iceberg files upload
+	// via Bucket.Upload without crossing an unbuffered io.Pipe on every write.
+	maxBufferedUploadSize = 16 << 20
+
+	// streamBufSize is the bufio.Writer size used after spilling to a
+	// streaming blob.Writer so small writes still avoid per-write pipe hops.
+	streamBufSize = 256 << 10
+)
+
+var (
+	uploadBufPool = sync.Pool{
+		New: func() any { return new(bytes.Buffer) },
+	}
+	streamBufWriterPool = sync.Pool{
+		New: func() any { return bufio.NewWriterSize(nil, streamBufSize) },
+	}
+)
+
+func getUploadBuf() *bytes.Buffer {
+	buf := uploadBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	return buf
 }
 
-func (f *writer) Name() string                { return f.name }
-func (f *writer) Sys() any                    { return f.b }
-func (f *writer) Close() error                { return f.Writer.Close() }
-func (f *writer) Write(p []byte) (int, error) { return f.Writer.Write(p) }
+func putUploadBuf(buf *bytes.Buffer) {
+	if buf == nil {
+		return
+	}
+	if buf.Cap() <= maxBufferedUploadSize {
+		buf.Reset()
+		uploadBufPool.Put(buf)
+	}
+}
+
+// writer is the FileWriter returned by Create.
+// It buffers up to maxBufferedUploadSize bytes in a pooled buffer and uploads
+// via Bucket.Upload on Close, spilling to a buffered streaming blob.Writer if
+// writes exceed the threshold.
+type writer struct {
+	ctx    context.Context
+	name   string
+	b      *fileIO
+	buf    *bytes.Buffer
+	bw     *blob.Writer
+	sbw    *bufio.Writer
+	closed bool
+}
+
+func (f *writer) Name() string { return f.name }
+func (f *writer) Sys() any     { return f.b }
+
+func (f *writer) spill() error {
+	bw, err := f.b.NewWriter(f.ctx, f.name, &blob.WriterOptions{
+		ContentType: defaultUploadContentType,
+	})
+	if err != nil {
+		return err
+	}
+	sbw := streamBufWriterPool.Get().(*bufio.Writer)
+	sbw.Reset(bw)
+	if f.buf != nil && f.buf.Len() > 0 {
+		if _, err := sbw.Write(f.buf.Bytes()); err != nil {
+			sbw.Reset(nil)
+			streamBufWriterPool.Put(sbw)
+			_ = bw.Close()
+			return err
+		}
+	}
+	putUploadBuf(f.buf)
+	f.buf = nil
+	f.bw = bw
+	f.sbw = sbw
+	return nil
+}
+
+func (f *writer) Write(p []byte) (int, error) {
+	if f.closed {
+		return 0, errors.New("blobfs: write on closed writer")
+	}
+	if err := f.ctx.Err(); err != nil {
+		return 0, err
+	}
+	if f.sbw != nil {
+		return f.sbw.Write(p)
+	}
+	if f.buf.Len()+len(p) > maxBufferedUploadSize {
+		if err := f.spill(); err != nil {
+			return 0, err
+		}
+		return f.sbw.Write(p)
+	}
+	return f.buf.Write(p)
+}
+
+func (f *writer) ReadFrom(r io.Reader) (int64, error) {
+	if f.closed {
+		return 0, errors.New("blobfs: write on closed writer")
+	}
+	var total int64
+	var scratch [32 << 10]byte
+	for {
+		n, rerr := r.Read(scratch[:])
+		if n > 0 {
+			wn, werr := f.Write(scratch[:n])
+			total += int64(wn)
+			if werr != nil {
+				return total, werr
+			}
+		}
+		if rerr == io.EOF {
+			return total, nil
+		}
+		if rerr != nil {
+			return total, rerr
+		}
+	}
+}
+
+func (f *writer) Close() error {
+	if f.closed {
+		return nil
+	}
+	f.closed = true
+
+	if f.sbw != nil {
+		flushErr := f.sbw.Flush()
+		f.sbw.Reset(nil)
+		streamBufWriterPool.Put(f.sbw)
+		f.sbw = nil
+		closeErr := f.bw.Close()
+		f.bw = nil
+		if flushErr != nil {
+			return flushErr
+		}
+		return closeErr
+	}
+
+	buf := f.buf
+	f.buf = nil
+	defer putUploadBuf(buf)
+
+	var data []byte
+	if buf != nil {
+		data = buf.Bytes()
+	}
+	return f.b.Upload(f.ctx, f.name, bytes.NewReader(data), &blob.WriterOptions{
+		ContentType: defaultUploadContentType,
+	})
+}
