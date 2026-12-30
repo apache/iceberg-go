@@ -20,6 +20,7 @@ package dynamodb
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -31,8 +32,11 @@ import (
 	"github.com/apache/iceberg-go/awsconfig"
 	"github.com/apache/iceberg-go/catalog"
 	iceio "github.com/apache/iceberg-go/io"
+	_ "github.com/apache/iceberg-go/io/gocloud/s3"
 	"github.com/apache/iceberg-go/table"
+	"github.com/apache/iceberg-go/table/maintenance"
 	"github.com/aws/aws-sdk-go-v2/aws"
+	"github.com/aws/aws-sdk-go-v2/credentials"
 	sdk "github.com/aws/aws-sdk-go-v2/service/dynamodb"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -253,4 +257,56 @@ func TestDynamoDBLoaderReturnsNilOnError(t *testing.T) {
 			require.Truef(t, loaded == nil, "expected untyped nil catalog interface, got %T", loaded)
 		})
 	}
+}
+
+func TestDynamoDBOrphanCleanupRejectsBaseEndpointChange(t *testing.T) {
+	t.Setenv("AWS_S3_ENDPOINT", "")
+	ctx := t.Context()
+	const bucketName, metadataKey, orphanKey = "warehouse", "db/tbl/metadata/v1.metadata.json", "db/tbl/data/orphan.parquet"
+	const tableLoc = "s3://" + bucketName + "/db/tbl"
+
+	meta, err := table.NewMetadata(iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true}),
+		iceberg.UnpartitionedSpec, table.UnsortedSortOrder, tableLoc, nil)
+	require.NoError(t, err)
+	metaBytes, err := json.Marshal(meta)
+	require.NoError(t, err)
+	listXML := fmt.Sprintf(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Name>%s</Name><IsTruncated>false</IsTruncated><Contents><Key>%s</Key><LastModified>2020-01-01T00:00:00.000Z</LastModified><Size>6</Size></Contents></ListBucketResult>`, bucketName, orphanKey)
+	newMockS3 := func() *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodDelete || (r.Method == http.MethodPost && r.URL.Query().Has("delete")):
+				t.Errorf("unexpected delete: %s %s", r.Method, r.URL.String())
+				w.WriteHeader(http.StatusInternalServerError)
+			case r.Method == http.MethodGet && r.URL.Query().Get("list-type") == "2":
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = w.Write([]byte(listXML))
+			case r.URL.Path == "/"+bucketName+"/"+metadataKey:
+				_, _ = w.Write(metaBytes)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		t.Cleanup(srv.Close)
+
+		return srv
+	}
+
+	ddbServer := tableMetadataServer(t, "s3://"+bucketName+"/"+metadataKey)
+	props := iceberg.Properties{"warehouse": "s3://" + bucketName + "/wh", iceio.S3ForceVirtualAddressing: "false"}
+	loadTbl := func(s3Endpoint string) *table.Table {
+		cfg := aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("AKIA", "SECRET", ""), BaseEndpoint: aws.String(s3Endpoint)}
+		cat, err := NewCatalog(ctx, "ddb", cfg, props, WithClientOptions(func(o *sdk.Options) { o.BaseEndpoint = aws.String(ddbServer.URL) }))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, cat.Close()) })
+		tbl, err := cat.LoadTable(ctx, table.Identifier{"db", "tbl"})
+		require.NoError(t, err)
+
+		return tbl
+	}
+
+	plan, err := maintenance.PlanOrphanFiles(ctx, loadTbl(newMockS3().URL), maintenance.WithCleanupLocation(tableLoc+"/data"), maintenance.WithCleanupFilesOlderThan(0))
+	require.NoError(t, err)
+	require.Equal(t, []string{"s3://" + bucketName + "/" + orphanKey}, plan.Files())
+	_, err = maintenance.ExecuteOrphanCleanup(ctx, loadTbl(newMockS3().URL), plan)
+	require.ErrorIs(t, err, maintenance.ErrStaleOrphanCleanupPlan)
 }

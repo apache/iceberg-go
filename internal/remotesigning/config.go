@@ -21,8 +21,10 @@ package remotesigning
 import (
 	"context"
 	"errors"
+	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 )
 
 const (
@@ -125,9 +127,9 @@ func resolveEndpoint(endpoint, base string) (string, error) {
 // normalizing names from catalog JSON or caller-provided request maps.
 func CloneHeaders(headers http.Header) http.Header {
 	result := make(http.Header, len(headers))
-	for name, values := range headers {
-		name = http.CanonicalHeaderKey(name)
-		result[name] = append(result[name], values...)
+	for _, name := range slices.Sorted(maps.Keys(headers)) {
+		canonical := http.CanonicalHeaderKey(name)
+		result[canonical] = append(result[canonical], headers[name]...)
 	}
 
 	return result

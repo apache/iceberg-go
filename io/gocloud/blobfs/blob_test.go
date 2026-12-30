@@ -1002,6 +1002,26 @@ func TestBlobFileIODeleteFilesEmpty(t *testing.T) {
 	assert.Nil(t, deleted)
 }
 
+func TestBlobFileIOStorageIdentity(t *testing.T) {
+	ctx := t.Context()
+	bucket := memblob.OpenBucket(nil)
+	defer bucket.Close()
+
+	extractor := DefaultObjectLocationExtractor("test-bucket")
+	id, err := New(ctx, bucket, extractor).(icebergio.StorageIdentityIO).StorageIdentity()
+	require.NoError(t, err)
+	assert.Empty(t, id)
+
+	id, err = NewWithOptions(ctx, bucket, extractor, WithStorageIdentity("s3:abc123", nil)).(icebergio.StorageIdentityIO).StorageIdentity()
+	require.NoError(t, err)
+	assert.Equal(t, "s3:abc123", id)
+
+	wantErr := errors.New("unresolved endpoint")
+	id, err = NewWithOptions(ctx, bucket, extractor, WithStorageIdentity("ignored", wantErr)).(icebergio.StorageIdentityIO).StorageIdentity()
+	require.ErrorIs(t, err, wantErr)
+	assert.Empty(t, id)
+}
+
 type trackingDeleteBucket struct {
 	started chan<- struct{}
 	release chan struct{}
@@ -1851,4 +1871,25 @@ func TestBlobFileIOWithBatchDeleter(t *testing.T) {
 		assert.Nil(t, deleted)
 		assert.False(t, called)
 	})
+
+	t.Run("closes registered closers once on Close", func(t *testing.T) {
+		t.Parallel()
+
+		bucket := memblob.OpenBucket(nil)
+		var closes int
+		c := closerFunc(func() error {
+			closes++
+
+			return nil
+		})
+		bfs := NewWithOptions(ctx, bucket, extractor, WithCloser(nil), WithCloser(c))
+		require.NoError(t, bfs.Close())
+		assert.Equal(t, 1, closes)
+		_ = bfs.Close()
+		assert.Equal(t, 1, closes, "registered closers must only be closed once")
+	})
 }
+
+type closerFunc func() error
+
+func (f closerFunc) Close() error { return f() }

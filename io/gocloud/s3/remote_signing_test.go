@@ -142,6 +142,56 @@ func TestRemoteSigningFileIO(t *testing.T) {
 	require.NotNil(t, shared.Credentials)
 }
 
+func TestRemoteSigningLoadFSPreservesRedactedProperties(t *testing.T) {
+	t.Parallel()
+
+	storage := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	defer storage.Close()
+
+	var (
+		mu              sync.Mutex
+		seenSignerProps map[string]string
+	)
+	propsSigner := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var req remoteSignRequest
+		if !assert.NoError(t, json.NewDecoder(r.Body).Decode(&req)) {
+			return
+		}
+		mu.Lock()
+		seenSignerProps = req.Properties
+		mu.Unlock()
+		u, err := url.Parse(req.URI)
+		if !assert.NoError(t, err) {
+			return
+		}
+		_ = json.NewEncoder(w).Encode(remoteSignResponse{URI: u.String(), Headers: http.Header{"authorization": {"sig"}}})
+	}))
+	defer propsSigner.Close()
+
+	ctx := awsconfig.NewContext(t.Context(), &aws.Config{Region: "us-east-1", HTTPClient: storage.Client()})
+	loadFSProps := map[string]string{
+		io.S3EndpointURL:               storage.URL,
+		io.S3RemoteSigningEnabled:      "true",
+		remotesigning.EndpointProperty: propsSigner.URL,
+		remotesigning.ConfigProperty:   `{"properties":{"tenant":"table-a","token":"live-secret"}}`,
+	}
+	loadedFS, err := io.LoadFS(ctx, loadFSProps, "s3://bucket/table")
+	require.NoError(t, err)
+	defer loadedFS.(interface{ Close() error }).Close()
+
+	id, err := loadedFS.(io.StorageIdentityIO).StorageIdentity()
+	require.NoError(t, err)
+	require.NotEmpty(t, id)
+
+	_, err = loadedFS.(io.StatIO).Stat(ctx, "s3://bucket/missing")
+	require.Error(t, err)
+	mu.Lock()
+	defer mu.Unlock()
+	assert.Equal(t, "live-secret", seenSignerProps["token"], "identity redaction must not strip live remote-signing properties")
+}
+
 func remoteSigningSDKClient(t *testing.T, storage *httptest.Server, signer string, attempts int) *s3.Client {
 	t.Helper()
 	cfg := aws.Config{Region: "us-west-2", HTTPClient: storage.Client(), Retryer: func() aws.Retryer {

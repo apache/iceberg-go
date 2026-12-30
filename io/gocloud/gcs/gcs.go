@@ -19,10 +19,15 @@ package gcs
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"strconv"
+	"strings"
 	"time"
 
 	"cloud.google.com/go/storage"
@@ -34,6 +39,8 @@ import (
 	"golang.org/x/oauth2"
 	"golang.org/x/oauth2/google"
 	"google.golang.org/api/option"
+	"google.golang.org/api/option/internaloption"
+	htransport "google.golang.org/api/transport/http"
 )
 
 var allowedGCSCredTypes = map[string]struct{}{
@@ -65,12 +72,122 @@ func gcsEndpoint(props map[string]string) string {
 	return props[io.GCSEndpoint]
 }
 
-// parseGCSConfig parses non-credential GCS blob options; credentials are set on
-// the client by gcsCredentials, which supersedes any credential option here.
-func parseGCSConfig(props map[string]string) *gcsblob.Options {
+const (
+	defaultGCSUniverseDomain   = "googleapis.com"
+	gcsDefaultEndpointTemplate = "https://storage.UNIVERSE_DOMAIN/storage/v1/"
+	gcsDefaultMTLSEndpoint     = "https://storage.mtls.googleapis.com/storage/v1/"
+)
+
+type gcsTarget struct {
+	endpoint          string
+	universe          string
+	useEmulatorClient bool
+}
+
+// resolveGCSTarget resolves the effective GCS endpoint URL once from props and
+// environment variables so both the storage.Client and storage identity pin the
+// exact same target even if env vars change concurrently.
+func resolveGCSTarget(ctx context.Context, props map[string]string) (gcsTarget, error) {
+	rawEndpoint := gcsEndpoint(props)
+	emulator := os.Getenv("STORAGE_EMULATOR_HOST")
+	useEmulatorClient := emulator != ""
+	if rawEndpoint != "" && strings.Contains(rawEndpoint, "://") {
+		return gcsTarget{
+			endpoint:          rawEndpoint,
+			useEmulatorClient: useEmulatorClient,
+		}, nil
+	}
+
+	if useEmulatorClient {
+		emuEndpoint, err := gcsEmulatorEndpoint(emulator)
+		if err != nil {
+			return gcsTarget{}, err
+		}
+		if rawEndpoint == "" {
+			return gcsTarget{
+				endpoint:          emuEndpoint,
+				useEmulatorClient: true,
+			}, nil
+		}
+		// Bare host endpoint (no scheme) merges into the active default endpoint template.
+		_, resolved, err := htransport.NewClient(ctx,
+			option.WithHTTPClient(http.DefaultClient),
+			internaloption.WithDefaultEndpointTemplate(emuEndpoint),
+			internaloption.WithDefaultMTLSEndpoint(emuEndpoint),
+			option.WithEndpoint(rawEndpoint),
+		)
+		if err != nil {
+			return gcsTarget{}, err
+		}
+
+		return gcsTarget{
+			endpoint:          resolved,
+			useEmulatorClient: true,
+		}, nil
+	}
+
+	universe := os.Getenv("GOOGLE_CLOUD_UNIVERSE_DOMAIN")
+	if universe == "" {
+		universe = defaultGCSUniverseDomain
+	}
+	probeOpts := []option.ClientOption{
+		option.WithHTTPClient(http.DefaultClient),
+		internaloption.WithDefaultEndpointTemplate(gcsDefaultEndpointTemplate),
+		internaloption.WithDefaultMTLSEndpoint(gcsDefaultMTLSEndpoint),
+		internaloption.WithDefaultUniverseDomain(defaultGCSUniverseDomain),
+		option.WithUniverseDomain(universe),
+	}
+	if rawEndpoint != "" {
+		probeOpts = append(probeOpts, option.WithEndpoint(rawEndpoint))
+	}
+	_, resolved, err := htransport.NewClient(ctx, probeOpts...)
+	if err != nil {
+		return gcsTarget{}, err
+	}
+
+	return gcsTarget{
+		endpoint: resolved,
+		universe: universe,
+	}, nil
+}
+
+func gcsEmulatorEndpoint(host string) (string, error) {
+	var hostURL *url.URL
+	if strings.Contains(host, "://") {
+		u, err := url.Parse(host)
+		if err != nil {
+			return "", fmt.Errorf("gcs: invalid STORAGE_EMULATOR_HOST %q: %w", host, err)
+		}
+		hostURL = u
+	} else {
+		hostURL = &url.URL{Scheme: "http", Host: host}
+	}
+	hostURL.Path = "storage/v1/"
+
+	return hostURL.String(), nil
+}
+
+func gcsStorageIdentity(bucket string, target gcsTarget) string {
+	sum := sha256.Sum256([]byte(
+		strconv.Itoa(len(bucket)) + ":" + bucket + "|" +
+			strconv.Itoa(len(target.endpoint)) + ":" + target.endpoint,
+	))
+
+	return "gcs:" + hex.EncodeToString(sum[:])
+}
+
+// parseGCSConfig parses non-credential GCS client options from props and the
+// resolved target; credentials are applied by createGCSBucket.
+func parseGCSConfig(props map[string]string, target gcsTarget) *gcsblob.Options {
 	var o []option.ClientOption
-	if url := gcsEndpoint(props); url != "" {
-		o = append(o, option.WithEndpoint(url))
+	if target.useEmulatorClient {
+		o = append(o, option.WithoutAuthentication())
+	}
+	if target.endpoint != "" {
+		o = append(o, option.WithEndpoint(target.endpoint))
+	}
+	if target.universe != "" {
+		o = append(o, option.WithUniverseDomain(target.universe))
 	}
 	if v, ok := props[io.GCSUseJSONAPI]; ok {
 		if parse, err := strconv.ParseBool(v); err == nil && parse {
@@ -151,31 +268,61 @@ func gcsCredentialsWithDefault(
 }
 
 // Construct a GCS bucket from a URL
-func createGCSBucket(ctx context.Context, parsed *url.URL, props map[string]string) (*blob.Bucket, error) {
-	gcscfg := parseGCSConfig(props)
+func createGCSBucket(ctx context.Context, parsed *url.URL, props map[string]string, target gcsTarget) (*blob.Bucket, *storage.Client, error) {
+	return createGCSBucketWithTransport(ctx, parsed, props, target, gcp.DefaultTransport())
+}
 
-	creds, err := gcsCredentials(ctx, props)
-	if err != nil {
-		return nil, err
+func createGCSBucketWithTransport(
+	ctx context.Context,
+	parsed *url.URL,
+	props map[string]string,
+	target gcsTarget,
+	transport http.RoundTripper,
+) (*blob.Bucket, *storage.Client, error) {
+	if parsed.Host == "" {
+		return nil, nil, errors.New("gcsblob.OpenBucket: bucketName is required")
 	}
 
-	var client *gcp.HTTPClient
-	if creds == nil {
-		client = gcp.NewAnonymousHTTPClient(gcp.DefaultTransport())
+	gcscfg := parseGCSConfig(props, target)
+	clientOpts := make([]option.ClientOption, 0, len(gcscfg.ClientOptions)+1)
+
+	if target.useEmulatorClient {
+		clientOpts = append(clientOpts, option.WithHTTPClient(http.DefaultClient))
 	} else {
-		client, err = gcp.NewHTTPClient(
-			gcp.DefaultTransport(),
-			gcp.CredentialsTokenSource(creds),
-		)
+		creds, err := gcsCredentials(ctx, props)
 		if err != nil {
-			return nil, err
+			return nil, nil, err
 		}
-	}
 
-	bucket, err := gcsblob.OpenBucket(ctx, client, parsed.Host, gcscfg)
+		var client *gcp.HTTPClient
+		if creds == nil {
+			client = gcp.NewAnonymousHTTPClient(transport)
+		} else {
+			client, err = gcp.NewHTTPClient(
+				transport,
+				gcp.CredentialsTokenSource(creds),
+			)
+			if err != nil {
+				return nil, nil, err
+			}
+		}
+		clientOpts = append(clientOpts, option.WithHTTPClient(&client.Client))
+	}
+	clientOpts = append(clientOpts, gcscfg.ClientOptions...)
+
+	// Build storage.Client directly and pass it via Options.Client so gcsblob.OpenBucket
+	// does not re-read STORAGE_EMULATOR_HOST independently of resolveGCSTarget.
+	storageClient, err := storage.NewClient(ctx, clientOpts...)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
-	return bucket, nil
+	bucket, err := gcsblob.OpenBucket(ctx, nil, parsed.Host, &gcsblob.Options{Client: storageClient})
+	if err != nil {
+		_ = storageClient.Close()
+
+		return nil, nil, err
+	}
+
+	return bucket, storageClient, nil
 }

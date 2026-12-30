@@ -19,8 +19,10 @@ package s3
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	stdio "io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -31,6 +33,7 @@ import (
 
 	"github.com/apache/iceberg-go/awsconfig"
 	internalaws "github.com/apache/iceberg-go/internal/awsconfig"
+	"github.com/apache/iceberg-go/internal/remotesigning"
 	"github.com/apache/iceberg-go/io"
 	"github.com/aws/aws-sdk-go-v2/aws"
 	awshttp "github.com/aws/aws-sdk-go-v2/aws/transport/http"
@@ -38,6 +41,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager"
 	"github.com/aws/aws-sdk-go-v2/service/s3"
 	s3types "github.com/aws/aws-sdk-go-v2/service/s3/types"
+	smithyendpoints "github.com/aws/smithy-go/endpoints"
 	smithymiddleware "github.com/aws/smithy-go/middleware"
 	smithyhttp "github.com/aws/smithy-go/transport/http"
 	"github.com/stretchr/testify/assert"
@@ -977,6 +981,161 @@ func TestCompatModeKeepsCompletedPartBodyChecksums(t *testing.T) {
 
 	assert.Contains(t, string(body), "<ChecksumCRC32>"+crc32Value+"</ChecksumCRC32>",
 		"per-part checksums are body elements, not headers, and must not be stripped")
+}
+
+type s3EndpointResolverV2Func func(context.Context, s3.EndpointParameters) (smithyendpoints.Endpoint, error)
+
+func (f s3EndpointResolverV2Func) ResolveEndpoint(ctx context.Context, params s3.EndpointParameters) (smithyendpoints.Endpoint, error) {
+	return f(ctx, params)
+}
+
+func TestS3StorageIdentity(t *testing.T) {
+	for _, env := range []string{"AWS_S3_ENDPOINT", "AWS_ENDPOINT_URL", "AWS_ENDPOINT_URL_S3", "AWS_USE_DUALSTACK_ENDPOINT", "AWS_USE_FIPS_ENDPOINT", "AWS_S3_DISABLE_EXPRESS_SESSION_AUTH"} {
+		t.Setenv(env, "")
+	}
+	ctx := t.Context()
+	const loc = "s3://bucket-a/table"
+	baseProps := func(extra map[string]string) map[string]string {
+		p := map[string]string{io.S3AccessKeyID: "AKIA1", io.S3SecretAccessKey: "SECRET1", io.S3Region: "us-east-1"}
+		maps.Copy(p, extra)
+
+		return p
+	}
+	idOf := func(ctx context.Context, location string, props map[string]string) string {
+		fsys, err := io.LoadFS(ctx, props, location)
+		require.NoError(t, err)
+		id, err := fsys.(io.StorageIdentityIO).StorageIdentity()
+		require.NoError(t, err)
+		require.NotEmpty(t, id)
+
+		return id
+	}
+	ctxCfg := func(fn func(*aws.Config)) context.Context {
+		cfg := aws.Config{Region: "us-east-1", Credentials: credentials.NewStaticCredentialsProvider("AKIA1", "SECRET1", "")}
+		fn(&cfg)
+
+		return awsconfig.NewContext(ctx, &cfg)
+	}
+	withSvcOpt := func(fn func(*s3.Options)) context.Context {
+		return ctxCfg(func(c *aws.Config) {
+			c.ServiceOptions = append(c.ServiceOptions, func(id string, o any) {
+				if id == s3.ServiceID {
+					fn(o.(*s3.Options))
+				}
+			})
+		})
+	}
+	v2Ctx := func(uri string, h http.Header, retErr error) context.Context {
+		return withSvcOpt(func(o *s3.Options) {
+			o.EndpointResolverV2 = s3EndpointResolverV2Func(func(context.Context, s3.EndpointParameters) (smithyendpoints.Endpoint, error) {
+				if retErr != nil {
+					return smithyendpoints.Endpoint{}, retErr
+				}
+				u, err := url.Parse(uri)
+
+				return smithyendpoints.Endpoint{URI: *u, Headers: h}, err
+			})
+		})
+	}
+	legacyResolver := func(ep string, immutable bool, retErr error) context.Context {
+		return ctxCfg(func(c *aws.Config) {
+			//nolint:staticcheck // SA1019: verify legacy EndpointResolverWithOptions affects identity
+			c.EndpointResolverWithOptions = aws.EndpointResolverWithOptionsFunc(func(_, _ string, _ ...any) (aws.Endpoint, error) {
+				return aws.Endpoint{URL: ep, HostnameImmutable: immutable}, retErr
+			})
+		})
+	}
+
+	base := idOf(ctx, loc, baseProps(nil))
+	assert.Equal(t, base, idOf(ctx, loc, baseProps(map[string]string{
+		io.S3AccessKeyID: "AKIA2", io.S3SecretAccessKey: "SECRET2", io.S3SessionToken: "TOK2", io.S3CompatMode: "true",
+		"comment": "updated", "s3.delete.num-threads": "8", io.S3ConnectTimeout: "5s",
+		"client.refresh-credentials-endpoint": "/v1/creds", "custom.unrelated": "value",
+	})))
+	withEndpoint := idOf(ctx, loc, baseProps(map[string]string{io.S3EndpointURL: "https://minio-a.example"}))
+	assert.NotEqual(t, base, withEndpoint)
+	assert.NotEqual(t, withEndpoint, idOf(ctx, loc, baseProps(map[string]string{io.S3EndpointURL: "https://minio-a.example", io.S3ForceVirtualAddressing: "true"})))
+	assert.NotEqual(t, base, idOf(ctx, loc, baseProps(map[string]string{io.S3Region: "us-west-2"})))
+	assert.NotEqual(t, base, idOf(ctx, loc, map[string]string{io.S3AccessKeyID: "AKIA1", io.S3SecretAccessKey: "SECRET1", io.S3ClientRegion: "eu-west-1"}))
+	assert.NotEqual(t, base, idOf(ctx, "s3://bucket-b/table", baseProps(nil)))
+	proxy1 := idOf(ctx, loc, baseProps(map[string]string{io.S3ProxyURI: "http://u:p1@proxy.example:8080"}))
+	assert.NotEqual(t, base, proxy1)
+	assert.Equal(t, proxy1, idOf(ctx, loc, baseProps(map[string]string{io.S3ProxyURI: "http://u:p2@proxy.example:8080"})))
+	assert.NotEqual(t, proxy1, idOf(ctx, loc, baseProps(map[string]string{io.S3ProxyURI: "http://other-proxy.example:8080"})))
+	t.Setenv("AWS_S3_ENDPOINT", "https://env-endpoint.example")
+	assert.NotEqual(t, base, idOf(ctx, loc, baseProps(nil)))
+	t.Setenv("AWS_S3_ENDPOINT", "")
+
+	ctxBase := idOf(ctxCfg(func(*aws.Config) {}), loc, nil)
+	for _, mutated := range []context.Context{
+		ctxCfg(func(c *aws.Config) { c.BaseEndpoint = aws.String("https://ep-a.example") }),
+		ctxCfg(func(c *aws.Config) { c.Region = "ap-south-1" }),
+		ctxCfg(func(c *aws.Config) { c.Region = "us-east-1-fips" }),
+		withSvcOpt(func(o *s3.Options) { o.BaseEndpoint = aws.String("https://svc-ep.example") }),
+		withSvcOpt(func(o *s3.Options) { o.Region = "ca-central-1" }),
+		withSvcOpt(func(o *s3.Options) { o.EndpointOptions.DisableHTTPS = true }),
+		withSvcOpt(func(o *s3.Options) { o.DisableS3ExpressSessionAuth = aws.Bool(true) }),
+		withSvcOpt(func(o *s3.Options) { o.EndpointOptions.UseDualStackEndpoint = aws.DualStackEndpointStateEnabled }),
+		withSvcOpt(func(o *s3.Options) { o.EndpointOptions.UseFIPSEndpoint = aws.FIPSEndpointStateEnabled }),
+	} {
+		assert.NotEqual(t, ctxBase, idOf(mutated, loc, nil))
+	}
+	assert.Equal(t, ctxBase, idOf(withSvcOpt(func(o *s3.Options) {
+		o.DisableS3ExpressSessionAuth = aws.Bool(false)
+		o.EndpointOptions.UseDualStackEndpoint, o.EndpointOptions.UseFIPSEndpoint = aws.DualStackEndpointStateDisabled, aws.FIPSEndpointStateDisabled
+	}), loc, nil))
+	//nolint:staticcheck // SA1019: verify legacy UseDualstack promotion
+	assert.Equal(t, idOf(withSvcOpt(func(o *s3.Options) { o.EndpointOptions.UseDualStackEndpoint = aws.DualStackEndpointStateEnabled }), loc, nil), idOf(withSvcOpt(func(o *s3.Options) { o.UseDualstack = true }), loc, nil))
+
+	assert.NotEqual(t, idOf(v2Ctx("https://v2-a.example", nil, nil), loc, nil), idOf(v2Ctx("https://v2-b.example", nil, nil), loc, nil))
+	v2TenantA := idOf(v2Ctx("https://v2-a.example", http.Header{"X-Tenant": {"a"}, "Authorization": {"Bearer 1"}}, nil), loc, nil)
+	assert.Equal(t, v2TenantA, idOf(v2Ctx("https://v2-a.example", http.Header{"X-Tenant": {"a"}, "Authorization": {"Bearer 2"}}, nil), loc, nil))
+	assert.NotEqual(t, v2TenantA, idOf(v2Ctx("https://v2-a.example", http.Header{"X-Tenant": {"b"}}, nil), loc, nil))
+	assert.NotEqual(t, v2TenantA, idOf(v2Ctx("https://v2-a.example", http.Header{"x-tenant": {"a"}}, nil), loc, nil))
+	assert.Equal(t, v2TenantA, idOf(v2Ctx("https://v2-a.example", http.Header{"X-Tenant": {"a", "b"}}, nil), loc, nil))
+
+	var recorded s3.EndpointParameters
+	_ = idOf(withSvcOpt(func(o *s3.Options) {
+		o.Region, o.DisableS3ExpressSessionAuth = "us-east-1-fips", aws.Bool(true)
+		//nolint:staticcheck // SA1019: verify deprecated UseDualstack promotion reaches EndpointResolverV2
+		o.UseDualstack = true
+		o.EndpointResolverV2 = s3EndpointResolverV2Func(func(_ context.Context, p s3.EndpointParameters) (smithyendpoints.Endpoint, error) {
+			recorded = p
+			u, err := url.Parse("https://recorded.example")
+
+			return smithyendpoints.Endpoint{URI: *u}, err
+		})
+	}), loc, nil)
+	assert.Equal(t, "us-east-1", aws.ToString(recorded.Region))
+	assert.True(t, aws.ToBool(recorded.UseFIPS) && aws.ToBool(recorded.UseDualStack) && recorded.DisableS3ExpressSessionAuth != nil && *recorded.DisableS3ExpressSessionAuth)
+
+	v1A := idOf(legacyResolver("https://v1-a.example", false, nil), loc, nil)
+	assert.NotEqual(t, v1A, idOf(legacyResolver("https://v1-b.example", false, nil), loc, nil))
+	assert.NotEqual(t, v1A, idOf(legacyResolver("https://v1-a.example", true, nil), loc, nil))
+	assert.NotEqual(t, v1A, idOf(v2Ctx("https://v1-a.example", nil, nil), loc, nil))
+	resolverErr := errors.New("boom")
+	for _, errCtx := range []context.Context{v2Ctx("", nil, resolverErr), legacyResolver("", false, resolverErr)} {
+		errFS, err := io.LoadFS(errCtx, nil, loc)
+		require.NoError(t, err)
+		gotID, err := errFS.(io.StorageIdentityIO).StorageIdentity()
+		require.ErrorIs(t, err, resolverErr)
+		assert.Empty(t, gotID)
+	}
+
+	rsProps := func(ep, cfgJSON, tok string) map[string]string {
+		return map[string]string{io.S3Region: "us-east-1", io.S3RemoteSigningEnabled: "true", remotesigning.EndpointProperty: ep, remotesigning.ConfigProperty: cfgJSON, remotesigning.TokenProperty: tok}
+	}
+	rs1 := idOf(ctx, loc, rsProps("https://signer-a.example/sign", `{"properties":{"resource":"table-1","token":"secret-1","s3.session-token-expires-at-ms":"100"},"headers":{"Host":["a.example"],"Authorization":["Bearer old"],"Proxy-Authorization":["Basic old"]}}`, "tok-1"))
+	assert.Equal(t, rs1, idOf(ctx, loc, rsProps("https://signer-a.example/sign", `{ "headers": { "host": ["a.example"], "Authorization": ["Bearer new"], "Proxy-Authorization": ["Basic new"] }, "properties": { "token": "secret-2", "s3.session-token-expires-at-ms": "200", "resource": "table-1" } }`, "tok-2")))
+	for _, tc := range [][2]string{
+		{"https://signer-a.example/sign", `{"properties":{"resource":"table-1","custom-expires-at":"100"},"headers":{"Host":["a.example"]}}`},
+		{"https://signer-b.example/sign", `{"properties":{"resource":"table-1"},"headers":{"Host":["a.example"]}}`},
+		{"https://signer-a.example/sign", `{"properties":{"resource":"table-1"},"headers":{"Host":["b.example"]}}`},
+		{"https://signer-a.example/sign", `{"properties":{"resource":"table-1"},"headers":{"Host":["a.example"],"X-Tenant":["t2"]}}`},
+		{"https://signer-a.example/sign", `{"properties":{"resource":"table-2"},"headers":{"Host":["a.example"]}}`},
+	} {
+		assert.NotEqual(t, rs1, idOf(ctx, loc, rsProps(tc[0], tc[1], "")))
+	}
 }
 
 // Over-suppression guard: DeleteObjects is modeled with RequireChecksum, so S3

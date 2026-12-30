@@ -33,12 +33,22 @@ import (
 
 func init() {
 	factory := func(ctx context.Context, parsed *url.URL, props map[string]string) (io.IO, error) {
-		bucket, err := createGCSBucket(ctx, parsed, props)
+		target, err := resolveGCSTarget(ctx, props)
+		if err != nil {
+			return nil, err
+		}
+		bucket, storageClient, err := createGCSBucket(ctx, parsed, props, target)
 		if err != nil {
 			return nil, err
 		}
 
-		return blobfs.New(ctx, bucket, blobfs.DefaultObjectLocationExtractor(parsed.Host, schemes.GCS...)), nil
+		return blobfs.NewWithOptions(
+			ctx,
+			bucket,
+			blobfs.DefaultObjectLocationExtractor(parsed.Host, schemes.GCS...),
+			blobfs.WithStorageIdentity(gcsStorageIdentity(parsed.Host, target), nil),
+			blobfs.WithCloser(storageClient),
+		), nil
 	}
 
 	for _, scheme := range schemes.GCS {

@@ -20,6 +20,7 @@ package sql_test
 import (
 	"context"
 	"database/sql"
+	stdio "io"
 	"io/fs"
 	"net/url"
 	"path/filepath"
@@ -31,6 +32,7 @@ import (
 	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
+	"github.com/apache/iceberg-go/table/maintenance"
 	"github.com/apache/iceberg-go/view"
 	"github.com/stretchr/testify/require"
 	"github.com/uptrace/bun/driver/sqliteshim"
@@ -247,4 +249,51 @@ func TestSQLViewCollisionCleanupUsesViewIOProperties(t *testing.T) {
 	require.Len(t, fs.removed, 1)
 	_, err = fs.Open(t.Context(), fs.removed[0])
 	require.Error(t, err)
+}
+
+func TestSQLCatalogOrphanCleanupRejectsDifferentStores(t *testing.T) {
+	ctx, dbPath := t.Context(), filepath.Join(t.TempDir(), "shared.db")
+	const scheme = "sql-orphan-store-id"
+	newCat := func(store *iceio.MemFS) catalog.Catalog {
+		reg := &iceio.Registry{}
+		require.NoError(t, reg.Register(scheme, func(context.Context, *url.URL, map[string]string) (iceio.IO, error) { return store, nil }))
+		cat, err := catalog.Load(ctx, "shared", iceberg.Properties{
+			"type": "sql", "uri": dbPath, "warehouse": scheme + "://bucket/warehouse",
+			sqlcat.DriverKey: sqliteshim.ShimName, sqlcat.DialectKey: string(sqlcat.SQLite),
+		}, catalog.WithIORegistry(reg))
+		require.NoError(t, err)
+		t.Cleanup(func() { require.NoError(t, cat.Close()) })
+
+		return cat
+	}
+
+	storeA, storeB := iceio.NewMemFS(), iceio.NewMemFS()
+	catA, catB := newCat(storeA), newCat(storeB)
+	require.NoError(t, catA.CreateNamespace(ctx, []string{"db"}, nil))
+	ident := table.Identifier{"db", "tbl"}
+	tblA, err := catA.CreateTable(ctx, ident, iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32, Required: true}))
+	require.NoError(t, err)
+
+	// Mirror metadata into storeB so catB loads the identical table metadata and properties.
+	metaFile, err := storeA.Open(ctx, tblA.MetadataLocation())
+	require.NoError(t, err)
+	metaBytes, err := stdio.ReadAll(metaFile)
+	require.NoError(t, err)
+	require.NoError(t, metaFile.Close())
+	require.NoError(t, storeB.WriteFile(ctx, tblA.MetadataLocation(), metaBytes))
+
+	orphanPath := tblA.Location() + "/data/orphan.parquet"
+	require.NoError(t, storeA.WriteFile(ctx, orphanPath, []byte("orphan-a")))
+	require.NoError(t, storeB.WriteFile(ctx, orphanPath, []byte("orphan-b")))
+
+	plan, err := maintenance.PlanOrphanFiles(ctx, tblA, maintenance.WithCleanupFilesOlderThan(0))
+	require.NoError(t, err)
+	require.Equal(t, []string{orphanPath}, plan.Files())
+	tblB, err := catB.LoadTable(ctx, ident)
+	require.NoError(t, err)
+	_, err = maintenance.ExecuteOrphanCleanup(ctx, tblB, plan)
+	require.ErrorIs(t, err, maintenance.ErrStaleOrphanCleanupPlan)
+	f, err := storeB.Open(ctx, orphanPath)
+	require.NoError(t, err)
+	require.NoError(t, f.Close())
 }

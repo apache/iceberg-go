@@ -209,7 +209,7 @@ func TestAzureTokenAuthentication(t *testing.T) {
 					}, nil
 				}),
 			}}
-			bucket, err := createAzureBucketWithOptions(t.Context(), parsed, tt.props, factories, options)
+			bucket, _, err := createAzureBucketWithOptions(t.Context(), parsed, tt.props, factories, options)
 			if tt.wantCreateError != "" {
 				require.ErrorContains(t, err, tt.wantCreateError)
 				assert.NotContains(t, err.Error(), token)
@@ -262,7 +262,7 @@ func TestAzureStorageDomainFromLocation(t *testing.T) {
 					return &http.Response{StatusCode: http.StatusNotFound, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("")), Request: req}, nil
 				}),
 			}}
-			bucket, err := createAzureBucketWithOptions(t.Context(), parsed, props, azureCredentialFactories{}, options)
+			bucket, _, err := createAzureBucketWithOptions(t.Context(), parsed, props, azureCredentialFactories{}, options)
 			require.NoError(t, err)
 			defer bucket.Close()
 			_, _ = bucket.Exists(context.Background(), "file.parquet")
@@ -370,7 +370,7 @@ func TestClearTokenShadowingCredentialsSelectsToken(t *testing.T) {
 				}),
 			}}
 
-			bucket, err := createAzureBucketWithOptions(t.Context(), parsed, props, factories, options)
+			bucket, _, err := createAzureBucketWithOptions(t.Context(), parsed, props, factories, options)
 			require.NoError(t, err)
 			defer bucket.Close()
 			_, err = bucket.Exists(t.Context(), "file.parquet")

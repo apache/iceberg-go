@@ -18,6 +18,7 @@
 package remotesigning
 
 import (
+	"net/http"
 	"testing"
 
 	"github.com/stretchr/testify/require"
@@ -81,5 +82,14 @@ func TestEndpointErrorsDoNotIncludeCredentials(t *testing.T) {
 		_, err := Endpoint(props, "")
 		require.Error(t, err)
 		require.NotContains(t, err.Error(), "secret-token")
+	}
+}
+
+func TestCloneHeadersDeterministicCaseVariants(t *testing.T) {
+	t.Parallel()
+	input := http.Header{"host": {"lower.example"}, "Host": {"Upper.example"}, "X-Empty": nil}
+	want := http.Header{"Host": {"Upper.example", "lower.example"}, "X-Empty": nil}
+	for range 32 {
+		require.Equal(t, want, CloneHeaders(input))
 	}
 }
