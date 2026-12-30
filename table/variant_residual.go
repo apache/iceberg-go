@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"slices"
 	"strconv"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -493,13 +494,15 @@ func appendExtractLiteral(bldr array.Builder, lit iceberg.Literal) error {
 	return nil
 }
 
-// extractResidualFilter appends derived extract columns to each batch, runs base, then strips them.
-func (as *arrowScan) extractResidualFilter(ctx context.Context, cols []iceberg.VariantExtractColumn, base recProcessFn) recProcessFn {
+// extractResidualFilter adds derived extract columns to each batch, runs base, then strips them.
+// The filter expects the extract columns right after the columns of the schema it was bound to,
+// so they are inserted at index pos. A batch can have more columns after those, such as the
+// file path and position of a delete record, and they keep their place after the extract columns.
+func extractResidualFilter(ctx context.Context, cols []iceberg.VariantExtractColumn, pos int, base recProcessFn) recProcessFn {
 	mem := compute.GetAllocator(ctx)
 
 	return func(rec arrow.RecordBatch) (arrow.RecordBatch, error) {
 		origSchema := rec.Schema()
-		origN := int(rec.NumCols())
 
 		derived := make([]arrow.Array, 0, len(cols))
 		fields := make([]arrow.Field, 0, len(cols))
@@ -517,10 +520,11 @@ func (as *arrowScan) extractResidualFilter(ctx context.Context, cols []iceberg.V
 			fields = append(fields, field)
 		}
 
-		augFields := append(append([]arrow.Field{}, origSchema.Fields()...), fields...)
+		origFields, origCols := origSchema.Fields(), rec.Columns()
+		augFields := slices.Concat(origFields[:pos], fields, origFields[pos:])
 		md := origSchema.Metadata()
 		augSchema := arrow.NewSchema(augFields, &md)
-		augRec := array.NewRecordBatch(augSchema, append(rec.Columns(), derived...), rec.NumRows())
+		augRec := array.NewRecordBatch(augSchema, slices.Concat(origCols[:pos], derived, origCols[pos:]), rec.NumRows())
 		rec.Release()
 		for _, a := range derived {
 			a.Release()
@@ -531,7 +535,8 @@ func (as *arrowScan) extractResidualFilter(ctx context.Context, cols []iceberg.V
 			return nil, err
 		}
 
-		out := array.NewRecordBatch(origSchema, filtered.Columns()[:origN], filtered.NumRows())
+		filteredCols := filtered.Columns()
+		out := array.NewRecordBatch(origSchema, slices.Concat(filteredCols[:pos], filteredCols[pos+len(cols):]), filtered.NumRows())
 		filtered.Release()
 
 		return out, nil
