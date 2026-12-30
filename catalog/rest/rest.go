@@ -379,6 +379,7 @@ func (s *sessionTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		r.Header.Set(k, v)
 	}
 
+	replay, _ := r.Context().Value(replayStateKey{}).(*replayState)
 	// A signer only signs requests to the configured catalog origin: a request
 	// to a different origin (e.g. a redirect hop) is left unsigned, so the
 	// signer's Authorization header and any session token never reach an
@@ -390,13 +391,13 @@ func (s *sessionTransport) RoundTrip(r *http.Request) (*http.Response, error) {
 		}
 	}
 
-	redirect, _ := r.Context().Value(redirectResponseKey{}).(*atomic.Bool)
-	if redirect != nil {
-		redirect.Store(false)
+	if replay != nil {
+		replay.redirect.Store(false)
+		replay.dispatched.Store(true)
 	}
 	resp, err := s.RoundTripper.RoundTrip(r)
-	if redirect != nil && err == nil && (resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusPermanentRedirect) {
-		redirect.Store(true)
+	if replay != nil && err == nil && (resp.StatusCode == http.StatusTemporaryRedirect || resp.StatusCode == http.StatusPermanentRedirect) {
+		replay.redirect.Store(true)
 	}
 
 	return resp, err
