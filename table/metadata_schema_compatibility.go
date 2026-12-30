@@ -165,23 +165,21 @@ func checkSchemaCompatibility(sc *iceberg.Schema, formatVersion int) error {
 			})
 		}
 
-		switch field.Type.(type) {
-		case iceberg.GeometryType, *iceberg.GeometryType, iceberg.GeographyType, *iceberg.GeographyType:
-			if field.InitialDefault != nil || field.WriteDefault != nil {
-				problems = append(problems, IncompatibleField{
-					Field:          field,
-					ColName:        colName,
-					InvalidDefault: &InvalidDefault{MustBeNullForType: true},
-				})
-			}
-		default:
-			if (field.InitialDefault != nil || field.WriteDefault != nil) && formatVersion < defaultValuesMinFormatVersion {
-				problems = append(problems, IncompatibleField{
-					Field:          field,
-					ColName:        colName,
-					InvalidDefault: &InvalidDefault{MinFormatVersion: defaultValuesMinFormatVersion},
-				})
-			}
+		if field.InitialDefault == nil && field.WriteDefault == nil {
+			continue
+		}
+		if iceberg.IsGeospatialType(field.Type) {
+			problems = append(problems, IncompatibleField{
+				Field:          field,
+				ColName:        colName,
+				InvalidDefault: &InvalidDefault{MustBeNullForType: true},
+			})
+		} else if formatVersion < defaultValuesMinFormatVersion {
+			problems = append(problems, IncompatibleField{
+				Field:          field,
+				ColName:        colName,
+				InvalidDefault: &InvalidDefault{MinFormatVersion: defaultValuesMinFormatVersion},
+			})
 		}
 	}
 
