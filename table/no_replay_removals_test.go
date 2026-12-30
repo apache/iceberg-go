@@ -852,6 +852,41 @@ func TestMoRWholeFileDropRejectsConcurrentDVOnDroppedFile(t *testing.T) {
 		"the second file keeps exactly one live DV: the peer's")
 }
 
+// Why: #2195 review. A whole-file drop of one file with a DV and one without
+// replays. The DV validator must cover every dropped v3 file, not only those
+// that already had a DV, so a peer's first DV on the no-DV file cannot be left
+// live on a removed file.
+// Condition: file A (ids 1-10) has no DV and file B (ids 100, 101) has a DV;
+// a stale MoR delete drops both files while a peer gives file A its first DV.
+// Assertion: the stale commit fails with ErrConflictingDeleteFiles and
+// ErrTransactionUnusable, nothing is committed, and no live DV references a
+// removed file.
+func TestMoRWholeFileDropMixedDVAndNoDVRejectsConcurrentDV(t *testing.T) {
+	ctx := t.Context()
+	tbl, cat := seedTwoFileTable(t)
+	tbl = mergeOnReadDelete(t, tbl, 101)
+	fileA := dataFilePathFor(t, tbl, 1)
+	fileB := dataFilePathFor(t, tbl, 100)
+
+	staleTxn := tbl.NewTransaction()
+	require.NoError(t, staleTxn.Delete(ctx, iceberg.AlwaysTrue{}, nil))
+	mergeOnReadDelete(t, tbl, 5)
+
+	attemptsBefore := cat.attempts.Load()
+	_, err := staleTxn.Commit(ctx)
+	require.Error(t, err)
+	assert.ErrorIs(t, err, table.ErrConflictingDeleteFiles)
+	assert.ErrorIs(t, err, table.ErrTransactionUnusable)
+	assert.Equal(t, attemptsBefore+1, cat.attempts.Load(), "the replay must stop before the catalog")
+
+	committed := loadNoReplayTable(t, cat)
+	assert.Equal(t, []int64{1, 2, 3, 4, 6, 7, 8, 9, 10, 100}, idsInTable(t, committed))
+	assert.Len(t, deleteEntriesReferencing(t, committed, map[string]struct{}{fileA: {}}), 1,
+		"file A remains live with the peer's DV")
+	assert.Len(t, deleteEntriesReferencing(t, committed, map[string]struct{}{fileB: {}}), 1,
+		"file B remains live with its original DV")
+}
+
 // Why: a delete that drops one file whole and merges a partial delete into
 // another file's existing DV removes a DV whose data file stays live. That
 // removal is still snapshot-relative, so the whole commit must stay
@@ -882,10 +917,9 @@ func TestMoRDeleteMixingWholeFileDropAndPartialMergeStaysNonReplayable(t *testin
 	assert.Equal(t, []int64{1, 2, 3, 4, 5, 6, 8, 9, 10, 50, 100}, idsInTable(t, committed))
 }
 
-// Why: a partial delete gives a file that stays live a new DV, and nothing
-// checks that file for a concurrent DV. When the same delete also drops a file
-// with a DV, that removal keeps the commit non-replayable, which is what stops
-// a replay from leaving two live DVs on the partially deleted file.
+// Why: performMergeOnReadDeletion conservatively leaves any delete that also
+// partially deletes a file non-replayable when it removes a DV, rather than
+// opting into replay alongside whole-file drops.
 // Condition: only the second file carries a DV; a stale MoR delete drops it and
 // gives the first file its first DV (id 3) while a peer gives the first file a
 // DV of its own (id 5).

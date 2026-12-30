@@ -2809,9 +2809,6 @@ func (t *Transaction) AddDataFilesByPath(ctx context.Context, filePaths []string
 // New data from the provided table is written to the table regardless of the filter.
 //
 // On a v3 table, every data file the overwrite removes or rewrites takes its deletion vector with it.
-// A commit that removes a deletion vector is not replayed: if another writer commits first,
-// it fails with ErrCommitFailed instead of refreshing and retrying.
-// Reload the table and run the overwrite again.
 //
 // The batchSize parameter refers to the batch size for reading the input data, not the batch size for writes.
 // The concurrency parameter controls the level of parallelism for manifest processing and file rewriting and
@@ -2880,9 +2877,6 @@ func WithOverwriteCaseInsensitive() OverwriteOption {
 // New data from the provided RecordReader is written to the table regardless of the filter.
 //
 // On a v3 table, every data file the overwrite removes or rewrites takes its deletion vector with it.
-// A commit that removes a deletion vector is not replayed: if another writer commits first,
-// it fails with ErrCommitFailed instead of refreshing and retrying.
-// Reload the table and run the overwrite again.
 //
 // The concurrency parameter controls the level of parallelism for manifest processing and file rewriting and
 // can be overridden using the WithOverwriteConcurrency option.
