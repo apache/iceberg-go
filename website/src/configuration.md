@@ -38,6 +38,9 @@ catalog:
     credential: <client-id>:<client-secret>
     output: text
     aws-profile: ""
+    properties:
+      rest.auth.type: google
+      header.x-goog-user-project: my-project
     rest:
       sigv4-enabled: false
       signing-name: ""
@@ -56,6 +59,7 @@ catalog:
 | `catalog.<name>.aws-profile` | AWS named profile for Glue and DynamoDB catalogs. When unset, the AWS SDK default credential chain is used. |
 | `catalog.<name>.sql-driver` | `database/sql` driver name for the SQL catalog. Maps to the `sql.driver` property. The default CLI binary only compiles in `sqliteshim`; other drivers require a custom build. |
 | `catalog.<name>.sql-dialect` | SQL dialect for the SQL catalog (`postgres`, `mysql`, `sqlite`, `mssql`, `oracle`). Maps to the `sql.dialect` property. The default CLI binary only ships `sqlite` via `sqliteshim`; other dialects need a custom build with their drivers. |
+| `catalog.<name>.properties` | Map of extra catalog properties for REST catalogs, passed through with `rest.WithAdditionalProps`. Use it for settings without a dedicated field, such as `rest.auth.type` (`none`, `basic`, `sigv4`, `google`) or `header.<name>` request headers. The dedicated fields and CLI flags win over the same key here. Setting properties for a non-REST catalog returns an error. |
 | `catalog.<name>.rest.sigv4-enabled` | Enable AWS SigV4 signing for REST. When enabled, requests are signed with the `s3.*` credential properties if set (`s3.access-key-id` / `s3.secret-access-key` / `s3.session-token`), otherwise with the AWS default credential chain. The Java-client names (`rest.access-key-id` / `rest.secret-access-key` / `rest.session-token`) are accepted as aliases, resolved per field with the `s3.*` keys taking precedence. |
 | `catalog.<name>.rest.signing-name` | SigV4 service name. |
 | `catalog.<name>.rest.signing-region` | SigV4 region. |
@@ -603,7 +607,8 @@ Property key constants are in [`table/properties.go`](https://github.com/apache/
 
 | Key | Default | Description |
 |---|---|---|
-| `write.format.default` | `parquet` | File format used when writing data files, equality deletes and v2 position deletes. Only `parquet` can be written; `avro` and `orc` fail with `iceberg.ErrNotImplemented`. Read in `table/writer.go`. |
+| `write.format.default` | `parquet` | File format used when writing data files, and the fallback for delete files when `write.delete.format.default` is unset. Only `parquet` can be written; `avro` and `orc` fail with `iceberg.ErrNotImplemented`, and unknown values also fail. Read in `table/writer.go`. |
+| `write.delete.format.default` | unset, falls back to `write.format.default` | File format used when writing equality deletes and v2 position deletes. Only `parquet` can be written; `avro` and `orc` fail with `iceberg.ErrNotImplemented`; unknown values also fail. v3 deletion vectors are always Puffin. Read in `table/writer.go`. |
 | `write.target-file-size-bytes` | `536870912` (512 MB) | Target size for newly written data files. Read in `table/arrow_utils.go`. |
 | `write.delete.target-file-size-bytes` | `67108864` (64 MB) | Target size for equality-delete and v2 position-delete files where file rolling applies. Read in `table/equality_delete_writer.go` and `table/arrow_utils.go`. |
 

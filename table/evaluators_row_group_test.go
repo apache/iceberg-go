@@ -580,3 +580,41 @@ func TestInclusiveMetricsEvalMillisTimestampNonMicrosTypeOmitsBounds(t *testing.
 		})
 	}
 }
+
+// A decimal bound outside 1 to 16 bytes is not a decimal128, so the row group
+// is kept instead of pruned on a misdecoded bound or failing the scan.
+func TestInclusiveMetricsEvalMalformedDecimalBoundsKeepRowGroup(t *testing.T) {
+	valid := []byte{0x30, 0x39} // 123.45
+	long := bytes.Repeat([]byte{0x01}, 17)
+	tests := []struct {
+		name     string
+		physical parquet.Type
+		typeLen  int
+		min, max []byte
+	}{
+		{"byte array empty", parquet.Types.ByteArray, -1, []byte{}, []byte{}},
+		{"byte array 17 bytes", parquet.Types.ByteArray, -1, long, long},
+		{"byte array valid min with 17 byte max", parquet.Types.ByteArray, -1, valid, long},
+		{"byte array 17 byte min with valid max", parquet.Types.ByteArray, -1, long, valid},
+		{"fixed 17 bytes", parquet.Types.FixedLenByteArray, 17, long, long},
+	}
+
+	ref := iceberg.Reference("decimal")
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			typ := iceberg.MustDecimalTypeOf(38, 2)
+			meta := buildDecimalRowGroupMetadata(t, tt.physical, tt.typeLen, 38, 2, tt.min, tt.max)
+
+			assert.True(t, testDecimalRowGroup(t, meta, typ, iceberg.EqualTo(ref, decimalOf(12345, 2))))
+			assert.True(t, testDecimalRowGroup(t, meta, typ, iceberg.GreaterThan(ref, decimalOf(0, 2))))
+		})
+	}
+
+	t.Run("byte array valid bounds still prune", func(t *testing.T) {
+		typ := iceberg.MustDecimalTypeOf(38, 2)
+		meta := buildDecimalRowGroupMetadata(t, parquet.Types.ByteArray, -1, 38, 2, valid, valid)
+
+		assert.True(t, testDecimalRowGroup(t, meta, typ, iceberg.EqualTo(ref, decimalOf(12345, 2))))
+		assert.False(t, testDecimalRowGroup(t, meta, typ, iceberg.GreaterThan(ref, decimalOf(12345, 2))))
+	})
+}

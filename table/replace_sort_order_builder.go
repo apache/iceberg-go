@@ -90,7 +90,15 @@ func (u *ReplaceSortOrderBuilder) Apply() (SortOrder, error) {
 		return SortOrder{}, fmt.Errorf("%w: sort order replacement builder is nil", ErrInvalidMetadata)
 	}
 
+	if u.txn == nil {
+		return SortOrder{}, fmt.Errorf("%w: transaction is nil", ErrInvalidMetadata)
+	}
+	u.txn.mx.Lock()
 	meta, err := u.txn.txnMeta()
+	if err == nil {
+		meta = meta.clone()
+	}
+	u.txn.mx.Unlock()
 	if err != nil {
 		return SortOrder{}, err
 	}
