@@ -62,7 +62,7 @@ func TestPartitionSpecSourceTransformCompatibility(t *testing.T) {
 		{"identity of struct", iceberg.NewStructType(), iceberg.IdentityTransform{}, "non-primitive source field"},
 		{"void of struct", iceberg.NewStructType(), iceberg.VoidTransform{}, ""},
 		{"unknown transform", iceberg.PrimitiveTypes.String, unknown, ""},
-		{"custom pointer source", &iceberg.StringType{}, pointerSourceTransform{}, ""},
+		{"custom pointer source is stored as a value", &iceberg.StringType{}, pointerSourceTransform{}, "invalid source type string for transform identity"},
 		{"custom value source", iceberg.PrimitiveTypes.String, pointerSourceTransform{}, "invalid source type string for transform identity"},
 	}
 
@@ -183,4 +183,10 @@ func TestPartitionSpecKnownTransformsRejectMultipleSources(t *testing.T) {
 	spec, err := iceberg.NewPartitionSpecOpts(iceberg.AddPartitionFieldBySourceIDs([]int{1, 2}, "partition", unknown, schema, nil))
 	require.NoError(t, err)
 	require.Equal(t, []int{1, 2}, spec.Field(0).SourceIDs)
+}
+
+func TestValidatePartitionTransformSourceTypeKeepsCustomSource(t *testing.T) {
+	require.NoError(t, iceberg.ValidatePartitionTransformSourceType(pointerSourceTransform{}, &iceberg.StringType{}))
+	require.ErrorContains(t, iceberg.ValidatePartitionTransformSourceType(pointerSourceTransform{}, iceberg.StringType{}),
+		"invalid source type string for transform identity")
 }

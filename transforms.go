@@ -210,6 +210,8 @@ func hasPrefixFold(s, prefix string) bool {
 type Transform interface {
 	fmt.Stringer
 	encoding.TextMarshaler
+	// CanTransform reports whether the transform accepts the source type.
+	// Types taken from a schema field arrive by value, e.g. StringType, not *StringType.
 	CanTransform(t Type) bool
 	ResultType(t Type) Type
 	PreservesOrder() bool
@@ -224,7 +226,8 @@ type Transform interface {
 // ValidatePartitionTransformSourceType reports whether a transform accepts
 // the source type used by a partition field. Built-in transforms accept
 // primitive types by value, so pointer forms of those types are normalized.
-// Custom transforms receive the source type unchanged.
+// Custom transforms receive the source type unchanged. A schema stores its
+// primitive types by value, so a custom transform on a schema field receives a value.
 func ValidatePartitionTransformSourceType(transform Transform, sourceType Type) error {
 	if isNilTransform(transform) {
 		return errors.New("partition transform is nil")
