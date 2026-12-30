@@ -297,6 +297,25 @@ func TestDropNamespaceDoesNotRaceWithObjectCreation(t *testing.T) {
 				return cat.CheckTableExists(ctx, ident)
 			},
 		},
+		{
+			name: "register table",
+			create: func(t *testing.T, ctx context.Context, cat *Catalog, ident table.Identifier) error {
+				srcCat := newNamespaceRaceCatalog(t)
+				srcNS := table.Identifier{"race_src_ns"}
+				srcIdent := table.Identifier{"race_src_ns", "src_tbl"}
+				require.NoError(t, srcCat.CreateNamespace(context.Background(), srcNS, nil))
+
+				created, err := srcCat.CreateTable(context.Background(), srcIdent, schema)
+				require.NoError(t, err)
+
+				_, err = cat.RegisterTable(ctx, ident, created.MetadataLocation())
+
+				return err
+			},
+			exists: func(ctx context.Context, cat *Catalog, ident table.Identifier) (bool, error) {
+				return cat.CheckTableExists(ctx, ident)
+			},
+		},
 	}
 
 	dropCtx := context.WithValue(context.Background(), namespaceRaceContextKey{}, dropNamespaceOperation)
