@@ -1282,6 +1282,7 @@ func TestTruncateTransform(t *testing.T) {
 		{10, iceberg.Int32Literal(-10), iceberg.Int32Literal(-10)},
 		{10, iceberg.Int32Literal(-11), iceberg.Int32Literal(-20)},
 		{1, iceberg.Int32Literal(math.MinInt32), iceberg.Int32Literal(math.MinInt32)},
+		{10, iceberg.Int32Literal(math.MinInt32), iceberg.Int32Literal(math.MaxInt32 - 1)},
 		{1 << 30, iceberg.Int32Literal((1 << 30) - 1), iceberg.Int32Literal(0)},
 		{(1 << 30) + 1, iceberg.Int32Literal((1 << 30) - 1), iceberg.Int32Literal(0)},
 		{math.MaxInt32, iceberg.Int32Literal(math.MaxInt32 - 1), iceberg.Int32Literal(0)},
@@ -1377,7 +1378,7 @@ func TestTruncateTransformDecimal(t *testing.T) {
 	})
 }
 
-func TestTruncateTransformProjectStrictNumericBounds(t *testing.T) {
+func TestTruncateTransformProjectNumericBounds(t *testing.T) {
 	tests := []struct {
 		name      string
 		fieldType iceberg.Type
@@ -1403,6 +1404,21 @@ func TestTruncateTransformProjectStrictNumericBounds(t *testing.T) {
 			fieldType: iceberg.PrimitiveTypes.Int64,
 			predicate: iceberg.LessThan(iceberg.Reference("id"), int64(math.MinInt64)),
 		},
+		{
+			name:      "int32 lower bound truncates below minimum",
+			fieldType: iceberg.PrimitiveTypes.Int32,
+			predicate: iceberg.GreaterThanEqual(iceberg.Reference("id"), int32(math.MinInt32+1)),
+		},
+		{
+			name:      "int64 adjusted lower bound truncates below minimum",
+			fieldType: iceberg.PrimitiveTypes.Int64,
+			predicate: iceberg.GreaterThan(iceberg.Reference("id"), int64(math.MinInt64)),
+		},
+		{
+			name:      "int32 upper bound needs two predicates",
+			fieldType: iceberg.PrimitiveTypes.Int32,
+			predicate: iceberg.LessThan(iceberg.Reference("id"), int32(0)),
+		},
 	}
 
 	for _, tt := range tests {
@@ -1415,6 +1431,54 @@ func TestTruncateTransformProjectStrictNumericBounds(t *testing.T) {
 				"id_trunc", bound.(iceberg.BoundPredicate))
 			require.NoError(t, err)
 			assert.Nil(t, projected)
+		})
+	}
+}
+
+func TestTruncateProjectionAlignedWidth(t *testing.T) {
+	schema := iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32})
+	bound, err := iceberg.LessThan(iceberg.Reference("id"), int32(0)).Bind(schema, true)
+	require.NoError(t, err)
+
+	field := iceberg.PartitionField{SourceIDs: []int{1}, Name: "part", Transform: &iceberg.TruncateTransform{Width: 8}}
+	projected, err := field.ProjectInclusive(bound.(iceberg.BoundPredicate))
+	require.NoError(t, err)
+	assert.Equal(t, iceberg.LessThanEqual(iceberg.Reference("part"), int32(-8)), projected)
+
+	field.SourceIDs = []int{2}
+	projected, err = field.ProjectInclusive(bound.(iceberg.BoundPredicate))
+	require.NoError(t, err)
+	assert.Nil(t, projected)
+}
+
+func TestTruncateProjectionWrappedMinimum(t *testing.T) {
+	id, part := iceberg.Reference("id"), iceberg.Reference("part")
+	field := iceberg.PartitionField{SourceIDs: []int{1}, Name: "part", Transform: &iceberg.TruncateTransform{Width: 10}}
+	wrapped32 := iceberg.EqualTo(part, int32(math.MaxInt32-1))
+	wrapped64 := iceberg.EqualTo(part, int64(math.MaxInt64-1))
+
+	tests := []struct {
+		fieldType iceberg.Type
+		predicate iceberg.UnboundPredicate
+		expected  iceberg.BooleanExpression
+	}{
+		{iceberg.PrimitiveTypes.Int32, iceberg.LessThan(id, int32(0)), iceberg.NewOr(iceberg.LessThanEqual(part, int32(-10)), wrapped32)},
+		{iceberg.PrimitiveTypes.Int32, iceberg.LessThanEqual(id, int32(math.MinInt32)), wrapped32},
+		{iceberg.PrimitiveTypes.Int32, iceberg.GreaterThanEqual(id, int32(math.MinInt32)), nil},
+		{iceberg.PrimitiveTypes.Int64, iceberg.LessThan(id, int64(0)), iceberg.NewOr(iceberg.LessThanEqual(part, int64(-10)), wrapped64)},
+		{iceberg.PrimitiveTypes.Int64, iceberg.LessThanEqual(id, int64(math.MinInt64)), wrapped64},
+		{iceberg.PrimitiveTypes.Int64, iceberg.GreaterThanEqual(id, int64(math.MinInt64)), nil},
+	}
+
+	for _, tt := range tests {
+		t.Run(fmt.Sprintf("%s/%s", tt.fieldType, tt.predicate), func(t *testing.T) {
+			schema := iceberg.NewSchema(1, iceberg.NestedField{ID: 1, Name: "id", Type: tt.fieldType})
+			bound, err := tt.predicate.Bind(schema, true)
+			require.NoError(t, err)
+
+			projected, err := field.ProjectInclusive(bound.(iceberg.BoundPredicate))
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, projected)
 		})
 	}
 }

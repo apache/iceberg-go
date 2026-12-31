@@ -162,12 +162,6 @@ func (b *partitionResidualBuilder) VisitBound(pred iceberg.BoundPredicate) *part
 
 	projections := make([]partitionResidualProjection, 0, len(parts))
 	for _, part := range parts {
-		if part.HasMultipleSourcesForBuiltInTransform() {
-			// Do not simplify a row predicate from a historical field whose
-			// built-in transform has an unsupported number of sources.
-			continue
-		}
-
 		projection, err := newPartitionResidualProjection(
 			b.partitionSchema, part, pred, b.caseSensitive)
 		if err != nil {
@@ -232,7 +226,7 @@ func bindPartitionProjection(
 	pred iceberg.BoundPredicate,
 	caseSensitive bool,
 ) (func(_ iceberg.StructLike) (bool, error), error) {
-	projected, err := part.Transform.Project(part.Name, pred)
+	projected, err := part.ProjectInclusive(pred)
 	if err != nil || projected == nil {
 		return nil, err
 	}

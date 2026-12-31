@@ -957,6 +957,15 @@ func (TruncateTransform) ToHumanString(_ Type, val any) string {
 }
 
 func (t TruncateTransform) Project(name string, pred BoundPredicate) (UnboundPredicate, error) {
+	expr, err := t.projectInclusive(name, pred)
+	// Transform.Project can only return one predicate. Leave pruning to
+	// PartitionField.ProjectInclusive when the wrapped partition needs an OR.
+	projected, _ := expr.(UnboundPredicate)
+
+	return projected, err
+}
+
+func (t TruncateTransform) projectInclusive(name string, pred BoundPredicate) (BooleanExpression, error) {
 	if err := t.validateWidth(); err != nil {
 		return nil, err
 	}
@@ -1013,9 +1022,9 @@ func (t TruncateTransform) Project(name string, pred BoundPredicate) (UnboundPre
 
 		switch fieldType.(type) {
 		case Int32Type:
-			return truncateNumber(name, p, wrapTransformFn[int32](transformer))
+			return truncateInteger(name, p, transformer, int32(math.MinInt32))
 		case Int64Type:
-			return truncateNumber(name, p, wrapTransformFn[int64](transformer))
+			return truncateInteger(name, p, transformer, int64(math.MinInt64))
 		case DecimalType:
 			return truncateNumber(name, p, wrapTransformFn[Decimal](transformer))
 		case StringType:
@@ -1584,10 +1593,10 @@ func wrapTransformFn[T LiteralType](fn func(any) any) func(any) Optional[T] {
 	}
 }
 
-func truncateNumber[T LiteralType](name string, pred BoundLiteralPredicate, fn func(any) Optional[T]) (UnboundPredicate, error) {
+func inclusiveNumericBoundary(pred BoundLiteralPredicate) (Operation, Literal, error) {
 	boundary, ok := pred.Literal().(NumericLiteral)
 	if !ok {
-		return nil, fmt.Errorf("%w: expected numeric literal, got %s",
+		return 0, nil, fmt.Errorf("%w: expected numeric literal, got %s",
 			ErrInvalidArgument, pred.Literal().Type())
 	}
 
@@ -1595,31 +1604,62 @@ func truncateNumber[T LiteralType](name string, pred BoundLiteralPredicate, fn f
 	case OpLT:
 		adjusted := boundary.Decrement()
 		if _, ok := adjusted.(BelowMinLiteral); ok {
-			return nil, nil
+			return 0, nil, nil
 		}
 
-		return LiteralPredicate(OpLTEQ, Reference(name),
-			transformLiteral(fn, adjusted)), nil
-	case OpLTEQ:
-		return LiteralPredicate(OpLTEQ, Reference(name),
-			transformLiteral(fn, boundary)), nil
+		return OpLTEQ, adjusted, nil
 	case OpGT:
 		adjusted := boundary.Increment()
 		if _, ok := adjusted.(AboveMaxLiteral); ok {
+			return 0, nil, nil
+		}
+
+		return OpGTEQ, adjusted, nil
+	case OpLTEQ, OpGTEQ, OpEQ:
+		return pred.Op(), boundary, nil
+	}
+
+	return 0, nil, nil
+}
+
+func truncateNumber[T LiteralType](name string, pred BoundLiteralPredicate, fn func(any) Optional[T]) (UnboundPredicate, error) {
+	op, boundary, err := inclusiveNumericBoundary(pred)
+	if err != nil || boundary == nil {
+		return nil, err
+	}
+
+	return LiteralPredicate(op, Reference(name), transformLiteral(fn, boundary)), nil
+}
+
+func truncateInteger[T int32 | int64](name string, pred BoundLiteralPredicate, fn func(any) any, minimum T) (BooleanExpression, error) {
+	op, boundary, err := inclusiveNumericBoundary(pred)
+	if err != nil || boundary == nil {
+		return nil, err
+	}
+
+	ref := Reference(name)
+	value := boundary.Any().(T)
+	truncated := fn(value).(T)
+	// Only the first partition can wrap. A lower bound in it can match
+	// every partition. An upper bound in it can match only this one.
+	if truncated > value {
+		if op == OpGTEQ {
 			return nil, nil
 		}
 
-		return LiteralPredicate(OpGTEQ, Reference(name),
-			transformLiteral(fn, adjusted)), nil
-	case OpGTEQ:
-		return LiteralPredicate(OpGTEQ, Reference(name),
-			transformLiteral(fn, boundary)), nil
-	case OpEQ:
-		return LiteralPredicate(OpEQ, Reference(name),
-			transformLiteral(fn, boundary)), nil
+		return EqualTo(ref, truncated), nil
 	}
 
-	return nil, nil
+	projected := LiteralPredicate(op, ref, NewLiteral(truncated))
+	if op == OpLTEQ {
+		// An ordinary upper bound also includes the first partition, even
+		// when its stored value wrapped past the projected upper bound.
+		if first := fn(minimum).(T); first > truncated {
+			return NewOr(projected, EqualTo(ref, first)), nil
+		}
+	}
+
+	return projected, nil
 }
 
 func truncateArray[T LiteralType](name string, pred BoundLiteralPredicate, fn func(any) Optional[T]) (UnboundPredicate, error) {

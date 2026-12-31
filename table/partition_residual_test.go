@@ -21,6 +21,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"math"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow/decimal128"
@@ -417,7 +418,7 @@ func TestPartitionResidualEvaluatorPreservesRowsAtTransformBoundaries(t *testing
 	)
 	ref := iceberg.Reference("id")
 	filters := []iceberg.BooleanExpression{iceberg.IsNull(ref), iceberg.NotNull(ref)}
-	for _, boundary := range []int32{-10, -1, 0, 1, 10} {
+	for _, boundary := range []int32{math.MinInt32, math.MinInt32 + 1, math.MinInt32 + 8, -10, -1, 0, 1, 10} {
 		for _, op := range []iceberg.Operation{
 			iceberg.OpEQ, iceberg.OpNEQ, iceberg.OpLT,
 			iceberg.OpLTEQ, iceberg.OpGT, iceberg.OpGTEQ,
@@ -428,9 +429,11 @@ func TestPartitionResidualEvaluatorPreservesRowsAtTransformBoundaries(t *testing
 	filters = append(filters,
 		iceberg.IsIn(ref, int32(-10), int32(0), int32(10)),
 		iceberg.NotIn(ref, int32(-10), int32(0), int32(10)),
+		iceberg.NewOr(iceberg.LessThan(ref, int32(math.MinInt32+1)), iceberg.EqualTo(ref, int32(10))),
 	)
 	values := []any{
-		nil, int32(-21), int32(-20), int32(-11), int32(-10), int32(-1),
+		nil, int32(math.MinInt32), int32(math.MinInt32 + 7), int32(math.MinInt32 + 8),
+		int32(-21), int32(-20), int32(-11), int32(-10), int32(-1),
 		int32(0), int32(1), int32(9), int32(10), int32(11), int32(20), int32(21),
 	}
 	for _, transform := range []iceberg.Transform{

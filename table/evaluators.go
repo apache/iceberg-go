@@ -807,13 +807,6 @@ func (p *inclusiveProjection) VisitBound(pred iceberg.BoundPredicate) iceberg.Bo
 
 	var result iceberg.BooleanExpression = iceberg.AlwaysTrue{}
 	for _, part := range parts {
-		if part.HasMultipleSourcesForBuiltInTransform() {
-			// Historical malformed fields remain readable, but their unary
-			// transform semantics are unknown. Do not let them prune manifests or
-			// files based on a projection that assumes only the first source.
-			continue
-		}
-
 		// consider (d = 2019-01-01) with bucket(7, d) and bucket(5, d)
 		// projections: b1 = bucket(7, '2019-01-01') = 5, b2 = bucket(5, '2019-01-01') = 0
 		// any value where b1 != 5 or any value where b2 != 0 cannot be the '2019-01-01'
@@ -821,7 +814,7 @@ func (p *inclusiveProjection) VisitBound(pred iceberg.BoundPredicate) iceberg.Bo
 		// similarly, if partitioning by day(ts) and hour(ts), the more restrictive
 		// projection should be used. ts = 2019-01-01T01:00:00 produces day=2019-01-01 and
 		// hour=2019-01-01-01. the value will be in 2019-01-01-01 and not in 2019-01-01-02.
-		inclProjection, err := part.Transform.Project(part.Name, pred)
+		inclProjection, err := part.ProjectInclusive(pred)
 		if err != nil {
 			panic(err)
 		}
