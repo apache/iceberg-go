@@ -42,6 +42,18 @@ const (
 		"encrypted-key-metadata": "aWNlYmVyZwo=", "encrypted-by-id": "key-1",
 		"constraint-statuses": {"validated": [1], "valid": [2, 3], "invalid": [], "unvalidated": [4]}
 	}`
+	// Iceberg Java writes no root-size-in-bytes.
+	v4SnapshotFromJava = `{
+		"sequence-number": 2, "snapshot-id": 2, "parent-snapshot-id": 1, "timestamp-ms": 1602638573590,
+		"summary": {"operation": "append"}, "root-manifest": "s3://bucket/root-2.parquet",
+		"schema-id": 0, "first-row-id": 10, "added-rows": 5
+	}`
+	// The table-metadata example in the spec has this shape.
+	v4SnapshotWithManifestList = `{
+		"snapshot-id": 3, "sequence-number": 1, "timestamp-ms": 1602638573000,
+		"manifest-list": "s3://bucket/snap-3.avro", "summary": {"operation": "append"}, "schema-id": 0,
+		"constraint-statuses": {"validated": [1], "unvalidated": [2]}
+	}`
 	v3SnapshotInV4Table = `{
 		"snapshot-id": 1, "sequence-number": 1, "timestamp-ms": 1602638573000,
 		"manifest-list": "s3://bucket/snap-1.avro", "summary": {"operation": "append"},
@@ -85,6 +97,8 @@ func TestV4SnapshotJSONRoundTrip(t *testing.T) {
 	for name, data := range map[string]string{
 		"required fields": v4SnapshotRequired,
 		"all fields":      v4SnapshotAllFields,
+		"written by Java": v4SnapshotFromJava,
+		"manifest list":   v4SnapshotWithManifestList,
 	} {
 		t.Run(name, func(t *testing.T) {
 			var snapshot Snapshot
@@ -107,8 +121,8 @@ func TestV4SnapshotRejected(t *testing.T) {
 		{"manifest list instead of root", map[string]string{"root-manifest": "", "manifest-list": `"s3://a/l.avro"`}, "no root-manifest"},
 		{"root and manifest list", map[string]string{"manifest-list": `"s3://a/l.avro"`}, "both root-manifest and"},
 		{"root and embedded manifests", map[string]string{"manifests": `[]`}, "both root-manifest and"},
-		{"no root size", map[string]string{"root-size-in-bytes": ""}, "root-size-in-bytes"},
 		{"zero root size", map[string]string{"root-size-in-bytes": "0"}, "root-size-in-bytes"},
+		{"negative root size", map[string]string{"root-size-in-bytes": "-1"}, "root-size-in-bytes"},
 		{"no sequence number", map[string]string{"sequence-number": ""}, "sequence-number"},
 		{"no summary", map[string]string{"summary": ""}, "summary"},
 		{"null summary", map[string]string{"summary": "null"}, "summary"},
@@ -131,12 +145,11 @@ func TestV4SnapshotRejected(t *testing.T) {
 		})
 	}
 
-	t.Run("each v4 field needs a root manifest", func(t *testing.T) {
+	t.Run("each root manifest field needs a root manifest", func(t *testing.T) {
 		for field, value := range map[string]string{
 			"root-size-in-bytes":     "1",
 			"encrypted-key-metadata": `"a2V5"`,
 			"encrypted-by-id":        `"k"`,
-			"constraint-statuses":    `{}`,
 		} {
 			var snapshot Snapshot
 			err := json.Unmarshal([]byte(editSnapshotJSON(t, v3SnapshotInV4Table, map[string]string{field: value})), &snapshot)
@@ -146,9 +159,10 @@ func TestV4SnapshotRejected(t *testing.T) {
 	})
 }
 
-func TestV4MetadataKeepsOlderSnapshots(t *testing.T) {
+func TestV4MetadataKeepsSnapshots(t *testing.T) {
 	embedded := `{"snapshot-id": 5, "timestamp-ms": 1602638572000, "manifests": ["s3://bucket/m.avro"]}`
-	data := v4TableMetadata(4, embedded, v3SnapshotInV4Table, v4SnapshotAllFields)
+	data := v4TableMetadata(4, embedded, v3SnapshotInV4Table, v4SnapshotWithManifestList, v4SnapshotAllFields,
+		editSnapshotJSON(t, v4SnapshotFromJava, map[string]string{"snapshot-id": "4"}))
 
 	for name, parse := range snapshotMetadataParsers {
 		t.Run(name, func(t *testing.T) {
@@ -175,34 +189,39 @@ func TestV4MetadataRejectsNegativeFirstRowIDOfOlderSnapshot(t *testing.T) {
 }
 
 func TestV4SnapshotRejectedBeforeV4(t *testing.T) {
-	var snapshot Snapshot
-	require.NoError(t, json.Unmarshal([]byte(v4SnapshotRequired), &snapshot))
+	for shape, snapshotJSON := range map[string]string{
+		"root manifest": v4SnapshotRequired,
+		"manifest list": editSnapshotJSON(t, v4SnapshotWithManifestList, map[string]string{"snapshot-id": "2"}),
+	} {
+		var snapshot Snapshot
+		require.NoError(t, json.Unmarshal([]byte(snapshotJSON), &snapshot))
 
-	for version, base := range map[int]string{1: ExampleTableMetadataV1, 2: ExampleTableMetadataV2, 3: ExampleTableMetadataV3} {
-		var fields map[string]json.RawMessage
-		require.NoError(t, json.Unmarshal([]byte(base), &fields))
-		fields["snapshots"] = json.RawMessage("[" + v4SnapshotRequired + "]")
-		fields["refs"] = json.RawMessage("{}")
-		fields["current-snapshot-id"] = json.RawMessage("-1")
-		delete(fields, "snapshot-log")
-		data, err := json.Marshal(fields)
-		require.NoError(t, err)
+		for version, base := range map[int]string{1: ExampleTableMetadataV1, 2: ExampleTableMetadataV2, 3: ExampleTableMetadataV3} {
+			var fields map[string]json.RawMessage
+			require.NoError(t, json.Unmarshal([]byte(base), &fields))
+			fields["snapshots"] = json.RawMessage("[" + snapshotJSON + "]")
+			fields["refs"] = json.RawMessage("{}")
+			fields["current-snapshot-id"] = json.RawMessage("-1")
+			delete(fields, "snapshot-log")
+			data, err := json.Marshal(fields)
+			require.NoError(t, err)
 
-		want := fmt.Sprintf("snapshot 2 has v4 fields in a format version %d table", version)
-		for name, parse := range snapshotMetadataParsers {
-			t.Run(fmt.Sprintf("v%d %s", version, name), func(t *testing.T) {
-				_, err := parse(data)
+			want := fmt.Sprintf("snapshot 2 has v4 fields in a format version %d table", version)
+			for name, parse := range snapshotMetadataParsers {
+				t.Run(fmt.Sprintf("%s v%d %s", shape, version, name), func(t *testing.T) {
+					_, err := parse(data)
+					require.ErrorIs(t, err, ErrInvalidMetadata)
+					require.ErrorContains(t, err, want)
+				})
+			}
+			t.Run(fmt.Sprintf("%s v%d add snapshot", shape, version), func(t *testing.T) {
+				builder := builderWithoutChanges(version)
+				err := builder.AddSnapshot(&snapshot)
 				require.ErrorIs(t, err, ErrInvalidMetadata)
 				require.ErrorContains(t, err, want)
+				require.Empty(t, builder.snapshotList)
 			})
 		}
-		t.Run(fmt.Sprintf("v%d add snapshot", version), func(t *testing.T) {
-			builder := builderWithoutChanges(version)
-			err := builder.AddSnapshot(&snapshot)
-			require.ErrorIs(t, err, ErrInvalidMetadata)
-			require.ErrorContains(t, err, want)
-			require.Empty(t, builder.snapshotList)
-		})
 	}
 }
 
@@ -241,16 +260,22 @@ func TestV4SnapshotEqualsAndClone(t *testing.T) {
 func TestV4SnapshotManifestsNotImplemented(t *testing.T) {
 	data := strings.Replace(string(v4TableMetadata(4, v3SnapshotInV4Table, v4SnapshotRequired)),
 		`"current-snapshot-id": null`, `"current-snapshot-id": 2`, 1)
-	meta, err := ParseMetadataString(data)
-	require.NoError(t, err)
 
-	snapshot := meta.CurrentSnapshot()
-	require.NotNil(t, snapshot)
-	assert.Contains(t, snapshot.String(), "root_manifest=metadata/root-2.parquet")
-	_, err = snapshot.Manifests(t.Context(), iceio.NewMemFS())
-	require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+	// The deferred parser decodes the current snapshot eagerly.
+	for name, parse := range snapshotMetadataParsers {
+		t.Run(name, func(t *testing.T) {
+			meta, err := parse([]byte(data))
+			require.NoError(t, err)
 
-	tbl := New(Identifier{"db", "v4"}, meta, "", testFSF(iceio.NewMemFS()), nil)
-	_, err = tbl.Scan().PlanFiles(t.Context())
-	require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+			snapshot := meta.CurrentSnapshot()
+			require.NotNil(t, snapshot)
+			assert.Contains(t, snapshot.String(), "root_manifest=metadata/root-2.parquet")
+			_, err = snapshot.Manifests(t.Context(), iceio.NewMemFS())
+			require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+
+			tbl := New(Identifier{"db", "v4"}, meta, "", testFSF(iceio.NewMemFS()), nil)
+			_, err = tbl.Scan().PlanFiles(t.Context())
+			require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+		})
+	}
 }

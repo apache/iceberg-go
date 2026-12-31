@@ -2542,18 +2542,7 @@ func (c *commonMetadata) PreviousFiles() iter.Seq[MetadataLogEntry] {
 	return slices.Values(c.MetadataLog)
 }
 
-func stringPointerEqual(left, right *string) bool {
-	if left == right {
-		return true
-	}
-	if left == nil || right == nil {
-		return false
-	}
-
-	return *left == *right
-}
-
-func int64PointerEqual(left, right *int64) bool {
+func pointerEqual[T comparable](left, right *T) bool {
 	if left == nil || right == nil {
 		return left == right
 	}
@@ -2574,7 +2563,7 @@ func statisticsFileEqual(left, right StatisticsFile) bool {
 		left.StatisticsPath == right.StatisticsPath &&
 		left.FileSizeInBytes == right.FileSizeInBytes &&
 		left.FileFooterSizeInBytes == right.FileFooterSizeInBytes &&
-		stringPointerEqual(left.KeyMetadata, right.KeyMetadata) &&
+		pointerEqual(left.KeyMetadata, right.KeyMetadata) &&
 		slices.EqualFunc(left.BlobMetadata, right.BlobMetadata, blobMetadataEqual)
 }
 

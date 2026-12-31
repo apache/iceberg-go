@@ -301,7 +301,6 @@ type Snapshot struct {
 	KeyID             *string  `json:"key-id,omitempty"`       // V3: Manifest list encryption key ID
 
 	// v4 stays unexported until v1, because the v4 spec can still change.
-	// UnmarshalJSON and MarshalJSON read and write it.
 	v4 snapshotV4Fields
 }
 
@@ -319,8 +318,7 @@ type snapshotV4Fields struct {
 }
 
 // constraintStatuses lists, for each status, the IDs of the constraints that
-// have it for a snapshot. A constraint in none of the lists is unvalidated, and
-// an ID that is not one of the table's constraints must be ignored.
+// have it for a snapshot. A constraint in none of the lists is unvalidated.
 type constraintStatuses struct {
 	Validated   []int `json:"validated,omitzero"`
 	Valid       []int `json:"valid,omitzero"`
@@ -370,8 +368,8 @@ func (s *Snapshot) checkManifestSource() error {
 		switch {
 		case !hasOlderSource:
 			return invalid("requires manifest-list or manifests")
-		case s.hasV4Fields():
-			return invalid("has v4 fields but no root-manifest")
+		case s.hasRootManifestFields():
+			return invalid("has root manifest fields but no root-manifest")
 		}
 
 		return nil
@@ -380,8 +378,9 @@ func (s *Snapshot) checkManifestSource() error {
 	switch {
 	case hasOlderSource:
 		return invalid("has both root-manifest and manifest-list or manifests")
-	case s.v4.RootSizeInBytes == nil || *s.v4.RootSizeInBytes <= 0:
-		return invalid("with root-manifest requires a positive root-size-in-bytes")
+	// The spec requires root-size-in-bytes, but Iceberg Java does not write it.
+	case s.v4.RootSizeInBytes != nil && *s.v4.RootSizeInBytes <= 0:
+		return invalid("has a root-size-in-bytes that is not positive")
 	case s.SequenceNumber <= 0:
 		return invalid("with root-manifest requires a positive sequence-number")
 	case s.Summary == nil:
@@ -397,9 +396,15 @@ func (s *Snapshot) checkManifestSource() error {
 	return nil
 }
 
-func (s *Snapshot) hasV4Fields() bool {
+// hasRootManifestFields reports whether any v4 field that describes the root
+// manifest is set. constraint-statuses is not one: it may accompany a manifest-list.
+func (s *Snapshot) hasRootManifestFields() bool {
 	return s.v4.RootManifest != "" || s.v4.RootSizeInBytes != nil || s.v4.EncryptedKeyMetadata != nil ||
-		s.v4.EncryptedByID != nil || s.v4.ConstraintStatuses != nil
+		s.v4.EncryptedByID != nil
+}
+
+func (s *Snapshot) hasV4Fields() bool {
+	return s.hasRootManifestFields() || s.v4.ConstraintStatuses != nil
 }
 
 // checkNoV4Fields rejects v4 snapshot fields in a table before v4.
@@ -550,9 +555,9 @@ func (s Snapshot) Equals(other Snapshot) bool {
 		s.ManifestList == other.ManifestList &&
 		manifestLocationsEqual &&
 		s.v4.RootManifest == other.v4.RootManifest &&
-		int64PointerEqual(s.v4.RootSizeInBytes, other.v4.RootSizeInBytes) &&
-		stringPointerEqual(s.v4.EncryptedKeyMetadata, other.v4.EncryptedKeyMetadata) &&
-		stringPointerEqual(s.v4.EncryptedByID, other.v4.EncryptedByID) &&
+		pointerEqual(s.v4.RootSizeInBytes, other.v4.RootSizeInBytes) &&
+		pointerEqual(s.v4.EncryptedKeyMetadata, other.v4.EncryptedKeyMetadata) &&
+		pointerEqual(s.v4.EncryptedByID, other.v4.EncryptedByID) &&
 		s.v4.ConstraintStatuses.equals(other.v4.ConstraintStatuses) &&
 		s.Summary.Equals(other.Summary)
 }
