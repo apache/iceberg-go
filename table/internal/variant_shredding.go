@@ -384,7 +384,7 @@ func primitiveArrowType(t variant.Type, info *fieldInfo) arrow.DataType {
 
 func decimalArrowType(info *fieldInfo) arrow.DataType {
 	// Always Decimal128: arrow-go's pqarrow maps it to INT32/INT64/FLBA by
-	// precision and cannot serialize Decimal32/Decimal64.
+	// precision, and shredded variant fields stay on Decimal128.
 	intDigits := max(info.maxDecimalIntDigits, 0)
 	prec := max(min(intDigits+info.maxDecimalScale, 38), 1)
 	scale := info.maxDecimalScale

@@ -52,7 +52,7 @@ func TestCanShredVariant(t *testing.T) {
 
 	bad := []arrow.DataType{
 		&arrow.FixedSizeBinaryType{ByteWidth: 16},    // panics NewVariantBuilder
-		&arrow.Decimal32Type{Precision: 5, Scale: 2}, // pqarrow cannot write it
+		&arrow.Decimal32Type{Precision: 5, Scale: 2}, // shredded variant writer expects Decimal128
 		&arrow.Decimal64Type{Precision: 14, Scale: 4},
 		arrow.PrimitiveTypes.Uint64,
 		arrow.FixedWidthTypes.Float16,
