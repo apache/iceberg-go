@@ -27,8 +27,10 @@ import (
 	"iter"
 	"maps"
 	"math"
+	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/apache/iceberg-go"
@@ -2314,6 +2316,10 @@ func ParseMetadataBytesDeferredSnapshots(b []byte) (Metadata, error) {
 	return parseNormalizedMetadataBytesDeferredSnapshots(normalized, formatVersion)
 }
 
+// Iceberg defines absolute paths by their URI scheme. Object keys may contain
+// literal characters such as '%' that are not URL escapes.
+var locationScheme = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.\-]*:`)
+
 // preflightMetadataBytes keeps the raw top-level object for normalization and
 // format selection so eager and deferred parsing share one document scan.
 func preflightMetadataBytes(b []byte) (map[string]json.RawMessage, int, error) {
@@ -2326,6 +2332,22 @@ func preflightMetadataBytes(b []byte) (map[string]json.RawMessage, int, error) {
 	if rawVersion, ok := metadata["format-version"]; ok {
 		if err := json.Unmarshal(rawVersion, &formatVersion); err != nil {
 			return nil, 0, fmt.Errorf("%w: %w", ErrInvalidMetadata, err)
+		}
+	}
+
+	if formatVersion == 4 {
+		for key, raw := range metadata {
+			if !strings.EqualFold(key, "location") {
+				continue
+			}
+			// A decoded string cannot distinguish an omitted location from "".
+			var location *string
+			if err := json.Unmarshal(raw, &location); err != nil {
+				return nil, 0, fmt.Errorf("%w: location: %w", ErrInvalidMetadata, err)
+			}
+			if location != nil && !locationScheme.MatchString(*location) {
+				return nil, 0, fmt.Errorf("%w: location must be absolute: %q", ErrInvalidMetadata, *location)
+			}
 		}
 	}
 
@@ -2507,13 +2529,12 @@ func requireLastUpdatedMS(fields map[string]json.RawMessage) error {
 
 // checkRequiredFields validates fields required when reading persisted table
 // metadata. Keep this at the JSON boundary: catalog create-via-commit paths use
-// builders with an empty staging location. Location becomes optional in format
-// v4, so the location check must be version-gated when v4 support is added.
+// builders with an empty staging location.
 func (c *commonMetadata) checkRequiredFields() error {
 	if c.UUID == (uuid.UUID{}) && c.FormatVersion > 1 {
 		return fmt.Errorf("%w: table-uuid is required for format version %d", ErrInvalidMetadata, c.FormatVersion)
 	}
-	if c.Loc == "" {
+	if c.FormatVersion < 4 && c.Loc == "" {
 		return fmt.Errorf("%w: location is required", ErrInvalidMetadata)
 	}
 
@@ -3856,9 +3877,6 @@ func (m *metadataV4) finishUnmarshal() error {
 	}
 
 	m.preValidate()
-	if m.Loc == "" {
-		return fmt.Errorf("%w: reading format version 4 tables without a location", iceberg.ErrNotImplemented)
-	}
 	if err := m.checkRequiredFields(); err != nil {
 		return err
 	}
@@ -3866,7 +3884,7 @@ func (m *metadataV4) finishUnmarshal() error {
 	return m.validate()
 }
 
-// MarshalJSON emits current-snapshot-id as null when unset, as v3 does.
+// MarshalJSON omits an unset location and emits an unset current-snapshot-id as null.
 func (m metadataV4) MarshalJSON() ([]byte, error) {
 	snapshots, err := m.snapshotsForMarshal()
 	if err != nil {
@@ -3877,10 +3895,12 @@ func (m metadataV4) MarshalJSON() ([]byte, error) {
 
 	return json.Marshal(&struct {
 		*Alias
+		Loc               string     `json:"location,omitempty"`
 		CurrentSnapshotID *int64     `json:"current-snapshot-id"`
 		SnapshotList      []Snapshot `json:"snapshots,omitempty"`
 	}{
 		Alias:             (*Alias)(&m),
+		Loc:               m.Loc,
 		CurrentSnapshotID: m.CurrentSnapshotID,
 		SnapshotList:      snapshots,
 	})

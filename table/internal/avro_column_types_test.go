@@ -296,11 +296,9 @@ func TestAvroRejectsUnsupportedColumnSchemas(t *testing.T) {
 			"uuid on fixed(8)", field(`{"type":"fixed","name":"u","size":8,"logicalType":"uuid"}`),
 			iceberg.ErrInvalidSchema, "Avro UUID must use fixed(16)",
 		},
-		// No sentinel is checked here: the reader returns ErrNotImplemented,
-		// while the spec caps decimal precision at 38.
 		{
 			"decimal wider than 38 digits", field(`{"type":"bytes","logicalType":"decimal","precision":39,"scale":2}`),
-			nil, "invalid or unsupported Avro decimal(39,2)",
+			iceberg.ErrInvalidSchema, "invalid Avro decimal(39,2)",
 		},
 		{
 			"adjust-to-utc is not a boolean", field(`{"type":"long","logicalType":"timestamp-micros","adjust-to-utc":"yes"}`),
@@ -337,9 +335,7 @@ func TestAvroRejectsUnsupportedColumnSchemas(t *testing.T) {
 			require.NoError(t, err)
 
 			_, err = src.GetReader(context.Background())
-			if tt.wantErr != nil {
-				require.ErrorIs(t, err, tt.wantErr)
-			}
+			require.ErrorIs(t, err, tt.wantErr)
 			require.ErrorContains(t, err, tt.wantText)
 		})
 	}

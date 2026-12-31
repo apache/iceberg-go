@@ -971,12 +971,6 @@ func (t *scanTranslator) VisitBound(pred BoundPredicate) BooleanExpression {
 			if field.InitialDefault == nil || len(pred.Ref().PosPath()) > 1 {
 				return nullColumnResult(pred.Op())
 			}
-			// The spec requires geo defaults to be null, but fail open for metadata
-			// written by non-conforming V3 writers rather than aborting the scan.
-			switch field.Type.(type) {
-			case GeometryType, GeographyType:
-				return AlwaysTrue{}
-			}
 
 			withContext := func(err error) error {
 				return fmt.Errorf("initial-default for column %q (id %d): %w",

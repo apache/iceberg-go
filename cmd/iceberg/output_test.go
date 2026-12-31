@@ -216,6 +216,29 @@ read.split.target.size │ 134217728
 	}
 }
 
+func Test_textOutput_DescribePropertiesSortsByKey(t *testing.T) {
+	var buf bytes.Buffer
+	pterm.SetDefaultOutput(&buf)
+	pterm.DisableColor()
+
+	keys := []string{"a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l"}
+	props := make(iceberg.Properties, len(keys))
+	for _, k := range keys {
+		props["key-"+k] = "value-" + k
+	}
+
+	textOutput{}.DescribeProperties(props)
+
+	var got []string
+	for field := range strings.FieldsSeq(buf.String()) {
+		if key, ok := strings.CutPrefix(field, "key-"); ok {
+			got = append(got, key)
+		}
+	}
+
+	assert.Equal(t, keys, got)
+}
+
 func Test_jsonOutput_DescribeTable(t *testing.T) {
 	type args struct {
 		meta string
