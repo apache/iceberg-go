@@ -21,6 +21,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -130,6 +131,18 @@ func TestNewerFormatVersionRequestsAreNotSent(t *testing.T) {
 			assert.NotEmpty(t, *requests)
 		})
 	}
+}
+
+func TestStagedUpdateThatCannotBeEncodedIsNotSent(t *testing.T) {
+	cat, requests := formatVersionServer(t, 3, "[]", nil)
+	schema := iceberg.NewSchema(1, iceberg.NestedField{
+		ID: 1, Name: "f", Type: iceberg.PrimitiveTypes.Float64, WriteDefault: math.NaN(),
+	})
+
+	_, err := cat.CreateTable(t.Context(), formatVersionIdent, formatVersionSchema,
+		catalog.WithStagedUpdates(table.NewAddSchemaUpdate(schema)))
+	require.ErrorContains(t, err, "failed to encode staged create updates")
+	assert.Empty(t, *requests, "nothing may reach the server")
 }
 
 // zeroOf gives a typed nil for a pointer type that is not exported.

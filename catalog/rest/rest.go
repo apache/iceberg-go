@@ -270,9 +270,8 @@ func checkTableFormatVersion(formatVersion int) error {
 
 // parseTableMetadata parses metadata returned by the server and refuses format
 // versions that REST does not support. It reads the version on its own only when
-// parsing fails, to avoid a second pass over valid metadata. v4 metadata without
-// snapshots parses, so the second check refuses it. The table parsers reject v4
-// metadata with snapshots and all later versions, so the first check does.
+// parsing fails, to avoid a second pass over valid metadata. The table parsers
+// may accept versions that REST does not, so it also checks the parsed version.
 func parseTableMetadata(raw []byte, parse func([]byte) (table.Metadata, error)) (table.Metadata, error) {
 	metadata, err := parse(raw)
 	if err != nil {
@@ -1883,9 +1882,6 @@ func (r *Catalog) CreateTable(ctx context.Context, identifier table.Identifier, 
 			return nil, err
 		}
 	}
-	if err := checkUpdateFormatVersions(cfg.StagedUpdates); err != nil {
-		return nil, err
-	}
 
 	if cfg.SortOrder.Fields() == nil && cfg.SortOrder.OrderID() == 0 {
 		cfg.SortOrder = table.UnsortedSortOrder
@@ -1906,6 +1902,9 @@ func (r *Catalog) CreateTable(ctx context.Context, identifier table.Identifier, 
 		// orphaned staged table on a local serialization error.
 		if _, err := json.Marshal(cfg.StagedUpdates); err != nil {
 			return nil, fmt.Errorf("failed to encode staged create updates: %w", err)
+		}
+		if err := checkUpdateFormatVersions(cfg.StagedUpdates); err != nil {
+			return nil, err
 		}
 	}
 
@@ -2052,7 +2051,7 @@ func (r *Catalog) parseCommitMetadata(raw json.RawMessage) (table.Metadata, erro
 	}
 
 	metadata, err := parseTableMetadata(raw, parse)
-	if errors.Is(err, iceberg.ErrNotImplemented) {
+	if _, ok := errors.AsType[tableFormatVersionError](err); ok {
 		// The server already applied the commit.
 		return nil, fmt.Errorf("%w: %w", ErrCommitStateUnknown, err)
 	}
