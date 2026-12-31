@@ -1308,6 +1308,40 @@ func TestTransactionCommit_ResumeOfNonReplayableCommit(t *testing.T) {
 			`requirement failed: branch "main" has changed: expected id 100, found 200`)
 		assert.Equal(t, int32(1), cat.attempts.Load(), "the resume must stop before the catalog")
 	})
+
+	t.Run("implicit new branch inherited main moved is unusable on resume", func(t *testing.T) {
+		base := newConflictTestMetadataWithProps(t, &head, nil)
+		cat := &sequentialCatalog{metadata: base, loadMeta: graftSnapshotOnto(t, base, MainBranch, 200), errs: []error{ErrCommitFailed}}
+		tbl := New(Identifier{"db", "no-replay-branch"}, base, "metadata.json",
+			func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }, cat)
+		tx, err := tbl.NewTransactionOnBranch("compaction")
+		require.NoError(t, err)
+		snap := &Snapshot{
+			SnapshotID:       101,
+			ParentSnapshotID: &head,
+			SequenceNumber:   base.LastSequenceNumber() + 1,
+			TimestampMs:      base.LastUpdatedMillis() + 1000,
+			ManifestList:     "s3://bucket/snap-101.avro",
+			Summary:          &Summary{Operation: OpReplace},
+		}
+		require.NoError(t, tx.applyPinned(
+			[]Update{NewAddSnapshotUpdate(snap), NewSetSnapshotRefUpdate("compaction", snap.SnapshotID, BranchRef, 0, 0, 0)},
+			[]Requirement{AssertRefSnapshotID("compaction", nil), AssertRefSnapshotID(MainBranch, &head)},
+			[]string{"compaction"},
+		))
+		tx.noReplay = true
+
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrCommitFailed)
+		require.NotErrorIs(t, err, ErrTransactionUnusable)
+
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, ErrTransactionUnusable)
+		require.ErrorIs(t, err, ErrCommitFailed)
+		assert.EqualError(t, err, "transaction cannot be committed again: requirement no longer holds after refresh ("+hint+"): "+
+			`requirement failed: branch "main" has changed: expected id 100, found 200`)
+		assert.Equal(t, int32(1), cat.attempts.Load(), "the resume must stop before the catalog")
+	})
 }
 
 func TestTransactionCommit_ResumeOfRejectedNonReplayableCommit(t *testing.T) {

@@ -145,9 +145,10 @@ REST catalogs also cannot detect a ref type change that leaves its snapshot ID
 unchanged. Avoid editing ref retention concurrently with branch promotion.
 
 Only the implicit assertion on the commit branch's head is rebased after a
-refresh. Other requirements, including the schema, spec, sort order, and pinned
-refs, must still hold. Otherwise, the commit fails without another attempt and
-the transaction is unusable.
+refresh, along with an unpinned `main` head assertion added by a data rewrite
+that creates its branch from `main`. Other requirements, including the schema,
+spec, sort order, and pinned refs, must still hold. Otherwise, the commit fails
+without another attempt and the transaction is unusable.
 
 After a conflict, calling `Commit` again refreshes the table and replays staged
 changes even with retries disabled. Each call gets the configured retry

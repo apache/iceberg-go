@@ -330,8 +330,9 @@ type RewriteDataFilesOptions struct {
 	// default) and negative values allow unlimited failures. Failures within
 	// the bound are returned in RewriteResult.FailedGroups without making the
 	// operation return an error. A catalog error while refreshing the table
-	// after a failed batch stops the rewrite and is returned regardless of
-	// this bound.
+	// after a failed batch, or a concurrent target-branch creation, deletion,
+	// or branch-to-tag change detected during that refresh, stops the rewrite
+	// and is returned regardless of this bound.
 	MaxFailedCommits int
 
 	// SnapshotProps are added to the rewrite snapshot's summary.
@@ -987,11 +988,18 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 	groupsPerCommit := (len(pendingGroups)-1)/maxCommits + 1
 	props := maps.Clone(opts.SnapshotProps)
 	current := t.tbl
+	hasTargetBranch := t.branch != "" && t.branch != MainBranch
+	targetBranch := t.branch
+	if targetBranch == "" {
+		targetBranch = MainBranch
+	}
+	_, branchExists := snapshotRefByName(current.metadata, targetBranch)
 	snapshotID, err := compactionPlanningSnapshotID(pendingGroups)
 	if err != nil {
 		return result, err
 	}
 	snapshotID = t.rewriteStartSnapshotID(snapshotID)
+	plannedWithoutRowIDs := planningSnapshotLacksRowIDs(current.metadata, snapshotID, latestSnapshotForBranch(current.metadata, t.branch))
 	sources, err := compactionSourceFiles(pendingGroups)
 	if err != nil {
 		return result, err
@@ -1025,6 +1033,15 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 		// earlier batch's retry.
 		if err := sincePlanning.validate(ctx, current, fs, batchGroups); err != nil {
 			if !errors.Is(err, ErrCommitFailed) {
+				if _, ok := errors.AsType[*tableUUIDChangedError](err); ok {
+					t.markUnusable()
+
+					return result, fmt.Errorf("%w: table was replaced: %w", ErrTransactionUnusable, err)
+				}
+				if errors.Is(err, ErrTransactionUnusable) {
+					t.markUnusable()
+				}
+
 				return result, fmt.Errorf("validate partial rewrite batch %d against its planning snapshot: %w", batchNum, err)
 			}
 
@@ -1035,9 +1052,26 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 					Err:          err,
 				})
 			}
-			if maxFailedCommits > 0 && failedCommits > maxFailedCommits {
-				return result, fmt.Errorf("reject partial rewrite batch %d: %w (maximum failed commits reached)",
-					batchNum, err)
+			if errors.Is(err, ErrTransactionUnusable) {
+				t.markUnusable()
+
+				return result, fmt.Errorf("validate partial rewrite batch %d against its planning snapshot: %w", batchNum, err)
+			}
+
+			overLimit := maxFailedCommits > 0 && failedCommits > maxFailedCommits
+			needRefresh := hasTargetBranch || (!overLimit && batchEnd < len(pendingGroups))
+			refreshed, err := t.resolveFailedPartialRewriteBatch(ctx, current, targetBranch, branchExists, batchNum, err, needRefresh, overLimit, false, "reject")
+			if err != nil {
+				return result, err
+			}
+			if batchEnd < len(pendingGroups) {
+				previousParent := latestSnapshotForBranch(current.metadata, t.branch)
+				current = refreshed
+				plannedWithoutRowIDs = plannedWithoutRowIDs || planningSnapshotLacksRowIDs(current.metadata, snapshotID, previousParent)
+				assignedLineage, err = refreshAssignedLineage(ctx, current, t.branch, plannedWithoutRowIDs, pendingGroups[batchEnd:], assignedLineage)
+				if err != nil {
+					return result, err
+				}
 			}
 
 			continue
@@ -1149,7 +1183,11 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 			// table. Any other failure stops the rewrite. It may be of unknown
 			// commit state, so continuing could apply later batches on stale state.
 			if !errors.Is(err, ErrCommitFailed) {
-				t.committed = true
+				if errors.Is(err, ErrTransactionUnusable) {
+					t.markUnusable()
+				} else {
+					t.committed = true
+				}
 
 				return result, err
 			}
@@ -1162,20 +1200,29 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 				})
 			}
 			if cleanupErr := cleanupCompactionOutputs(fs, batchResults); cleanupErr != nil {
+				if errors.Is(err, ErrTransactionUnusable) {
+					t.markUnusable()
+				}
+
 				return result, errors.Join(err, fmt.Errorf("clean up failed partial rewrite batch outputs: %w", cleanupErr))
 			}
-			if maxFailedCommits > 0 && failedCommits > maxFailedCommits {
-				return result, fmt.Errorf("commit partial rewrite batch %d: %w (maximum failed commits reached)",
-					batchNum, err)
-			}
 
+			overLimit := maxFailedCommits > 0 && failedCommits > maxFailedCommits
+			var reqErr *requirementError
+			terminalChildErr := errors.Is(err, ErrTransactionUnusable) && errors.As(err, &reqErr)
+			needRefresh := hasTargetBranch || (!overLimit && !terminalChildErr && batchEnd < len(pendingGroups))
+			refreshed, err := t.resolveFailedPartialRewriteBatch(ctx, current, targetBranch, branchExists, batchNum, err, needRefresh, overLimit, terminalChildErr, "commit")
+			if err != nil {
+				return result, err
+			}
 			if batchEnd < len(pendingGroups) {
-				refreshed := *current
-				if refreshErr := refreshed.Refresh(ctx); refreshErr != nil {
-					return result, fmt.Errorf("refresh table after failed partial rewrite batch %d: %w",
-						batchNum, refreshErr)
+				previousParent := latestSnapshotForBranch(current.metadata, t.branch)
+				current = refreshed
+				plannedWithoutRowIDs = plannedWithoutRowIDs || planningSnapshotLacksRowIDs(current.metadata, snapshotID, previousParent)
+				assignedLineage, err = refreshAssignedLineage(ctx, current, t.branch, plannedWithoutRowIDs, pendingGroups[batchEnd:], assignedLineage)
+				if err != nil {
+					return result, err
 				}
-				current = &refreshed
 			}
 
 			continue
@@ -1183,26 +1230,168 @@ func (t *Transaction) rewriteDataFilesPartial(ctx context.Context, groups []Comp
 
 		previousParent := latestSnapshotForBranch(current.metadata, t.branch)
 		recordCommittedRewriteBatch(result, next, batchResults, deadPositionDeletes, safeDVs, &current, t)
-		if batchEnd < len(pendingGroups) && previousParent != nil && previousParent.FirstRowID == nil {
-			newHead := latestSnapshotForBranch(next.metadata, t.branch)
-			if newHead != nil && newHead.FirstRowID != nil {
-				paths := make(map[string]struct{})
-				for _, group := range pendingGroups[batchEnd:] {
-					for _, task := range group.Tasks {
-						if task.File != nil && task.FirstRowID == nil {
-							paths[task.File.FilePath()] = struct{}{}
-						}
-					}
-				}
-				assignedLineage, err = readCompactionSourceLineage(ctx, fs, newHead, paths)
-				if err != nil {
-					return result, fmt.Errorf("read first row IDs assigned by compaction: %w", err)
-				}
-			}
+		branchExists = true
+		plannedWithoutRowIDs = plannedWithoutRowIDs || planningSnapshotLacksRowIDs(current.metadata, snapshotID, previousParent)
+		assignedLineage, err = refreshAssignedLineage(ctx, current, t.branch, plannedWithoutRowIDs, pendingGroups[batchEnd:], assignedLineage)
+		if err != nil {
+			return result, err
 		}
 	}
 
 	return result, nil
+}
+
+func (t *Transaction) markUnusable() {
+	if !t.committed {
+		t.unusable = true
+	}
+}
+
+func (t *Transaction) resolveFailedPartialRewriteBatch(
+	ctx context.Context,
+	current *Table,
+	targetBranch string,
+	branchExists bool,
+	batchNum int,
+	batchErr error,
+	needRefresh bool,
+	overLimit bool,
+	terminalChildErr bool,
+	limitAction string,
+) (*Table, error) {
+	var exitErr error
+	if terminalChildErr {
+		exitErr = batchErr
+	} else if overLimit {
+		exitErr = fmt.Errorf("%s partial rewrite batch %d: %w (maximum failed commits reached)",
+			limitAction, batchNum, batchErr)
+	}
+	exitUnusable := terminalChildErr || (overLimit && errors.Is(batchErr, ErrTransactionUnusable))
+
+	var refreshed *Table
+	if needRefresh {
+		var refreshErr error
+		refreshed, refreshErr = refreshPartialRewriteBase(ctx, current, targetBranch, branchExists, batchNum)
+		if refreshErr != nil {
+			if errors.Is(refreshErr, ErrTransactionUnusable) {
+				t.markUnusable()
+
+				return nil, refreshErr
+			}
+			if exitErr != nil {
+				if exitUnusable {
+					t.markUnusable()
+				}
+
+				return nil, errors.Join(exitErr, refreshErr)
+			}
+
+			return nil, refreshErr
+		}
+	}
+	if exitErr != nil {
+		if exitUnusable {
+			t.markUnusable()
+		}
+
+		return nil, exitErr
+	}
+
+	return refreshed, nil
+}
+
+func snapshotRefByName(meta Metadata, name string) (SnapshotRef, bool) {
+	if meta == nil || name == "" {
+		return SnapshotRef{}, false
+	}
+	for refName, ref := range meta.Refs() {
+		if refName == name {
+			return ref, true
+		}
+	}
+
+	return SnapshotRef{}, false
+}
+
+func refreshPartialRewriteBase(ctx context.Context, current *Table, branch string, branchExists bool, batchNum int) (*Table, error) {
+	refreshed := *current
+	fullHistory := current.snapshotHistoryFull || current.snapshotHistoryRefsOnly
+	if err := refreshed.refresh(ctx, fullHistory); err != nil {
+		if _, ok := errors.AsType[*tableUUIDChangedError](err); ok {
+			return nil, fmt.Errorf("%w: table was replaced: %w", ErrTransactionUnusable, err)
+		}
+
+		return nil, fmt.Errorf("refresh table after failed partial rewrite batch %d: %w",
+			batchNum, err)
+	}
+	if branch != "" {
+		ref, exists := snapshotRefByName(refreshed.metadata, branch)
+		if exists && ref.Type != BranchRef {
+			return nil, fmt.Errorf("%w: ref %q is a %s; tags cannot be transaction targets",
+				ErrTransactionUnusable, branch, ref.Type)
+		}
+		if !branchExists && exists {
+			return nil, fmt.Errorf("%w: %w: branch %q was created concurrently during partial rewrite",
+				ErrTransactionUnusable, ErrCommitFailed, branch)
+		}
+		if branchExists && !exists {
+			return nil, fmt.Errorf("%w: %w: branch %q was deleted concurrently during partial rewrite",
+				ErrTransactionUnusable, ErrCommitFailed, branch)
+		}
+	}
+
+	return &refreshed, nil
+}
+
+func planningSnapshotLacksRowIDs(meta Metadata, snapshotID *int64, fallbackParent *Snapshot) bool {
+	if snapshotID != nil {
+		if meta == nil {
+			return false
+		}
+		snap := meta.SnapshotByID(*snapshotID)
+
+		return snap != nil && snap.FirstRowID == nil
+	}
+
+	return fallbackParent != nil && fallbackParent.FirstRowID == nil
+}
+
+func refreshAssignedLineage(
+	ctx context.Context,
+	tbl *Table,
+	branch string,
+	plannedWithoutRowIDs bool,
+	remainingGroups []CompactionTaskGroup,
+	assigned map[string]CompactionSourceRowLineage,
+) (map[string]CompactionSourceRowLineage, error) {
+	if assigned != nil || len(remainingGroups) == 0 || !plannedWithoutRowIDs {
+		return assigned, nil
+	}
+	newHead := latestSnapshotForBranch(tbl.metadata, branch)
+	if newHead == nil || newHead.FirstRowID == nil {
+		return nil, nil
+	}
+	paths := make(map[string]struct{})
+	for _, group := range remainingGroups {
+		for _, task := range group.Tasks {
+			if task.File != nil && task.FirstRowID == nil {
+				paths[task.File.FilePath()] = struct{}{}
+			}
+		}
+	}
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	fs, err := tbl.fsF(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("open table IO to read assigned first row IDs: %w", err)
+	}
+	lineage, err := readCompactionSourceLineage(ctx, fs, newHead, paths)
+	if err != nil {
+		return nil, fmt.Errorf("read first row IDs assigned by compaction: %w", err)
+	}
+
+	return lineage, nil
 }
 
 func recordCommittedRewriteBatch(

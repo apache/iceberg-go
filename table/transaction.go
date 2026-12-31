@@ -556,6 +556,8 @@ func (t *Transaction) commitRewrite(ctx context.Context, base *MetadataBuilder, 
 }
 
 // prepareRewriteCommit adds the parent requirement when a new branch inherits main.
+// Main is left unpinned so an unrelated append on main retries and revalidates before
+// creating the branch, while concurrent creation of the target branch still fails.
 func (t *Transaction) prepareRewriteCommit(ctx context.Context, updater *snapshotProducer, rewritesData bool) ([]Update, []Requirement, []string, error) {
 	updates, reqs, err := updater.commit(ctx)
 	if err != nil {
@@ -568,7 +570,7 @@ func (t *Transaction) prepareRewriteCommit(ctx context.Context, updater *snapsho
 
 	reqs = append(reqs, AssertRefSnapshotID(MainBranch, t.baseRefSnapshotID(MainBranch)))
 
-	return updates, reqs, []string{t.branch, MainBranch}, nil
+	return updates, reqs, []string{t.branch}, nil
 }
 
 // A new branch inherits main when a snapshot is staged before its ref is set.

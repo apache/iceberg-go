@@ -35,6 +35,7 @@ import (
 	"github.com/apache/arrow-go/v18/parquet/file"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/codec"
+	"github.com/apache/iceberg-go/internal/uuid"
 	iceio "github.com/apache/iceberg-go/io"
 	"github.com/apache/iceberg-go/table"
 	"github.com/apache/iceberg-go/table/compaction"
@@ -1425,12 +1426,609 @@ func TestCompactionRejectsConcurrentChangeToNewBranchParent(t *testing.T) {
 	require.NoError(t, err)
 	_, err = tx.Commit(t.Context())
 	require.ErrorIs(t, err, table.ErrTransactionUnusable)
+	require.ErrorIs(t, err, table.ErrConflictingDeleteFiles)
 	require.Nil(t, cat.beforeCommit)
 
 	latest, err := cat.LoadTable(t.Context(), planned.Identifier())
 	require.NoError(t, err)
 	require.Nil(t, latest.SnapshotByName(branch))
 	require.ElementsMatch(t, []int64{2, 3, 4}, scanIDs(t, latest))
+}
+
+func TestCompactionOnImplicitNewBranchRetriesOnMainAppend(t *testing.T) {
+	t.Run("unrelated append on main succeeds", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2)
+		const branch = "compaction"
+		tx, err := planned.NewTransactionOnBranch(branch)
+		require.NoError(t, err)
+		_, err = tx.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{})
+		require.NoError(t, err)
+
+		var mainAfterAppend int64
+		cat.beforeCommit = func() {
+			updated := appendRows(t, planned, `[{"id": 5, "data": "c"}]`)
+			mainAfterAppend = updated.CurrentSnapshot().SnapshotID
+		}
+		attemptsBefore := cat.attempts.Load()
+
+		committed, err := tx.Commit(ctx)
+		require.NoError(t, err)
+		require.Equal(t, attemptsBefore+3, cat.attempts.Load()) // 1 peer append + 2 commit attempts
+		require.Equal(t, mainAfterAppend, committed.CurrentSnapshot().SnapshotID)
+		compSnap := committed.SnapshotByName(branch)
+		require.NotNil(t, compSnap)
+		require.NotNil(t, compSnap.ParentSnapshotID)
+		require.Equal(t, mainAfterAppend, *compSnap.ParentSnapshotID)
+		require.ElementsMatch(t, []int64{1, 2, 3, 4, 5}, scanIDs(t, committed))
+		require.ElementsMatch(t, []int64{1, 2, 3, 4, 5}, idsOnRef(t, committed, branch))
+	})
+
+	t.Run("explicit AssertRefSnapshotID on main still rejects append", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2)
+		const branch = "compaction"
+		tx, err := planned.NewTransactionOnBranch(branch)
+		require.NoError(t, err)
+		require.NoError(t, tx.AssertRefSnapshotID(table.MainBranch))
+		_, err = tx.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{})
+		require.NoError(t, err)
+
+		cat.beforeCommit = func() { appendRows(t, planned, `[{"id": 5, "data": "c"}]`) }
+		_, err = tx.Commit(ctx)
+		require.ErrorIs(t, err, table.ErrTransactionUnusable)
+		require.ErrorIs(t, err, table.ErrCommitFailed)
+
+		latest, err := cat.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+		require.Nil(t, latest.SnapshotByName(branch))
+	})
+
+	t.Run("concurrent creation of target branch fails", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2)
+		const branch = "compaction"
+		tx, err := planned.NewTransactionOnBranch(branch)
+		require.NoError(t, err)
+		_, err = tx.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{})
+		require.NoError(t, err)
+
+		cat.beforeCommit = func() { appendRowsOnRef(t, planned, branch, 5) }
+		_, err = tx.Commit(ctx)
+		require.ErrorIs(t, err, table.ErrTransactionUnusable)
+		require.ErrorIs(t, err, table.ErrCommitFailed)
+
+		latest, err := cat.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+		require.ElementsMatch(t, []int64{1, 2, 3, 4, 5}, idsOnRef(t, latest, branch))
+	})
+
+	t.Run("main appends then deletes across retries rejects", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2, 0)
+		peerDelete := cat.beforeCommit
+		const branch = "compaction"
+		tx, err := planned.NewTransactionOnBranch(branch)
+		require.NoError(t, err)
+		_, err = tx.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{})
+		require.NoError(t, err)
+
+		cat.beforeCommit = func() {
+			appendRows(t, planned, `[{"id": 5, "data": "c"}]`)
+			cat.beforeCommit = peerDelete
+		}
+
+		_, err = tx.Commit(ctx)
+		require.ErrorIs(t, err, table.ErrTransactionUnusable)
+		require.ErrorIs(t, err, table.ErrConflictingDeleteFiles)
+		latest, err := cat.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+		require.Nil(t, latest.SnapshotByName(branch))
+		require.ElementsMatch(t, []int64{2, 3, 4, 5}, scanIDs(t, latest))
+	})
+
+	t.Run("co-staged branch promotions pin inherited main", func(t *testing.T) {
+		for _, op := range []string{"fast-forward", "replace-from-ref"} {
+			t.Run(op, func(t *testing.T) {
+				ctx := t.Context()
+				planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2)
+				const branch = "compaction"
+				tx, err := planned.NewTransactionOnBranch(branch)
+				require.NoError(t, err)
+				_, err = tx.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{})
+				require.NoError(t, err)
+				if op == "fast-forward" {
+					require.NoError(t, tx.FastForwardBranch("qa", branch))
+				} else {
+					require.NoError(t, tx.ReplaceBranchFromRef("qa", branch))
+				}
+
+				cat.beforeCommit = func() { appendRows(t, planned, `[{"id": 5, "data": "c"}]`) }
+				_, err = tx.Commit(ctx)
+				require.ErrorIs(t, err, table.ErrTransactionUnusable)
+				require.ErrorIs(t, err, table.ErrCommitFailed)
+
+				latest, err := cat.LoadTable(ctx, planned.Identifier())
+				require.NoError(t, err)
+				require.Nil(t, latest.SnapshotByName(branch))
+				require.Nil(t, latest.SnapshotByName("qa"))
+			})
+		}
+	})
+
+	t.Run("partial progress on implicit new branch retries main append and rejects peer branch creation", func(t *testing.T) {
+		t.Run("unrelated append on main", func(t *testing.T) {
+			ctx := t.Context()
+			planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2)
+			const branch = "compaction"
+			tx, err := planned.NewTransactionOnBranch(branch)
+			require.NoError(t, err)
+
+			cat.beforeCommit = func() { appendRows(t, planned, `[{"id": 5, "data": "c"}]`) }
+			result, err := tx.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+				PartialProgress: true,
+				MaxCommits:      2,
+			})
+			require.NoError(t, err)
+			require.Empty(t, result.FailedGroups)
+			require.Len(t, result.CompletedGroups, 2)
+			require.ElementsMatch(t, []int64{1, 2, 3, 4, 5}, idsOnRef(t, result.Table, branch))
+		})
+
+		t.Run("peer creates branch during preflight failure", func(t *testing.T) {
+			ctx := t.Context()
+			planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2)
+			cat.beforeCommit = nil
+			cat.advanceMetadataLocation = true
+			latest := appendRows(t, planned, `[{"id": 5, "data": "c"}]`)
+			latest = appendRows(t, latest, `[{"id": 6, "data": "d"}]`)
+
+			catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+			limited, err := catalog.LoadTable(ctx, planned.Identifier())
+			require.NoError(t, err)
+			_ = appendRowsOnRef(t, latest, "compaction", 7)
+
+			tx, err := limited.NewTransactionOnBranch("compaction")
+			require.NoError(t, err)
+			result, err := tx.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+				PartialProgress: true,
+				MaxCommits:      2,
+			})
+			require.ErrorIs(t, err, table.ErrTransactionUnusable)
+			require.ErrorIs(t, err, table.ErrCommitFailed)
+			require.ErrorContains(t, err, "created concurrently")
+			require.Len(t, result.FailedGroups, 1)
+			require.Empty(t, result.CompletedGroups)
+
+			_, commitErr := tx.Commit(ctx)
+			require.ErrorIs(t, commitErr, table.ErrTransactionUnusable)
+		})
+
+		t.Run("peer renames existing branch sharing main head during preflight failure", func(t *testing.T) {
+			ctx := t.Context()
+			planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2)
+			cat.beforeCommit = nil
+			cat.advanceMetadataLocation = true
+			latest := appendRows(t, planned, `[{"id": 5, "data": "c"}]`)
+			latest = appendRows(t, latest, `[{"id": 6, "data": "d"}]`)
+
+			createTx := latest.NewTransaction()
+			require.NoError(t, createTx.ReplaceBranchFromRef("compaction", table.MainBranch))
+			withBranch, err := createTx.Commit(ctx)
+			require.NoError(t, err)
+
+			catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+			limited, err := catalog.LoadTable(ctx, planned.Identifier())
+			require.NoError(t, err)
+
+			renameTx := withBranch.NewTransaction()
+			require.NoError(t, renameTx.RenameBranch("compaction", "compaction-archived"))
+			_, err = renameTx.Commit(ctx)
+			require.NoError(t, err)
+
+			tx, err := limited.NewTransactionOnBranch("compaction")
+			require.NoError(t, err)
+			result, err := tx.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+				PartialProgress: true,
+				MaxCommits:      2,
+			})
+			require.ErrorIs(t, err, table.ErrTransactionUnusable)
+			require.ErrorIs(t, err, table.ErrCommitFailed)
+			require.ErrorContains(t, err, "deleted concurrently")
+			require.Len(t, result.FailedGroups, 1)
+			require.Empty(t, result.CompletedGroups)
+
+			_, commitErr := tx.Commit(ctx)
+			require.ErrorIs(t, commitErr, table.ErrTransactionUnusable)
+
+			after, err := cat.LoadTable(ctx, planned.Identifier())
+			require.NoError(t, err)
+			require.Nil(t, after.SnapshotByName("compaction"))
+			require.NotNil(t, after.SnapshotByName("compaction-archived"))
+		})
+
+		t.Run("peer replaces existing branch with tag during preflight failure", func(t *testing.T) {
+			ctx := t.Context()
+			planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2)
+			cat.beforeCommit = nil
+			cat.advanceMetadataLocation = true
+			latest := appendRows(t, planned, `[{"id": 5, "data": "c"}]`)
+			latest = appendRows(t, latest, `[{"id": 6, "data": "d"}]`)
+
+			createTx := latest.NewTransaction()
+			require.NoError(t, createTx.ReplaceBranchFromRef("compaction", table.MainBranch))
+			withBranch, err := createTx.Commit(ctx)
+			require.NoError(t, err)
+
+			catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+			limited, err := catalog.LoadTable(ctx, planned.Identifier())
+			require.NoError(t, err)
+
+			snapID := withBranch.CurrentSnapshot().SnapshotID
+			_, _, err = cat.CommitTable(ctx, planned.Identifier(), nil, []table.Update{
+				table.NewRemoveSnapshotRefUpdate("compaction"),
+				table.NewSetSnapshotRefUpdate("compaction", snapID, table.TagRef, 0, 0, 0),
+			})
+			require.NoError(t, err)
+
+			tx, err := limited.NewTransactionOnBranch("compaction")
+			require.NoError(t, err)
+			result, err := tx.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+				PartialProgress: true,
+				MaxCommits:      2,
+			})
+			require.ErrorIs(t, err, table.ErrTransactionUnusable)
+			require.NotErrorIs(t, err, table.ErrCommitFailed)
+			require.ErrorContains(t, err, "tags cannot be transaction targets")
+			require.Len(t, result.FailedGroups, 1)
+			require.Empty(t, result.CompletedGroups)
+
+			_, commitErr := tx.Commit(ctx)
+			require.ErrorIs(t, commitErr, table.ErrTransactionUnusable)
+		})
+
+		t.Run("peer creates branch on only batch preflight failure", func(t *testing.T) {
+			ctx := t.Context()
+			planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2)
+			cat.beforeCommit = nil
+			cat.advanceMetadataLocation = true
+			latest := appendRows(t, planned, `[{"id": 5, "data": "c"}]`)
+			latest = appendRows(t, latest, `[{"id": 6, "data": "d"}]`)
+
+			catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+			limited, err := catalog.LoadTable(ctx, planned.Identifier())
+			require.NoError(t, err)
+			_ = appendRowsOnRef(t, latest, "compaction", 7)
+
+			tx, err := limited.NewTransactionOnBranch("compaction")
+			require.NoError(t, err)
+			result, err := tx.RewriteDataFiles(ctx, groups[:1], table.RewriteDataFilesOptions{
+				PartialProgress: true,
+				MaxCommits:      1,
+			})
+			require.ErrorIs(t, err, table.ErrTransactionUnusable)
+			require.ErrorIs(t, err, table.ErrCommitFailed)
+			require.ErrorContains(t, err, "created concurrently")
+			require.Len(t, result.FailedGroups, 1)
+			require.Empty(t, result.CompletedGroups)
+
+			_, commitErr := tx.Commit(ctx)
+			require.ErrorIs(t, commitErr, table.ErrTransactionUnusable)
+		})
+
+		t.Run("peer creates branch on only batch commit failure", func(t *testing.T) {
+			ctx := t.Context()
+			planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2)
+			cat.beforeCommit = func() { appendRowsOnRef(t, planned, "compaction", 5) }
+
+			tx, err := planned.NewTransactionOnBranch("compaction")
+			require.NoError(t, err)
+			result, err := tx.RewriteDataFiles(ctx, groups[:1], table.RewriteDataFilesOptions{
+				PartialProgress: true,
+				MaxCommits:      1,
+			})
+			require.ErrorIs(t, err, table.ErrTransactionUnusable)
+			require.ErrorIs(t, err, table.ErrCommitFailed)
+			require.ErrorContains(t, err, "created concurrently")
+			require.Len(t, result.FailedGroups, 1)
+			require.Empty(t, result.CompletedGroups)
+
+			_, commitErr := tx.Commit(ctx)
+			require.ErrorIs(t, commitErr, table.ErrTransactionUnusable)
+		})
+
+		t.Run("peer deletes branch on final batch commit failure", func(t *testing.T) {
+			ctx := t.Context()
+			planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2)
+			cat.beforeCommit = nil
+
+			createTx := planned.NewTransaction()
+			require.NoError(t, createTx.ReplaceBranchFromRef("compaction", table.MainBranch))
+			withBranch, err := createTx.Commit(ctx)
+			require.NoError(t, err)
+
+			// Let batch 1 commit, then delete the branch before batch 2 commits.
+			cat.beforeCommit = func() {
+				cat.beforeCommit = func() {
+					_, _, removeErr := cat.CommitTable(ctx, planned.Identifier(), nil, []table.Update{
+						table.NewRemoveSnapshotRefUpdate("compaction"),
+					})
+					require.NoError(t, removeErr)
+				}
+			}
+
+			tx, err := withBranch.NewTransactionOnBranch("compaction")
+			require.NoError(t, err)
+			result, err := tx.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+				PartialProgress: true,
+				MaxCommits:      2,
+			})
+			require.ErrorIs(t, err, table.ErrTransactionUnusable)
+			require.ErrorIs(t, err, table.ErrCommitFailed)
+			require.ErrorContains(t, err, "deleted concurrently")
+			require.Len(t, result.CompletedGroups, 1)
+			require.Len(t, result.FailedGroups, 1)
+		})
+
+		t.Run("ordinary group conflict on only batch stays nonfatal", func(t *testing.T) {
+			ctx := t.Context()
+			planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2, 0)
+
+			tx, err := planned.NewTransactionOnBranch("compaction")
+			require.NoError(t, err)
+			result, err := tx.RewriteDataFiles(ctx, groups[:1], table.RewriteDataFilesOptions{
+				PartialProgress: true,
+				MaxCommits:      1,
+			})
+			require.NoError(t, err)
+			require.Empty(t, result.CompletedGroups)
+			require.Len(t, result.FailedGroups, 1)
+			require.ErrorIs(t, result.FailedGroups[0].Err, table.ErrConflictingDeleteFiles)
+			require.Nil(t, cat.beforeCommit)
+		})
+
+		t.Run("ordinary group conflict after batch 1 creates branch continues to batch 3", func(t *testing.T) {
+			ctx := t.Context()
+			planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 3)
+			targetPath := groups[1].Tasks[0].File.FilePath()
+
+			cat.beforeCommit = func() {
+				cat.beforeCommit = func() {
+					peer, loadErr := cat.LoadTable(ctx, planned.Identifier())
+					require.NoError(t, loadErr)
+					peerTx, branchErr := peer.NewTransactionOnBranch("compaction")
+					require.NoError(t, branchErr)
+
+					deletePath := planned.Location() + "/data/branch-peer-delete-1.parquet"
+					writeParquetFile(t, deletePath, table.PositionalDeleteArrowSchema,
+						fmt.Sprintf(`[{"file_path": "%s", "pos": 0}]`, targetPath))
+					builder, builderErr := iceberg.NewDataFileBuilder(
+						*iceberg.UnpartitionedSpec, iceberg.EntryContentPosDeletes,
+						deletePath, iceberg.ParquetFile, nil, nil, nil, 1, 128)
+					require.NoError(t, builderErr)
+					bound := map[int][]byte{iceberg.DeleteFilePathFieldID: []byte(targetPath)}
+
+					delta := peerTx.NewRowDelta(nil).AddDeletes(
+						builder.LowerBoundValues(bound).UpperBoundValues(bound).Build(),
+					)
+					require.NoError(t, delta.Commit(ctx))
+					_, commitErr := peerTx.Commit(ctx)
+					require.NoError(t, commitErr)
+				}
+			}
+
+			tx, err := planned.NewTransactionOnBranch("compaction")
+			require.NoError(t, err)
+			result, err := tx.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+				PartialProgress: true,
+				MaxCommits:      3,
+			})
+			require.NoError(t, err)
+			require.Len(t, result.CompletedGroups, 2)
+			require.Equal(t, "absorbed-group-0", result.CompletedGroups[0].PartitionKey)
+			require.Equal(t, "absorbed-group-2", result.CompletedGroups[1].PartitionKey)
+			require.Len(t, result.FailedGroups, 1)
+			require.Equal(t, "absorbed-group-1", result.FailedGroups[0].PartitionKey)
+			require.ErrorIs(t, result.FailedGroups[0].Err, table.ErrConflictingDeleteFiles)
+			require.Nil(t, cat.beforeCommit)
+		})
+
+		t.Run("peer branch creation checked before max failed commits exit", func(t *testing.T) {
+			ctx := t.Context()
+			planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2, 0)
+			peerDelete := cat.beforeCommit
+			cat.beforeCommit = func() {
+				peerDelete()
+				cat.beforeCommit = func() {
+					latest, loadErr := cat.LoadTable(ctx, planned.Identifier())
+					require.NoError(t, loadErr)
+					appendRowsOnRef(t, latest, "compaction", 5)
+				}
+			}
+
+			tx, err := planned.NewTransactionOnBranch("compaction")
+			require.NoError(t, err)
+			result, err := tx.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+				PartialProgress:  true,
+				MaxCommits:       2,
+				MaxFailedCommits: 1,
+			})
+			require.ErrorIs(t, err, table.ErrTransactionUnusable)
+			require.ErrorIs(t, err, table.ErrCommitFailed)
+			require.ErrorContains(t, err, "created concurrently")
+			require.Empty(t, result.CompletedGroups)
+			require.Len(t, result.FailedGroups, 2)
+
+			_, commitErr := tx.Commit(ctx)
+			require.ErrorIs(t, commitErr, table.ErrTransactionUnusable)
+		})
+
+		t.Run("peer deletes then recreates branch during commit retry is not swallowed", func(t *testing.T) {
+			ctx := t.Context()
+			planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2)
+			cat.beforeCommit = nil
+
+			createTx := planned.NewTransaction()
+			require.NoError(t, createTx.ReplaceBranchFromRef("compaction", table.MainBranch))
+			withBranch, err := createTx.Commit(ctx)
+			require.NoError(t, err)
+			snapID := withBranch.CurrentSnapshot().SnapshotID
+
+			wrapper := &loadHookCatalog{concurrentTestCatalog: cat}
+			tbl, err := wrapper.LoadTable(ctx, planned.Identifier())
+			require.NoError(t, err)
+
+			cat.beforeCommit = func() {
+				_, _, removeErr := cat.CommitTable(ctx, planned.Identifier(), nil, []table.Update{
+					table.NewRemoveSnapshotRefUpdate("compaction"),
+				})
+				require.NoError(t, removeErr)
+				// Recreate the branch immediately after groupTxn.Commit's retry refresh observes deletion.
+				wrapper.afterLoad = func() {
+					_, _, recreateErr := cat.CommitTable(ctx, planned.Identifier(), nil, []table.Update{
+						table.NewSetSnapshotRefUpdate("compaction", snapID, table.BranchRef, 0, 0, 0),
+					})
+					require.NoError(t, recreateErr)
+				}
+			}
+
+			tx, err := tbl.NewTransactionOnBranch("compaction")
+			require.NoError(t, err)
+			result, err := tx.RewriteDataFiles(ctx, groups[:1], table.RewriteDataFilesOptions{
+				PartialProgress: true,
+				MaxCommits:      1,
+			})
+			require.ErrorIs(t, err, table.ErrTransactionUnusable)
+			require.ErrorIs(t, err, table.ErrCommitFailed)
+			require.Empty(t, result.CompletedGroups)
+			require.Len(t, result.FailedGroups, 1)
+
+			_, commitErr := tx.Commit(ctx)
+			require.ErrorIs(t, commitErr, table.ErrTransactionUnusable)
+		})
+
+		t.Run("peer replaces branch with tag during commit marks parent unusable", func(t *testing.T) {
+			ctx := t.Context()
+			planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2)
+			cat.beforeCommit = nil
+
+			createTx := planned.NewTransaction()
+			require.NoError(t, createTx.ReplaceBranchFromRef("compaction", table.MainBranch))
+			withBranch, err := createTx.Commit(ctx)
+			require.NoError(t, err)
+			snapID := withBranch.CurrentSnapshot().SnapshotID
+
+			cat.beforeCommit = func() {
+				_, _, tagErr := cat.CommitTable(ctx, planned.Identifier(), nil, []table.Update{
+					table.NewRemoveSnapshotRefUpdate("compaction"),
+					table.NewSetSnapshotRefUpdate("compaction", snapID, table.TagRef, 0, 0, 0),
+				})
+				require.NoError(t, tagErr)
+			}
+
+			tx, err := withBranch.NewTransactionOnBranch("compaction")
+			require.NoError(t, err)
+			result, err := tx.RewriteDataFiles(ctx, groups[:1], table.RewriteDataFilesOptions{
+				PartialProgress: true,
+				MaxCommits:      1,
+			})
+			require.ErrorIs(t, err, table.ErrTransactionUnusable)
+			require.Empty(t, result.CompletedGroups)
+
+			_, commitErr := tx.Commit(ctx)
+			require.ErrorIs(t, commitErr, table.ErrTransactionUnusable)
+		})
+
+		t.Run("over-limit refresh error on target branch preserves batch conflict error", func(t *testing.T) {
+			ctx := t.Context()
+			planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2, 0, 1)
+			peerDelete := cat.beforeCommit
+			cat.beforeCommit = nil
+			peerDelete()
+
+			wrapper := &loadHookCatalog{concurrentTestCatalog: cat}
+			tbl, err := wrapper.LoadTable(ctx, planned.Identifier())
+			require.NoError(t, err)
+			refreshSentinel := errors.New("catalog unavailable")
+			// Batch 1 preflight fails and refreshes (1st load); batch 2 preflight hits MaxFailedCommits and fails refresh (2nd load).
+			wrapper.afterLoad = func() { wrapper.loadErr = refreshSentinel }
+
+			tx, err := tbl.NewTransactionOnBranch("compaction")
+			require.NoError(t, err)
+			result, err := tx.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+				PartialProgress:  true,
+				MaxCommits:       2,
+				MaxFailedCommits: 1,
+			})
+			require.ErrorIs(t, err, table.ErrConflictingDeleteFiles)
+			require.ErrorContains(t, err, "maximum failed commits reached")
+			require.ErrorIs(t, err, refreshSentinel)
+			require.Empty(t, result.CompletedGroups)
+			require.Len(t, result.FailedGroups, 2)
+		})
+
+		t.Run("transient refresh error after concurrent branch creation preserves unusable state", func(t *testing.T) {
+			ctx := t.Context()
+			planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2)
+
+			wrapper := &loadHookCatalog{concurrentTestCatalog: cat}
+			tbl, err := wrapper.LoadTable(ctx, planned.Identifier())
+			require.NoError(t, err)
+			refreshSentinel := errors.New("catalog unavailable")
+
+			cat.beforeCommit = func() {
+				appendRowsOnRef(t, planned, "compaction", 5)
+				// Fail the parent refresh after groupTxn.Commit's retry refresh observes concurrent creation.
+				wrapper.afterLoad = func() { wrapper.loadErr = refreshSentinel }
+			}
+
+			tx, err := tbl.NewTransactionOnBranch("compaction")
+			require.NoError(t, err)
+			result, err := tx.RewriteDataFiles(ctx, groups[:1], table.RewriteDataFilesOptions{
+				PartialProgress: true,
+				MaxCommits:      1,
+			})
+			require.ErrorIs(t, err, table.ErrTransactionUnusable)
+			require.ErrorIs(t, err, refreshSentinel)
+			require.Empty(t, result.CompletedGroups)
+			require.Len(t, result.FailedGroups, 1)
+
+			_, commitErr := tx.Commit(ctx)
+			require.ErrorIs(t, commitErr, table.ErrTransactionUnusable)
+		})
+	})
+
+	t.Run("end-to-end noReplay compaction resume rejects main advance", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, _, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2, 0)
+		// Apply the position delete BEFORE planning so compaction absorbs and removes it (setting noReplay=true).
+		peerDelete := cat.beforeCommit
+		cat.beforeCommit = nil
+		peerDelete()
+		withDelete, err := cat.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+		tasks, err := withDelete.Scan().PlanFiles(ctx)
+		require.NoError(t, err)
+		require.Len(t, tasks, 2)
+
+		const branch = "compaction"
+		tx, err := withDelete.NewTransactionOnBranch(branch)
+		require.NoError(t, err)
+		_, err = tx.RewriteDataFiles(ctx, []table.CompactionTaskGroup{{Tasks: tasks}}, table.RewriteDataFilesOptions{})
+		require.NoError(t, err)
+
+		cat.beforeCommit = func() { appendRows(t, withDelete, `[{"id": 5, "data": "c"}]`) }
+		_, err = tx.Commit(ctx)
+		require.ErrorIs(t, err, table.ErrCommitFailed)
+		require.NotErrorIs(t, err, table.ErrTransactionUnusable)
+
+		_, err = tx.Commit(ctx)
+		require.ErrorIs(t, err, table.ErrTransactionUnusable)
+		require.ErrorIs(t, err, table.ErrCommitFailed)
+		latest, err := cat.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+		require.Nil(t, latest.SnapshotByName(branch))
+	})
 }
 
 func TestCompactionOnExplicitNewBranchAllowsMainAppend(t *testing.T) {
@@ -1480,12 +2078,42 @@ func TestRejectedCompactionDoesNotPinNewBranch(t *testing.T) {
 	require.ElementsMatch(t, []int64{1, 2}, scanIDs(t, committed))
 }
 
+type loadHookCatalog struct {
+	*concurrentTestCatalog
+	loadErr   error
+	afterLoad func()
+}
+
+func (c *loadHookCatalog) LoadTable(ctx context.Context, ident table.Identifier) (*table.Table, error) {
+	if c.loadErr != nil {
+		err := c.loadErr
+		c.loadErr = nil
+
+		return nil, err
+	}
+	tbl, err := c.concurrentTestCatalog.LoadTable(ctx, ident)
+	if err != nil {
+		return nil, err
+	}
+	if c.afterLoad != nil {
+		hook := c.afterLoad
+		c.afterLoad = nil
+		hook()
+	}
+
+	return table.New(ident, tbl.Metadata(), tbl.MetadataLocation(), c.fsF, c), nil
+}
+
 type compactionHistoryCatalog struct {
 	*concurrentTestCatalog
-	fullLoads int
+	loads         int
+	fullLoads     int
+	fullLoadErr   error
+	afterFullLoad func()
 }
 
 func (c *compactionHistoryCatalog) LoadTable(ctx context.Context, ident table.Identifier) (*table.Table, error) {
+	c.loads++
 	full, err := c.concurrentTestCatalog.LoadTable(ctx, ident)
 	if err != nil {
 		return nil, err
@@ -1506,8 +2134,20 @@ func (c *compactionHistoryCatalog) LoadTable(ctx context.Context, ident table.Id
 
 func (c *compactionHistoryCatalog) LoadTableWithFullSnapshotHistory(ctx context.Context, ident table.Identifier) (*table.Table, error) {
 	c.fullLoads++
+	if c.fullLoadErr != nil {
+		err := c.fullLoadErr
+		c.fullLoadErr = nil
 
-	return c.concurrentTestCatalog.LoadTable(ctx, ident)
+		return nil, err
+	}
+	tbl, err := c.concurrentTestCatalog.LoadTable(ctx, ident)
+	if err == nil && c.afterFullLoad != nil {
+		hook := c.afterFullLoad
+		c.afterFullLoad = nil
+		hook()
+	}
+
+	return tbl, err
 }
 
 func TestCompactionValidatesAgainstFullHistoryFromRefsOnlyTable(t *testing.T) {
@@ -1645,6 +2285,420 @@ func TestCompactionRetriesFromNewMetadataRevision(t *testing.T) {
 			require.ElementsMatch(t, []int64{1, 2, 3, 4, 5, 6, 7}, scanIDs(t, result.Table))
 		})
 	}
+}
+
+func TestCompactionPartialProgressRefreshesAfterPreflightFailure(t *testing.T) {
+	t.Run("unrelated peer append refreshes base for remaining batches", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 3)
+		cat.beforeCommit = nil
+		cat.advanceMetadataLocation = true
+		latest := appendRows(t, planned, `[{"id": 7, "data": "c"}]`)
+		latest = appendRows(t, latest, `[{"id": 8, "data": "d"}]`)
+
+		catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+		limited, err := catalog.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+		require.Len(t, limited.Metadata().Snapshots(), 1)
+		_ = appendRows(t, latest, `[{"id": 9, "data": "e"}]`)
+
+		result, err := limited.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+			PartialProgress: true,
+			MaxCommits:      3,
+		})
+		require.NoError(t, err)
+		require.Len(t, result.FailedGroups, 1)
+		require.ErrorIs(t, result.FailedGroups[0].Err, table.ErrCommitFailed)
+		require.ErrorContains(t, result.FailedGroups[0].Err, "metadata revision")
+		require.Len(t, result.CompletedGroups, 2)
+		require.ElementsMatch(t, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9}, scanIDs(t, result.Table))
+	})
+
+	t.Run("refresh preserves planning snapshot and rejects earlier delete", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 3, 1)
+		peerDelete := cat.beforeCommit
+		cat.beforeCommit = nil
+		cat.advanceMetadataLocation = true
+		peerDelete()
+		afterDelete, err := cat.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+		latest := appendRows(t, afterDelete, `[{"id": 7, "data": "c"}]`)
+
+		catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+		limited, err := catalog.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+		require.Len(t, limited.Metadata().Snapshots(), 1)
+		_ = appendRows(t, latest, `[{"id": 8, "data": "d"}]`)
+
+		result, err := limited.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+			PartialProgress: true,
+			MaxCommits:      3,
+		})
+		require.NoError(t, err)
+		require.Len(t, result.FailedGroups, 2)
+		require.ErrorIs(t, result.FailedGroups[0].Err, table.ErrCommitFailed)
+		require.ErrorContains(t, result.FailedGroups[0].Err, "metadata revision")
+		require.ErrorIs(t, result.FailedGroups[1].Err, table.ErrConflictingDeleteFiles)
+		require.Len(t, result.CompletedGroups, 1)
+		require.ElementsMatch(t, []int64{1, 2, 4, 5, 6, 7, 8}, scanIDs(t, result.Table))
+	})
+
+	t.Run("busy catalog peer commit right after refresh still commits remaining batches", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 3)
+		cat.beforeCommit = nil
+		cat.advanceMetadataLocation = true
+		latest := appendRows(t, planned, `[{"id": 7, "data": "c"}]`)
+		latest = appendRows(t, latest, `[{"id": 8, "data": "d"}]`)
+
+		catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+		limited, err := catalog.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+		afterPeer := appendRows(t, latest, `[{"id": 9, "data": "e"}]`)
+		loadsBefore := catalog.loads
+
+		// After batch 1's failed preflight triggers refreshPartialRewriteBase (2nd fullLoad),
+		// immediately commit another peer append so any 2-RPC LoadTable+LoadFull TOCTOU window fails.
+		catalog.afterFullLoad = func() {
+			catalog.afterFullLoad = func() {
+				_ = appendRows(t, afterPeer, `[{"id": 10, "data": "f"}]`)
+			}
+		}
+
+		result, err := limited.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+			PartialProgress: true,
+			MaxCommits:      3,
+		})
+		require.NoError(t, err)
+		require.Len(t, result.FailedGroups, 1)
+		require.Len(t, result.CompletedGroups, 2)
+		require.Equal(t, loadsBefore, catalog.loads, "refs-only refresh must load full history directly without LoadTable")
+		require.ElementsMatch(t, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}, scanIDs(t, result.Table))
+	})
+
+	t.Run("repeated refreshes retain full snapshot history across retries", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 3, 1)
+		peerDelete := cat.beforeCommit
+		cat.beforeCommit = nil
+		cat.advanceMetadataLocation = true
+		peerDelete()
+		afterDelete, err := cat.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+		latest := appendRows(t, afterDelete, `[{"id": 7, "data": "c"}]`)
+
+		catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+		limited, err := catalog.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+		afterPeer := appendRows(t, latest, `[{"id": 8, "data": "d"}]`)
+		loadsBefore := catalog.loads
+
+		// Force a commit retry on batch 3 after two full-history refreshes (batch 1
+		// refs-only preflight failure + batch 2 conflicting-delete preflight failure).
+		cat.beforeCommit = func() { _ = appendRows(t, afterPeer, `[{"id": 9, "data": "e"}]`) }
+
+		result, err := limited.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+			PartialProgress: true,
+			MaxCommits:      3,
+		})
+		require.NoError(t, err)
+		require.Len(t, result.FailedGroups, 2)
+		require.ErrorIs(t, result.FailedGroups[1].Err, table.ErrConflictingDeleteFiles)
+		require.Len(t, result.CompletedGroups, 1)
+		require.Equal(t, loadsBefore, catalog.loads, "repeated refreshes and commit retries must stay on LoadTableWithFullSnapshotHistory")
+		require.GreaterOrEqual(t, catalog.fullLoads, 4)
+		require.ElementsMatch(t, []int64{1, 2, 4, 5, 6, 7, 8, 9}, scanIDs(t, result.Table))
+	})
+
+	t.Run("max failed commits stops without extra refresh", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 3, 1)
+		peerDelete := cat.beforeCommit
+		cat.beforeCommit = nil
+		cat.advanceMetadataLocation = true
+		peerDelete()
+		afterDelete, err := cat.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+		latest := appendRows(t, afterDelete, `[{"id": 7, "data": "c"}]`)
+
+		catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+		limited, err := catalog.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+		_ = appendRows(t, latest, `[{"id": 8, "data": "d"}]`)
+		loadsBefore := catalog.loads
+
+		result, err := limited.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+			PartialProgress:  true,
+			MaxCommits:       3,
+			MaxFailedCommits: 1,
+		})
+		require.ErrorIs(t, err, table.ErrConflictingDeleteFiles)
+		require.ErrorContains(t, err, "maximum failed commits reached")
+		require.Len(t, result.FailedGroups, 2)
+		require.Empty(t, result.CompletedGroups)
+		require.Equal(t, loadsBefore, catalog.loads, "must not issue extra ordinary LoadTable after max failures")
+		require.Equal(t, 2, catalog.fullLoads, "1 failed preflight load + 1 refresh load; none after hitting MaxFailedCommits")
+	})
+
+	t.Run("refresh error after preflight failure stops and preserves failed batch", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 3)
+		cat.beforeCommit = nil
+		cat.advanceMetadataLocation = true
+		latest := appendRows(t, planned, `[{"id": 7, "data": "c"}]`)
+		latest = appendRows(t, latest, `[{"id": 8, "data": "d"}]`)
+
+		catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+		limited, err := catalog.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+		_ = appendRows(t, latest, `[{"id": 9, "data": "e"}]`)
+
+		refreshSentinel := errors.New("catalog unavailable")
+		catalog.afterFullLoad = func() { catalog.fullLoadErr = refreshSentinel }
+
+		result, err := limited.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+			PartialProgress: true,
+			MaxCommits:      3,
+		})
+		require.ErrorIs(t, err, refreshSentinel)
+		require.Len(t, result.FailedGroups, 1)
+		require.Empty(t, result.CompletedGroups)
+	})
+
+	t.Run("table UUID replacement during refresh marks parent unusable", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 3)
+		cat.beforeCommit = nil
+		cat.advanceMetadataLocation = true
+		latest := appendRows(t, planned, `[{"id": 7, "data": "c"}]`)
+		latest = appendRows(t, latest, `[{"id": 8, "data": "d"}]`)
+
+		catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+		limited, err := catalog.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+		_ = appendRows(t, latest, `[{"id": 9, "data": "e"}]`)
+
+		catalog.afterFullLoad = func() {
+			_, _, replaceErr := cat.CommitTable(ctx, planned.Identifier(), nil, []table.Update{
+				table.NewAssignUUIDUpdate(uuid.New()),
+			})
+			require.NoError(t, replaceErr)
+		}
+
+		tx := limited.NewTransaction()
+		result, err := tx.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+			PartialProgress: true,
+			MaxCommits:      3,
+		})
+		require.ErrorIs(t, err, table.ErrTransactionUnusable)
+		require.ErrorIs(t, err, table.ErrInvalidMetadata)
+		require.NotErrorIs(t, err, table.ErrCommitFailed)
+		require.Len(t, result.FailedGroups, 1)
+		require.Empty(t, result.CompletedGroups)
+
+		_, commitErr := tx.Commit(ctx)
+		require.ErrorIs(t, commitErr, table.ErrTransactionUnusable)
+	})
+
+	t.Run("table UUID replacement during refs-only preflight marks parent unusable", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 3)
+		cat.beforeCommit = nil
+		cat.advanceMetadataLocation = true
+		latest := appendRows(t, planned, `[{"id": 7, "data": "c"}]`)
+		_ = appendRows(t, latest, `[{"id": 8, "data": "d"}]`)
+
+		catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+		limited, err := catalog.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+
+		_, _, err = cat.CommitTable(ctx, planned.Identifier(), nil, []table.Update{
+			table.NewAssignUUIDUpdate(uuid.New()),
+		})
+		require.NoError(t, err)
+
+		tx := limited.NewTransaction()
+		result, err := tx.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+			PartialProgress: true,
+			MaxCommits:      3,
+		})
+		require.ErrorIs(t, err, table.ErrTransactionUnusable)
+		require.ErrorIs(t, err, table.ErrInvalidMetadata)
+		require.NotErrorIs(t, err, table.ErrCommitFailed)
+		require.Empty(t, result.FailedGroups)
+		require.Empty(t, result.CompletedGroups)
+
+		_, commitErr := tx.Commit(ctx)
+		require.ErrorIs(t, commitErr, table.ErrTransactionUnusable)
+	})
+
+	t.Run("peer deletes main on batch commit failure with retries disabled stops and marks parent unusable", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2)
+		cat.beforeCommit = nil
+
+		cfgTx := planned.NewTransaction()
+		require.NoError(t, cfgTx.SetProperties(iceberg.Properties{table.CommitNumRetriesKey: "0"}))
+		noRetries, err := cfgTx.Commit(ctx)
+		require.NoError(t, err)
+
+		cat.beforeCommit = func() {
+			_, _, removeErr := cat.CommitTable(ctx, planned.Identifier(), nil, []table.Update{
+				table.NewRemoveSnapshotRefUpdate(table.MainBranch),
+			})
+			require.NoError(t, removeErr)
+		}
+		attemptsBefore := cat.attempts.Load()
+
+		tx := noRetries.NewTransaction()
+		result, err := tx.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+			PartialProgress: true,
+			MaxCommits:      2,
+		})
+		require.ErrorIs(t, err, table.ErrTransactionUnusable)
+		require.ErrorIs(t, err, table.ErrCommitFailed)
+		require.ErrorContains(t, err, "deleted concurrently")
+		require.Empty(t, result.CompletedGroups)
+		require.Len(t, result.FailedGroups, 1)
+		require.Equal(t, attemptsBefore+2, cat.attempts.Load(), "must stop before attempting batch 2")
+
+		_, commitErr := tx.Commit(ctx)
+		require.ErrorIs(t, commitErr, table.ErrTransactionUnusable)
+	})
+
+	t.Run("peer-assigned v3 row IDs across preflight refresh allow remaining batches", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 3)
+		cat.beforeCommit = nil
+		cat.advanceMetadataLocation = true
+		v2Latest := appendRows(t, planned, `[{"id": 7, "data": "c"}]`)
+		v2Latest = appendRows(t, v2Latest, `[{"id": 8, "data": "d"}]`)
+		upTx := v2Latest.NewTransaction()
+		require.NoError(t, upTx.UpgradeFormatVersion(3))
+		v3Ready, err := upTx.Commit(ctx)
+		require.NoError(t, err)
+		require.Nil(t, v3Ready.CurrentSnapshot().FirstRowID)
+
+		catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+		limited, err := catalog.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+		peerV3 := appendRows(t, v3Ready, `[{"id": 9, "data": "e"}]`)
+		require.NotNil(t, peerV3.CurrentSnapshot().FirstRowID)
+		wantRowIDs := readRowIDsByID(t, ctx, peerV3)
+		wantLastUpdatedSeq := readLineageColumnByID(t, ctx, peerV3, iceberg.LastUpdatedSequenceNumberColumnName)
+
+		result, err := limited.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+			PartialProgress: true,
+			MaxCommits:      3,
+		})
+		require.NoError(t, err)
+		require.Len(t, result.FailedGroups, 1)
+		require.Len(t, result.CompletedGroups, 2)
+		require.ElementsMatch(t, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9}, scanIDs(t, result.Table))
+		require.Equal(t, wantRowIDs, readRowIDsByID(t, ctx, result.Table))
+		require.Equal(t, wantLastUpdatedSeq, readLineageColumnByID(t, ctx, result.Table, iceberg.LastUpdatedSequenceNumberColumnName))
+	})
+
+	t.Run("v2-planned groups on initially v3 refs-only table preserve row lineage after preflight refresh", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 3)
+		cat.beforeCommit = nil
+		cat.advanceMetadataLocation = true
+		upTx := planned.NewTransaction()
+		require.NoError(t, upTx.UpgradeFormatVersion(3))
+		v3Ready, err := upTx.Commit(ctx)
+		require.NoError(t, err)
+		v3Assigned := appendRows(t, v3Ready, `[{"id": 7, "data": "c"}]`)
+		v3Assigned = appendRows(t, v3Assigned, `[{"id": 8, "data": "d"}]`)
+		require.NotNil(t, v3Assigned.CurrentSnapshot().FirstRowID)
+
+		catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+		limited, err := catalog.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+		require.Len(t, limited.Metadata().Snapshots(), 1)
+		require.NotNil(t, limited.CurrentSnapshot().FirstRowID)
+
+		peerV3 := appendRows(t, v3Assigned, `[{"id": 9, "data": "e"}]`)
+		require.NotNil(t, peerV3.CurrentSnapshot().FirstRowID)
+		wantRowIDs := readRowIDsByID(t, ctx, peerV3)
+		wantLastUpdatedSeq := readLineageColumnByID(t, ctx, peerV3, iceberg.LastUpdatedSequenceNumberColumnName)
+
+		result, err := limited.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+			PartialProgress: true,
+			MaxCommits:      3,
+		})
+		require.NoError(t, err)
+		require.Len(t, result.FailedGroups, 1)
+		require.ErrorIs(t, result.FailedGroups[0].Err, table.ErrCommitFailed)
+		require.ErrorContains(t, result.FailedGroups[0].Err, "metadata revision")
+		require.Len(t, result.CompletedGroups, 2)
+		require.ElementsMatch(t, []int64{1, 2, 3, 4, 5, 6, 7, 8, 9}, scanIDs(t, result.Table))
+		require.Equal(t, wantRowIDs, readRowIDsByID(t, ctx, result.Table))
+		require.Equal(t, wantLastUpdatedSeq, readLineageColumnByID(t, ctx, result.Table, iceberg.LastUpdatedSequenceNumberColumnName))
+	})
+
+	t.Run("v3-planned groups with missing task first row ID still fail after preflight refresh", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedDeletionVector, 3)
+		cat.beforeCommit = nil
+		cat.advanceMetadataLocation = true
+		require.NotNil(t, planned.CurrentSnapshot().FirstRowID)
+		for i := 1; i < len(groups); i++ {
+			for j := range groups[i].Tasks {
+				groups[i].Tasks[j].FirstRowID = nil
+			}
+		}
+
+		latest := appendRows(t, planned, `[{"id": 7, "data": "c"}]`)
+		latest = appendRows(t, latest, `[{"id": 8, "data": "d"}]`)
+		catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+		limited, err := catalog.LoadTable(ctx, planned.Identifier())
+		require.NoError(t, err)
+		require.Len(t, limited.Metadata().Snapshots(), 1)
+		_ = appendRows(t, latest, `[{"id": 9, "data": "e"}]`)
+
+		result, err := limited.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+			PartialProgress: true,
+			MaxCommits:      3,
+		})
+		require.ErrorIs(t, err, table.ErrInvalidOperation)
+		require.ErrorContains(t, err, "first row ID")
+		require.Len(t, result.FailedGroups, 1)
+		require.Empty(t, result.CompletedGroups)
+	})
+
+	t.Run("peer-assigned v3 row IDs during batch commit allow remaining batches", func(t *testing.T) {
+		ctx := t.Context()
+		planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 3)
+		cat.beforeCommit = nil
+		upTx := planned.NewTransaction()
+		require.NoError(t, upTx.UpgradeFormatVersion(3))
+		v3Ready, err := upTx.Commit(ctx)
+		require.NoError(t, err)
+		require.Nil(t, v3Ready.CurrentSnapshot().FirstRowID)
+
+		var wantRowIDs, wantLastUpdatedSeq map[int64]int64
+		cat.beforeCommit = func() {
+			peerV3 := appendRows(t, v3Ready, `[{"id": 7, "data": "c"}]`)
+			require.NotNil(t, peerV3.CurrentSnapshot().FirstRowID)
+			wantRowIDs = readRowIDsByID(t, ctx, peerV3)
+			wantLastUpdatedSeq = readLineageColumnByID(t, ctx, peerV3, iceberg.LastUpdatedSequenceNumberColumnName)
+		}
+
+		result, err := v3Ready.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+			PartialProgress: true,
+			MaxCommits:      3,
+		})
+		require.NoError(t, err)
+		require.Len(t, result.FailedGroups, 1)
+		require.ErrorIs(t, result.FailedGroups[0].Err, table.ErrCommitFailed)
+		require.ErrorContains(t, result.FailedGroups[0].Err, "assigned v3 row IDs")
+		require.Len(t, result.CompletedGroups, 2)
+		require.ElementsMatch(t, []int64{1, 2, 3, 4, 5, 6, 7}, scanIDs(t, result.Table))
+		require.Equal(t, wantRowIDs, readRowIDsByID(t, ctx, result.Table))
+		require.Equal(t, wantLastUpdatedSeq, readLineageColumnByID(t, ctx, result.Table, iceberg.LastUpdatedSequenceNumberColumnName))
+	})
 }
 
 func TestCompactionPlanningSnapshotOnTargetBranch(t *testing.T) {
