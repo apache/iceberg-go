@@ -2800,6 +2800,22 @@ func (s *SqliteCatalogTestSuite) TestCreateNamespaceRejectsEmptyIdentifier() {
 	}
 }
 
+func (s *SqliteCatalogTestSuite) TestCreateNamespaceRejectsNullCharacter() {
+	ctx := context.Background()
+	for _, cat := range []*sqlcat.Catalog{s.getCatalogMemory(), s.getCatalogSqlite()} {
+		for _, namespace := range []table.Identifier{{"bad\x00name"}, {"parent", "bad\x00name"}} {
+			s.ErrorIs(cat.CreateNamespace(ctx, namespace, nil), catalog.ErrNoSuchNamespace)
+			s.ErrorIs(cat.DropNamespace(ctx, namespace), catalog.ErrNoSuchNamespace)
+
+			_, err := cat.LoadNamespaceProperties(ctx, namespace)
+			s.ErrorIs(err, catalog.ErrNoSuchNamespace)
+
+			_, err = cat.UpdateNamespaceProperties(ctx, namespace, nil, nil)
+			s.ErrorIs(err, catalog.ErrNoSuchNamespace)
+		}
+	}
+}
+
 func (s *SqliteCatalogTestSuite) TestCreateNamespaceSharingPrefix() {
 	tests := []struct {
 		cat       *sqlcat.Catalog

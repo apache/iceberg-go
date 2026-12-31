@@ -923,11 +923,7 @@ func (c *Catalog) namespaceKey(ctx context.Context, namespace table.Identifier) 
 }
 
 func checkValidNamespace(ident table.Identifier) error {
-	if len(ident) < 1 {
-		return fmt.Errorf("%w: empty namespace identifier", catalog.ErrNoSuchNamespace)
-	}
-
-	return nil
+	return catalog.ValidateNamespaceIdentifier(ident)
 }
 
 func removeUncommittedMetadata(ctx context.Context, metadataLocation string, loadFS table.FSysF) error {
