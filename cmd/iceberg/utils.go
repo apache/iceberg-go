@@ -70,7 +70,17 @@ func parsePartitionSpec(specStr string, schema *iceberg.Schema) (*iceberg.Partit
 
 		fieldID := nextFieldID
 		nextFieldID++
-		opts = append(opts, iceberg.AddPartitionFieldByName(field, field, iceberg.IdentityTransform{}, schema, &fieldID))
+		opt, err := partitionFieldOption(field, schema, &fieldID)
+		if err != nil {
+			return nil, fmt.Errorf("partition field %q: %w", field, err)
+		}
+		opts = append(opts, func(p *iceberg.PartitionSpec) error {
+			if err := opt(p); err != nil {
+				return fmt.Errorf("partition field %q: %w", field, err)
+			}
+
+			return nil
+		})
 	}
 	if len(opts) == 0 {
 		return iceberg.UnpartitionedSpec, nil
@@ -81,6 +91,49 @@ func parsePartitionSpec(specStr string, schema *iceberg.Schema) (*iceberg.Partit
 	}
 
 	return &spec, nil
+}
+
+// partitionFieldOption parses one --partition-spec entry: a column name, or a
+// transform wrapping one, such as day(ts) or bucket[16](id).
+func partitionFieldOption(entry string, schema *iceberg.Schema, fieldID *int) (iceberg.PartitionOption, error) {
+	name, rest, wrapped := strings.Cut(entry, "(")
+	// A column may itself have parentheses in its name.
+	if _, isColumn := schema.FindFieldByName(entry); isColumn || !wrapped {
+		return iceberg.AddPartitionFieldByName(entry, entry, iceberg.IdentityTransform{}, schema, fieldID), nil
+	}
+
+	column, closed := strings.CutSuffix(rest, ")")
+	if !closed {
+		return nil, errors.New("missing closing parenthesis")
+	}
+	column = strings.TrimSpace(column)
+	name = strings.TrimSpace(name)
+
+	transform, err := iceberg.ParseTransform(name)
+	if err != nil {
+		return nil, err
+	}
+	if _, unknown := transform.(iceberg.UnknownTransform); unknown {
+		return nil, fmt.Errorf("unknown transform %q", name)
+	}
+	// void partitions every row to null, so the column would not partition the table.
+	if _, void := transform.(iceberg.VoidTransform); void {
+		return nil, fmt.Errorf("unsupported transform %q", name)
+	}
+
+	source, ok := schema.FindFieldByName(column)
+	if !ok {
+		return nil, fmt.Errorf("cannot find source column with name: %s in schema", column)
+	}
+	target, err := iceberg.GeneratePartitionFieldName(schema, iceberg.PartitionField{
+		SourceIDs: []int{source.ID},
+		Transform: transform,
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	return iceberg.AddPartitionFieldByName(column, target, transform, schema, fieldID), nil
 }
 
 func parseSortOrder(sortStr string, schema *iceberg.Schema) (table.SortOrder, error) {

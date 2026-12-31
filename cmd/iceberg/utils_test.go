@@ -100,6 +100,11 @@ func TestParsePartitionSpec(t *testing.T) {
 			Type:     iceberg.PrimitiveTypes.TimestampNs,
 			Required: false,
 		},
+		iceberg.NestedField{
+			ID:   30,
+			Name: "amount(usd)",
+			Type: iceberg.PrimitiveTypes.Int64,
+		},
 	)
 
 	tests := []struct {
@@ -107,6 +112,7 @@ func TestParsePartitionSpec(t *testing.T) {
 		input         string
 		wantSourceIDs [][]int
 		wantFieldIDs  []int
+		wantFields    []string // "name=transform", checked when set
 		errContains   string
 		isErr         bool
 	}{
@@ -146,6 +152,91 @@ func TestParsePartitionSpec(t *testing.T) {
 			isErr:       true,
 			errContains: "cannot find source column with name: no_such_field in schema",
 		},
+		{
+			name:          "year",
+			input:         "year(event_time)",
+			wantSourceIDs: [][]int{{20}},
+			wantFieldIDs:  []int{1000},
+			wantFields:    []string{"event_time_year=year"},
+		},
+		{
+			name:          "month",
+			input:         "month(event_time)",
+			wantSourceIDs: [][]int{{20}},
+			wantFieldIDs:  []int{1000},
+			wantFields:    []string{"event_time_month=month"},
+		},
+		{
+			name:          "day",
+			input:         "day(event_time)",
+			wantSourceIDs: [][]int{{20}},
+			wantFieldIDs:  []int{1000},
+			wantFields:    []string{"event_time_day=day"},
+		},
+		{
+			name:          "hour",
+			input:         "hour(event_time)",
+			wantSourceIDs: [][]int{{20}},
+			wantFieldIDs:  []int{1000},
+			wantFields:    []string{"event_time_hour=hour"},
+		},
+		{
+			name:          "bucket",
+			input:         "bucket[16](customer_id)",
+			wantSourceIDs: [][]int{{10}},
+			wantFieldIDs:  []int{1000},
+			wantFields:    []string{"customer_id_bucket_16=bucket[16]"},
+		},
+		{
+			name:          "truncate",
+			input:         "truncate[4](customer_id)",
+			wantSourceIDs: [][]int{{10}},
+			wantFieldIDs:  []int{1000},
+			wantFields:    []string{"customer_id_trunc_4=truncate[4]"},
+		},
+		{
+			name:          "transforms mixed with a bare name",
+			input:         "day(event_time), bucket[16]( customer_id ) ,amount(usd)",
+			wantSourceIDs: [][]int{{20}, {10}, {30}},
+			wantFieldIDs:  []int{1000, 1001, 1002},
+			wantFields:    []string{"event_time_day=day", "customer_id_bucket_16=bucket[16]", "amount(usd)=identity"},
+		},
+		{
+			name:        "missing closing parenthesis",
+			input:       "day(event_time",
+			isErr:       true,
+			errContains: `partition field "day(event_time": missing closing parenthesis`,
+		},
+		{
+			name:        "unsupported column type",
+			input:       "day(customer_id)",
+			isErr:       true,
+			errContains: `partition field "day(customer_id)":`,
+		},
+		{
+			name:        "unknown transform",
+			input:       "week(event_time)",
+			isErr:       true,
+			errContains: `partition field "week(event_time)": unknown transform "week"`,
+		},
+		{
+			name:        "void transform",
+			input:       "void(customer_id)",
+			isErr:       true,
+			errContains: `partition field "void(customer_id)": unsupported transform "void"`,
+		},
+		{
+			name:        "zero bucket count",
+			input:       "bucket[0](customer_id)",
+			isErr:       true,
+			errContains: `partition field "bucket[0](customer_id)":`,
+		},
+		{
+			name:        "unknown column in transform",
+			input:       "day(no_such_field)",
+			isErr:       true,
+			errContains: `cannot find source column with name: no_such_field in schema`,
+		},
 	}
 
 	for _, tt := range tests {
@@ -177,6 +268,10 @@ func TestParsePartitionSpec(t *testing.T) {
 			}
 			for i, wantID := range tt.wantFieldIDs {
 				require.Equal(t, wantID, got.Field(i).FieldID)
+			}
+			for i, want := range tt.wantFields {
+				field := got.Field(i)
+				require.Equal(t, want, field.Name+"="+field.Transform.String())
 			}
 		})
 	}
