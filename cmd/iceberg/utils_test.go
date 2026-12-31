@@ -220,6 +220,12 @@ func TestParsePartitionSpec(t *testing.T) {
 			errContains: `partition field "week(event_time)": unknown transform "week"`,
 		},
 		{
+			name:        "void transform",
+			input:       "void(customer_id)",
+			isErr:       true,
+			errContains: `partition field "void(customer_id)": unsupported transform "void"`,
+		},
+		{
 			name:        "zero bucket count",
 			input:       "bucket[0](customer_id)",
 			isErr:       true,

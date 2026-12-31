@@ -116,6 +116,10 @@ func partitionFieldOption(entry string, schema *iceberg.Schema, fieldID *int) (i
 	if _, unknown := transform.(iceberg.UnknownTransform); unknown {
 		return nil, fmt.Errorf("unknown transform %q", name)
 	}
+	// void partitions every row to null, so the column would not partition the table.
+	if _, void := transform.(iceberg.VoidTransform); void {
+		return nil, fmt.Errorf("unsupported transform %q", name)
+	}
 
 	source, ok := schema.FindFieldByName(column)
 	if !ok {
