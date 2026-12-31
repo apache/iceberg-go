@@ -1787,6 +1787,52 @@ func TestCompactionOnImplicitNewBranchRetriesOnMainAppend(t *testing.T) {
 			require.Nil(t, cat.beforeCommit)
 		})
 
+		t.Run("ordinary group conflict after batch 1 creates branch continues to batch 3", func(t *testing.T) {
+			ctx := t.Context()
+			planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 3)
+			targetPath := groups[1].Tasks[0].File.FilePath()
+
+			cat.beforeCommit = func() {
+				cat.beforeCommit = func() {
+					peer, loadErr := cat.LoadTable(ctx, planned.Identifier())
+					require.NoError(t, loadErr)
+					peerTx, branchErr := peer.NewTransactionOnBranch("compaction")
+					require.NoError(t, branchErr)
+
+					deletePath := planned.Location() + "/data/branch-peer-delete-1.parquet"
+					writeParquetFile(t, deletePath, table.PositionalDeleteArrowSchema,
+						fmt.Sprintf(`[{"file_path": "%s", "pos": 0}]`, targetPath))
+					builder, builderErr := iceberg.NewDataFileBuilder(
+						*iceberg.UnpartitionedSpec, iceberg.EntryContentPosDeletes,
+						deletePath, iceberg.ParquetFile, nil, nil, nil, 1, 128)
+					require.NoError(t, builderErr)
+					bound := map[int][]byte{iceberg.DeleteFilePathFieldID: []byte(targetPath)}
+
+					delta := peerTx.NewRowDelta(nil).AddDeletes(
+						builder.LowerBoundValues(bound).UpperBoundValues(bound).Build(),
+					)
+					require.NoError(t, delta.Commit(ctx))
+					_, commitErr := peerTx.Commit(ctx)
+					require.NoError(t, commitErr)
+				}
+			}
+
+			tx, err := planned.NewTransactionOnBranch("compaction")
+			require.NoError(t, err)
+			result, err := tx.RewriteDataFiles(ctx, groups, table.RewriteDataFilesOptions{
+				PartialProgress: true,
+				MaxCommits:      3,
+			})
+			require.NoError(t, err)
+			require.Len(t, result.CompletedGroups, 2)
+			require.Equal(t, "absorbed-group-0", result.CompletedGroups[0].PartitionKey)
+			require.Equal(t, "absorbed-group-2", result.CompletedGroups[1].PartitionKey)
+			require.Len(t, result.FailedGroups, 1)
+			require.Equal(t, "absorbed-group-1", result.FailedGroups[0].PartitionKey)
+			require.ErrorIs(t, result.FailedGroups[0].Err, table.ErrConflictingDeleteFiles)
+			require.Nil(t, cat.beforeCommit)
+		})
+
 		t.Run("peer branch creation checked before max failed commits exit", func(t *testing.T) {
 			ctx := t.Context()
 			planned, cat, groups, _ := newAbsorbedDeleteFixture(t, absorbedPositionDelete, 2, 0)
