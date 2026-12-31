@@ -2764,3 +2764,26 @@ func TestSignerFactoryReceivesResolvedRegionService(t *testing.T) {
 	assert.Equal(t, "ap-south-1", last.Region, "server signing-region override must reach the factory")
 	assert.Equal(t, "s3tables", last.Service, "server signing-name override must reach the factory")
 }
+
+type formatVersionMetadata struct {
+	table.Metadata
+	version int
+}
+
+func (m formatVersionMetadata) FormatVersion() int { return m.version }
+
+// The table parser may accept format versions that REST does not support, so a
+// successful parse is not enough to accept the metadata.
+func TestParseTableMetadataChecksVersionAfterParsing(t *testing.T) {
+	for version, refused := range map[int]bool{3: false, 4: true, 5: true} {
+		parsed := formatVersionMetadata{version: version}
+		metadata, err := parseTableMetadata(nil, func([]byte) (table.Metadata, error) { return parsed, nil })
+		if refused {
+			require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+			assert.Nil(t, metadata)
+		} else {
+			require.NoError(t, err)
+			assert.Equal(t, parsed, metadata)
+		}
+	}
+}
