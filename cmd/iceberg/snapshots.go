@@ -18,6 +18,7 @@
 package main
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -108,6 +109,11 @@ func buildRefEntries(tbl *table.Table, filterType string) []RefEntry {
 			MinSnapshotsToKeep: ref.MinSnapshotsToKeep,
 		})
 	}
+
+	// Refs iterates over a map, so sort by name to keep the output stable.
+	slices.SortFunc(entries, func(a, b RefEntry) int {
+		return cmp.Compare(a.Name, b.Name)
+	})
 
 	return entries
 }

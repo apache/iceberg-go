@@ -236,6 +236,56 @@ func TestUnknownPointerSchemaCompatibility(t *testing.T) {
 	}
 }
 
+func TestNewMetadataTimestampDefaultOffsets(t *testing.T) {
+	for _, tt := range []struct {
+		typ            iceberg.Type
+		valid, invalid string
+	}{
+		{iceberg.TimestampType{}, "2017-11-16T22:31:08.123456", "2017-11-16T22:31:08.123456+00:00"},
+		{iceberg.TimestampTzType{}, "2017-11-16T23:31:08+01:00", "2017-11-16T22:31:08"},
+		{iceberg.TimestampNsType{}, "2017-11-16T22:31:08.123456789", "2017-11-16T22:31:08.123456789Z"},
+		{iceberg.TimestampTzNsType{}, "2017-11-16T22:31:08.123456789Z", "2017-11-16T22:31:08.123456789"},
+	} {
+		t.Run(tt.typ.String(), func(t *testing.T) {
+			create := func(initial, write string) error {
+				sc := iceberg.NewSchema(0, iceberg.NestedField{
+					ID: 1, Name: "created_at", Type: tt.typ, InitialDefault: initial, WriteDefault: write,
+				})
+				_, err := NewMetadata(sc, iceberg.UnpartitionedSpec, UnsortedSortOrder, "s3://bucket/tbl",
+					iceberg.Properties{PropertyFormatVersion: "3"})
+
+				return err
+			}
+
+			require.NoError(t, create(tt.valid, tt.valid))
+			err := create(tt.invalid, tt.valid)
+			require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+			require.ErrorContains(t, err, "initial-default for created_at")
+			err = create(tt.valid, tt.invalid)
+			require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+			require.ErrorContains(t, err, "write-default for created_at")
+		})
+	}
+}
+
+func TestAddSchemaTimestampDefaultOffsets(t *testing.T) {
+	builder, err := NewMetadataBuilder(3)
+	require.NoError(t, err)
+	schema := func(typ iceberg.Type, value string) *iceberg.Schema {
+		return iceberg.NewSchema(0, iceberg.NestedField{
+			ID: 1, Name: "event", Type: iceberg.NewStructType(iceberg.NestedField{
+				ID: 2, Name: "at", Type: typ, WriteDefault: value,
+			}),
+		})
+	}
+
+	err = builder.AddSchema(schema(iceberg.TimestampTzType{}, "2017-11-16T22:31:08"))
+	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+	require.ErrorContains(t, err, "write-default for event.at")
+	require.NoError(t, builder.AddSchema(schema(iceberg.TimestampTzType{}, "+10000-01-01T00:00:00+00:00")))
+	require.NoError(t, builder.AddSchema(schema(iceberg.TimestampType{}, "+10000-01-01T00:00:00")))
+}
+
 func TestV3TypePointerSchemaCompatibility(t *testing.T) {
 	types := []struct {
 		name         string
