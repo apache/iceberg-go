@@ -167,11 +167,9 @@ func parsePredicate(raw json.RawMessage) (*predNode, error) {
 		return &predNode{op: op, left: left, right: right}, nil
 	}
 
-	if len(node.Child) == 0 && len(node.Left) == 0 && len(node.Right) == 0 {
+	// The term wins when both forms are present, as in Java.
+	if len(node.Term) != 0 || (len(node.Child) == 0 && len(node.Left) == 0 && len(node.Right) == 0) {
 		return &predNode{op: op, deprecated: &node}, nil
-	}
-	if len(node.Term) != 0 {
-		return nil, fmt.Errorf("%w: predicate %s must not have both a term and an operand", ErrInvalidArgument, node.Type)
 	}
 
 	return parseTest(op, node)

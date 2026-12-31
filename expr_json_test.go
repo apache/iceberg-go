@@ -797,6 +797,7 @@ func TestUnmarshalExpressionSpecForms(t *testing.T) {
 			`{"type":"eq","left":{"type":"reference","name":"x"},"right":{"type":"literal","value":true}}`,
 			`{"type":"eq","term":"x","value":true}`,
 		},
+		{"term and child", nil, `{"type":"is-null","term":"x","child":{"type":"reference","name":"y"}}`, `{"type":"is-null","term":"x"}`},
 		{"in list", nil, `{"type":"in","child":{"type":"reference","name":"x"},"values":[1,2]}`, `{"type":"in","term":"x","values":[1,2]}`},
 		{"not-in list", nil, `{"type":"not-in","child":{"type":"reference","name":"x"},"values":["a","b"]}`, `{"type":"not-in","term":"x","values":["a","b"]}`},
 		{
@@ -863,7 +864,6 @@ func TestUnmarshalExpressionSpecFormsNotImplemented(t *testing.T) {
 	}
 
 	for name, input := range map[string]string{
-		"term and child":     `{"type":"is-null","term":"x","child":{"type":"reference","name":"x"}}`,
 		"missing right":      `{"type":"eq","left":{"type":"reference","name":"x"}}`,
 		"left with value":    `{"type":"eq","left":{"type":"reference","name":"x"},"right":1,"value":1}`,
 		"in missing values":  `{"type":"in","child":{"type":"reference","name":"x"}}`,

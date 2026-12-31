@@ -121,8 +121,9 @@ type transformNode struct {
 // With a schema, literals take the referenced field's type (e.g. "2022-08-14"
 // on a date column becomes a DateLiteral) and field names are resolved
 // case-sensitively, since REST field names are authoritative. Without a schema
-// literals fall back to the base JSON kind: Int64Literal, Float64Literal,
-// StringLiteral, or BoolLiteral. The result is unbound.
+// literals take their spec form data-type when one is given, otherwise the base
+// JSON kind: Int64Literal, Float64Literal, StringLiteral, or BoolLiteral. The
+// result is unbound.
 //
 // Transform terms (e.g. {"type":"transform","transform":"bucket[16]","term":"id"})
 // parse into an UnboundTransform. The term resolves its result type against the
