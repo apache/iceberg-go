@@ -39,9 +39,10 @@ func IsUTCAlias(zone string) bool {
 	}
 }
 
-// normalizeParquetTimestampType widens millisecond timestamps and canonicalizes
-// UTC aliases so Arrow filters can compare them to Iceberg's UTC timestamps.
-// It also visits nested and dictionary types.
+// normalizeParquetTimestampType widens millisecond timestamps and relabels
+// any non-empty time zone to UTC so Arrow filters and projections can compare
+// them to Iceberg's UTC timestamps (Arrow zoned timestamps already store UTC
+// instants). It also visits nested and dictionary types.
 func normalizeParquetTimestampType(dt arrow.DataType) (arrow.DataType, bool) {
 	switch t := dt.(type) {
 	case *arrow.TimestampType:
@@ -49,7 +50,7 @@ func normalizeParquetTimestampType(dt arrow.DataType) (arrow.DataType, bool) {
 		if unit == arrow.Millisecond {
 			unit = arrow.Microsecond
 		}
-		if IsUTCAlias(zone) {
+		if zone != "" {
 			zone = "UTC"
 		}
 		if unit == t.Unit && zone == t.TimeZone {

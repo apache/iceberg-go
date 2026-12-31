@@ -256,7 +256,7 @@ func TestScanTimestampUTCAliasRowFilter(t *testing.T) {
 		{arrow.Microsecond, arrow.Microsecond, "2", iceberg.PrimitiveTypes.TimestampTz},
 		{arrow.Nanosecond, arrow.Nanosecond, "3", iceberg.PrimitiveTypes.TimestampTzNs},
 	} {
-		for _, zone := range []string{"UTC", "+00:00", "Etc/UTC", "Z"} {
+		for _, zone := range []string{"UTC", "+00:00", "Etc/UTC", "Z", "America/New_York"} {
 			t.Run(tc.input.String()+"/"+zone, func(t *testing.T) {
 				schema := iceberg.NewSchema(0,
 					iceberg.NestedField{ID: 1, Name: "ts", Type: tc.iceType, Required: true})
