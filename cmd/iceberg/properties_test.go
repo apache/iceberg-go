@@ -19,7 +19,9 @@ package main
 
 import (
 	"context"
+	"io"
 	"iter"
+	"os"
 	"testing"
 
 	"github.com/apache/iceberg-go"
@@ -32,6 +34,11 @@ import (
 type mockCatalogForProperties struct {
 	tbl     *table.Table
 	nsProps iceberg.Properties
+
+	// changes the command asked for
+	tblUpdates []table.Update
+	nsRemovals []string
+	nsUpdates  iceberg.Properties
 }
 
 func (m *mockCatalogForProperties) LoadNamespaceProperties(ctx context.Context, namespace table.Identifier) (iceberg.Properties, error) {
@@ -54,8 +61,10 @@ func (m *mockCatalogForProperties) CreateTable(context.Context, table.Identifier
 	panic("CreateTable must not be called")
 }
 
-func (m *mockCatalogForProperties) CommitTable(context.Context, table.Identifier, []table.Requirement, []table.Update) (table.Metadata, string, error) {
-	panic("CommitTable must not be called")
+func (m *mockCatalogForProperties) CommitTable(_ context.Context, _ table.Identifier, _ []table.Requirement, updates []table.Update) (table.Metadata, string, error) {
+	m.tblUpdates = append(m.tblUpdates, updates...)
+
+	return m.tbl.Metadata(), "", nil
 }
 
 func (m *mockCatalogForProperties) ListTables(context.Context, table.Identifier) iter.Seq2[table.Identifier, error] {
@@ -94,8 +103,10 @@ func (m *mockCatalogForProperties) CheckNamespaceExists(context.Context, table.I
 	panic("CheckNamespaceExists must not be called")
 }
 
-func (m *mockCatalogForProperties) UpdateNamespaceProperties(context.Context, table.Identifier, []string, iceberg.Properties) (catalog.PropertiesUpdateSummary, error) {
-	panic("UpdateNamespaceProperties must not be called")
+func (m *mockCatalogForProperties) UpdateNamespaceProperties(_ context.Context, _ table.Identifier, removals []string, updates iceberg.Properties) (catalog.PropertiesUpdateSummary, error) {
+	m.nsRemovals, m.nsUpdates = removals, updates
+
+	return catalog.PropertiesUpdateSummary{}, nil
 }
 
 func TestRunPropertiesGetNamespaceNotFound(t *testing.T) {
@@ -121,7 +132,9 @@ func TestRunPropertiesGetNamespaceNotFound(t *testing.T) {
 	assert.Equal(t, "could not find property nonexisten on namespace db", errOut.lastErr.Error())
 }
 
-func TestRunPropertiesGetTableNotFound(t *testing.T) {
+func newPropertiesTable(t *testing.T) *table.Table {
+	t.Helper()
+
 	meta, err := table.ParseMetadataBytes([]byte(`{
               "format-version": 1,
               "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c1",
@@ -138,10 +151,12 @@ func TestRunPropertiesGetTableNotFound(t *testing.T) {
       }`))
 	require.NoError(t, err)
 
-	tbl := table.New([]string{"db", "events"}, meta, "", nil, nil)
+	return table.New([]string{"db", "events"}, meta, "", nil, nil)
+}
 
+func TestRunPropertiesGetTableNotFound(t *testing.T) {
 	cat := &mockCatalogForProperties{
-		tbl: tbl,
+		tbl: newPropertiesTable(t),
 	}
 
 	cmd := &PropertiesCmd{
@@ -160,4 +175,81 @@ func TestRunPropertiesGetTableNotFound(t *testing.T) {
 	require.Error(t, errOut.lastErr)
 	assert.Equal(t, 1, exitCode)
 	assert.Equal(t, "could not find property nonexisten on table db", errOut.lastErr.Error())
+}
+
+func TestRunPropertiesSetAndRemoveOutput(t *testing.T) {
+	set := func(typ, ident string) *PropertiesCmd {
+		return &PropertiesCmd{Set: &PropsSetCmd{Type: typ, Identifier: ident, PropName: "key", Value: "value"}}
+	}
+	remove := func(typ, ident string) *PropertiesCmd {
+		return &PropertiesCmd{Remove: &PropsRemoveCmd{Type: typ, Identifier: ident, PropName: "key"}}
+	}
+
+	tests := []struct {
+		name           string
+		cmd            *PropertiesCmd
+		wantText       string
+		wantJSON       string
+		wantTblUpdates []table.Update
+		wantNsRemovals []string
+		wantNsUpdates  iceberg.Properties
+	}{
+		{
+			name:           "set on table",
+			cmd:            set("table", "db.events"),
+			wantText:       "Setting key=value on db.events\nUpdated key on db.events\n",
+			wantJSON:       `{"data":"Updated key on db.events"}`,
+			wantTblUpdates: []table.Update{table.NewSetPropertiesUpdate(iceberg.Properties{"key": "value"})},
+		},
+		{
+			name:          "set on namespace",
+			cmd:           set("namespace", "db"),
+			wantText:      "Setting key=value on db\nUpdated key on db\n",
+			wantJSON:      `{"data":"Updated key on db"}`,
+			wantNsUpdates: iceberg.Properties{"key": "value"},
+		},
+		{
+			name:           "remove on table",
+			cmd:            remove("table", "db.events"),
+			wantText:       "Removing key on db.events\nRemoved key from db.events\n",
+			wantJSON:       `{"data":"Removed key from db.events"}`,
+			wantTblUpdates: []table.Update{table.NewRemovePropertiesUpdate([]string{"key"})},
+		},
+		{
+			name:           "remove on namespace",
+			cmd:            remove("namespace", "db"),
+			wantText:       "Removing key on db\nRemoved key from db\n",
+			wantJSON:       `{"data":"Removed key from db"}`,
+			wantNsRemovals: []string{"key"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			run := func(output Output) string {
+				r, w, err := os.Pipe()
+				require.NoError(t, err)
+				oldStdout := os.Stdout
+				os.Stdout = w
+				defer func() { w.Close(); os.Stdout = oldStdout }()
+
+				cat := &mockCatalogForProperties{tbl: newPropertiesTable(t)}
+				runProperties(context.Background(), output, cat, tt.cmd)
+
+				assert.Equal(t, tt.wantTblUpdates, cat.tblUpdates)
+				assert.Equal(t, tt.wantNsRemovals, cat.nsRemovals)
+				assert.Equal(t, tt.wantNsUpdates, cat.nsUpdates)
+
+				w.Close()
+				out, err := io.ReadAll(r)
+				require.NoError(t, err)
+
+				return string(out)
+			}
+
+			assert.Equal(t, tt.wantText, run(textOutput{}))
+			// JSONEq fails when stdout holds more than one JSON value.
+			assert.JSONEq(t, tt.wantJSON, run(jsonOutput{}))
+		})
+	}
 }
