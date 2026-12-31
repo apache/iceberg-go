@@ -18,6 +18,7 @@
 package table
 
 import (
+	"cmp"
 	"context"
 	"fmt"
 	"iter"
@@ -1765,21 +1766,50 @@ func (scan *Scan) planFilesLocal(
 	if scan.canLimitLocalPlanning() {
 		// The manifest counters above describe partition pruning. Keep them
 		// unchanged when a row limit narrows the manifest list afterwards.
-		limitManifests := limitManifestListByRows
-		if acc.totalDeleteManifests > 0 {
-			limitManifests = limitDataManifestsAboveDeletes
-		}
-		if limitedManifests, limited := limitManifests(manifestList, scan.limit); limited {
-			manifestList = limitedManifests
+		if acc.totalDeleteManifests == 0 {
+			if limitedManifests, limited := limitManifestListByRows(manifestList, scan.limit); limited {
+				manifestList = limitedManifests
+			}
+		} else if newest, ok := newestManifestsForLimit(manifestList, scan.limit); ok {
+			// Deletes can still remove rows from the newest files. Keep this plan
+			// only if it provably holds enough live rows; otherwise plan the whole
+			// snapshot below, with none of this attempt's metrics.
+			attempt := *acc
+			tasks, err := scan.planManifestList(
+				ctx, snap.SnapshotID, &attempt, schema, partitionFilters, newest, projectScanColumns)
+			if err != nil {
+				return nil, err
+			}
+			if liveRowsLowerBound(tasks) >= scan.limit {
+				*acc = attempt
+
+				return tasks, nil
+			}
 		}
 	}
 
+	return scan.planManifestList(
+		ctx, snap.SnapshotID, acc, schema, partitionFilters, manifestList, projectScanColumns)
+}
+
+// planManifestList plans the given data and delete manifests of a snapshot into
+// file scan tasks and records planning metrics into acc.
+func (scan *Scan) planManifestList(
+	ctx context.Context,
+	snapshotID int64,
+	acc *scanMetricsAccumulator,
+	schema *iceberg.Schema,
+	partitionFilters *keyDefaultMapErr[int, iceberg.BooleanExpression],
+	manifestList []iceberg.ManifestFile,
+	projectScanColumns bool,
+) ([]FileScanTask, error) {
 	// Step 2: Read delete manifests first so data entries can be turned into
 	// tasks immediately after their delete indexes are ready.
 	dataManifests, deleteManifests := splitManifestList(manifestList)
 	minSeqNum := minSequenceNum(manifestList)
 	deleteEntries := newManifestEntries()
 	if len(deleteManifests) > 0 {
+		var err error
 		deleteEntries, err = scan.collectManifestEntriesWithSchemaMinSequenceNum(
 			ctx, deleteManifests, schema, partitionFilters, minSeqNum, projectScanColumns)
 		if err != nil {
@@ -1824,9 +1854,8 @@ func (scan *Scan) planFilesLocal(
 		eqDeleteIndex = nil
 	}
 
-	results, err = scan.finalizePlannedTasks(plannedTasks, schema, acc)
+	results, err := scan.finalizePlannedTasks(plannedTasks, schema, acc)
 	if err == nil && !projectScanColumns {
-		snapshotID := snap.SnapshotID
 		for i := range results {
 			results[i].PlanningSnapshotID = &snapshotID
 		}
@@ -1865,7 +1894,7 @@ func dataFilesWithoutColumnStats(
 // canLimitLocalPlanning reports whether a row limit may narrow local planning
 // for this scan. A row filter can remove rows from a data file, so filtered
 // scans keep the existing full planning path. Delete manifests can remove rows
-// at read time; limitDataManifestsAboveDeletes decides whether they can apply.
+// at read time; newestManifestsForLimit and liveRowsLowerBound account for them.
 func (scan *Scan) canLimitLocalPlanning() bool {
 	return scan.limit > 0 &&
 		(scan.rowFilter == nil || scan.rowFilter.Equals(iceberg.AlwaysTrue{}))
@@ -1900,64 +1929,128 @@ func limitManifestListByRows(manifestList []iceberg.ManifestFile, limit int64) (
 	return manifestList, false
 }
 
-// limitDataManifestsAboveDeletes returns the shortest prefix of the data
-// manifests whose live row counts reach limit, without any delete manifest,
-// when no delete file in the snapshot can apply to a data file in that prefix.
+// maxDataManifestsWithDeletes caps how many data manifests a row-limited scan
+// plans on their own when delete manifests can apply to them. The attempt may
+// turn out not to hold enough live rows, so it has to stay cheap.
+const maxDataManifestsWithDeletes = 8
+
+// newestManifestsForLimit picks the manifests that a row-limited scan plans
+// first when the snapshot has delete manifests: the newest data manifests whose
+// live row counts reach limit, and the delete manifests that can apply to them.
 //
 // A position delete or deletion vector applies only to data files whose data
 // sequence number is less than or equal to its own, and an equality delete
 // only to data files with a strictly lower one. A delete manifest's sequence
 // number bounds the data sequence numbers of the delete files it tracks, and a
 // data manifest's minimum sequence number bounds those of its live data files.
-// So no delete can apply to a data manifest whose minimum sequence number is
-// strictly greater than every delete manifest's sequence number. Using the
-// minimum keeps rewritten manifests that carry old data files on the full
-// path, and the strict comparison does the same for position deletes
-// committed together with their data files.
+// So a delete manifest whose sequence number is below the minimum of every
+// chosen data manifest cannot apply to any of their files, and is left out.
 //
-// It falls back to the complete list when a count or sequence number is
-// unknown, when a data manifest in the prefix fails the check, or when the
-// data manifests cannot reach limit.
-func limitDataManifestsAboveDeletes(manifestList []iceberg.ManifestFile, limit int64) ([]iceberg.ManifestFile, bool) {
+// The row counts include rows that the chosen deletes may remove, so the caller
+// must check the planned tasks with liveRowsLowerBound.
+//
+// It returns false when a count or sequence number it needs is unknown, when
+// the data manifests cannot reach limit, when deletes can apply and more than
+// maxDataManifestsWithDeletes data manifests are needed, or when nothing would
+// be left out.
+func newestManifestsForLimit(manifestList []iceberg.ManifestFile, limit int64) ([]iceberg.ManifestFile, bool) {
 	if limit <= 0 {
-		return manifestList, false
+		return nil, false
 	}
 
+	dataManifests, deleteManifests := splitManifestList(manifestList)
 	maxDeleteSeq := int64(-1)
-	for _, manifest := range manifestList {
-		if manifest.ManifestContent() != iceberg.ManifestContentDeletes {
-			continue
+	for _, manifest := range deleteManifests {
+		if manifest.SequenceNumber() < 0 {
+			return nil, false
 		}
-		seq := manifest.SequenceNumber()
-		if seq < 0 {
-			return manifestList, false
-		}
-		maxDeleteSeq = max(maxDeleteSeq, seq)
+		maxDeleteSeq = max(maxDeleteSeq, manifest.SequenceNumber())
 	}
+
+	newestFirst := slices.Clone(dataManifests)
+	slices.SortStableFunc(newestFirst, func(a, b iceberg.ManifestFile) int {
+		return cmp.Compare(b.MinSequenceNumber(), a.MinSequenceNumber())
+	})
 
 	remaining := limit
-	prefix := make([]iceberg.ManifestFile, 0, len(manifestList))
-	for _, manifest := range manifestList {
-		if manifest.ManifestContent() == iceberg.ManifestContentDeletes {
+	minDataSeq := int64(math.MaxInt64)
+	var chosen []iceberg.ManifestFile
+	for _, manifest := range newestFirst {
+		addedRows, existingRows := manifest.AddedRows(), manifest.ExistingRows()
+		if addedRows < 0 || existingRows < 0 || existingRows > math.MaxInt64-addedRows ||
+			manifest.MinSequenceNumber() < 0 {
+			return nil, false
+		}
+		rows := addedRows + existingRows
+		if rows == 0 {
 			continue
 		}
-		if manifest.MinSequenceNumber() <= maxDeleteSeq {
-			return manifestList, false
-		}
-		addedRows, existingRows := manifest.AddedRows(), manifest.ExistingRows()
-		if addedRows < 0 || existingRows < 0 || existingRows > math.MaxInt64-addedRows {
-			return manifestList, false
-		}
 
-		prefix = append(prefix, manifest)
-		rows := addedRows + existingRows
+		chosen = append(chosen, manifest)
+		minDataSeq = min(minDataSeq, manifest.MinSequenceNumber())
+		if minDataSeq <= maxDeleteSeq && len(chosen) > maxDataManifestsWithDeletes {
+			return nil, false
+		}
 		if rows >= remaining {
-			return prefix, true
+			remaining = 0
+
+			break
 		}
 		remaining -= rows
 	}
+	if remaining > 0 {
+		return nil, false
+	}
 
-	return manifestList, false
+	for _, manifest := range deleteManifests {
+		if manifest.SequenceNumber() >= minDataSeq {
+			chosen = append(chosen, manifest)
+		}
+	}
+
+	return chosen, len(chosen) < len(manifestList)
+}
+
+// liveRowsLowerBound returns a lower bound on the live rows in the data files
+// of tasks, without reading any file. A position delete file or deletion vector
+// removes at most its own record count, so that count is subtracted. A file with
+// an equality delete counts as empty, since one such delete can match every row,
+// and so does a file with a delete whose record count is not positive.
+func liveRowsLowerBound(tasks []FileScanTask) int64 {
+	seen := make(map[string]struct{}, len(tasks))
+	var total int64
+	for _, task := range tasks {
+		// A data file can be split into several tasks.
+		path := task.File.FilePath()
+		if _, ok := seen[path]; ok {
+			continue
+		}
+		seen[path] = struct{}{}
+		if len(task.EqualityDeleteFiles) > 0 {
+			continue
+		}
+
+		rows := task.File.Count()
+		for _, deletes := range [][]iceberg.DataFile{task.DeleteFiles, task.DeletionVectorFiles} {
+			for _, deleteFile := range deletes {
+				if deleteFile.Count() <= 0 || deleteFile.Count() >= rows {
+					rows = 0
+
+					break
+				}
+				rows -= deleteFile.Count()
+			}
+		}
+		if rows <= 0 {
+			continue
+		}
+		if total > math.MaxInt64-rows {
+			return math.MaxInt64
+		}
+		total += rows
+	}
+
+	return total
 }
 
 func (scan *Scan) planFilesRemote(ctx context.Context, recordPlanningSnapshot bool) ([]FileScanTask, error) {
