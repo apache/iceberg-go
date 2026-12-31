@@ -710,6 +710,10 @@ func validateEntityType(t string) {
 }
 
 func runProperties(ctx context.Context, output Output, cat catalog.Catalog, cmd *PropertiesCmd) {
+	// Text output announces the change before making it. JSON output emits only
+	// the final result so one invocation produces one JSON document.
+	_, isJSON := output.(jsonOutput)
+
 	switch {
 	case cmd.Get != nil:
 		get := cmd.Get
@@ -751,7 +755,9 @@ func runProperties(ctx context.Context, output Output, cat catalog.Catalog, cmd 
 		isNs := set.Type == "namespace"
 		ident := catalog.ToIdentifier(set.Identifier)
 
-		output.Text("Setting " + set.PropName + "=" + set.Value + " on " + set.Identifier)
+		if !isJSON {
+			output.Text("Setting " + set.PropName + "=" + set.Value + " on " + set.Identifier)
+		}
 		if isNs {
 			_, err := cat.UpdateNamespaceProperties(ctx, ident,
 				nil, iceberg.Properties{set.PropName: set.Value})
@@ -777,7 +783,9 @@ func runProperties(ctx context.Context, output Output, cat catalog.Catalog, cmd 
 		isNs := rm.Type == "namespace"
 		ident := catalog.ToIdentifier(rm.Identifier)
 
-		output.Text("Removing " + rm.PropName + " on " + rm.Identifier)
+		if !isJSON {
+			output.Text("Removing " + rm.PropName + " on " + rm.Identifier)
+		}
 		if isNs {
 			_, err := cat.UpdateNamespaceProperties(ctx, ident,
 				[]string{rm.PropName}, nil)
