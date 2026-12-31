@@ -57,9 +57,9 @@ behaviour, rather than the full upstream suite.
 | 127  | testUnsignedInteger | unsupported shredded type (uint32) |
 | 137  | testFixedLengthByteArray | unsupported shredded type (fixed_len_byte_array) |
 
-Cases 040/042/087/128 are rejected by the scanner. Cases 127/137 are read as
-`null` instead: arrow-go intentionally supports `uint32`/`fixed_size_binary`
-`typed_value` (a superset of the Java reference), and these fixtures carry null
+Cases 040/042/087/127/128 are rejected by the scanner. Case 137 is read as
+`null` instead: arrow-go intentionally supports `fixed_size_binary`
+`typed_value` (a superset of the Java reference), and this fixture carries null
 data, so the reassembled result is null. That divergence is arrow-go leniency,
 not a bug.
 
