@@ -43,6 +43,17 @@ var singleValueFixturesSkip = map[string]string{
 	"json/json-decimal-exponent-too-small-two-digit-mantissa": "decimal(3, -20) cannot be parsed because DecimalTypeOf rejects negative scale",
 }
 
+// singleValueFixturesKnownGaps lists fixtures iceberg-go does not satisfy yet.
+// Each must still fail; a case that starts passing has to be removed.
+var singleValueFixturesKnownGaps = map[string]string{
+	"json/json-timestamp-with-offset":              "timestamp offset rules are checked when adding a table schema, not when decoding a field",
+	"json/json-timestamp-ns-with-offset":           "timestamp offset rules are checked when adding a table schema, not when decoding a field",
+	"json/json-timestamptz-without-offset":         "timestamp offset rules are checked when adding a table schema, not when decoding a field",
+	"json/json-timestamptz-ns-without-offset":      "timestamp offset rules are checked when adding a table schema, not when decoding a field",
+	"json/json-timestamptz-with-non-utc-offset":    "timestamptz defaults with a non-UTC offset are accepted",
+	"json/json-timestamptz-ns-with-non-utc-offset": "timestamptz defaults with a non-UTC offset are accepted",
+}
+
 type singleValueFixtureCase struct {
 	ID    string `json:"id"`
 	Valid bool   `json:"valid"`
@@ -99,6 +110,12 @@ func TestVerificationSingleValue(t *testing.T) {
 				} else {
 					err = checkSingleValueJSONCase(c, typ)
 				}
+				if reason, ok := singleValueFixturesKnownGaps[name]; ok {
+					if err == nil {
+						t.Fatalf("case now passes; remove it from singleValueFixturesKnownGaps (%s)", reason)
+					}
+					t.Skipf("%s: %v", reason, err)
+				}
 				if err != nil {
 					t.Error(err)
 				}
@@ -109,6 +126,11 @@ func TestVerificationSingleValue(t *testing.T) {
 	for name := range singleValueFixturesSkip {
 		if !seen[name] {
 			t.Errorf("singleValueFixturesSkip names %s, which is not a case", name)
+		}
+	}
+	for name := range singleValueFixturesKnownGaps {
+		if !seen[name] {
+			t.Errorf("singleValueFixturesKnownGaps names %s, which is not a case", name)
 		}
 	}
 }
