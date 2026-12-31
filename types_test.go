@@ -2116,6 +2116,67 @@ func TestNonLongExpressionDefaultPreservesLongLiterals(t *testing.T) {
 	assert.Contains(t, string(encoded), `"value":-9223372036854775808`)
 }
 
+func TestWriteDefaultExpressionRoundTrip(t *testing.T) {
+	tests := []struct {
+		name         string
+		typ          string
+		writeDefault string
+	}{
+		{"constant literal object", `"long"`, `{"type":"literal","value":34,"data-type":"long"}`},
+		{"apply without arguments", `"string"`, `{"type":"apply","function":"uuid","arguments":[]}`},
+		{"apply with literal argument", `"string"`, `{"type":"apply","function":["system","to_string"],"arguments":[{"type":"literal","value":7,"data-type":"int"}]}`},
+		{"nested apply", `"string"`, `{"type":"apply","function":{"catalog":"cat","identifier":["ns","concat"]},"arguments":[{"type":"apply","function":"uuid","arguments":[]},{"type":"literal","value":"-x","data-type":"string"}]}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := `{"type":"struct","schema-id":1,"identifier-field-ids":[],"fields":[{"id":1,"name":"value","type":` + tt.typ +
+				`,"required":false,"write-default":` + tt.writeDefault + `}]}`
+
+			var schema iceberg.Schema
+			require.NoError(t, json.Unmarshal([]byte(input), &schema))
+			encoded, err := json.Marshal(&schema)
+			require.NoError(t, err)
+			assert.JSONEq(t, input, string(encoded))
+
+			var again iceberg.Schema
+			require.NoError(t, json.Unmarshal(encoded, &again))
+			first, second := schema.Field(0), again.Field(0)
+			assert.True(t, first.Equals(second))
+		})
+	}
+}
+
+func TestWriteDefaultExpressionRejectsReferences(t *testing.T) {
+	tests := []struct {
+		name         string
+		writeDefault string
+	}{
+		{"reference by name", `{"type":"reference","name":"other"}`},
+		{"reference by id", `{"type":"reference","id":2}`},
+		{"reference by name in apply", `{"type":"apply","function":"to_string","arguments":[{"type":"reference","name":"other"}]}`},
+		{"reference by id in apply", `{"type":"apply","function":"to_string","arguments":[{"type":"reference","id":2}]}`},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			input := `{"id":1,"name":"value","type":"string","required":false,"write-default":` + tt.writeDefault + `}`
+
+			var field iceberg.NestedField
+			err := json.Unmarshal([]byte(input), &field)
+			require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+			assert.ErrorContains(t, err, "must not reference a field")
+		})
+	}
+
+	field := iceberg.NestedField{
+		ID: 1, Name: "value", Type: iceberg.PrimitiveTypes.String,
+		WriteDefault: map[string]any{"type": "reference", "name": "other"},
+	}
+	_, err := json.Marshal(field)
+	assert.ErrorContains(t, err, "must not reference a field")
+}
+
 func TestMapInitialDefaultPreservesLongValues(t *testing.T) {
 	const input = `{"id":1,"name":"lookup","type":{"type":"map","key-id":2,"key":"string","value-id":3,"value":"long","value-required":false},"required":false,"initial-default":{"keys":["k"],"values":[-9223372036854775808]}}`
 

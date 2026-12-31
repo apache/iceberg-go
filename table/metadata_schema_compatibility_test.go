@@ -347,6 +347,24 @@ func TestVariantPointerInNestedSchema(t *testing.T) {
 	require.ErrorContains(t, err, "not supported until v3")
 }
 
+func TestWriteDefaultExpressionNeedsV4(t *testing.T) {
+	field := iceberg.NestedField{
+		ID: 1, Name: "label", Type: iceberg.PrimitiveTypes.String,
+		WriteDefault: map[string]any{"type": "apply", "function": "uuid", "arguments": []any{}},
+	}
+	schema := iceberg.NewSchema(0, field)
+	require.NoError(t, checkSchemaCompatibility(schema, 4))
+
+	err := checkSchemaCompatibility(schema, 3)
+	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+	var incompatible ErrIncompatibleSchema
+	require.ErrorAs(t, err, &incompatible)
+	require.Len(t, incompatible.fields, 1)
+	require.NotNil(t, incompatible.fields[0].InvalidDefault)
+	assert.Equal(t, 4, incompatible.fields[0].InvalidDefault.MinFormatVersion)
+	assert.ErrorContains(t, err, "not supported until v4")
+}
+
 func TestValidateComplexDefaultRetainsShapeRules(t *testing.T) {
 	tests := []struct {
 		name    string

@@ -106,13 +106,22 @@ jobs:
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         repository: apache/iceberg-verification
-        ref: a078c0f33d5beb828250c6b06ff6bab33eea7f55
+        ref: 8ec19fd8e3ff02d75945f4ea8e88dd973e1c0a66
         path: .iceberg-verification
+        persist-credentials: false
+    # The reference-table test decoder does not yet support newer fixtures.
+    - name: Check out iceberg-verification reference tables
+      if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.5'
+      uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      with:
+        repository: apache/iceberg-verification
+        ref: a078c0f33d5beb828250c6b06ff6bab33eea7f55
+        path: .iceberg-reference-tables
         persist-credentials: false
     - name: Read iceberg-verification reference tables
       if: matrix.os == 'ubuntu-latest' && matrix.go == '1.27.5'
       env:
-        ICEBERG_VERIFICATION_DIR: ${{ github.workspace }}/.iceberg-verification
+        ICEBERG_VERIFICATION_DIR: ${{ github.workspace }}/.iceberg-reference-tables
       run: |
         ln -s "$ICEBERG_VERIFICATION_DIR" /tmp/iceberg-verification
         go test -v -run '^TestReferenceTables$' ./table
@@ -120,7 +129,7 @@ jobs:
       if: ${{ !cancelled() && steps.verification-checkout.outcome == 'success' }}
       env:
         ICEBERG_VERIFICATION_DIR: ${{ github.workspace }}/.iceberg-verification
-      run: go test -v -run '^TestVerification(Types|Schema|PartitionTransforms)$' .
+      run: go test -v -run '^TestVerification(Types|Schema|PartitionTransforms|Expressions)$' .
     - name: Save Go module and build cache
       if: github.ref == 'refs/heads/main'
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
