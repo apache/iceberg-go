@@ -245,6 +245,15 @@ type RefCreatedResult struct {
 	MinSnapshotsToKeep *int   `json:"min_snapshots_to_keep,omitempty"`
 }
 
+type RefUpdatedResult struct {
+	Table              string `json:"table"`
+	RefName            string `json:"ref_name"`
+	RefType            string `json:"ref_type"`
+	SnapshotID         int64  `json:"snapshot_id"`
+	PreviousSnapshotID *int64 `json:"previous_snapshot_id,omitempty"`
+	fastForward        bool   // Only the text output distinguishes the two commands.
+}
+
 type RefDeletedResult struct {
 	Table      string `json:"table"`
 	RefName    string `json:"ref_name"`

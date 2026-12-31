@@ -377,6 +377,10 @@ it creates a branch at the source snapshot. The confirmation prompt shows the
 previous and next snapshot IDs, or explicitly says a new branch will be created.
 Use `--yes` to skip confirmation.
 
+With `--output json`, the result includes `table`, `ref_name`, `ref_type`
+(`branch`) and `snapshot_id` (the new head). It also includes
+`previous_snapshot_id` unless the command created the branch.
+
 ### `branch replace`
 
 ```shell
@@ -387,6 +391,9 @@ Move an existing branch to any known snapshot, without an ancestry check.
 This can discard the branch's current history from the branch head. The prompt
 shows both the previous and next snapshot IDs. Retention settings are preserved.
 Use `--yes` to skip confirmation.
+
+With `--output json`, the result includes `table`, `ref_name`, `ref_type`
+(`branch`), `snapshot_id` (the new head) and `previous_snapshot_id` (the old head).
 
 For both commands, the REST server's `snapshot-loading-mode=refs` setting may omit
 historical snapshots needed for ancestry checks or replacement. The CLI cannot

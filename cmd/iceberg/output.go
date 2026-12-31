@@ -53,6 +53,7 @@ type Output interface {
 	UpgradeResult(result UpgradeResult)
 	RollbackResult(result RollbackResult)
 	RefCreated(result RefCreatedResult)
+	RefUpdated(result RefUpdatedResult)
 	RefDeleted(result RefDeletedResult)
 	Text(string)
 	Schema(*iceberg.Schema)

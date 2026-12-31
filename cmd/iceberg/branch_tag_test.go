@@ -425,6 +425,65 @@ func TestJSONOutputRefCreatedWithRetention(t *testing.T) {
 	assert.Contains(t, output, `"min_snapshots_to_keep":5`)
 }
 
+func captureBranchOutput(t *testing.T, run func()) string {
+	t.Helper()
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	defer r.Close()
+
+	old := os.Stdout
+	os.Stdout = w
+	defer func() { os.Stdout = old }()
+	run()
+	require.NoError(t, w.Close())
+
+	var buf bytes.Buffer
+	_, err = buf.ReadFrom(r)
+	require.NoError(t, err)
+
+	return buf.String()
+}
+
+func TestTextOutputRefUpdated(t *testing.T) {
+	got := captureBranchOutput(t, func() {
+		runBranchFastForward(t.Context(), textOutput{}, newBranchPromotionTestCatalog(t), &BranchFastForwardCmd{
+			TableID: "db.events", BranchName: "feature-branch", SourceRef: "audit", Yes: true,
+		})
+	})
+	assert.Equal(t, "Fast-forwarded branch \"feature-branch\" on db.events to snapshot 6000\n", got)
+
+	got = captureBranchOutput(t, func() {
+		runBranchReplace(t.Context(), textOutput{}, newBranchPromotionTestCatalog(t), &BranchReplaceCmd{
+			TableID: "db.events", BranchName: "feature-branch", SnapshotID: 6000, Yes: true,
+		})
+	})
+	assert.Equal(t, "Replaced branch \"feature-branch\" on db.events with snapshot 6000\n", got)
+}
+
+func TestJSONOutputRefUpdated(t *testing.T) {
+	const updated = `{"table":"db.events","ref_name":"feature-branch","ref_type":"branch","snapshot_id":6000,"previous_snapshot_id":5000}`
+	got := captureBranchOutput(t, func() {
+		runBranchFastForward(t.Context(), jsonOutput{}, newBranchPromotionTestCatalog(t), &BranchFastForwardCmd{
+			TableID: "db.events", BranchName: "feature-branch", SourceRef: "audit", Yes: true,
+		})
+	})
+	assert.JSONEq(t, updated, got)
+
+	got = captureBranchOutput(t, func() {
+		runBranchReplace(t.Context(), jsonOutput{}, newBranchPromotionTestCatalog(t), &BranchReplaceCmd{
+			TableID: "db.events", BranchName: "feature-branch", SnapshotID: 6000, Yes: true,
+		})
+	})
+	assert.JSONEq(t, updated, got)
+
+	got = captureBranchOutput(t, func() {
+		runBranchFastForward(t.Context(), jsonOutput{}, newBranchPromotionTestCatalog(t), &BranchFastForwardCmd{
+			TableID: "db.events", BranchName: "new-branch", SourceRef: "v1.0", Yes: true,
+		})
+	})
+	assert.JSONEq(t, `{"table":"db.events","ref_name":"new-branch","ref_type":"branch","snapshot_id":5000}`, got)
+}
+
 func TestTextOutputRefDeleted(t *testing.T) {
 	var buf bytes.Buffer
 	pterm.SetDefaultOutput(&buf)
@@ -853,12 +912,12 @@ func newBranchPromotionTestCatalog(t *testing.T) *branchPromotionCatalog {
 
 type branchPromotionOutput struct {
 	textOutput
-	message string
+	updated *RefUpdatedResult
 	lastErr error
 }
 
-func (o *branchPromotionOutput) Text(s string)   { o.message = s }
-func (o *branchPromotionOutput) Error(err error) { o.lastErr = err }
+func (o *branchPromotionOutput) RefUpdated(result RefUpdatedResult) { o.updated = &result }
+func (o *branchPromotionOutput) Error(err error)                    { o.lastErr = err }
 
 func TestRunBranchFastForward(t *testing.T) {
 	cat := newBranchPromotionTestCatalog(t)
@@ -869,7 +928,10 @@ func TestRunBranchFastForward(t *testing.T) {
 	require.NoError(t, out.lastErr)
 	assert.Equal(t, int64(6000), cat.meta.SnapshotByName("feature-branch").SnapshotID)
 	assert.Equal(t, int64(6000), cat.meta.SnapshotByName("audit").SnapshotID)
-	assert.Contains(t, out.message, "6000")
+	assert.Equal(t, &RefUpdatedResult{
+		Table: "db.events", RefName: "feature-branch", RefType: "branch",
+		SnapshotID: 6000, PreviousSnapshotID: new(int64(5000)), fastForward: true,
+	}, out.updated)
 
 	// A tag can be a source and a missing target branch can be created.
 	cat = newBranchPromotionTestCatalog(t)
@@ -879,6 +941,10 @@ func TestRunBranchFastForward(t *testing.T) {
 	})
 	require.NoError(t, out.lastErr)
 	assert.Equal(t, int64(5000), cat.meta.SnapshotByName("new-branch").SnapshotID)
+	assert.Equal(t, &RefUpdatedResult{
+		Table: "db.events", RefName: "new-branch", RefType: "branch",
+		SnapshotID: 5000, fastForward: true,
+	}, out.updated)
 }
 
 func TestRunBranchReplace(t *testing.T) {
@@ -889,6 +955,10 @@ func TestRunBranchReplace(t *testing.T) {
 	})
 	require.NoError(t, out.lastErr)
 	assert.Equal(t, int64(6000), cat.meta.SnapshotByName("feature-branch").SnapshotID)
+	assert.Equal(t, &RefUpdatedResult{
+		Table: "db.events", RefName: "feature-branch", RefType: "branch",
+		SnapshotID: 6000, PreviousSnapshotID: new(int64(5000)),
+	}, out.updated)
 
 	out = &branchPromotionOutput{}
 	code := captureBranchTagExit(func() {
@@ -899,6 +969,7 @@ func TestRunBranchReplace(t *testing.T) {
 	assert.Equal(t, 1, code)
 	require.Error(t, out.lastErr)
 	assert.ErrorIs(t, out.lastErr, iceberg.ErrInvalidArgument)
+	assert.Nil(t, out.updated)
 }
 
 func TestRunBranchFastForwardRejectsInvalidNameBeforeLoading(t *testing.T) {

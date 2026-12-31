@@ -376,6 +376,22 @@ func (j jsonOutput) RefCreated(result RefCreatedResult) {
 	}
 }
 
+func (t textOutput) RefUpdated(result RefUpdatedResult) {
+	if result.fastForward {
+		t.Text(fmt.Sprintf("Fast-forwarded branch %q on %s to snapshot %d",
+			result.RefName, result.Table, result.SnapshotID))
+	} else {
+		t.Text(fmt.Sprintf("Replaced branch %q on %s with snapshot %d",
+			result.RefName, result.Table, result.SnapshotID))
+	}
+}
+
+func (j jsonOutput) RefUpdated(result RefUpdatedResult) {
+	if err := json.NewEncoder(os.Stdout).Encode(result); err != nil {
+		j.Error(err)
+	}
+}
+
 func (t textOutput) RefDeleted(result RefDeletedResult) {
 	pterm.Printfln("Deleted %s %q from %s at snapshot %d.",
 		result.RefType, result.RefName, result.Table, result.SnapshotID)
@@ -440,8 +456,17 @@ func runBranchFastForward(ctx context.Context, output Output, cat catalog.Catalo
 
 		return
 	}
-	output.Text(fmt.Sprintf("Fast-forwarded branch %q on %s to snapshot %d",
-		cmd.BranchName, tableIDString(updated), updated.SnapshotByName(cmd.BranchName).SnapshotID))
+	result := RefUpdatedResult{
+		Table:       tableIDString(updated),
+		RefName:     cmd.BranchName,
+		RefType:     string(table.BranchRef),
+		SnapshotID:  updated.SnapshotByName(cmd.BranchName).SnapshotID,
+		fastForward: true,
+	}
+	if oldHead != nil {
+		result.PreviousSnapshotID = &oldHead.SnapshotID
+	}
+	output.RefUpdated(result)
 }
 
 func runBranchReplace(ctx context.Context, output Output, cat catalog.Catalog, cmd *BranchReplaceCmd) {
@@ -483,6 +508,11 @@ func runBranchReplace(ctx context.Context, output Output, cat catalog.Catalog, c
 
 		return
 	}
-	output.Text(fmt.Sprintf("Replaced branch %q on %s with snapshot %d",
-		cmd.BranchName, tableIDString(updated), cmd.SnapshotID))
+	output.RefUpdated(RefUpdatedResult{
+		Table:              tableIDString(updated),
+		RefName:            cmd.BranchName,
+		RefType:            string(table.BranchRef),
+		SnapshotID:         cmd.SnapshotID,
+		PreviousSnapshotID: &oldHead.SnapshotID,
+	})
 }
