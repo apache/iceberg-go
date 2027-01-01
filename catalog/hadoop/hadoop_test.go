@@ -1785,57 +1785,31 @@ func (s *HadoopCatalogTestSuite) TestCreateTableConcurrentMixedCodecVersionClaim
 	s.Equal(successLoc, loaded.MetadataLocation())
 }
 
-func (s *HadoopCatalogTestSuite) TestCreateTableRecoversFromStaleVersionClaim() {
-	ctx := context.Background()
-	s.Require().NoError(os.Mkdir(filepath.Join(s.warehouse, "ns"), 0o755))
-	ident := []string{"ns", "tbl"}
-
-	claimPath := s.cat.metadataVersionClaimPath(ident, 1)
-	s.Require().NoError(os.MkdirAll(filepath.Dir(claimPath), 0o755))
-	s.Require().NoError(os.WriteFile(claimPath, []byte("stale claim"), 0o644))
-	stale := time.Now().Add(-2 * metadataClaimStaleAfter)
-	s.Require().NoError(os.Chtimes(claimPath, stale, stale))
-
-	tbl, err := s.cat.CreateTable(ctx, ident, s.testSchema())
+func (s *HadoopCatalogTestSuite) TestOldClaimStillBelongsToPausedWriter() {
+	ctx := s.T().Context()
+	ident := table.Identifier{"ns", "tbl"}
+	claim := s.cat.metadataVersionClaimPath(ident, 1)
+	s.Require().NoError(os.MkdirAll(filepath.Dir(claim), 0o755))
+	plain, err := s.cat.metadataFilePathForCompression(ident, 1, table.MetadataCompressionCodecNone)
+	s.Require().NoError(err)
+	compressed, err := s.cat.metadataFilePathForCompression(ident, 1, table.MetadataCompressionCodecGzip)
 	s.Require().NoError(err)
 
-	metaPath, err := s.cat.metadataFilePathForCompression(ident, 1, table.MetadataCompressionCodecNone)
+	// The first writer has checked for existing metadata and paused before its final rename.
+	s.Require().NoError(os.WriteFile(claim, []byte("first"), 0o644))
+	old := time.Now().Add(-time.Hour)
+	s.Require().NoError(os.Chtimes(claim, old, old))
+	temp := filepath.Join(filepath.Dir(claim), "second.tmp")
+	s.Require().NoError(os.WriteFile(temp, []byte("second"), 0o644))
+	err = s.cat.commitMetadataFile(ctx, ident, 1, temp, compressed, table.ErrCommitFailed)
+	s.Require().ErrorIs(err, table.ErrCommitFailed)
+	s.NoFileExists(temp)
+	s.NoFileExists(compressed)
+
+	s.Require().NoError(s.cat.filesystem.RenameNoReplace(ctx, claim, plain))
+	data, err := os.ReadFile(plain)
 	s.Require().NoError(err)
-	s.Equal(metaPath, tbl.MetadataLocation())
-	s.FileExists(metaPath)
-	s.NoFileExists(claimPath)
-}
-
-func (s *HadoopCatalogTestSuite) TestCommitTableRecoversFromStaleVersionClaim() {
-	ctx := context.Background()
-	tbl := s.createTestTable("ns", "tbl")
-	ident := []string{"ns", "tbl"}
-
-	claimPath := s.cat.metadataVersionClaimPath(ident, 2)
-	s.Require().NoError(os.MkdirAll(filepath.Dir(claimPath), 0o755))
-	s.Require().NoError(os.WriteFile(claimPath, []byte("stale claim"), 0o644))
-	stale := time.Now().Add(-2 * metadataClaimStaleAfter)
-	s.Require().NoError(os.Chtimes(claimPath, stale, stale))
-
-	meta, metaLoc, err := s.cat.CommitTable(
-		ctx, ident,
-		[]table.Requirement{
-			table.AssertTableUUID(tbl.Metadata().TableUUID()),
-		},
-		[]table.Update{
-			table.NewSetPropertiesUpdate(iceberg.Properties{"test.key": "value"}),
-		},
-	)
-	s.Require().NoError(err)
-	s.Equal("value", meta.Properties()["test.key"])
-
-	s.Contains(metaLoc, "v2.metadata.json")
-	s.FileExists(metaLoc)
-	s.NoFileExists(claimPath)
-
-	loaded, err := s.cat.LoadTable(ctx, ident)
-	s.Require().NoError(err)
-	s.Equal(metaLoc, loaded.MetadataLocation())
+	s.Equal("first", string(data))
 }
 
 func (s *HadoopCatalogTestSuite) TestCommitMetadataFileFailsClosedOnMetadataScanError() {
