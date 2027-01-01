@@ -179,7 +179,9 @@ func avroArrowType(node avro.SchemaNode, used map[int]struct{}) (arrow.DataType,
 		case "date":
 			return arrow.FixedWidthTypes.Date32, nullable, nil
 		case "time-millis":
-			return &arrow.Time32Type{Unit: arrow.Millisecond}, nullable, nil
+			// Iceberg time is in microseconds and has no millisecond form. The
+			// decoder returns a time.Duration, which the append converts.
+			return &arrow.Time64Type{Unit: arrow.Microsecond}, nullable, nil
 		default:
 			return arrow.PrimitiveTypes.Int32, nullable, nil
 		}
@@ -348,17 +350,6 @@ func appendAvroValue(b array.Builder, value any) error {
 			return nil
 		case time.Time:
 			builder.Append(arrow.Date32(v.Unix() / 86400))
-
-			return nil
-		}
-	case *array.Time32Builder:
-		switch v := value.(type) {
-		case int32:
-			builder.Append(arrow.Time32(v))
-
-			return nil
-		case time.Duration:
-			builder.Append(arrow.Time32(v / time.Millisecond))
 
 			return nil
 		}
