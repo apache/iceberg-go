@@ -1935,11 +1935,16 @@ func (r *Catalog) CommitTable(ctx context.Context, ident table.Identifier, requi
 }
 
 func (r *Catalog) parseCommitMetadata(raw json.RawMessage) (table.Metadata, error) {
+	parse := table.ParseMetadataBytes
 	if r.snapshotMode == SnapshotModeRefs {
-		return table.ParseMetadataBytesDeferredSnapshots(raw)
+		parse = table.ParseMetadataBytesDeferredSnapshots
+	}
+	metadata, err := parse(raw)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %w", ErrCommitStateUnknown, err)
 	}
 
-	return table.ParseMetadataBytes(raw)
+	return metadata, nil
 }
 
 // CommitTransaction atomically commits changes to multiple tables in a

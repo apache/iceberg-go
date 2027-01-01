@@ -4831,6 +4831,29 @@ func (r *RestCatalogSuite) TestCommitTransactionLostResponseIsUnknown() {
 	r.Equal(1, len(applied), "the client must not resend a transaction with an unknown outcome")
 }
 
+func (r *RestCatalogSuite) TestCommitResponseWithInvalidMetadata() {
+	for name, body := range map[string]string{"missing": `{}`, "invalid": `{"metadata":{}}`} {
+		r.mux.HandleFunc("/v1/namespaces/db/tables/"+name, func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(w, body)
+		})
+		for _, mode := range []string{"all", "refs"} {
+			r.Run(name+"/"+mode, func() {
+				ctx := r.T().Context()
+				cat, err := rest.NewCatalog(ctx, "rest", r.srv.URL, rest.WithOAuthToken(TestToken),
+					rest.WithAdditionalProps(iceberg.Properties{"snapshot-loading-mode": mode}))
+				r.Require().NoError(err)
+				defer cat.Close()
+				ident := table.Identifier{"db", name}
+				_, _, err = cat.CommitTable(ctx, ident, nil, nil)
+				r.ErrorIs(err, rest.ErrCommitStateUnknown)
+				_, err = cat.UpdateTable(ctx, ident, nil, nil)
+				r.ErrorIs(err, rest.ErrCommitStateUnknown)
+			})
+		}
+	}
+}
+
 func (r *RestCatalogSuite) TestCommitEndpointsClassifyUnreadable200Bodies() {
 	var responseBody []byte
 	requests := make(chan struct{}, 6)
