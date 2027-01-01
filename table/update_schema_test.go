@@ -57,6 +57,22 @@ func TestNewUpdateSchemaWithNilTransactionReturnsError(t *testing.T) {
 	assert.ErrorContains(t, err, "transaction is nil")
 }
 
+func TestOverlappingSchemaBuilders(t *testing.T) {
+	txn := New([]string{"tbl"}, testMetadata, "", nil, nil).NewTransaction()
+	first := txn.UpdateSchema(true, false)
+	second := txn.UpdateSchema(true, false)
+	require.NoError(t, first.AddColumn([]string{"a"}, iceberg.PrimitiveTypes.Int32, "", false, nil).Commit())
+	err := second.AddColumn([]string{"b"}, iceberg.PrimitiveTypes.Int32, "", false, nil).Commit()
+	require.ErrorIs(t, err, ErrCommitFailed)
+	require.NoError(t, txn.UpdateSchema(true, false).AddColumn([]string{"b"}, iceberg.PrimitiveTypes.Int32, "", false, nil).Commit())
+	schema := txn.meta.CurrentSchema()
+	a, ok := schema.FindFieldByName("a")
+	require.True(t, ok)
+	b, ok := schema.FindFieldByName("b")
+	require.True(t, ok)
+	require.Greater(t, b.ID, a.ID)
+}
+
 func TestUpdateSchemaStaleLastColumnIDAssignsFreshID(t *testing.T) {
 	// Field "z" has ID 3, but the stale counter says 2. The new column
 	// must get an ID above every existing one (4), not reuse ID 3.

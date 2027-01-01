@@ -90,10 +90,12 @@ type move struct {
 //	    return err
 //	}
 type UpdateSchema struct {
-	txn          *Transaction
-	schema       *iceberg.Schema
-	lastColumnID int
-	err          error
+	txn              *Transaction
+	schema           *iceberg.Schema
+	lastColumnID     int
+	baseSchemaID     int
+	baseLastColumnID int
+	err              error
 
 	deletes map[int]struct{}
 	updates map[int]map[int]iceberg.NestedField
@@ -171,7 +173,9 @@ func NewUpdateSchema(txn *Transaction, caseSensitive bool, allowIncompatibleChan
 		// schema evolution (including deletions), but it may be stale in
 		// metadata written by other tools. Taking the max ensures newly-allocated
 		// ids never collide with ids in the current or historical schemas.
-		u.lastColumnID = columnIDFloor(meta.LastColumnID(), meta.schemaList)
+		u.baseSchemaID = meta.currentSchemaID
+		u.baseLastColumnID = meta.LastColumnID()
+		u.lastColumnID = columnIDFloor(u.baseLastColumnID, meta.schemaList)
 	}
 	txn.mx.Unlock()
 	if err != nil {
@@ -187,12 +191,25 @@ func NewUpdateSchema(txn *Transaction, caseSensitive bool, allowIncompatibleChan
 	return u
 }
 
+// The caller holds txn.mx. A second builder can change the staged schema
+// before Apply or between planning and staging the updates.
+func (u *UpdateSchema) checkBase(meta *MetadataBuilder) error {
+	if meta.currentSchemaID != u.baseSchemaID || meta.LastColumnID() != u.baseLastColumnID {
+		return fmt.Errorf("%w: staged schema changed, rebuild the schema update", ErrCommitFailed)
+	}
+
+	return nil
+}
+
 func (u *UpdateSchema) init() error {
 	if u.err != nil {
 		return u.err
 	}
 	u.txn.mx.Lock()
 	meta, err := u.txn.txnMeta()
+	if err == nil {
+		err = u.checkBase(meta)
+	}
 	if err == nil {
 		u.schema = meta.CurrentSchema()
 	}
@@ -1457,7 +1474,13 @@ func (u *UpdateSchema) Commit() error {
 		return nil
 	}
 
-	return u.txn.apply(updates, requirements)
+	u.txn.mx.Lock()
+	defer u.txn.mx.Unlock()
+	if err := u.checkBase(u.txn.meta); err != nil {
+		return err
+	}
+
+	return u.txn.applyLocked(updates, requirements)
 }
 
 type applyChanges struct {
