@@ -25,6 +25,16 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestDateCastPreservesParseErrors(t *testing.T) {
+	_, err := StringLiteral("+5881580-07-12").To(PrimitiveTypes.Date)
+	require.ErrorIs(t, err, ErrBadCast)
+	require.ErrorIs(t, err, errISODateOutOfRange)
+
+	_, err = StringLiteral("2024-02-30").To(PrimitiveTypes.Date)
+	require.ErrorIs(t, err, ErrBadCast)
+	require.ErrorIs(t, err, errInvalidISODate)
+}
+
 // TestNestedTypeConstructorsMatchLiterals pins that each constructor builds the
 // same value, with the same JSON, as the composite literal it replaces.
 func TestNestedTypeConstructorsMatchLiterals(t *testing.T) {

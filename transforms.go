@@ -1395,8 +1395,9 @@ func (DayTransform) Apply(value Optional[Literal]) (out Optional[Literal]) {
 	return out
 }
 
-// humanDay matches Java's TransformUtil.humanDay for partition paths.
-// Only formatISODate adds a '+' above year 9999 for literals and defaults.
+// Like Java's TransformUtil.humanDay, partition paths omit '+' above year 9999.
+// For years -1 through -999, Go pads to four digits (-0001), while Java's
+// %04d counts the sign (-001). Literals and defaults use formatISODate.
 func humanDay(d Date) string {
 	return d.ToTime().Format("2006-01-02")
 }
