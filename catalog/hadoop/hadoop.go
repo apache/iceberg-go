@@ -21,6 +21,10 @@
 // For example io/gocloud/s3.
 //
 // Otherwise the first LoadFS for a cloud path fails with io.ErrIOSchemeNotFound naming the package to import.
+//
+// Writers reserve a metadata version with a vN.metadata.json.claim file.
+// After a crash, confirm the writer has stopped before removing its abandoned
+// claim. A paused writer can resume publication regardless of the claim's age.
 package hadoop
 
 import (
@@ -35,7 +39,6 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
-	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
@@ -69,11 +72,6 @@ var versionPattern = regexp.MustCompile(`^v([0-9]+)(?:\.gz)?\.metadata\.json$`)
 var uuidMetadataPattern = regexp.MustCompile(
 	`^([0-9]{5,})-[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}(?:\.gz)?\.metadata\.json$`,
 )
-
-// Claims expire aggressively so crashed writers do not permanently block a
-// metadata version. Slow live writers may lose a claim and have to retry, but
-// the protocol still fails closed instead of publishing duplicate versions.
-const metadataClaimStaleAfter = time.Minute
 
 type metadataFile struct {
 	location   string

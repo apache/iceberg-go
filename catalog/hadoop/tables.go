@@ -25,7 +25,6 @@ import (
 	"iter"
 	"log"
 	"strings"
-	"time"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
@@ -264,55 +263,16 @@ func (c *Catalog) commitMetadataFile(ctx context.Context, ident table.Identifier
 	// canceled commit would leave the temp file or the version claim behind.
 	cleanupCtx := context.WithoutCancel(ctx)
 	claimPath := c.metadataVersionClaimPath(ident, version)
-	for {
-		if err := c.filesystem.RenameNoReplace(ctx, tempPath, claimPath); err != nil {
-			if !errors.Is(err, fs.ErrExist) {
-				_ = c.filesystem.Remove(cleanupCtx, tempPath)
-
-				return fmt.Errorf("hadoop catalog: failed to claim metadata version: %w", err)
-			}
-
-			existingPath, exists, err := c.metadataVersionLocation(ctx, ident, version)
-			if err != nil {
-				_ = c.filesystem.Remove(cleanupCtx, tempPath)
-
-				return fmt.Errorf("hadoop catalog: failed to inspect metadata directory for version %d: %w",
-					version, err)
-			}
-			if exists {
-				_ = c.filesystem.Remove(cleanupCtx, tempPath)
-
-				return fmt.Errorf("%w: metadata file already exists for table %s: %s",
-					conflictErr, strings.Join(ident, "."), existingPath)
-			}
-
-			claimInfo, err := c.filesystem.Stat(ctx, claimPath)
-			if err != nil {
-				if errors.Is(err, fs.ErrNotExist) {
-					continue
-				}
-
-				_ = c.filesystem.Remove(cleanupCtx, tempPath)
-
-				return fmt.Errorf("hadoop catalog: failed to inspect stale metadata claim %s: %w", claimPath, err)
-			}
-			if time.Since(claimInfo.ModTime()) < metadataClaimStaleAfter {
-				_ = c.filesystem.Remove(cleanupCtx, tempPath)
-
-				return fmt.Errorf("%w: metadata version already claimed for table %s: %s",
-					conflictErr, strings.Join(ident, "."), claimPath)
-			}
-
-			if err := c.filesystem.Remove(ctx, claimPath); err != nil && !errors.Is(err, fs.ErrNotExist) {
-				_ = c.filesystem.Remove(cleanupCtx, tempPath)
-
-				return fmt.Errorf("hadoop catalog: failed to clear stale metadata claim %s: %w", claimPath, err)
-			}
-
-			continue
+	if err := c.filesystem.RenameNoReplace(ctx, tempPath, claimPath); err != nil {
+		_ = c.filesystem.Remove(cleanupCtx, tempPath)
+		if errors.Is(err, fs.ErrExist) {
+			// The owner may be paused between checking the version and renaming
+			// the claim. Replacing it would let that writer publish our bytes.
+			return fmt.Errorf("%w: metadata version already claimed for table %s: %s",
+				conflictErr, strings.Join(ident, "."), claimPath)
 		}
 
-		break
+		return fmt.Errorf("hadoop catalog: failed to claim metadata version: %w", err)
 	}
 
 	removeClaim := true
