@@ -406,10 +406,6 @@ func (r *RewriteFiles) commit(ctx context.Context, extraOpts ...WriteOption) err
 		return fmt.Errorf("%w: rewrite must delete at least one data file when adding data files", ErrInvalidOperation)
 	}
 
-	if err := r.validateWorkerLineage(); err != nil {
-		return err
-	}
-
 	snapshotID, err := r.workerSnapshots.resolve(r.planningSnapshotID)
 	if err != nil {
 		return err
@@ -439,6 +435,12 @@ func (r *RewriteFiles) commit(ctx context.Context, extraOpts ...WriteOption) err
 	}
 	if len(r.workerSourceLineage) > 0 {
 		opts = append(opts, withCompactionSourceRowLineage(r.workerSourceLineage))
+	}
+	if r.workerLineageUnverified || r.workerSourceWithoutLineage != "" {
+		opts = append(opts, withWorkerLineageCheck(workerLineageCheck{
+			unverified:           r.workerLineageUnverified,
+			sourceWithoutLineage: r.workerSourceWithoutLineage,
+		}))
 	}
 	if err := r.txn.replaceFiles(ctx, r.dataFilesToDelete, r.dataFilesToAdd,
 		deleteParent,

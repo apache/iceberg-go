@@ -2690,3 +2690,25 @@ func TestTransactionScanConcurrentWithRefsOnlyExpireSnapshots(t *testing.T) {
 	}
 	assert.Equal(t, rounds, cat.fullLoads)
 }
+
+func TestReplaceDataFilesRejectsUnverifiedWorkerLineageOnV3(t *testing.T) {
+	spec := *iceberg.UnpartitionedSpec
+	txn, wfs := createTestTransactionWithMemIO(t, spec)
+	oldFile := newTestDataFile(t, spec, "mem://default/table-location/data/old.parquet", nil)
+	sp := newFastAppendFilesProducer(OpAppend, txn, wfs, nil, nil)
+	sp.appendDataFile(oldFile)
+	updates, reqs, err := sp.commit(t.Context())
+	require.NoError(t, err)
+	require.NoError(t, txn.apply(updates, reqs))
+	require.NoError(t, txn.UpgradeFormatVersion(3))
+
+	err = txn.ReplaceDataFiles(
+		t.Context(),
+		[]iceberg.DataFile{oldFile},
+		nil,
+		nil,
+		withWorkerLineageCheck(workerLineageCheck{unverified: true}),
+	)
+	require.ErrorIs(t, err, ErrInvalidOperation)
+	require.ErrorContains(t, err, "v3 row lineage preservation")
+}

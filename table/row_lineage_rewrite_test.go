@@ -20,8 +20,10 @@ package table_test
 import (
 	"bytes"
 	"context"
+	"errors"
 	"path/filepath"
 	"slices"
+	"sync"
 	"testing"
 
 	"github.com/apache/arrow-go/v18/arrow"
@@ -999,4 +1001,106 @@ func TestCompactionRejectsV2WorkerOutputAfterMetadataUpgrade(t *testing.T) {
 	seq := compacted.CurrentSnapshot().SequenceNumber
 	require.Equal(t, map[int64]int64{1: seq, 2: seq, 3: seq, 4: seq},
 		readLineageColumnByID(t, t.Context(), compacted, iceberg.LastUpdatedSequenceNumberColumnName))
+}
+
+func TestRewriteFilesWorkerLineageConcurrentWithUpgradeFormatVersion(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		withPositionDelete bool
+		clearLineageOnly   bool
+		wantInvalidMsg     string
+	}{
+		{
+			name:           "v2 worker data files",
+			wantInvalidMsg: "v3 row lineage preservation",
+		},
+		{
+			name:               "v2 worker with position delete",
+			withPositionDelete: true,
+			wantInvalidMsg:     "v3 row lineage preservation",
+		},
+		{
+			name:             "missing source row lineage",
+			clearLineageOnly: true,
+			wantInvalidMsg:   "missing source row lineage",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			tbl := appendRows(t, newV2RowLineageTestTable(t), `[{"id":1},{"id":2}]`)
+			tbl = appendRows(t, tbl, `[{"id":3},{"id":4}]`)
+
+			var posDelete iceberg.DataFile
+			if tc.withPositionDelete {
+				tasks, err := tbl.Scan().PlanFiles(ctx)
+				require.NoError(t, err)
+				require.NotEmpty(t, tasks)
+				posDelete = writeRowDeltaPositionDelete(t, tbl.Location(), "old", tasks[0].File.FilePath(), []int64{0})
+				tx := tbl.NewTransaction()
+				require.NoError(t, tx.NewRowDelta(nil).AddDeletes(posDelete).Commit(ctx))
+				var commitErr error
+				tbl, commitErr = tx.Commit(ctx)
+				require.NoError(t, commitErr)
+			}
+
+			tasks, err := tbl.Scan().PlanFiles(ctx)
+			require.NoError(t, err)
+			worker, err := table.ExecuteCompactionGroup(ctx, tbl, table.CompactionTaskGroup{Tasks: tasks})
+			require.NoError(t, err)
+			require.False(t, worker.PreservedRowLineage)
+			if tc.withPositionDelete {
+				// Route the removal through DeleteFile instead of duplicating SafePosDeletes.
+				worker.SafePosDeletes = nil
+			}
+			if tc.clearLineageOnly {
+				worker.PreservedRowLineage = true
+				worker.SourceRowLineage = nil
+			}
+
+			parentID := tbl.CurrentSnapshot().SnapshotID
+			for range 30 {
+				tx := tbl.NewTransaction()
+				start := make(chan struct{})
+				var rewriteErr, upgradeErr error
+				var wg sync.WaitGroup
+				wg.Go(func() {
+					<-start
+					rewrite := tx.NewRewrite(nil).ApplyResult(worker)
+					if tc.withPositionDelete {
+						rewrite.DeleteFile(posDelete)
+					}
+					rewriteErr = rewrite.Commit(ctx)
+				})
+				wg.Go(func() {
+					<-start
+					upgradeErr = tx.UpgradeFormatVersion(3)
+				})
+				close(start)
+				wg.Wait()
+
+				require.NoError(t, upgradeErr)
+				staged, err := tx.StagedTable()
+				require.NoError(t, err)
+				require.Equal(t, 3, staged.Metadata().FormatVersion())
+
+				if rewriteErr != nil {
+					switch {
+					case errors.Is(rewriteErr, table.ErrInvalidOperation):
+						require.ErrorContains(t, rewriteErr, tc.wantInvalidMsg)
+					case errors.Is(rewriteErr, table.ErrCommitFailed):
+						require.ErrorContains(t, rewriteErr, "transaction metadata changed while staging the rewrite")
+					default:
+						require.Failf(t, "unexpected rewrite error", "got %v", rewriteErr)
+					}
+					require.Equal(t, parentID, staged.CurrentSnapshot().SnapshotID)
+
+					continue
+				}
+
+				require.NotEqual(t, parentID, staged.CurrentSnapshot().SnapshotID)
+				require.Nil(t, staged.CurrentSnapshot().FirstRowID,
+					"a concurrent upgrade must not let an unverified worker result stage a v3 snapshot")
+			}
+		})
+	}
 }
