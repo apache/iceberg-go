@@ -1030,6 +1030,23 @@ func TestUnmarshalSchemaRoundTripsCollectionFieldIDs(t *testing.T) {
 	assert.True(t, validSchema.Equals(&schema))
 }
 
+func TestProjectedSchemaLookups(t *testing.T) {
+	id := iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true}
+	city := iceberg.NestedField{ID: 3, Name: "city", Type: iceberg.PrimitiveTypes.String}
+	address := iceberg.NestedField{ID: 2, Name: "address", Type: iceberg.NewStructType(city)}
+	expected := iceberg.NewSchema(7, id, address)
+	source := iceberg.NewSchema(7, id, address, iceberg.NestedField{ID: 4, Name: "extra", Type: iceberg.PrimitiveTypes.String})
+	selected, err := source.Select(true, "id", "address.city")
+	require.NoError(t, err)
+	pruned, err := iceberg.PruneColumns(source, map[int]iceberg.Void{1: {}, 3: {}}, false)
+	require.NoError(t, err)
+	for _, projected := range []*iceberg.Schema{selected, pruned} {
+		assert.Equal(t, expected.NameMapping(), projected.NameMapping())
+		assert.False(t, projected.FieldHasOptionalParent(1))
+		assert.True(t, projected.FieldHasOptionalParent(3))
+	}
+}
+
 func TestPruneColumnsString(t *testing.T) {
 	sc, err := iceberg.PruneColumns(tableSchemaNested, map[int]iceberg.Void{1: {}}, false)
 	require.NoError(t, err)

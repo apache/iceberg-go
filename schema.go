@@ -1323,11 +1323,14 @@ func PruneColumns(schema *Schema, selected map[int]Void, selectFullTypes bool) (
 		}
 	}
 
-	return &Schema{
+	projected := &Schema{
 		fields:             n.Fields(),
 		ID:                 schema.ID,
 		identifierFieldIDs: newIdentifierIDs,
-	}, nil
+	}
+	projected.init()
+
+	return projected, nil
 }
 
 type pruneColVisitor struct {
