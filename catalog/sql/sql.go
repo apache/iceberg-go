@@ -496,6 +496,27 @@ func withSerializableWriteTx(ctx context.Context, db *bun.DB, fn func(context.Co
 	})
 }
 
+// A successful insert followed by a lost COMMIT response may leave a live
+// catalog pointer. Only a definite rejection permits metadata cleanup.
+func withCreateTx(ctx context.Context, db *bun.DB, insert func(context.Context, bun.Tx) error) (unknown bool, err error) {
+	err = retrySerializableWriteTx(ctx, func() error {
+		inserted := false
+		txErr := runWriteTx(ctx, db, &sql.TxOptions{Isolation: sql.LevelSerializable}, func(ctx context.Context, tx bun.Tx) error {
+			if err := insert(ctx, tx); err != nil {
+				return err
+			}
+			inserted = true
+
+			return nil
+		})
+		unknown = inserted && txErr != nil && !isRetryableSerializableError(txErr)
+
+		return txErr
+	})
+
+	return unknown, err
+}
+
 func retrySerializableWriteTx(ctx context.Context, run func() error) error {
 	var err error
 	for attempt := range serializableWriteMaxAttempts {
@@ -1014,7 +1035,7 @@ func (c *Catalog) CreateTable(ctx context.Context, ident table.Identifier, sc *i
 		return nil, err
 	}
 
-	err = withSerializableWriteTx(ctx, c.db, func(ctx context.Context, tx bun.Tx) error {
+	unknown, err := withCreateTx(ctx, c.db, func(ctx context.Context, tx bun.Tx) error {
 		exists, err := c.listableNamespaceExistsInTx(ctx, tx, nsIdent, ns)
 		if err != nil {
 			return err
@@ -1043,6 +1064,9 @@ func (c *Catalog) CreateTable(ctx context.Context, ident table.Identifier, sc *i
 
 		return nil
 	})
+	if unknown {
+		return nil, fmt.Errorf("table creation commit state unknown: %w", err)
+	}
 	if err != nil {
 		if !errors.Is(err, catalog.ErrTableAlreadyExists) && !errors.Is(err, catalog.ErrViewAlreadyExists) {
 			if collisionErr := c.checkIdentifierAvailableInCatalog(ctx, ns, tblIdent, ident); errors.Is(collisionErr, catalog.ErrTableAlreadyExists) ||
@@ -1882,7 +1906,7 @@ func (c *Catalog) CreateView(ctx context.Context, identifier table.Identifier, v
 	}
 	metadataLocation := createdView.MetadataLocation()
 
-	err = withSerializableWriteTx(ctx, c.db, func(ctx context.Context, tx bun.Tx) error {
+	unknown, err := withCreateTx(ctx, c.db, func(ctx context.Context, tx bun.Tx) error {
 		exists, err := c.listableNamespaceExistsInTx(ctx, tx, nsIdent, ns)
 		if err != nil {
 			return err
@@ -1908,6 +1932,9 @@ func (c *Catalog) CreateView(ctx context.Context, identifier table.Identifier, v
 
 		return nil
 	})
+	if unknown {
+		return nil, fmt.Errorf("view creation commit state unknown: %w", err)
+	}
 	if err != nil {
 		if !errors.Is(err, catalog.ErrTableAlreadyExists) && !errors.Is(err, catalog.ErrViewAlreadyExists) {
 			if collisionErr := c.checkIdentifierAvailableInCatalog(ctx, ns, viewIdent, identifier); errors.Is(collisionErr, catalog.ErrTableAlreadyExists) ||
