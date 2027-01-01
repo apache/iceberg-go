@@ -207,6 +207,13 @@ type OrphanFileEntry struct {
 	SizeBytes int64  `json:"size_bytes"`
 }
 
+type RewriteManifestsResult struct {
+	Table                  string `json:"table"`
+	RewrittenManifestCount int    `json:"rewritten_manifest_count"`
+	AddedManifestCount     int    `json:"added_manifest_count"`
+	NoOpReason             string `json:"no_op_reason,omitempty"`
+}
+
 type RemoveDanglingDeletesResult struct {
 	DryRun              bool                 `json:"dry_run"`
 	Table               string               `json:"table"`
