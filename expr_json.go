@@ -356,7 +356,7 @@ func marshalJSONFloat[T float32 | float64](f T) ([]byte, error) {
 }
 
 func (l DateLiteral) MarshalJSON() ([]byte, error) {
-	return json.Marshal(Date(l).ToTime().Format("2006-01-02"))
+	return json.Marshal(l.String())
 }
 
 func (l TimeLiteral) MarshalJSON() ([]byte, error) {

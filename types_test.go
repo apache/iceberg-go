@@ -1156,8 +1156,8 @@ func TestNestedFieldRewritesLegacyNumericTemporalDefault(t *testing.T) {
 func TestNestedFieldKeepsUnrepresentableLegacyTemporalDefault(t *testing.T) {
 	var field iceberg.NestedField
 	require.NoError(t, json.Unmarshal(
-		[]byte(`{"id":1,"name":"day","type":"date","required":false,"initial-default":3000000}`), &field))
-	assert.Equal(t, int64(3000000), field.InitialDefault)
+		[]byte(`{"id":1,"name":"day","type":"date","required":false,"initial-default":2147483648}`), &field))
+	assert.Equal(t, int64(2147483648), field.InitialDefault)
 
 	_, err := json.Marshal(field)
 	assert.ErrorIs(t, err, iceberg.ErrInvalidArgument)
@@ -1229,19 +1229,15 @@ func TestNestedFieldNormalizesStringTemporalDefaults(t *testing.T) {
 		`"initial-default":"2017-11-16T22:31:08.123456+00:00"}`, string(actual))
 }
 
-// Per issue 2839 and Iceberg Java's DateTimeUtil (which formats years outside
-// 0000 to 9999 with a sign, such as "+10000-01-01" or "-0001-01-01"), a string
-// temporal default that StringLiteral.To cannot parse or whose UTC instant
-// falls outside 0000 to 9999 is kept as written across UnmarshalJSON and
-// MarshalJSON so tables with such defaults still commit.
+// Unparseable temporal defaults and timestamps whose UTC year falls outside
+// 0000 to 9999 retain their original spelling across JSON round-trips.
 func TestNestedFieldKeepsUnparseableStringTemporalDefault(t *testing.T) {
 	tests := []struct {
 		name  string
 		typ   string
 		value string
 	}{
-		{"java date after 9999", "date", "+10000-01-01"},
-		{"java negative year date", "date", "-0001-01-01"},
+		{"date above int32 day range", "date", "+5881580-07-12"},
 		{"java timestamptz after 9999", "timestamptz", "+10000-01-01T00:00:00+00:00"},
 		{"offset shifts past year 9999", "timestamptz", "9999-12-31T23:30:00-01:00"},
 		{"offset shifts before year 0000", "timestamptz", "0000-01-01T00:30:00+01:00"},
@@ -1378,18 +1374,16 @@ func TestNestedFieldRejectsNonIntegerLegacyTemporalDefault(t *testing.T) {
 	assert.ErrorIs(t, err, iceberg.ErrInvalidSchema)
 }
 
-// Go formats years after 9999 without the sign that Java writes, such as
-// "10183-09-21" for "+10183-09-21", and negative years in a form that
-// StringLiteral.To cannot parse, so such a default cannot be written as a
-// string that reads back. Writing it fails instead.
+// Timestamp defaults outside the supported years and date defaults outside
+// the int32 day range cannot be written as single values.
 func TestNestedFieldRejectsUnrepresentableTemporalDefault(t *testing.T) {
 	tests := []struct {
 		name  string
 		typ   iceberg.Type
 		value any
 	}{
-		{"date after 9999", iceberg.PrimitiveTypes.Date, iceberg.Date(3000000)},
-		{"date before 0000", iceberg.PrimitiveTypes.Date, iceberg.Date(-800000)},
+		{"date above range", iceberg.PrimitiveTypes.Date, int64(math.MaxInt32) + 1},
+		{"date below range", iceberg.PrimitiveTypes.Date, int64(math.MinInt32) - 1},
 		{"timestamp after 9999", iceberg.PrimitiveTypes.Timestamp, iceberg.Timestamp(253402300800000000)},
 		{"timestamptz before 0000", iceberg.PrimitiveTypes.TimestampTz, iceberg.Timestamp(-62198755200000000)},
 		{"negative time", iceberg.PrimitiveTypes.Time, iceberg.Time(-1)},
@@ -1405,7 +1399,7 @@ func TestNestedFieldRejectsUnrepresentableTemporalDefault(t *testing.T) {
 		})
 	}
 
-	// The first and last days that can be written read back.
+	// The boundaries of the four-digit year range read back.
 	for _, day := range []string{"0000-01-01", "9999-12-31"} {
 		lit, err := iceberg.NewLiteral(day).To(iceberg.PrimitiveTypes.Date)
 		require.NoError(t, err)

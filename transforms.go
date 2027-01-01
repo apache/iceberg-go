@@ -385,7 +385,7 @@ func (IdentityTransform) ToHumanString(typ Type, val any) string {
 	case bool:
 		return strconv.FormatBool(v)
 	case Date:
-		return v.ToTime().Format("2006-01-02")
+		return humanDay(v)
 	case Time:
 		tm := v.ToTime()
 		micros := tm.Nanosecond() / 1000
@@ -1395,20 +1395,22 @@ func (DayTransform) Apply(value Optional[Literal]) (out Optional[Literal]) {
 	return out
 }
 
+// Like Java's TransformUtil.humanDay, partition paths omit '+' above year 9999.
+// For years -1 through -999, Go pads to four digits (-0001), while Java's
+// %04d counts the sign (-001). Literals and defaults use formatISODate.
+func humanDay(d Date) string {
+	return d.ToTime().Format("2006-01-02")
+}
+
 func (DayTransform) ToHumanString(_ Type, val any) string {
-	var days int32
 	switch v := val.(type) {
 	case Date:
-		days = int32(v)
+		return humanDay(v)
 	case int32:
-		days = v
+		return humanDay(Date(v))
 	default:
 		return "null"
 	}
-
-	tm := epochTM.AddDate(0, 0, int(days))
-
-	return tm.Format("2006-01-02")
 }
 
 func (t DayTransform) Project(name string, pred BoundPredicate) (UnboundPredicate, error) {
