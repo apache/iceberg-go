@@ -25,6 +25,32 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestBuildPreservesMetadataAcrossBuilderEdits(t *testing.T) {
+	base, err := ParseMetadataString(ExampleTableMetadataV2)
+	require.NoError(t, err)
+	builder, err := MetadataBuilderFromBase(base, "")
+	require.NoError(t, err)
+	first, err := builder.Build()
+	require.NoError(t, err)
+	previous := first.SnapshotByName("test")
+	require.NotNil(t, previous)
+	require.NoError(t, builder.SetProperties(iceberg.Properties{"owner": "new"}))
+	require.NoError(t, builder.RemoveSnapshotRef("test"))
+	require.NoError(t, builder.RemoveSnapshots([]int64{previous.SnapshotID}, false))
+	require.NoError(t, builder.RemoveSchemas([]int{0}))
+	second, err := builder.Build()
+	require.NoError(t, err)
+	require.Equal(t, "new", second.Properties()["owner"])
+	require.Nil(t, second.SnapshotByID(previous.SnapshotID))
+	require.Len(t, second.Schemas(), 1)
+	require.Len(t, first.Schemas(), 2)
+	require.Equal(t, 0, first.Schemas()[0].ID)
+	require.Equal(t, base.Properties(), first.Properties())
+	require.Equal(t, previous, first.SnapshotByName("test"))
+	require.Equal(t, base.Snapshots(), first.Snapshots())
+	require.Equal(t, previous, first.SnapshotByID(previous.SnapshotID))
+}
+
 func TestMetadataBuilderFromBaseCopiesBuiltinMetadata(t *testing.T) {
 	tableSchema := iceberg.NewSchemaWithIdentifiers(
 		0,

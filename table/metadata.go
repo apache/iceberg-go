@@ -1133,13 +1133,15 @@ func (b *MetadataBuilder) removeSnapshotsInternal(u *removeSnapshotsUpdate) erro
 		}
 	}
 
-	previousSnapshotCount := len(b.snapshotList)
-	b.snapshotList = slices.DeleteFunc(b.snapshotList, func(e Snapshot) bool {
+	// Build shares the indexed slice. Compact a copy so earlier metadata
+	// keeps both its snapshot order and the matching index.
+	retained := slices.DeleteFunc(slices.Clone(b.snapshotList), func(e Snapshot) bool {
 		_, ok := removedIDs[e.SnapshotID]
 
 		return ok
 	})
-	if len(b.snapshotList) != previousSnapshotCount {
+	if len(retained) != len(b.snapshotList) {
+		b.snapshotList = retained
 		b.snapshotIndex = buildSnapshotIndex(b.snapshotList)
 	}
 	if b.deferredSnapshots != nil {
@@ -1684,7 +1686,7 @@ func (b *MetadataBuilder) buildCommonMetadata() (*commonMetadata, error) {
 		partitionSpecIndex: b.partitionSpecIndex,
 		DefaultSpecID:      defaultSpecID,
 		LastPartitionID:    b.lastPartitionID,
-		Props:              b.props,
+		Props:              maps.Clone(b.props),
 		SnapshotList:       snapshotList,
 		snapshotIndex:      snapshotIndex,
 		deferredSnapshots:  b.deferredSnapshots,
@@ -1694,10 +1696,10 @@ func (b *MetadataBuilder) buildCommonMetadata() (*commonMetadata, error) {
 		MetadataLog:        metadataLog,
 		SortOrderList:      b.sortOrderList,
 		DefaultSortOrderID: b.defaultSortOrderID,
-		SnapshotRefs:       b.refs,
-		StatisticsList:     b.statisticsList,
-		PartitionStatsList: b.partitionStatsList,
-		EncryptionKeyList:  b.encryptionKeyList,
+		SnapshotRefs:       maps.Clone(b.refs),
+		StatisticsList:     slices.Clone(b.statisticsList),
+		PartitionStatsList: slices.Clone(b.partitionStatsList),
+		EncryptionKeyList:  slices.Clone(b.encryptionKeyList),
 	}, nil
 }
 
@@ -2055,7 +2057,8 @@ func (b *MetadataBuilder) RemoveSchemas(ints []int) error {
 	}
 
 	removed := make([]int, 0, len(ints))
-	b.schemaList = slices.DeleteFunc(b.schemaList, func(s *iceberg.Schema) bool {
+	// Previously built metadata still references the original schema slots.
+	retained := slices.DeleteFunc(slices.Clone(b.schemaList), func(s *iceberg.Schema) bool {
 		if containsID(s.ID) {
 			removed = append(removed, s.ID)
 
@@ -2066,6 +2069,7 @@ func (b *MetadataBuilder) RemoveSchemas(ints []int) error {
 	})
 
 	if len(removed) != 0 {
+		b.schemaList = retained
 		b.schemaIndex = buildSchemaIndex(b.schemaList)
 		b.updates = append(b.updates, NewRemoveSchemasUpdate(removed))
 	}
