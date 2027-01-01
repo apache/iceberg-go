@@ -662,6 +662,7 @@ but are reserved for future task-group planning and are not currently read.
 | `write.metadata.delete-after-commit.enabled` | When true, expire old metadata files after a successful commit. |
 | `write.metadata.previous-versions-max` | Cap on retained metadata files. Default `100`. |
 | `write.metadata.compression-codec` | Compression for metadata JSON. |
+| `write.summary.partition-limit` | Maximum number of changed partitions listed individually as `partitions.<path>` entries in the snapshot summary. Default `0`, which lists none; a manifest rewrite always uses `0`. Read in `accumulateSummaryDelta` and applied through `SnapshotSummaryCollector`. |
 
 ### Manifest and commit
 
@@ -670,6 +671,7 @@ but are reserved for future task-group planning and are not currently read.
 | `commit.manifest-merge.enabled` | Merge small manifests during commit. |
 | `commit.manifest.target-size-bytes` | Target size for merged manifests. |
 | `commit.manifest.min-count-to-merge` | Minimum manifest count that triggers a merge. |
+| `commit.manifest-merge.max-concurrency` | Maximum number of manifest groups a merge append rewrites at the same time. Default `0`; `0` or a negative value uses `GOMAXPROCS`. Read through `manifestMergeConcurrencyLimit`. |
 | `commit.retry.num-retries` | Retries for `ErrCommitFailed`. Default `4`; `0` fails on the first conflict. |
 | `commit.retry.min-wait-ms` / `commit.retry.max-wait-ms` / `commit.retry.total-timeout-ms` | Backoff bounds. |
 
