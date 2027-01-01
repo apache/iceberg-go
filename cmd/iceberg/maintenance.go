@@ -321,6 +321,9 @@ func formatDurationMs(ms *int64) string {
 	if ms == nil {
 		return "-"
 	}
+	if *ms > math.MaxInt64/int64(time.Millisecond) {
+		return fmt.Sprintf("%dms", *ms)
+	}
 
 	d := time.Duration(*ms) * time.Millisecond
 	hours := int64(d.Hours())

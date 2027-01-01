@@ -18,6 +18,7 @@
 package main
 
 import (
+	"math"
 	"testing"
 	"time"
 
@@ -44,4 +45,27 @@ func TestParseDurationAcceptsZeroAndChecksDayOverflow(t *testing.T) {
 
 	_, err = parseDuration("2562047h47m16.854775808s")
 	require.Error(t, err)
+}
+
+func TestFormatDurationMs(t *testing.T) {
+	firstOverflow := int64(math.MaxInt64/int64(time.Millisecond)) + 1
+	value := func(ms int64) *int64 { return &ms }
+	tests := []struct {
+		name string
+		ms   *int64
+		want string
+	}{
+		{name: "nil", want: "-"},
+		{name: "one hour", ms: value(3600000), want: "1h"},
+		{name: "one minute and thirty seconds", ms: value(90000), want: "1m30s"},
+		{name: "largest value that fits", ms: value(math.MaxInt64 / int64(time.Millisecond)), want: "2562047h47m16.854s"},
+		{name: "first value that overflows", ms: value(firstOverflow), want: "9223372036855ms"},
+		{name: "maximum int64", ms: value(math.MaxInt64), want: "9223372036854775807ms"},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			require.Equal(t, tt.want, formatDurationMs(tt.ms))
+		})
+	}
 }
