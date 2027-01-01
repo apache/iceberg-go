@@ -199,10 +199,11 @@ func TestAvroReadsSupportedPrimitives(t *testing.T) {
 
 // TestAvroReadsOtherColumnEncodings covers Avro encodings the reader accepts
 // beyond the ones Iceberg writers produce for the primitive types: a decimal
-// stored as bytes, nanosecond timestamps and an enum.
+// stored as bytes, millisecond times, nanosecond timestamps and an enum.
 func TestAvroReadsOtherColumnEncodings(t *testing.T) {
 	const schema = `{"type":"record","name":"row","fields":[
 		{"name":"dec_bytes","field-id":1,"type":["null",{"type":"bytes","logicalType":"decimal","precision":6,"scale":3}],"default":null},
+		{"name":"time_ms","field-id":2,"type":["null",{"type":"int","logicalType":"time-millis"}],"default":null},
 		{"name":"ts_ns","field-id":3,"type":["null",{"type":"long","logicalType":"timestamp-nanos","adjust-to-utc":false}],"default":null},
 		{"name":"color","field-id":4,"type":["null",{"type":"enum","name":"color","symbols":["RED","GREEN"]}],"default":null},
 		{"name":"date","field-id":5,"type":{"type":"int","logicalType":"date"}}
@@ -210,17 +211,20 @@ func TestAvroReadsOtherColumnEncodings(t *testing.T) {
 	path := writeAvroOCF(t, schema,
 		map[string]any{
 			"dec_bytes": avroRat(t, "-123.456"),
-			"ts_ns":     time.Date(2023, 11, 14, 22, 13, 20, 1, time.UTC),
-			"color":     "GREEN",
+			// 01:02:03.004
+			"time_ms": 3723*time.Second + 4*time.Millisecond,
+			"ts_ns":   time.Date(2023, 11, 14, 22, 13, 20, 1, time.UTC),
+			"color":   "GREEN",
 			// The day before the epoch.
 			"date": time.Date(1969, 12, 31, 0, 0, 0, 0, time.UTC),
 		},
-		map[string]any{"dec_bytes": nil, "ts_ns": nil, "color": nil, "date": time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC)},
+		map[string]any{"dec_bytes": nil, "time_ms": nil, "ts_ns": nil, "color": nil, "date": time.Date(1970, 1, 1, 0, 0, 0, 0, time.UTC)},
 	)
 	batch := readAvroBatch(t, path, 2)
 
 	want := arrow.NewSchema([]arrow.Field{
 		avroIDField("dec_bytes", &arrow.Decimal128Type{Precision: 6, Scale: 3}, true, 1),
+		avroIDField("time_ms", &arrow.Time64Type{Unit: arrow.Microsecond}, true, 2),
 		avroIDField("ts_ns", &arrow.TimestampType{Unit: arrow.Nanosecond}, true, 3),
 		avroIDField("color", arrow.BinaryTypes.String, true, 4),
 		avroIDField("date", arrow.FixedWidthTypes.Date32, false, 5),
@@ -229,6 +233,7 @@ func TestAvroReadsOtherColumnEncodings(t *testing.T) {
 
 	for i, wantValues := range [][2]string{
 		{"-123.456", "(null)"},
+		{"01:02:03.004000", "(null)"},
 		{"2023-11-14T22:13:20.000000001", "(null)"},
 		{"GREEN", "(null)"},
 		{"1969-12-31", "1970-01-01"},
@@ -237,7 +242,7 @@ func TestAvroReadsOtherColumnEncodings(t *testing.T) {
 			assert.Equalf(t, wantValue, avroValueString(batch.Column(i), row), "column %q row %d", batch.ColumnName(i), row)
 		}
 	}
-	assert.Equal(t, arrow.Date32(-1), batch.Column(3).(*array.Date32).Value(0))
+	assert.Equal(t, arrow.Date32(-1), batch.Column(4).(*array.Date32).Value(0))
 }
 
 // TestAvroReadsMapIDsFromArrayProperties reads an array-backed map whose key

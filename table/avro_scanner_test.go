@@ -20,7 +20,9 @@ import (
 	"bytes"
 	"context"
 	"testing"
+	"time"
 
+	"github.com/apache/arrow-go/v18/arrow"
 	"github.com/apache/arrow-go/v18/arrow/array"
 	"github.com/apache/iceberg-go"
 	iceio "github.com/apache/iceberg-go/io"
@@ -173,4 +175,84 @@ func TestAvroScannerEmptyAndPartialTasks(t *testing.T) {
 	require.Empty(t, ids)
 	_, err = runAvroScan(t, fs, FileScanTask{File: data, Start: 1, Length: 5}, iceberg.AlwaysTrue{})
 	require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+}
+
+// TestAvroScannerReadsTimeMillis scans a file whose time column is stored as
+// time-millis. Iceberg writes time-micros, so such a file comes from another
+// writer. The column is microseconds in the scan output and in filters.
+func TestAvroScannerReadsTimeMillis(t *testing.T) {
+	const path = "mem://avro/time-millis.avro"
+	sc, err := avro.Parse(`{"type":"record","name":"row","fields":[
+		{"name":"id","type":"long","field-id":1},
+		{"name":"t","type":["null",{"type":"int","logicalType":"time-millis"}],"default":null,"field-id":2}]}`)
+	require.NoError(t, err)
+	var buf bytes.Buffer
+	writer, err := ocf.NewWriter(&buf, sc)
+	require.NoError(t, err)
+	for _, row := range []map[string]any{
+		{"id": int64(1), "t": time.Duration(0)},
+		{"id": int64(2), "t": 3723*time.Second + 4*time.Millisecond}, // 01:02:03.004
+		{"id": int64(3), "t": 24*time.Hour - time.Millisecond},       // 23:59:59.999
+		{"id": int64(4), "t": nil},
+	} {
+		require.NoError(t, writer.Encode(row))
+	}
+	require.NoError(t, writer.Close())
+	fs := iceio.NewMemFS()
+	require.NoError(t, fs.WriteFile(t.Context(), path, buf.Bytes()))
+	builder, err := iceberg.NewDataFileBuilder(*iceberg.UnpartitionedSpec, iceberg.EntryContentData, path, iceberg.AvroFile, nil, nil, nil, 4, int64(buf.Len()))
+	require.NoError(t, err)
+	task := FileScanTask{File: builder.Build()}
+
+	idField := iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true}
+	timeField := iceberg.NestedField{ID: 2, Name: "t", Type: iceberg.PrimitiveTypes.Time}
+	schema := iceberg.NewSchema(0, idField, timeField)
+	metadata, err := NewMetadata(schema, iceberg.UnpartitionedSpec, UnsortedSortOrder, "mem://avro/table", iceberg.Properties{PropertyFormatVersion: "2"})
+	require.NoError(t, err)
+
+	for _, tt := range []struct {
+		name      string
+		projected *iceberg.Schema
+		filter    iceberg.BooleanExpression
+		want      []string
+	}{
+		{
+			"time column projected", schema,
+			iceberg.AlwaysTrue{},
+			[]string{"1 00:00:00.000000", "2 01:02:03.004000", "3 23:59:59.999000", "4 (null)"},
+		},
+		{"time column left out", iceberg.NewSchema(0, idField), iceberg.AlwaysTrue{}, []string{"1", "2", "3", "4"}},
+		{
+			"filter on the time column", schema,
+			iceberg.EqualTo(iceberg.Reference("t"), iceberg.Time(3_723_004_000)),
+			[]string{"2 01:02:03.004000"},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			bound, err := iceberg.BindExpr(schema, tt.filter, true)
+			require.NoError(t, err)
+			scan := &arrowScan{
+				fs: fs, metadata: metadata, scanSchema: schema, projectedSchema: tt.projected,
+				filterSchema: schema, boundRowFilter: bound, caseSensitive: true, rowLimit: ScanNoLimit, concurrency: 1,
+			}
+			_, records, err := scan.GetRecords(t.Context(), []FileScanTask{task})
+			require.NoError(t, err)
+			var got []string
+			for record, err := range records {
+				require.NoError(t, err)
+				if record.NumCols() > 1 {
+					require.Equal(t, arrow.FixedWidthTypes.Time64us, record.Column(1).DataType())
+				}
+				for row := range int(record.NumRows()) {
+					line := record.Column(0).ValueStr(row)
+					if record.NumCols() > 1 {
+						line += " " + record.Column(1).ValueStr(row)
+					}
+					got = append(got, line)
+				}
+				record.Release()
+			}
+			require.Equal(t, tt.want, got)
+		})
+	}
 }
