@@ -50,9 +50,11 @@ import (
 // source-snapshot-id and published-wap-id are derived from the source, while a
 // caller-supplied wap.id is discarded so the result is not staged.
 //
-// The target branch is pinned to its base head. Divergent replay onto a new
-// target also pins main because its append inherits main's files. A fast-forward
-// onto a new target points directly to the source, so does not pin main.
+// The target branch is pinned to its base head. Divergent replay also pins
+// main whenever the target's staged lineage forks from main (for example, on
+// a new branch or after removing the target earlier in the transaction),
+// because its append inherits main's files. A fast-forward onto a missing
+// target points directly to the source, so does not pin main.
 // A commit fails if a pinned ref moves; other table-level conflicts can retry
 // by replaying staged updates in order.
 //
@@ -245,9 +247,10 @@ func (t *Transaction) CherryPickSnapshot(ctx context.Context, snapshotID int64, 
 		target = MainBranch
 	}
 	pins := []string{target}
-	if target != MainBranch && planning.baseRefSnapshotID(target) == nil {
-		// Snapshot producers fork a newly created branch from main. Pin
-		// main too, or a retry could graft the source's files twice after
+	if target != MainBranch && stagedBranchForksFromMain(planning.baseRefSnapshotID(target) != nil, target, planning.meta.updates) {
+		// Snapshot producers fork a missing branch from main, and any later
+		// snapshot chained onto that fork still rebases onto main on retry.
+		// Pin main too, or a retry could graft the source's files twice after
 		// another writer publishes them on main.
 		if err := planning.apply(nil, []Requirement{
 			AssertRefSnapshotID(MainBranch, planning.baseRefSnapshotID(MainBranch)),
@@ -265,4 +268,41 @@ func (t *Transaction) CherryPickSnapshot(ctx context.Context, snapshotID int64, 
 	}
 
 	return t.publishPlanning(base, planning, nil, nil)
+}
+
+// stagedBranchForksFromMain reports whether target's staged head inherits from
+// main through a snapshot staged in updates. A snapshot producer falls back to
+// main whenever target is absent from staged refs, so that fork (and any later
+// snapshot built on it) rebases onto main's head on retry unless main is pinned.
+func stagedBranchForksFromMain(baseExists bool, target string, updates []Update) bool {
+	if target == "" || target == MainBranch {
+		return false
+	}
+
+	exists := baseExists
+	forkedFromMain := false
+	var forkedSnapshots map[int64]bool
+	for _, u := range updates {
+		switch u := u.(type) {
+		case *addSnapshotUpdate:
+			if u.Snapshot != nil && (!exists || forkedFromMain) {
+				if forkedSnapshots == nil {
+					forkedSnapshots = make(map[int64]bool)
+				}
+				forkedSnapshots[u.Snapshot.SnapshotID] = true
+			}
+		case *setSnapshotRefUpdate:
+			if u.RefName == target {
+				exists = true
+				forkedFromMain = forkedSnapshots[u.SnapshotID]
+			}
+		case *removeSnapshotRefUpdate:
+			if u.RefName == target {
+				exists = false
+				forkedFromMain = false
+			}
+		}
+	}
+
+	return forkedFromMain
 }
