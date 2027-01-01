@@ -600,8 +600,12 @@ func runCreate(ctx context.Context, output Output, cat catalog.Catalog, cmd *Cre
 				osExit(1)
 			}
 
-			output.Text("Inferred schema from " + tbl.InferSchema + ":")
-			output.Schema(schema)
+			// JSON output emits only the final result so one invocation
+			// produces one JSON document.
+			if _, isJSON := output.(jsonOutput); !isJSON {
+				output.Text("Inferred schema from " + tbl.InferSchema + ":")
+				output.Schema(schema)
+			}
 		default:
 			output.Error(errors.New("missing --schema or --infer-schema for table creation"))
 			osExit(1)
