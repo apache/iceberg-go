@@ -49,6 +49,7 @@ type Output interface {
 	SchemaWithDefaults(schema *iceberg.Schema)
 	ExpireSnapshotsResult(result ExpireSnapshotsResult)
 	CleanOrphanFilesResult(result CleanOrphanFilesResult)
+	RewriteManifestsResult(result RewriteManifestsResult)
 	RemoveDanglingDeletesResult(result RemoveDanglingDeletesResult)
 	UpgradeResult(result UpgradeResult)
 	RollbackResult(result RollbackResult)
