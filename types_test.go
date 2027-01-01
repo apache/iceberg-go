@@ -1465,6 +1465,65 @@ func TestGetInt64(t *testing.T) {
 		"default int64(math.MaxInt64) must not be truncated")
 }
 
+func TestGetBool(t *testing.T) {
+	props := iceberg.Properties{
+		"true":       "true",
+		"false":      "false",
+		"upperTrue":  "TRUE",
+		"one":        "1",
+		"zero":       "0",
+		"yes":        "yes",
+		"empty":      "",
+		"whitespace": " true ",
+	}
+
+	assert.True(t, props.GetBool("true", false), "true must parse as true")
+	assert.False(t, props.GetBool("false", true), "false must parse as false")
+	assert.True(t, props.GetBool("upperTrue", false), "TRUE must parse as true")
+	assert.True(t, props.GetBool("one", false), "1 must parse as true")
+	assert.False(t, props.GetBool("zero", true), "0 must parse as false")
+
+	assert.True(t, props.GetBool("yes", true), "unparseable value must return true default")
+	assert.False(t, props.GetBool("yes", false), "unparseable value must return false default")
+	assert.True(t, props.GetBool("empty", true), "empty string must return true default")
+	assert.False(t, props.GetBool("empty", false), "empty string must return false default")
+	assert.True(t, props.GetBool("whitespace", true), "whitespace-padded value must return true default")
+	assert.False(t, props.GetBool("whitespace", false), "whitespace-padded value must return false default")
+
+	assert.True(t, props.GetBool("missing", true), "missing key must return true default")
+	assert.False(t, props.GetBool("missing", false), "missing key must return false default")
+
+	var nilProps iceberg.Properties
+	assert.True(t, nilProps.GetBool("missing", true), "nil properties must return true default")
+	assert.False(t, nilProps.GetBool("missing", false), "nil properties must return false default")
+}
+
+func TestGetInt(t *testing.T) {
+	props := iceberg.Properties{
+		"pos":       "42",
+		"zero":      "0",
+		"neg":       "-7",
+		"garbage":   "not-a-number",
+		"float":     "1.5",
+		"empty":     "",
+		"overflow":  "9223372036854775808",
+		"underflow": "-9223372036854775809",
+	}
+
+	assert.Equal(t, 42, props.GetInt("pos", -1))
+	assert.Equal(t, 0, props.GetInt("zero", 99), "zero must parse as 0 rather than falling back")
+	assert.Equal(t, -7, props.GetInt("neg", 99))
+	assert.Equal(t, 99, props.GetInt("garbage", 99), "falls back on parse error")
+	assert.Equal(t, 99, props.GetInt("float", 99), "falls back on float value")
+	assert.Equal(t, 99, props.GetInt("empty", 99), "falls back on empty string")
+	assert.Equal(t, 99, props.GetInt("overflow", 99), "falls back on value above math.MaxInt64")
+	assert.Equal(t, 99, props.GetInt("underflow", 99), "falls back on value below math.MinInt64")
+	assert.Equal(t, 5, props.GetInt("missing", 5), "falls back on missing key")
+
+	var nilProps iceberg.Properties
+	assert.Equal(t, 5, nilProps.GetInt("missing", 5), "nil properties must fall back to default")
+}
+
 func TestGeospatialDefaultsJSON(t *testing.T) {
 	t.Run("nested geometry", func(t *testing.T) {
 		const input = `{"type":"struct","fields":[
