@@ -174,40 +174,41 @@ func TestRenameViewCompetingDestinations(t *testing.T) {
 	require.Equal(t, 1, conflicts)
 }
 
-type renameCommitErrorDriver struct {
+type commitErrorDriver struct {
 	driver.Driver
-	fail    atomic.Bool
-	renamed atomic.Bool
-	err     error
+	fail      atomic.Bool
+	matched   atomic.Bool
+	operation string
+	err       error
 }
 
-func (d *renameCommitErrorDriver) Open(name string) (driver.Conn, error) {
+func (d *commitErrorDriver) Open(name string) (driver.Conn, error) {
 	conn, err := d.Driver.Open(name)
 	if err != nil {
 		return nil, err
 	}
 
-	return &renameCommitErrorConn{Conn: conn, owner: d}, nil
+	return &commitErrorConn{Conn: conn, owner: d}, nil
 }
 
-type renameCommitErrorConn struct {
+type commitErrorConn struct {
 	driver.Conn
-	owner *renameCommitErrorDriver
+	owner *commitErrorDriver
 }
 
-func (c *renameCommitErrorConn) Prepare(query string) (driver.Stmt, error) {
-	if c.owner.fail.Load() && strings.HasPrefix(strings.TrimSpace(query), "UPDATE") && strings.Contains(query, "iceberg_tables") {
-		c.owner.renamed.Store(true)
+func (c *commitErrorConn) Prepare(query string) (driver.Stmt, error) {
+	if c.owner.fail.Load() && strings.HasPrefix(strings.TrimSpace(query), c.owner.operation) && strings.Contains(query, "iceberg_tables") {
+		c.owner.matched.Store(true)
 	}
 
 	return c.Conn.Prepare(query)
 }
 
-func (c *renameCommitErrorConn) Begin() (driver.Tx, error) {
+func (c *commitErrorConn) Begin() (driver.Tx, error) {
 	return c.BeginTx(context.Background(), driver.TxOptions{})
 }
 
-func (c *renameCommitErrorConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
+func (c *commitErrorConn) BeginTx(ctx context.Context, opts driver.TxOptions) (driver.Tx, error) {
 	beginner, ok := c.Conn.(driver.ConnBeginTx)
 	if !ok {
 		return nil, errors.New("test driver requires ConnBeginTx")
@@ -217,32 +218,33 @@ func (c *renameCommitErrorConn) BeginTx(ctx context.Context, opts driver.TxOptio
 		return nil, err
 	}
 
-	return &renameCommitErrorTx{Tx: tx, owner: c.owner}, nil
+	return &commitErrorTx{Tx: tx, owner: c.owner}, nil
 }
 
-type renameCommitErrorTx struct {
+type commitErrorTx struct {
 	driver.Tx
-	owner *renameCommitErrorDriver
+	owner *commitErrorDriver
 }
 
-func (tx *renameCommitErrorTx) Commit() error {
+func (tx *commitErrorTx) Commit() error {
 	if err := tx.Tx.Commit(); err != nil {
 		return err
 	}
-	if tx.owner.renamed.Swap(false) && tx.owner.fail.Swap(false) {
+	if tx.owner.matched.Swap(false) && tx.owner.fail.Swap(false) {
 		return tx.owner.err
 	}
 
 	return nil
 }
 
-func TestRenameViewPreservesUnknownCommitError(t *testing.T) {
+func newCommitErrorCatalog(t *testing.T, operation string) (*Catalog, *commitErrorDriver) {
+	t.Helper()
 	cause := errors.New("commit response lost")
 	base, err := sql.Open(sqliteshim.ShimName, ":memory:")
 	require.NoError(t, err)
-	wrapped := &renameCommitErrorDriver{Driver: base.Driver(), err: cause}
+	wrapped := &commitErrorDriver{Driver: base.Driver(), err: cause, operation: operation}
 	require.NoError(t, base.Close())
-	name := "rename-commit-error-" + uuid.New().String()
+	name := "commit-error-" + uuid.New().String()
 	sql.Register(name, wrapped)
 	db, err := sql.Open(name, filepath.Join(t.TempDir(), "catalog.db"))
 	require.NoError(t, err)
@@ -250,11 +252,40 @@ func TestRenameViewPreservesUnknownCommitError(t *testing.T) {
 	cat, err := NewCatalog(context.Background(), "default", db, SQLite, iceberg.Properties{"warehouse": "file://" + filepath.ToSlash(t.TempDir())})
 	require.NoError(t, err)
 	require.NoError(t, cat.CreateNamespace(t.Context(), table.Identifier{"db"}, nil))
+
+	return cat, wrapped
+}
+
+func TestCreatePreservesMetadataAfterCommitError(t *testing.T) {
+	cat, wrapped := newCommitErrorCatalog(t, "INSERT")
+	schema := iceberg.NewSchema(0, iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int32})
+	ident := table.Identifier{"db", "tbl"}
+	wrapped.fail.Store(true)
+	_, err := cat.CreateTable(t.Context(), ident, schema)
+	require.ErrorIs(t, err, wrapped.err)
+	require.NotErrorIs(t, err, catalog.ErrTableAlreadyExists)
+	_, err = cat.LoadTable(t.Context(), ident)
+	require.NoError(t, err)
+
+	ident = table.Identifier{"db", "v"}
+	version := &view.Version{Representations: []view.Representation{
+		view.NewRepresentation(view.Representation{SQL: "SELECT 1", Dialect: "spark"}),
+	}}
+	wrapped.fail.Store(true)
+	_, err = cat.CreateView(t.Context(), ident, version, schema)
+	require.ErrorIs(t, err, wrapped.err)
+	require.NotErrorIs(t, err, catalog.ErrViewAlreadyExists)
+	_, err = cat.LoadView(t.Context(), ident)
+	require.NoError(t, err)
+}
+
+func TestRenameViewPreservesUnknownCommitError(t *testing.T) {
+	cat, wrapped := newCommitErrorCatalog(t, "UPDATE")
 	from, to := table.Identifier{"db", "source"}, table.Identifier{"db", "target"}
 	created := createRenameTestView(t, cat, from)
 	wrapped.fail.Store(true)
-	_, err = cat.RenameView(t.Context(), from, to)
-	require.ErrorIs(t, err, cause)
+	_, err := cat.RenameView(t.Context(), from, to)
+	require.ErrorIs(t, err, wrapped.err)
 	require.NotErrorIs(t, err, catalog.ErrViewAlreadyExists)
 	loaded, err := cat.LoadView(t.Context(), to)
 	require.NoError(t, err)
