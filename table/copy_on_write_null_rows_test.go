@@ -432,3 +432,56 @@ func scanIDsMatching(t *testing.T, tbl *table.Table, filter iceberg.BooleanExpre
 
 	return ids
 }
+
+// Regression test for #3009: boolean IN / NOT IN sets with both true and false
+// must evaluate against bit-packed boolean buffers rather than byte-per-value.
+func TestBooleanInFilterAndDelete(t *testing.T) {
+	ctx := t.Context()
+	location := filepath.ToSlash(t.TempDir())
+	schema := iceberg.NewSchema(0,
+		iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		iceberg.NestedField{ID: 2, Name: "b", Type: iceberg.PrimitiveTypes.Bool, Required: false},
+	)
+	meta, err := table.NewMetadata(schema, iceberg.UnpartitionedSpec, table.UnsortedSortOrder, location,
+		iceberg.Properties{
+			table.PropertyFormatVersion: "2",
+			table.WriteDeleteModeKey:    table.WriteModeCopyOnWrite,
+		})
+	require.NoError(t, err)
+
+	metaLoc := location + "/metadata/v1.metadata.json"
+	fsF := func(context.Context) (iceio.IO, error) { return iceio.LocalFS{}, nil }
+	cat := &concurrentTestCatalog{metadata: meta, location: metaLoc, fsF: fsF}
+	tbl := table.New(table.Identifier{"db", "bool_in"}, meta, metaLoc, fsF, cat)
+
+	arrowSchema, err := table.SchemaToArrowSchema(schema, nil, false, false)
+	require.NoError(t, err)
+	data, err := array.TableFromJSON(memory.DefaultAllocator, arrowSchema, []string{
+		`[{"id":1,"b":true},{"id":2,"b":false},{"id":3,"b":null},{"id":4,"b":true},{"id":5,"b":false}]`,
+	})
+	require.NoError(t, err)
+	defer data.Release()
+
+	rdr := array.NewTableReader(data, -1)
+	defer rdr.Release()
+	tbl, err = tbl.Append(ctx, rdr, nil)
+	require.NoError(t, err)
+
+	b := iceberg.Reference("b")
+	inBoth := iceberg.IsIn(b, true, false)
+	notInBoth := iceberg.NotIn(b, true, false)
+
+	gotIn := scanIDsMatching(t, tbl, inBoth)
+	slices.Sort(gotIn)
+	require.Equal(t, []int64{1, 2, 4, 5}, gotIn)
+	require.Empty(t, scanIDsMatching(t, tbl, notInBoth))
+
+	txn := tbl.NewTransaction()
+	require.NoError(t, txn.Delete(ctx, notInBoth, nil))
+	tbl, err = txn.Commit(ctx)
+	require.NoError(t, err)
+
+	remaining := scanIDs(t, tbl)
+	slices.Sort(remaining)
+	require.Equal(t, []int64{1, 2, 3, 4, 5}, remaining)
+}
