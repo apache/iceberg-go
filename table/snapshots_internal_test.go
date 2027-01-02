@@ -74,7 +74,7 @@ func TestSnapshotSummaryCollectorWithPartition(t *testing.T) {
 	ssc.addFile(dataFile1, sc, spec)
 	ssc.removeFile(dataFile1, sc, spec)
 	ssc.removeFile(dataFile2, sc, spec)
-	require.Len(t, ssc.partitionPathPlans, 1)
+	require.Equal(t, 1, partitionPathPlanCount(&ssc))
 
 	assert.Equal(t, iceberg.Properties{
 		"added-files-size":        "1234",
@@ -145,7 +145,7 @@ func TestSnapshotSummaryCollectorPartitionPathParity(t *testing.T) {
 		want := spec.PartitionToPath(tblutils.NewPartitionRecord(partition, spec.PartitionType(schema)), schema)
 		assert.Equal(t, want, collector.partitionPath(partition, schema, spec))
 	}
-	require.Len(t, collector.partitionPathPlans, 1)
+	require.Equal(t, 1, partitionPathPlanCount(&collector))
 
 	otherSpec := iceberg.NewPartitionSpecID(8,
 		iceberg.PartitionField{SourceIDs: []int{2}, FieldID: 1100, Name: "other#text", Transform: iceberg.IdentityTransform{}},
@@ -153,7 +153,7 @@ func TestSnapshotSummaryCollectorPartitionPathParity(t *testing.T) {
 	otherPartition := map[int]any{1100: "a/b c"}
 	want := otherSpec.PartitionToPath(tblutils.NewPartitionRecord(otherPartition, otherSpec.PartitionType(schema)), schema)
 	assert.Equal(t, want, collector.partitionPath(otherPartition, schema, otherSpec))
-	require.Len(t, collector.partitionPathPlans, 2)
+	require.Equal(t, 2, partitionPathPlanCount(&collector))
 
 	// Partition spec IDs are table-local. Reusing an ID must not reuse the
 	// cached plan when a different spec has been supplied.
@@ -164,7 +164,12 @@ func TestSnapshotSummaryCollectorPartitionPathParity(t *testing.T) {
 	want = sameIDSpec.PartitionToPath(
 		tblutils.NewPartitionRecord(sameIDPartition, sameIDSpec.PartitionType(schema)), schema)
 	assert.Equal(t, want, collector.partitionPath(sameIDPartition, schema, sameIDSpec))
-	require.Len(t, collector.partitionPathPlans, 3)
+	require.Equal(t, 3, partitionPathPlanCount(&collector))
+
+	// Both specs keep their plans: going back to the first one reuses it.
+	want = spec.PartitionToPath(tblutils.NewPartitionRecord(partitions[0], spec.PartitionType(schema)), schema)
+	assert.Equal(t, want, collector.partitionPath(partitions[0], schema, spec))
+	require.Equal(t, 3, partitionPathPlanCount(&collector))
 
 	// A schema change can also change how an existing spec formats values.
 	alternateSchema := iceberg.NewSchema(1,
@@ -175,7 +180,16 @@ func TestSnapshotSummaryCollectorPartitionPathParity(t *testing.T) {
 	)
 	want = spec.PartitionToPath(tblutils.NewPartitionRecord(partitions[0], spec.PartitionType(alternateSchema)), alternateSchema)
 	assert.Equal(t, want, collector.partitionPath(partitions[0], alternateSchema, spec))
-	require.Len(t, collector.partitionPathPlans, 4)
+	require.Equal(t, 4, partitionPathPlanCount(&collector))
+}
+
+func partitionPathPlanCount(s *SnapshotSummaryCollector) int {
+	n := 0
+	for _, plans := range s.partitionPathPlans {
+		n += len(plans)
+	}
+
+	return n
 }
 
 func TestMergeSnapshotSummaries(t *testing.T) {

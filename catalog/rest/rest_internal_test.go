@@ -33,6 +33,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/http/httptrace"
 	"net/url"
 	"runtime"
 	"strings"
@@ -1446,6 +1447,14 @@ func (s staticAuthManager) AuthHeader(context.Context) (string, string, error) {
 	return s.key, s.value, nil
 }
 
+type failingAuthManager struct {
+	err error
+}
+
+func (a failingAuthManager) AuthHeader(context.Context) (string, string, error) {
+	return "", "", a.err
+}
+
 func TestRoundTripAuthManagerWinsOverPerRequestHeader(t *testing.T) {
 	t.Parallel()
 
@@ -1825,6 +1834,152 @@ func TestHandleNon200_StatusOverrideAppliesOnMalformedBody(t *testing.T) {
 			require.Equal(t, tc.status, restErr.statusCode)
 		})
 	}
+}
+
+func TestCommitTransportErrorAfterWrite(t *testing.T) {
+	t.Parallel()
+
+	baseURI, err := url.Parse("http://example.com")
+	require.NoError(t, err)
+	client := &http.Client{Transport: roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		defer req.Body.Close()
+		trace := httptrace.ContextClientTrace(req.Context())
+		require.NotNil(t, trace)
+		require.NotNil(t, trace.WroteRequest)
+		trace.WroteRequest(httptrace.WroteRequestInfo{})
+
+		return nil, io.ErrUnexpectedEOF
+	})}
+
+	_, err = doPost[struct{}, struct{}](t.Context(), baseURI, []string{"commit"},
+		struct{}{}, client, nil, withCommitState())
+	require.ErrorIs(t, err, ErrCommitStateUnknown)
+	require.ErrorIs(t, err, io.ErrUnexpectedEOF)
+}
+
+func TestCommitRetryDialFailureHasUnknownState(t *testing.T) {
+	mux := http.NewServeMux()
+	srv := httptest.NewUnstartedServer(mux)
+	mux.HandleFunc("/v1/config", serveEmptyConfig)
+	mux.HandleFunc("/warm", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = io.WriteString(w, "ok")
+	})
+	applied := make(chan struct{}, 2)
+	mux.HandleFunc("/v1/namespaces/db/tables/tbl", func(w http.ResponseWriter, req *http.Request) {
+		_, _ = io.Copy(io.Discard, req.Body)
+		applied <- struct{}{}
+
+		// Close the listener after receiving the commit so the transport's
+		// retry fails to dial even though the first request reached the server.
+		if err := srv.Listener.Close(); err != nil {
+			t.Errorf("close listener: %v", err)
+		}
+		hijacker, ok := w.(http.Hijacker)
+		if !ok {
+			t.Error("response does not support hijacking")
+
+			return
+		}
+		conn, _, err := hijacker.Hijack()
+		if err != nil {
+			t.Errorf("hijack connection: %v", err)
+
+			return
+		}
+		_ = conn.Close()
+	})
+	srv.Start()
+	defer srv.Close()
+
+	cat, err := NewCatalog(context.Background(), "rest", srv.URL,
+		WithOAuthToken("token"), WithHeaders(map[string]string{"Idempotency-Key": "some-key"}))
+	require.NoError(t, err)
+	defer cat.Close()
+
+	// The Go transport retries requests with an idempotency key when a
+	// response is lost on a reused connection. Warm this catalog's transport
+	// because initialization used a separate client.
+	resp, err := cat.cl.Get(srv.URL + "/warm")
+	require.NoError(t, err)
+	_, err = io.Copy(io.Discard, resp.Body)
+	require.NoError(t, err)
+	require.NoError(t, resp.Body.Close())
+
+	_, _, err = cat.CommitTable(context.Background(), table.Identifier{"db", "tbl"}, nil, nil)
+	require.ErrorIs(t, err, ErrCommitStateUnknown)
+	var opErr *net.OpError
+	require.ErrorAs(t, err, &opErr)
+	require.Equal(t, "dial", opErr.Op)
+	require.Len(t, applied, 1)
+}
+
+func TestCommitPreDispatchFailuresHaveKnownState(t *testing.T) {
+	t.Parallel()
+
+	authErr := errors.New("auth manager failed")
+	signerErr := errors.New("signer failed")
+	baseURI, err := url.Parse("http://example.com")
+	require.NoError(t, err)
+
+	tests := []struct {
+		name        string
+		authManager AuthManager
+		signer      RequestSigner
+		wantErr     error
+	}{
+		{name: "auth", authManager: failingAuthManager{err: authErr}, wantErr: authErr},
+		{name: "signer", signer: signerFunc(func(*http.Request) error { return signerErr }), wantErr: signerErr},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+
+			var roundTripCalled bool
+			transport := &sessionTransport{
+				RoundTripper: roundTripFunc(func(*http.Request) (*http.Response, error) {
+					roundTripCalled = true
+
+					return nil, errors.New("unexpected request dispatch")
+				}),
+				defaultHeaders: http.Header{},
+				catalogOrigin:  baseURI,
+				authManager:    tc.authManager,
+				signer:         tc.signer,
+			}
+			client := &http.Client{Transport: transport}
+
+			_, err := doPost[struct{}, struct{}](context.Background(), baseURI, []string{"commit"},
+				struct{}{}, client, nil, withCommitState())
+			require.ErrorIs(t, err, tc.wantErr)
+			require.NotErrorIs(t, err, ErrCommitStateUnknown)
+			require.False(t, roundTripCalled, "auth and signing failures must happen before dispatch")
+		})
+	}
+}
+
+func TestCommitFirstDialFailureHasKnownState(t *testing.T) {
+	t.Parallel()
+
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	address := listener.Addr().String()
+	require.NoError(t, listener.Close())
+
+	baseURI, err := url.Parse("http://" + address)
+	require.NoError(t, err)
+	transport := &http.Transport{Proxy: nil}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{Transport: transport}
+
+	_, err = doPost[struct{}, struct{}](context.Background(), baseURI, []string{"commit"},
+		struct{}{}, client, nil, withHeaders(map[string]string{"Idempotency-Key": "some-key"}),
+		withCommitState())
+	require.Error(t, err)
+	require.NotErrorIs(t, err, ErrCommitStateUnknown)
+	var opErr *net.OpError
+	require.ErrorAs(t, err, &opErr)
+	require.Equal(t, "dial", opErr.Op)
 }
 
 func TestHandleNon200_ErrorTypeOverride(t *testing.T) {

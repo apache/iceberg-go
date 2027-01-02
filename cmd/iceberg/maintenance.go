@@ -51,6 +51,12 @@ type PartitionStatsCmd struct {
 	All        bool   `arg:"--all" help:"show partition statistics for all snapshots"`
 }
 
+type ComputeStatsCmd struct {
+	TableID    string   `arg:"positional,required" help:"full path to a table"`
+	SnapshotID *int64   `arg:"--snapshot-id" help:"snapshot to analyze (defaults to current)"`
+	Columns    []string `arg:"--column,separate" help:"top-level column to analyze; repeatable (defaults to all primitive columns except geospatial and unknown types); replaces any statistics already registered for the snapshot"`
+}
+
 type ExpireSnapshotsCmd struct {
 	TableID    string `arg:"positional,required" help:"full path to a table"`
 	OlderThan  string `arg:"--older-than" help:"expire snapshots older than duration (e.g. 7d, 168h)"`

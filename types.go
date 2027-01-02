@@ -349,7 +349,25 @@ func (n *NestedField) Equals(other NestedField) bool {
 		n.Type.Equals(other.Type)
 }
 
+func (n *NestedField) validateGeoDefaults() error {
+	if !IsGeospatialType(n.Type) {
+		return nil
+	}
+	if n.InitialDefault != nil {
+		return fmt.Errorf("%w: %s field %q (id: %d) must have null initial-default", ErrInvalidSchema, n.Type, n.Name, n.ID)
+	}
+	if n.WriteDefault != nil {
+		return fmt.Errorf("%w: %s field %q (id: %d) must have null write-default", ErrInvalidSchema, n.Type, n.Name, n.ID)
+	}
+
+	return nil
+}
+
 func (n NestedField) MarshalJSON() ([]byte, error) {
+	if err := n.validateGeoDefaults(); err != nil {
+		return nil, err
+	}
+
 	var initialDefault, writeDefault *any
 	if n.InitialDefault != nil {
 		value, err := defaultValueToJSON(n.Type, n.InitialDefault)
@@ -580,6 +598,24 @@ func decodeNestedFieldDefault(raw json.RawMessage, typ Type, allowExpression boo
 	return value, nil
 }
 
+func validateUnknownField(field NestedField) error {
+	if _, ok := field.Type.(UnknownType); !ok {
+		return nil
+	}
+
+	if field.Required {
+		return fmt.Errorf("%w: unknown type field %q (id: %d) must be optional", ErrInvalidSchema, field.Name, field.ID)
+	}
+	if field.InitialDefault != nil {
+		return fmt.Errorf("%w: unknown type field %q (id: %d) must have null initial-default", ErrInvalidSchema, field.Name, field.ID)
+	}
+	if field.WriteDefault != nil {
+		return fmt.Errorf("%w: unknown type field %q (id: %d) must have null write-default", ErrInvalidSchema, field.Name, field.ID)
+	}
+
+	return nil
+}
+
 func (n *NestedField) UnmarshalJSON(b []byte) error {
 	aux := struct {
 		ID             *int            `json:"id"`
@@ -620,11 +656,18 @@ func (n *NestedField) UnmarshalJSON(b []byte) error {
 		return fmt.Errorf("invalid write-default for field %q: %w", aux.Name, err)
 	}
 
-	*n = NestedField{
+	field := NestedField{
 		Type: aux.Type.Type,
 		ID:   *aux.ID, Name: aux.Name, Required: *aux.Required, Doc: aux.Doc,
 		InitialDefault: initialDefault, WriteDefault: writeDefault,
 	}
+	if err := validateUnknownField(field); err != nil {
+		return err
+	}
+	if err := field.validateGeoDefaults(); err != nil {
+		return err
+	}
+	*n = field
 
 	return nil
 }
@@ -698,14 +741,18 @@ func (m *MapType) deref() Type {
 	return *m
 }
 
-// normalizeType replaces a pointer to a StructType, ListType or MapType with
-// the value it points to; a nil pointer becomes the zero value. The pointer
-// types still implement Type through the value method set, but every type
-// switch in this module matches the values, so a pointer kept in a schema
-// would break field lookups without any error.
+// normalizeType stores composite types and variants as values. Their visitors
+// match value types, so retaining a pointer would break schema traversal.
 func normalizeType(t Type) Type {
 	if p, ok := t.(compositePointer); ok {
 		return p.deref()
+	}
+	if v, ok := t.(*VariantType); ok {
+		if v == nil {
+			return VariantType{}
+		}
+
+		return *v
 	}
 
 	return t
@@ -955,7 +1002,11 @@ func (l *ListType) UnmarshalJSON(b []byte) error {
 		return fmt.Errorf("%w: field is missing required 'element-required' key in JSON", ErrInvalidSchema)
 	}
 
-	*l = NewListType(*aux.ID, aux.Elem.Type, *aux.Req)
+	decoded := NewListType(*aux.ID, aux.Elem.Type, *aux.Req)
+	if err := validateUnknownField(decoded.ElementField()); err != nil {
+		return err
+	}
+	*l = decoded
 
 	return nil
 }
@@ -1101,7 +1152,14 @@ func (m *MapType) UnmarshalJSON(b []byte) error {
 		return fmt.Errorf("%w: field is missing required 'value-required' key in JSON", ErrInvalidSchema)
 	}
 
-	*m = NewMapType(*aux.KeyID, aux.Key.Type, *aux.ValueID, aux.Value.Type, *aux.ValueReq)
+	decoded := NewMapType(*aux.KeyID, aux.Key.Type, *aux.ValueID, aux.Value.Type, *aux.ValueReq)
+	if err := validateUnknownField(decoded.KeyField()); err != nil {
+		return err
+	}
+	if err := validateUnknownField(decoded.ValueField()); err != nil {
+		return err
+	}
+	*m = decoded
 
 	return nil
 }
@@ -1480,6 +1538,16 @@ func (VariantType) Equals(other Type) bool {
 
 func (VariantType) Type() string   { return "variant" }
 func (VariantType) String() string { return "variant" }
+
+// IsGeospatialType reports whether t is a geometry or geography type.
+func IsGeospatialType(t Type) bool {
+	switch t.(type) {
+	case GeometryType, *GeometryType, GeographyType, *GeographyType:
+		return true
+	default:
+		return false
+	}
+}
 
 // DefaultGeoCRS is the CRS of the geometry and geography types when no CRS is
 // given; a Parquet GEOMETRY or GEOGRAPHY logical type without a CRS means the

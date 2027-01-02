@@ -78,6 +78,34 @@ func TestSynthesizeRowLineageOnlyRebuildsNullColumn(t *testing.T) {
 	require.Equal(t, int64(22), cursor.next())
 }
 
+func TestNullRowLineageColumns(t *testing.T) {
+	alloc := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer alloc.AssertSize(t, 0)
+	ctx := compute.WithAllocator(t.Context(), alloc)
+	batch := makeMaterializedLineageBatch(alloc, 4, -1, -1)
+	defer batch.Release()
+
+	// Only the requested column is nulled; the other is reused.
+	output, err := nullRowLineageColumns(ctx, batch, true, false)
+	require.NoError(t, err)
+	require.NotSame(t, batch, output)
+	require.Equal(t, 4, output.Column(0).NullN())
+	require.Same(t, batch.Column(1), output.Column(1))
+
+	// An all-null column needs no rebuild, so the batch is reused.
+	again, err := nullRowLineageColumns(ctx, output, true, false)
+	require.NoError(t, err)
+	require.Same(t, output, again)
+	again.Release()
+	output.Release()
+
+	output, err = nullRowLineageColumns(ctx, batch, true, true)
+	require.NoError(t, err)
+	defer output.Release()
+	require.Equal(t, 4, output.Column(0).NullN())
+	require.Equal(t, 4, output.Column(1).NullN())
+}
+
 func TestRowPositionCursorAdvanceEquivalent(t *testing.T) {
 	spans := [][]tblutils.RowGroupSpan{
 		nil,

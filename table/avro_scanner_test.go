@@ -121,6 +121,50 @@ func TestAvroScannerV1ProjectionAndFilter(t *testing.T) {
 	require.Equal(t, []int64{1, 3}, ids)
 }
 
+func TestAvroScannerUnmappedLeadingColumnDoesNotShiftIDs(t *testing.T) {
+	fs := iceio.NewMemFS()
+	const path = "mem://avro/unmapped-leading.avro"
+	sc, err := avro.Parse(`{"type":"record","name":"row","fields":[{"name":"external","type":"long"},{"name":"old_id","type":"long","field-id":1},{"name":"category","type":"string","field-id":2}]}`)
+	require.NoError(t, err)
+
+	var buf bytes.Buffer
+	writer, err := ocf.NewWriter(&buf, sc)
+	require.NoError(t, err)
+	for _, row := range []map[string]any{
+		{"external": int64(2), "old_id": int64(1), "category": "keep"},
+		{"external": int64(3), "old_id": int64(2), "category": "keep"},
+		{"external": int64(1), "old_id": int64(3), "category": "drop"},
+	} {
+		require.NoError(t, writer.Encode(row))
+	}
+	require.NoError(t, writer.Close())
+	require.NoError(t, fs.WriteFile(t.Context(), path, buf.Bytes()))
+
+	builder, err := iceberg.NewDataFileBuilder(
+		*iceberg.UnpartitionedSpec, iceberg.EntryContentData, path, iceberg.AvroFile,
+		nil, nil, nil, 3, int64(buf.Len()),
+	)
+	require.NoError(t, err)
+	data := builder.Build()
+
+	// A filter on id must read old_id, not the unmapped leading column.
+	ids, err := runAvroScan(t, fs, FileScanTask{File: data},
+		iceberg.EqualTo(iceberg.Reference("id"), int64(2)))
+	require.NoError(t, err)
+	require.Equal(t, []int64{2}, ids)
+
+	// Equality deletes must also use the resolved ID column rather than the
+	// unmapped value in the first physical position.
+	const deletePath = "mem://avro/unmapped-leading-delete.parquet"
+	writeEqualityDeleteParquetToMemFS(t, fs, deletePath, `[{"id":2}]`)
+	deleteFile := newEqualityDeleteSetAssemblyTestFile(t, deletePath, []int{1})
+	ids, err = runAvroScan(t, fs, FileScanTask{
+		File: data, EqualityDeleteFiles: []iceberg.DataFile{deleteFile},
+	}, iceberg.AlwaysTrue{})
+	require.NoError(t, err)
+	require.Equal(t, []int64{1, 3}, ids)
+}
+
 func TestAvroScannerEmptyAndPartialTasks(t *testing.T) {
 	fs := iceio.NewMemFS()
 	data := avroScanFile(t, fs)

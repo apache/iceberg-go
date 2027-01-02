@@ -80,6 +80,34 @@ func TestStageRewrittenDataFilesByPathProducesReplaceSnapshot(t *testing.T) {
 	assert.NotEqual(t, before.SnapshotID, snapshot.SnapshotID)
 }
 
+func TestPathRewriteRetryLoadsFullSnapshotHistory(t *testing.T) {
+	tbl, cat := newConcurrentRewriteTestTable(t)
+	sc, err := table.SchemaToArrowSchema(tbl.Schema(), nil, false, false)
+	require.NoError(t, err)
+	oldPath := tbl.Location() + "/data/original.parquet"
+	replacementPath := tbl.Location() + "/data/replacement.parquet"
+	rows := `[{"id":1,"data":"first"},{"id":2,"data":"second"}]`
+	writeParquetFile(t, oldPath, sc, rows)
+	writeParquetFile(t, replacementPath, sc, rows)
+
+	tx := tbl.NewTransaction()
+	require.NoError(t, tx.AddDataFilesByPath(t.Context(), []string{oldPath}, nil, false))
+	tbl, err = tx.Commit(t.Context())
+	require.NoError(t, err)
+
+	catalog := &compactionHistoryCatalog{concurrentTestCatalog: cat}
+	limited, err := catalog.LoadTable(t.Context(), tbl.Identifier())
+	require.NoError(t, err)
+	tx = limited.NewTransaction()
+	require.NoError(t, tx.StageRewrittenDataFilesByPath(t.Context(), []string{oldPath}, []string{replacementPath}, nil))
+	appendRows(t, tbl, `[{"id":3}]`)
+
+	committed, err := tx.Commit(t.Context())
+	require.NoError(t, err)
+	assert.Equal(t, 1, catalog.fullLoads)
+	assert.ElementsMatch(t, []int64{1, 2, 3}, scanIDs(t, committed))
+}
+
 func TestStageRewrittenDataFilesByPathAllowsNewColumnMetrics(t *testing.T) {
 	tbl, _ := newConcurrentRewriteTestTableVersion(t, 2)
 	sc, err := table.SchemaToArrowSchema(tbl.Schema(), nil, false, false)

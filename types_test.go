@@ -568,6 +568,113 @@ func TestTypeStrings(t *testing.T) {
 	}
 }
 
+func TestUnknownRequiredJSON(t *testing.T) {
+	tests := []struct {
+		name    string
+		field   string
+		invalid bool
+	}{
+		{
+			name:    "required field",
+			field:   `{"id":1,"name":"value","required":true,"type":"unknown"}`,
+			invalid: true,
+		},
+		{
+			name:    "nested required field",
+			field:   `{"id":1,"name":"parent","required":false,"type":{"type":"struct","fields":[{"id":2,"name":"value","required":true,"type":"unknown"}]}}`,
+			invalid: true,
+		},
+		{
+			name:    "required list element",
+			field:   `{"id":1,"name":"items","required":false,"type":{"type":"list","element-id":2,"element":"unknown","element-required":true}}`,
+			invalid: true,
+		},
+		{
+			name:    "unknown map key",
+			field:   `{"id":1,"name":"items","required":false,"type":{"type":"map","key-id":2,"key":"unknown","value-id":3,"value":"string","value-required":false}}`,
+			invalid: true,
+		},
+		{
+			name:    "required map value",
+			field:   `{"id":1,"name":"items","required":false,"type":{"type":"map","key-id":2,"key":"string","value-id":3,"value":"unknown","value-required":true}}`,
+			invalid: true,
+		},
+		{
+			name:  "optional field",
+			field: `{"id":1,"name":"value","required":false,"type":"unknown","initial-default":null,"write-default":null}`,
+		},
+		{
+			name:  "optional list element",
+			field: `{"id":1,"name":"items","required":true,"type":{"type":"list","element-id":2,"element":"unknown","element-required":false}}`,
+		},
+		{
+			name:  "optional map value",
+			field: `{"id":1,"name":"items","required":true,"type":{"type":"map","key-id":2,"key":"string","value-id":3,"value":"unknown","value-required":false}}`,
+		},
+		{
+			name:  "required known type",
+			field: `{"id":1,"name":"value","required":true,"type":"string"}`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var field iceberg.NestedField
+			err := json.Unmarshal([]byte(tt.field), &field)
+			if tt.invalid {
+				require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+				assert.ErrorContains(t, err, "must be optional")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
+}
+
+func TestUnknownDefaultsJSON(t *testing.T) {
+	tests := []struct {
+		name  string
+		field string
+		want  string
+	}{
+		{
+			name:  "initial default",
+			field: `{"id":1,"name":"value","required":false,"type":"unknown","initial-default":false}`,
+			want:  "must have null initial-default",
+		},
+		{
+			name:  "write default",
+			field: `{"id":1,"name":"value","required":false,"type":"unknown","write-default":0}`,
+			want:  "must have null write-default",
+		},
+		{
+			name:  "nested default",
+			field: `{"id":1,"name":"parent","required":false,"type":{"type":"struct","fields":[{"id":2,"name":"value","required":false,"type":"unknown","initial-default":{}}]}}`,
+			want:  "must have null initial-default",
+		},
+		{
+			name:  "null defaults",
+			field: `{"id":1,"name":"value","required":false,"type":"unknown","initial-default":null,"write-default":null}`,
+		},
+		{
+			name:  "known type default",
+			field: `{"id":1,"name":"value","required":false,"type":"string","initial-default":"hello","write-default":"world"}`,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var field iceberg.NestedField
+			err := json.Unmarshal([]byte(tt.field), &field)
+			if tt.want == "" {
+				require.NoError(t, err)
+			} else {
+				require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+				assert.ErrorContains(t, err, tt.want)
+			}
+		})
+	}
+}
+
 func TestUnknownTypeInNestedStructs(t *testing.T) {
 	// Test UnknownType in all nested positions: top-level, struct fields, list elements, and map values
 	listType := iceberg.NewListType(4, iceberg.UnknownType{}, false)
@@ -1356,6 +1463,56 @@ func TestGetInt64(t *testing.T) {
 	def := int64(math.MaxInt64)
 	assert.Equal(t, def, props.GetInt64("missing", def),
 		"default int64(math.MaxInt64) must not be truncated")
+}
+
+func TestGeospatialDefaultsJSON(t *testing.T) {
+	t.Run("nested geometry", func(t *testing.T) {
+		const input = `{"type":"struct","fields":[
+			{"id":1,"name":"event","required":false,"type":{"type":"struct","fields":[
+				{"id":2,"name":"location","required":false,"type":"geometry","initial-default":"POINT (30 10)"}
+			]}}
+		]}`
+		var schema iceberg.Schema
+		err := json.Unmarshal([]byte(input), &schema)
+		require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+		require.ErrorContains(t, err, "location")
+		require.ErrorContains(t, err, "initial-default")
+	})
+
+	geom, err := iceberg.GeometryTypeOf("srid:4326")
+	require.NoError(t, err)
+	geog, err := iceberg.GeographyTypeOf("OGC:CRS84", "karney")
+	require.NoError(t, err)
+
+	for _, typ := range []iceberg.Type{iceberg.GeometryType{}, iceberg.GeographyType{}, &geom, &geog} {
+		t.Run(typ.String(), func(t *testing.T) {
+			const point = "POINT (30 10)"
+			for _, key := range []string{"initial-default", "write-default"} {
+				input := fmt.Sprintf(`{"id":1,"name":"location","type":%q,"required":false,"%s":%q}`, typ, key, point)
+				var decoded iceberg.NestedField
+				err := json.Unmarshal([]byte(input), &decoded)
+				require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+				require.ErrorContains(t, err, key)
+
+				field := iceberg.NestedField{ID: 1, Name: "location", Type: typ}
+				if key == "initial-default" {
+					field.InitialDefault = point
+				} else {
+					field.WriteDefault = point
+				}
+				_, err = json.Marshal(field)
+				require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+				require.ErrorContains(t, err, key)
+			}
+
+			input := fmt.Sprintf(`{"id":1,"name":"location","type":%q,"required":true,"initial-default":null,"write-default":null}`, typ)
+			var field iceberg.NestedField
+			require.NoError(t, json.Unmarshal([]byte(input), &field))
+			data, err := json.Marshal(field)
+			require.NoError(t, err)
+			assert.JSONEq(t, fmt.Sprintf(`{"id":1,"name":"location","type":%q,"required":true}`, typ), string(data))
+		})
+	}
 }
 
 func TestGeometryType(t *testing.T) {

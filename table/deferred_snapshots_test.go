@@ -18,6 +18,7 @@
 package table
 
 import (
+	"bytes"
 	"encoding/json"
 	"sync"
 	"testing"
@@ -790,4 +791,65 @@ func TestDeferredSnapshotsConcurrentSingleLookupDoesNotMaterializeHistory(t *tes
 	assert.False(t, common.deferredSnapshots.isMaterialized())
 	entry := &common.deferredSnapshots.entries[common.deferredSnapshots.byID[historicalID]]
 	assert.Equal(t, historicalID, entry.snapshot.SnapshotID)
+}
+
+func TestDeferredSnapshotsMetadataEqualsPreservesLaziness(t *testing.T) {
+	data := metadataWithUnreferencedSnapshot(t)
+
+	t.Run("unmaterialized identical metadata stays unmaterialized", func(t *testing.T) {
+		a, err := ParseMetadataBytesDeferredSnapshots(data)
+		require.NoError(t, err)
+		b, err := ParseMetadataBytesDeferredSnapshots(data)
+		require.NoError(t, err)
+
+		require.True(t, a.Equals(b))
+		assert.False(t, commonMetadataOf(a).deferredSnapshots.isMaterialized())
+		assert.False(t, commonMetadataOf(b).deferredSnapshots.isMaterialized())
+	})
+
+	t.Run("materialized and unmaterialized identical metadata avoids materializing the other", func(t *testing.T) {
+		materialized, err := ParseMetadataBytesDeferredSnapshots(data)
+		require.NoError(t, err)
+		unmaterialized, err := ParseMetadataBytesDeferredSnapshots(data)
+		require.NoError(t, err)
+
+		require.Len(t, materialized.Snapshots(), 2)
+		require.True(t, commonMetadataOf(materialized).deferredSnapshots.isMaterialized())
+		require.False(t, commonMetadataOf(unmaterialized).deferredSnapshots.isMaterialized())
+
+		require.True(t, materialized.Equals(unmaterialized))
+		assert.False(t, commonMetadataOf(unmaterialized).deferredSnapshots.isMaterialized())
+		require.True(t, unmaterialized.Equals(materialized))
+		assert.False(t, commonMetadataOf(unmaterialized).deferredSnapshots.isMaterialized())
+	})
+
+	t.Run("semantically equal metadata with different JSON formatting compares equal", func(t *testing.T) {
+		var fields map[string]json.RawMessage
+		require.NoError(t, json.Unmarshal(data, &fields))
+		reformatted, err := json.MarshalIndent(fields, "", "  ")
+		require.NoError(t, err)
+
+		a, err := ParseMetadataBytesDeferredSnapshots(data)
+		require.NoError(t, err)
+		b, err := ParseMetadataBytesDeferredSnapshots(reformatted)
+		require.NoError(t, err)
+		require.False(t, bytes.Equal(commonMetadataOf(a).deferredSnapshots.raw, commonMetadataOf(b).deferredSnapshots.raw))
+
+		require.True(t, a.Equals(b))
+	})
+
+	t.Run("differing snapshot content compares unequal", func(t *testing.T) {
+		modified := metadataWithHistoricalSnapshotFields(
+			t,
+			json.RawMessage(`{"operation":"append","extra":"changed"}`),
+			nil,
+		)
+
+		a, err := ParseMetadataBytesDeferredSnapshots(data)
+		require.NoError(t, err)
+		b, err := ParseMetadataBytesDeferredSnapshots(modified)
+		require.NoError(t, err)
+
+		require.False(t, a.Equals(b))
+	})
 }

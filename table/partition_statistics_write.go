@@ -96,10 +96,11 @@ func PartitionStatisticsSchema(partitionType iceberg.StructType, formatVersion i
 // file spec. This stages a metadata update; Commit publishes the reference.
 // Re-registering a snapshot replaces its existing statistics file reference.
 func (t *Transaction) SetPartitionStatistics(stats PartitionStatisticsFile) error {
-	meta, err := t.txnMeta()
+	_, planning, err := t.planningTransaction()
 	if err != nil {
 		return err
 	}
+	meta := planning.meta
 	if stats.StatisticsPath == "" || stats.FileSizeInBytes <= 0 {
 		return fmt.Errorf("%w: partition statistics path must be nonempty and file size must be positive",
 			iceberg.ErrInvalidArgument)
@@ -148,11 +149,12 @@ func (t *Transaction) ComputePartitionStatistics(ctx context.Context) (*Partitio
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	meta, err := t.txnMeta()
+	base, planning, err := t.planningTransaction()
 	if err != nil {
 		return nil, err
 	}
-	if t.tbl == nil || t.tbl.Metadata() == nil {
+	meta := planning.meta
+	if planning.tbl == nil || planning.tbl.Metadata() == nil {
 		return nil, fmt.Errorf("%w: partition statistics require a table", iceberg.ErrInvalidArgument)
 	}
 	if meta.formatVersion < 1 || meta.formatVersion > 3 {
@@ -164,15 +166,15 @@ func (t *Transaction) ComputePartitionStatistics(ctx context.Context) (*Partitio
 			iceberg.ErrInvalidArgument)
 	}
 
-	snapshot := t.planningSnapshot(meta)
+	snapshot := planning.planningSnapshot(meta)
 	if snapshot == nil {
 		return nil, fmt.Errorf("%w: cannot compute partition statistics without a snapshot",
 			iceberg.ErrInvalidArgument)
 	}
-	if err := validatePartitionStatisticsSourceTypes(t.tbl.Metadata()); err != nil {
+	if err := validatePartitionStatisticsSourceTypes(planning.tbl.Metadata()); err != nil {
 		return nil, err
 	}
-	partitionType, err := tblutils.UnifiedPartitionType(t.tbl.Metadata().PartitionSpecs(), t.tbl.Schema())
+	partitionType, err := tblutils.UnifiedPartitionType(planning.tbl.Metadata().PartitionSpecs(), planning.tbl.Schema())
 	if err != nil {
 		return nil, fmt.Errorf("partition statistics: %w", err)
 	}
@@ -183,18 +185,18 @@ func (t *Transaction) ComputePartitionStatistics(ctx context.Context) (*Partitio
 	// This fences the snapshot whose manifests are about to be read. A
 	// concurrent append/overwrite on this branch must not silently rebase the
 	// stats registration to that newer head.
-	if err := t.AssertRefSnapshotID(""); err != nil {
+	if err := planning.AssertRefSnapshotID(""); err != nil {
 		return nil, err
 	}
-	if err := t.apply(nil, []Requirement{
-		AssertCurrentSchemaID(t.tbl.Metadata().CurrentSchema().ID),
-		AssertDefaultSpecID(t.tbl.Metadata().DefaultPartitionSpec()),
-		AssertLastAssignedPartitionID(lastAssignedPartitionID(t.tbl.Metadata())),
+	if err := planning.apply(nil, []Requirement{
+		AssertCurrentSchemaID(planning.tbl.Metadata().CurrentSchema().ID),
+		AssertDefaultSpecID(planning.tbl.Metadata().DefaultPartitionSpec()),
+		AssertLastAssignedPartitionID(lastAssignedPartitionID(planning.tbl.Metadata())),
 	}); err != nil {
 		return nil, err
 	}
 
-	fs, err := t.tbl.FS(ctx)
+	fs, err := planning.tbl.FS(ctx)
 	if err != nil {
 		return nil, err
 	}
@@ -203,10 +205,10 @@ func (t *Transaction) ComputePartitionStatistics(ctx context.Context) (*Partitio
 		return nil, err
 	}
 	snapshotTimes := make(map[int64]int64)
-	for _, s := range t.tbl.Metadata().Snapshots() {
+	for _, s := range planning.tbl.Metadata().Snapshots() {
 		snapshotTimes[s.SnapshotID] = s.TimestampMs
 	}
-	rows, err := collectPartitionStatistics(ctx, fs, *snapshot, partitionType, t.tbl.Metadata().PartitionSpecs(), meta.formatVersion, snapshotTimes)
+	rows, err := collectPartitionStatistics(ctx, fs, *snapshot, partitionType, planning.tbl.Metadata().PartitionSpecs(), meta.formatVersion, snapshotTimes)
 	if err != nil {
 		return nil, fmt.Errorf("partition statistics: %w", err)
 	}
@@ -214,7 +216,7 @@ func (t *Transaction) ComputePartitionStatistics(ctx context.Context) (*Partitio
 		return nil, fmt.Errorf("partition statistics: %w", err)
 	}
 
-	locationProvider, err := t.tbl.LocationProvider()
+	locationProvider, err := planning.tbl.LocationProvider()
 	if err != nil {
 		return nil, err
 	}
@@ -229,7 +231,12 @@ func (t *Transaction) ComputePartitionStatistics(ctx context.Context) (*Partitio
 		StatisticsPath:  path,
 		FileSizeInBytes: size,
 	}
-	if err := t.SetPartitionStatistics(stats); err != nil {
+	if err := planning.SetPartitionStatistics(stats); err != nil {
+		_ = wfs.Remove(context.WithoutCancel(ctx), path)
+
+		return nil, err
+	}
+	if err := t.publishPlanning(base, planning, nil, nil); err != nil {
 		_ = wfs.Remove(context.WithoutCancel(ctx), path)
 
 		return nil, err

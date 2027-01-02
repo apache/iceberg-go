@@ -251,6 +251,40 @@ func TestNewOauth2AuthManager_RetrieveErrorIsOAuthError(t *testing.T) {
 	assert.Contains(t, err.Error(), "Token has been expired or revoked.")
 }
 
+func TestNewOauth2AuthManager_RetrieveErrorBody(t *testing.T) {
+	cases := []struct {
+		name    string
+		status  int
+		body    string
+		wantErr string
+	}{
+		{"json without oauth fields", http.StatusForbidden, `{"message":"bad request: client_secret=hunter2"}`, "HTTP 403"},
+		{"html from a proxy", http.StatusBadGateway, "<html>client_secret=hunter2</html>", "HTTP 502"},
+		{"description only", http.StatusBadRequest, `{"error_description":"Client revoked.","message":"client_secret=hunter2"}`, "Client revoked."},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			manager := NewOAuth2AuthManager(&sequenceTokenSource{err: &oauth2.RetrieveError{
+				Response: &http.Response{StatusCode: tc.status},
+				Body:     []byte(tc.body),
+			}})
+
+			_, _, err := manager.AuthHeader(context.Background())
+			require.ErrorIs(t, err, ErrOAuthError)
+			assert.Contains(t, err.Error(), tc.wantErr)
+			assert.NotContains(t, err.Error(), "hunter2", "errors must not include the client secret")
+		})
+	}
+}
+
+func TestNewOauth2AuthManager_RetrieveErrorWithoutResponse(t *testing.T) {
+	manager := NewOAuth2AuthManager(&sequenceTokenSource{err: &oauth2.RetrieveError{}})
+
+	_, _, err := manager.AuthHeader(context.Background())
+	require.ErrorIs(t, err, ErrOAuthError)
+	assert.Contains(t, err.Error(), "token request failed")
+}
+
 func TestNewOauth2AuthManager_CanceledContextSkipsSource(t *testing.T) {
 	source := &sequenceTokenSource{tokens: []*oauth2.Token{{AccessToken: "a"}}}
 	manager := NewOAuth2AuthManager(source)
@@ -267,4 +301,49 @@ func TestNewOauth2AuthManager_NilSourcePanics(t *testing.T) {
 	assert.PanicsWithValue(t, "rest: NewOAuth2AuthManager called with a nil oauth2.TokenSource", func() {
 		NewOAuth2AuthManager(nil)
 	})
+}
+
+func TestOauthError_Error(t *testing.T) {
+	tests := []struct {
+		name string
+		err  oauthError
+		want string
+	}{
+		{
+			name: "code and description",
+			err:  oauthError{code: "invalid_client", desc: "Client revoked."},
+			want: "invalid_client: Client revoked.",
+		},
+		{
+			name: "code description and uri",
+			err:  oauthError{code: "invalid_client", desc: "Client revoked.", uri: "https://example.com/e"},
+			want: "invalid_client: Client revoked. (https://example.com/e)",
+		},
+		{
+			name: "code and uri",
+			err:  oauthError{code: "invalid_client", uri: "https://example.com/e"},
+			want: "invalid_client (https://example.com/e)",
+		},
+		{
+			name: "description without code",
+			err:  oauthError{desc: "Client revoked."},
+			want: ErrOAuthError.Error() + ": Client revoked.",
+		},
+		{
+			name: "uri without code",
+			err:  oauthError{uri: "https://example.com/e"},
+			want: ErrOAuthError.Error() + " (https://example.com/e)",
+		},
+		{
+			name: "no fields",
+			err:  oauthError{},
+			want: ErrOAuthError.Error(),
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.want, tt.err.Error())
+			assert.ErrorIs(t, tt.err, ErrOAuthError)
+		})
+	}
 }

@@ -27,8 +27,10 @@ import (
 	"iter"
 	"maps"
 	"math"
+	"regexp"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/apache/iceberg-go"
@@ -39,7 +41,8 @@ import (
 
 const (
 	partitionFieldStartID       = 1000
-	supportedTableFormatVersion = 3
+	supportedTableFormatVersion = 4
+	writableTableFormatVersion  = 3
 	minFormatVersionRowLineage  = 3
 	initialRowID                = int64(0)
 	initialSequenceNumber       = int64(0)
@@ -462,6 +465,9 @@ func NewMetadataBuilder(formatVersion int) (*MetadataBuilder, error) {
 	if formatVersion < 1 || formatVersion > supportedTableFormatVersion {
 		return nil, fmt.Errorf("%w: %d", iceberg.ErrInvalidFormatVersion, formatVersion)
 	}
+	if formatVersion > writableTableFormatVersion {
+		return nil, errFormatVersionNotWritable(formatVersion)
+	}
 
 	return &MetadataBuilder{
 		updates:            make([]Update, 0),
@@ -494,6 +500,10 @@ type metadataBuilderSource interface {
 // file is stored. This is used to update the metadata log. If currentFileLocation is
 // empty, the metadata log will not be updated. This should only be used to stage-create tables.
 func MetadataBuilderFromBase(metadata Metadata, currentFileLocation string) (*MetadataBuilder, error) {
+	if metadata.FormatVersion() > writableTableFormatVersion {
+		return nil, errFormatVersionNotWritable(metadata.FormatVersion())
+	}
+
 	b := &MetadataBuilder{}
 	b.base = metadata
 
@@ -1329,6 +1339,10 @@ func (b *MetadataBuilder) SetFormatVersion(formatVersion int) error {
 		return nil
 	}
 
+	if formatVersion > writableTableFormatVersion {
+		return errFormatVersionNotWritable(formatVersion)
+	}
+
 	if err := b.validateLastColumnID(); err != nil {
 		return err
 	}
@@ -1852,12 +1866,22 @@ func (b *MetadataBuilder) Build() (Metadata, error) {
 		return nil, err
 	}
 
+	schemaChanged := b.base == nil || b.base.CurrentSchema().ID != b.currentSchemaID
+
 	// Builds that keep the base's current schema and default spec are not
 	// checked. Tables written before this check may already fail it, and they
 	// must stay writable so that their default spec can be fixed.
-	if b.base == nil || b.base.CurrentSchema().ID != b.currentSchemaID ||
-		b.base.DefaultPartitionSpec() != b.defaultSpecID {
+	if schemaChanged || b.base.DefaultPartitionSpec() != b.defaultSpecID {
 		if err := common.checkDefaultSpecSources(); err != nil {
+			return nil, err
+		}
+	}
+
+	// Java checks partition names against the schema when the current schema
+	// changes. Builds that keep the base's current schema are not checked, so
+	// that tables written before this check stay writable.
+	if schemaChanged {
+		if err := b.checkPartitionNames(); err != nil {
 			return nil, err
 		}
 	}
@@ -2247,6 +2271,8 @@ func parseMetadataBytes(b []byte) (Metadata, error) {
 		ret = &metadataV2{}
 	case 3:
 		ret = &metadataV3{}
+	case 4:
+		ret = &metadataV4{}
 	default:
 		return nil, ErrInvalidMetadataFormatVersion
 	}
@@ -2260,7 +2286,7 @@ func parseMetadataBytes(b []byte) (Metadata, error) {
 	// scanning the entire document again before entering UnmarshalJSON.
 	start, end := trimJSONSpan(normalized, 0, len(normalized))
 	if err := ret.UnmarshalJSON(normalized[start:end]); err != nil {
-		if errors.Is(err, ErrInvalidMetadata) {
+		if errors.Is(err, ErrInvalidMetadata) || errors.Is(err, iceberg.ErrNotImplemented) {
 			return nil, err
 		}
 
@@ -2293,6 +2319,10 @@ func ParseMetadataBytesDeferredSnapshots(b []byte) (Metadata, error) {
 	return parseNormalizedMetadataBytesDeferredSnapshots(normalized, formatVersion)
 }
 
+// Iceberg defines absolute paths by their URI scheme. Object keys may contain
+// literal characters such as '%' that are not URL escapes.
+var locationScheme = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9+.\-]*:`)
+
 // preflightMetadataBytes keeps the raw top-level object for normalization and
 // format selection so eager and deferred parsing share one document scan.
 func preflightMetadataBytes(b []byte) (map[string]json.RawMessage, int, error) {
@@ -2305,6 +2335,29 @@ func preflightMetadataBytes(b []byte) (map[string]json.RawMessage, int, error) {
 	if rawVersion, ok := metadata["format-version"]; ok {
 		if err := json.Unmarshal(rawVersion, &formatVersion); err != nil {
 			return nil, 0, fmt.Errorf("%w: %w", ErrInvalidMetadata, err)
+		}
+	}
+
+	if formatVersion == 4 {
+		// Validate locations first so map iteration order cannot change the error.
+		for key, raw := range metadata {
+			if !strings.EqualFold(key, "location") {
+				continue
+			}
+			// A decoded string cannot distinguish an omitted location from "".
+			var location *string
+			if err := json.Unmarshal(raw, &location); err != nil {
+				return nil, 0, fmt.Errorf("%w: location: %w", ErrInvalidMetadata, err)
+			}
+			if location != nil && !locationScheme.MatchString(*location) {
+				return nil, 0, fmt.Errorf("%w: location must be absolute: %q", ErrInvalidMetadata, *location)
+			}
+		}
+		for key, raw := range metadata {
+			var snapshots []json.RawMessage
+			if strings.EqualFold(key, "snapshots") && json.Unmarshal(raw, &snapshots) == nil && len(snapshots) > 0 {
+				return nil, 0, fmt.Errorf("%w: reading snapshots of format version 4 tables", iceberg.ErrNotImplemented)
+			}
 		}
 	}
 
@@ -2486,13 +2539,12 @@ func requireLastUpdatedMS(fields map[string]json.RawMessage) error {
 
 // checkRequiredFields validates fields required when reading persisted table
 // metadata. Keep this at the JSON boundary: catalog create-via-commit paths use
-// builders with an empty staging location. Location becomes optional in format
-// v4, so the location check must be version-gated when v4 support is added.
+// builders with an empty staging location.
 func (c *commonMetadata) checkRequiredFields() error {
 	if c.UUID == (uuid.UUID{}) && c.FormatVersion > 1 {
 		return fmt.Errorf("%w: table-uuid is required for format version %d", ErrInvalidMetadata, c.FormatVersion)
 	}
-	if c.Loc == "" {
+	if c.FormatVersion < 4 && c.Loc == "" {
 		return fmt.Errorf("%w: location is required", ErrInvalidMetadata)
 	}
 
@@ -2555,6 +2607,15 @@ func partitionStatisticsFileEqual(left, right PartitionStatisticsFile) bool {
 		left.FileSizeInBytes == right.FileSizeInBytes
 }
 
+func (c *commonMetadata) snapshotsEqual(other *commonMetadata) bool {
+	if c.snapshotOverlay == nil && other.snapshotOverlay == nil &&
+		c.deferredSnapshots != nil && c.deferredSnapshots.rawEqual(other.deferredSnapshots) {
+		return true
+	}
+
+	return iceinternal.SliceEqualHelper(c.allSnapshots(), other.allSnapshots())
+}
+
 func (c *commonMetadata) Equals(other *commonMetadata) bool {
 	if other == nil {
 		return false
@@ -2564,43 +2625,38 @@ func (c *commonMetadata) Equals(other *commonMetadata) bool {
 		return true
 	}
 
-	switch {
-	case c.LastPartitionID == nil && other.LastPartitionID != nil:
-		fallthrough
-	case c.LastPartitionID != nil && other.LastPartitionID == nil:
-		fallthrough
-	case c.CurrentSnapshotID == nil && other.CurrentSnapshotID != nil:
-		fallthrough
-	case c.CurrentSnapshotID != nil && other.CurrentSnapshotID == nil:
+	if c.FormatVersion != other.FormatVersion ||
+		c.UUID != other.UUID ||
+		c.Loc != other.Loc ||
+		c.LastUpdatedMS != other.LastUpdatedMS ||
+		c.LastColumnId != other.LastColumnId ||
+		c.CurrentSchemaID != other.CurrentSchemaID ||
+		c.DefaultSpecID != other.DefaultSpecID ||
+		c.DefaultSortOrderID != other.DefaultSortOrderID {
 		return false
 	}
 
-	switch {
-	case !iceinternal.SliceEqualHelper(c.SchemaList, other.SchemaList):
-		fallthrough
-	case !iceinternal.SliceEqualHelper(c.allSnapshots(), other.allSnapshots()):
-		fallthrough
-	case !iceinternal.SliceEqualHelper(c.Specs, other.Specs):
-		fallthrough
-	case !slices.EqualFunc(c.StatisticsList, other.StatisticsList, statisticsFileEqual):
-		fallthrough
-	case !slices.EqualFunc(c.PartitionStatsList, other.PartitionStatsList, partitionStatisticsFileEqual):
-		fallthrough
-	case !maps.Equal(c.Props, other.Props):
-		fallthrough
-	case !maps.EqualFunc(c.SnapshotRefs, other.SnapshotRefs, func(sr1, sr2 SnapshotRef) bool { return sr1.Equals(sr2) }):
+	if (c.LastPartitionID == nil) != (other.LastPartitionID == nil) ||
+		(c.LastPartitionID != nil && *c.LastPartitionID != *other.LastPartitionID) {
 		return false
 	}
 
-	return c.FormatVersion == other.FormatVersion && c.UUID == other.UUID &&
-		((c.LastPartitionID == other.LastPartitionID) || (*c.LastPartitionID == *other.LastPartitionID)) &&
-		((c.CurrentSnapshotID == other.CurrentSnapshotID) || (*c.CurrentSnapshotID == *other.CurrentSnapshotID)) &&
-		c.Loc == other.Loc && c.LastUpdatedMS == other.LastUpdatedMS &&
-		c.LastColumnId == other.LastColumnId && c.CurrentSchemaID == other.CurrentSchemaID &&
-		c.DefaultSpecID == other.DefaultSpecID && c.DefaultSortOrderID == other.DefaultSortOrderID &&
-		slices.Equal(c.SnapshotLog, other.SnapshotLog) && slices.Equal(c.MetadataLog, other.MetadataLog) &&
+	if (c.CurrentSnapshotID == nil) != (other.CurrentSnapshotID == nil) ||
+		(c.CurrentSnapshotID != nil && *c.CurrentSnapshotID != *other.CurrentSnapshotID) {
+		return false
+	}
+
+	return iceinternal.SliceEqualHelper(c.SchemaList, other.SchemaList) &&
+		iceinternal.SliceEqualHelper(c.Specs, other.Specs) &&
+		slices.EqualFunc(c.StatisticsList, other.StatisticsList, statisticsFileEqual) &&
+		slices.EqualFunc(c.PartitionStatsList, other.PartitionStatsList, partitionStatisticsFileEqual) &&
+		maps.Equal(c.Props, other.Props) &&
+		maps.EqualFunc(c.SnapshotRefs, other.SnapshotRefs, func(sr1, sr2 SnapshotRef) bool { return sr1.Equals(sr2) }) &&
+		slices.Equal(c.SnapshotLog, other.SnapshotLog) &&
+		slices.Equal(c.MetadataLog, other.MetadataLog) &&
 		iceinternal.SliceEqualHelper(c.SortOrderList, other.SortOrderList) &&
-		iceinternal.SliceEqualHelper(c.EncryptionKeyList, other.EncryptionKeyList)
+		iceinternal.SliceEqualHelper(c.EncryptionKeyList, other.EncryptionKeyList) &&
+		c.snapshotsEqual(other)
 }
 
 func (c *commonMetadata) TableUUID() uuid.UUID       { return c.UUID }
@@ -3118,6 +3174,36 @@ func (c *commonMetadata) checkDefaultSpecSources() error {
 	return nil
 }
 
+// checkPartitionNames returns an error when a field of any partition spec has
+// the name of a schema column that is not its source column, as Java does when
+// it binds each spec to a new current schema. A field whose source column was
+// dropped is not checked, because older specs may still use dropped columns.
+func (b *MetadataBuilder) checkPartitionNames() error {
+	schema := b.CurrentSchema()
+	for _, spec := range b.specs {
+		for _, field := range spec.Fields() {
+			column, ok := schema.FindFieldByName(field.Name)
+			if !ok || slices.Contains(field.SourceIDs, column.ID) {
+				continue
+			}
+
+			sourceMissing := slices.ContainsFunc(field.SourceIDs, func(id int) bool {
+				_, ok := schema.FindFieldByID(id)
+
+				return !ok
+			})
+			if sourceMissing {
+				continue
+			}
+
+			return fmt.Errorf("%w: partition spec %d is not compatible with current schema: partition field %s has the same name as schema column %d",
+				ErrInvalidMetadata, spec.ID(), &field, column.ID)
+		}
+	}
+
+	return nil
+}
+
 func (c *commonMetadata) checkSortOrders() error {
 	if c.DefaultSortOrderID == UnsortedSortOrderID {
 		return nil
@@ -3331,7 +3417,13 @@ func (m *metadataV1) Equals(other Metadata) bool {
 		return true
 	}
 
-	return m.Schema.Equals(rhs.Schema) && slices.EqualFunc(m.Partition, rhs.Partition, func(a, b iceberg.PartitionField) bool {
+	if m == nil || rhs == nil {
+		return false
+	}
+
+	schemaEqual := m.Schema == rhs.Schema || (m.Schema != nil && m.Schema.Equals(rhs.Schema))
+
+	return schemaEqual && slices.EqualFunc(m.Partition, rhs.Partition, func(a, b iceberg.PartitionField) bool {
 		return a.Equals(b)
 	}) && m.commonMetadata.Equals(&rhs.commonMetadata)
 }
@@ -3478,6 +3570,10 @@ func (m *metadataV2) Equals(other Metadata) bool {
 		return true
 	}
 
+	if m == nil || rhs == nil {
+		return false
+	}
+
 	return m.LastSeqNum == rhs.LastSeqNum &&
 		m.commonMetadata.Equals(&rhs.commonMetadata)
 }
@@ -3595,6 +3691,10 @@ func (m *metadataV3) Equals(other Metadata) bool {
 		return true
 	}
 
+	if m == nil || rhs == nil {
+		return false
+	}
+
 	return m.LastSeqNum == rhs.LastSeqNum &&
 		m.NextRowIDValue == rhs.NextRowIDValue &&
 		m.commonMetadata.Equals(&rhs.commonMetadata)
@@ -3692,12 +3792,8 @@ func (m *metadataV3) validate() error {
 }
 
 func (m *metadataV3) checkNextRowID() error {
-	if m.NextRowIDValue < 0 {
-		if m.NextRowIDValue == -1 {
-			return fmt.Errorf("%w: next-row-id is required for v3 tables", ErrInvalidMetadata)
-		}
-
-		return fmt.Errorf("%w: next-row-id must be non-negative, got %d", ErrInvalidMetadata, m.NextRowIDValue)
+	if err := checkNextRowIDValue(3, m.NextRowIDValue); err != nil {
+		return err
 	}
 
 	for _, snap := range m.SnapshotList {
@@ -3708,6 +3804,119 @@ func (m *metadataV3) checkNextRowID() error {
 	}
 
 	return nil
+}
+
+// metadataV4 is read-only until iceberg-go can write format version 4.
+type metadataV4 struct {
+	LastSeqNum     int64 `json:"last-sequence-number"`
+	NextRowIDValue int64 `json:"next-row-id"`
+
+	commonMetadata
+}
+
+func initMetadataV4Deser() *metadataV4 {
+	return &metadataV4{
+		LastSeqNum:     -1,
+		NextRowIDValue: -1,
+		commonMetadata: initCommonMetadataForDeserialization(),
+	}
+}
+
+func (m *metadataV4) FormatVersion() int { return m.commonMetadata.FormatVersion }
+
+func (m *metadataV4) LastSequenceNumber() int64 { return m.LastSeqNum }
+
+func (m *metadataV4) NextRowID() int64 { return m.NextRowIDValue }
+
+func (m *metadataV4) Equals(other Metadata) bool {
+	rhs, ok := other.(*metadataV4)
+	if !ok {
+		return false
+	}
+
+	if m == rhs {
+		return true
+	}
+
+	if m == nil || rhs == nil {
+		return false
+	}
+
+	return m.LastSeqNum == rhs.LastSeqNum &&
+		m.NextRowIDValue == rhs.NextRowIDValue &&
+		m.commonMetadata.Equals(&rhs.commonMetadata)
+}
+
+func (m *metadataV4) UnmarshalJSON(b []byte) error {
+	type Alias metadataV4
+	next := initMetadataV4Deser()
+	aux := (*Alias)(next)
+
+	if err := json.Unmarshal(b, aux); err != nil {
+		return err
+	}
+	if err := next.finishUnmarshal(); err != nil {
+		return err
+	}
+
+	*m = *next
+
+	return nil
+}
+
+func (m *metadataV4) finishUnmarshal() error {
+	if err := rejectFieldsBeyondVersion(m.commonMetadata.FormatVersion); err != nil {
+		return err
+	}
+
+	m.preValidate()
+	if err := m.checkRequiredFields(); err != nil {
+		return err
+	}
+
+	return m.validate()
+}
+
+// MarshalJSON omits an unset location and emits an unset current-snapshot-id as null.
+func (m metadataV4) MarshalJSON() ([]byte, error) {
+	type Alias metadataV4
+
+	return json.Marshal(&struct {
+		*Alias
+		Loc               string `json:"location,omitempty"`
+		CurrentSnapshotID *int64 `json:"current-snapshot-id"`
+	}{
+		Alias:             (*Alias)(&m),
+		Loc:               m.Loc,
+		CurrentSnapshotID: m.CurrentSnapshotID,
+	})
+}
+
+func (m *metadataV4) validate() error {
+	if err := checkLastSequenceNumber(m, m.SnapshotList); err != nil {
+		return err
+	}
+
+	if err := checkNextRowIDValue(4, m.NextRowIDValue); err != nil {
+		return err
+	}
+
+	return m.commonMetadata.validate()
+}
+
+func checkNextRowIDValue(formatVersion int, nextRowID int64) error {
+	if nextRowID == -1 {
+		return fmt.Errorf("%w: next-row-id is required for v%d tables", ErrInvalidMetadata, formatVersion)
+	}
+	if nextRowID < 0 {
+		return fmt.Errorf("%w: next-row-id must be non-negative, got %d", ErrInvalidMetadata, nextRowID)
+	}
+
+	return nil
+}
+
+func errFormatVersionNotWritable(formatVersion int) error {
+	return fmt.Errorf("%w: writing format version %d tables", iceberg.ErrNotImplemented, formatVersion)
 }
 
 // SequenceNumberValidator defines an interface for types that can validate sequence numbers

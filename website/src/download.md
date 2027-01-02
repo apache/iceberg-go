@@ -24,9 +24,11 @@ a Go module, run `go get` as shown in [Install](./install.md).
 
 ## Latest release
 
-The latest release is [0.8.0](https://github.com/apache/iceberg-go/releases/tag/v0.8.0).
+<!-- The Website workflow fills in the version from https://downloads.apache.org/iceberg/ at build time. -->
 
-- [0.8.0 source tar.gz](https://www.apache.org/dyn/closer.lua/iceberg/apache-iceberg-go-0.8.0/apache-iceberg-go-0.8.0.tar.gz) -- [signature](https://downloads.apache.org/iceberg/apache-iceberg-go-0.8.0/apache-iceberg-go-0.8.0.tar.gz.asc) -- [sha512](https://downloads.apache.org/iceberg/apache-iceberg-go-0.8.0/apache-iceberg-go-0.8.0.tar.gz.sha512)
+The latest release is [ICEBERG_GO_VERSION](https://github.com/apache/iceberg-go/releases/tag/vICEBERG_GO_VERSION).
+
+- [ICEBERG_GO_VERSION source tar.gz](https://www.apache.org/dyn/closer.lua/iceberg/apache-iceberg-go-ICEBERG_GO_VERSION/apache-iceberg-go-ICEBERG_GO_VERSION.tar.gz) -- [signature](https://downloads.apache.org/iceberg/apache-iceberg-go-ICEBERG_GO_VERSION/apache-iceberg-go-ICEBERG_GO_VERSION.tar.gz.asc) -- [sha512](https://downloads.apache.org/iceberg/apache-iceberg-go-ICEBERG_GO_VERSION/apache-iceberg-go-ICEBERG_GO_VERSION.tar.gz.sha512)
 
 Older releases are in the [Apache archive](https://archive.apache.org/dist/iceberg/).
 
@@ -37,10 +39,10 @@ tarball, and its signature and checksum files. Then run:
 
 ```sh
 gpg --import KEYS
-gpg --verify apache-iceberg-go-0.8.0.tar.gz.asc apache-iceberg-go-0.8.0.tar.gz
-shasum -a 512 --check apache-iceberg-go-0.8.0.tar.gz.sha512
+gpg --verify apache-iceberg-go-ICEBERG_GO_VERSION.tar.gz.asc apache-iceberg-go-ICEBERG_GO_VERSION.tar.gz
+shasum -a 512 --check apache-iceberg-go-ICEBERG_GO_VERSION.tar.gz.sha512
 ```
 
-On systems without `shasum`, run `sha512sum -c apache-iceberg-go-0.8.0.tar.gz.sha512`.
+On systems without `shasum`, run `sha512sum -c apache-iceberg-go-ICEBERG_GO_VERSION.tar.gz.sha512`.
 See [Verifying Apache Software Foundation Releases](https://www.apache.org/info/verification.html)
 for details.

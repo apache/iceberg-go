@@ -150,6 +150,12 @@ func checkSchemaCompatibility(sc *iceberg.Schema, formatVersion int) error {
 				iceberg.ErrInvalidSchema, colName, field.ID)
 		}
 
+		if formatVersion >= defaultValuesMinFormatVersion && (field.InitialDefault != nil || field.WriteDefault != nil) {
+			if err := validateTimestampDefaultOffsets(field, colName); err != nil {
+				return err
+			}
+		}
+
 		minFormatVersion := minFormatVersionForType(field.Type)
 		if formatVersion < minFormatVersion {
 			problems = append(problems, IncompatibleField{
@@ -159,23 +165,21 @@ func checkSchemaCompatibility(sc *iceberg.Schema, formatVersion int) error {
 			})
 		}
 
-		switch field.Type.(type) {
-		case iceberg.GeometryType, iceberg.GeographyType:
-			if field.InitialDefault != nil || field.WriteDefault != nil {
-				problems = append(problems, IncompatibleField{
-					Field:          field,
-					ColName:        colName,
-					InvalidDefault: &InvalidDefault{MustBeNullForType: true},
-				})
-			}
-		default:
-			if (field.InitialDefault != nil || field.WriteDefault != nil) && formatVersion < defaultValuesMinFormatVersion {
-				problems = append(problems, IncompatibleField{
-					Field:          field,
-					ColName:        colName,
-					InvalidDefault: &InvalidDefault{MinFormatVersion: defaultValuesMinFormatVersion},
-				})
-			}
+		if field.InitialDefault == nil && field.WriteDefault == nil {
+			continue
+		}
+		if iceberg.IsGeospatialType(field.Type) {
+			problems = append(problems, IncompatibleField{
+				Field:          field,
+				ColName:        colName,
+				InvalidDefault: &InvalidDefault{MustBeNullForType: true},
+			})
+		} else if formatVersion < defaultValuesMinFormatVersion {
+			problems = append(problems, IncompatibleField{
+				Field:          field,
+				ColName:        colName,
+				InvalidDefault: &InvalidDefault{MinFormatVersion: defaultValuesMinFormatVersion},
+			})
 		}
 	}
 
@@ -184,6 +188,40 @@ func checkSchemaCompatibility(sc *iceberg.Schema, formatVersion int) error {
 	}
 
 	return nil
+}
+
+// validateTimestampDefaultOffsets checks the offset rules in Appendix D.
+// It rejects a local timestamp that parses as zoned, and vice versa.
+// Go cannot parse expanded years in either form, so those defaults pass
+// through unchanged even when the offset is wrong.
+func validateTimestampDefaultOffsets(field iceberg.NestedField, colName string) error {
+	var opposite iceberg.Type
+	var rule string
+	switch field.Type.(type) {
+	case iceberg.TimestampType, *iceberg.TimestampType, iceberg.TimestampNsType, *iceberg.TimestampNsType:
+		opposite, rule = iceberg.TimestampTzType{}, "must not include a zone offset"
+	case iceberg.TimestampTzType, *iceberg.TimestampTzType, iceberg.TimestampTzNsType, *iceberg.TimestampTzNsType:
+		opposite, rule = iceberg.TimestampType{}, "requires a zone offset"
+	default:
+		return nil
+	}
+
+	check := func(name string, value any) error {
+		s, ok := value.(string)
+		if !ok {
+			return nil
+		}
+		if _, err := iceberg.StringLiteral(s).To(opposite); err == nil {
+			return fmt.Errorf("%w: %s for %s (%s) %s", iceberg.ErrInvalidSchema, name, colName, field.Type, rule)
+		}
+
+		return nil
+	}
+	if err := check("initial-default", field.InitialDefault); err != nil {
+		return err
+	}
+
+	return check("write-default", field.WriteDefault)
 }
 
 // validateNoReservedFieldIDs rejects user-supplied schemas that assign field IDs
@@ -239,7 +277,12 @@ func validateUniqueFieldIDs(sc *iceberg.Schema) error {
 // version number for types that require newer format versions.
 func minFormatVersionForType(t iceberg.Type) int {
 	switch t.(type) {
-	case iceberg.TimestampNsType, iceberg.TimestampTzNsType, iceberg.UnknownType, iceberg.VariantType, iceberg.GeometryType, iceberg.GeographyType:
+	case iceberg.TimestampNsType, *iceberg.TimestampNsType,
+		iceberg.TimestampTzNsType, *iceberg.TimestampTzNsType,
+		iceberg.UnknownType, *iceberg.UnknownType,
+		iceberg.VariantType, *iceberg.VariantType,
+		iceberg.GeometryType, *iceberg.GeometryType,
+		iceberg.GeographyType, *iceberg.GeographyType:
 		return 3
 	default:
 		// All other types supported in v1+
@@ -275,7 +318,7 @@ func (v *unknownTypeValidator) Struct(_ iceberg.StructType, fieldResults []error
 
 func typeRequiresNullDefaults(t iceberg.Type) bool {
 	switch t.(type) {
-	case iceberg.UnknownType, iceberg.VariantType:
+	case iceberg.UnknownType, *iceberg.UnknownType, iceberg.VariantType, *iceberg.VariantType:
 		return true
 	default:
 		return false
@@ -285,9 +328,12 @@ func typeRequiresNullDefaults(t iceberg.Type) bool {
 // isRequiredUnknownField identifies unknown fields that violate the optionality
 // rule, regardless of whether they appear in a struct, list, or map.
 func isRequiredUnknownField(field iceberg.NestedField) bool {
-	_, isUnknown := field.Type.(iceberg.UnknownType)
-
-	return isUnknown && field.Required
+	switch field.Type.(type) {
+	case iceberg.UnknownType, *iceberg.UnknownType:
+		return field.Required
+	default:
+		return false
+	}
 }
 
 // validateUnknownFieldDefaults keeps the null-default rule for unknown and
@@ -297,12 +343,12 @@ func validateUnknownFieldDefaults(field iceberg.NestedField) error {
 		return nil
 	}
 	if field.InitialDefault != nil {
-		return fmt.Errorf("%s type field '%s' (id: %d) must have null initial-default, but got: %v",
-			field.Type, field.Name, field.ID, field.InitialDefault)
+		return fmt.Errorf("%w: %s type field '%s' (id: %d) must have null initial-default, but got: %v",
+			iceberg.ErrInvalidSchema, field.Type, field.Name, field.ID, field.InitialDefault)
 	}
 	if field.WriteDefault != nil {
-		return fmt.Errorf("%s type field '%s' (id: %d) must have null write-default, but got: %v",
-			field.Type, field.Name, field.ID, field.WriteDefault)
+		return fmt.Errorf("%w: %s type field '%s' (id: %d) must have null write-default, but got: %v",
+			iceberg.ErrInvalidSchema, field.Type, field.Name, field.ID, field.WriteDefault)
 	}
 
 	return nil
@@ -312,8 +358,8 @@ func validateUnknownFieldDefaults(field iceberg.NestedField) error {
 // wording from struct fields when reporting a required unknown type.
 func validateNestedUnknownField(field iceberg.NestedField) error {
 	if isRequiredUnknownField(field) {
-		return fmt.Errorf("unknown type field '%s' (id: %d) must be optional, but was marked required",
-			field.Name, field.ID)
+		return fmt.Errorf("%w: unknown type field '%s' (id: %d) must be optional, but was marked required",
+			iceberg.ErrInvalidSchema, field.Name, field.ID)
 	}
 
 	return validateUnknownFieldDefaults(field)
@@ -324,8 +370,8 @@ func (v *unknownTypeValidator) Field(field iceberg.NestedField, fieldResult erro
 		return fieldResult
 	}
 	if isRequiredUnknownField(field) {
-		return fmt.Errorf("unknown type field '%s' (id: %d) must be optional, but was marked as required",
-			field.Name, field.ID)
+		return fmt.Errorf("%w: unknown type field '%s' (id: %d) must be optional, but was marked as required",
+			iceberg.ErrInvalidSchema, field.Name, field.ID)
 	}
 
 	return validateUnknownFieldDefaults(field)
@@ -459,8 +505,8 @@ func validateComplexDefaultValue(field iceberg.NestedField, name string, value a
 		return nil
 	}
 	if !valid {
-		return fmt.Errorf("%s type field '%s' (id: %d) must have null or %s %s, but got: %v",
-			typeName, field.Name, field.ID, expectedShape, name, value)
+		return fmt.Errorf("%w: %s type field '%s' (id: %d) must have null or %s %s, but got: %v",
+			iceberg.ErrInvalidSchema, typeName, field.Name, field.ID, expectedShape, name, value)
 	}
 
 	return nil

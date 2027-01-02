@@ -35,9 +35,7 @@ import (
 // schemaFixturesSkip names schema cases iceberg-go does not pass yet, with
 // the reason. Listed cases still run, and fail once they pass so the entry
 // gets removed.
-var schemaFixturesSkip = map[string]string{
-	"unknown/reject-unknown-required": "accepts a required unknown field",
-}
+var schemaFixturesSkip = map[string]string{}
 
 type schemaFixtureCase struct {
 	ID      string          `json:"id"`

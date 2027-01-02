@@ -30,6 +30,7 @@ import (
 	"testing"
 
 	"github.com/apache/iceberg-go"
+	"github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/internal/uuid"
 	"github.com/apache/iceberg-go/puffin"
 	"github.com/davecgh/go-spew/spew"
@@ -38,6 +39,13 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// The internal package keeps its own copy of the codec names, because it cannot
+// import this package.
+func TestMetadataCompressionCodecMatchesTableConstants(t *testing.T) {
+	require.Equal(t, MetadataCompressionCodecGzip, internal.MetadataCompressionCodec("x.gz.metadata.json"))
+	require.Equal(t, MetadataCompressionCodecZstd, internal.MetadataCompressionCodec("x.zstd.metadata.json"))
+}
 
 func TestSnapshotIDFromUUIDClearsSignBit(t *testing.T) {
 	for _, id := range []uuid.UUID{
@@ -277,6 +285,38 @@ func TestMetadataV2Parsing(t *testing.T) {
 	assert.Equal(t, data.SnapshotList[1], *meta.CurrentSnapshot())
 	assert.Equal(t, data.SnapshotList[0], *meta.SnapshotByName("test"))
 	assert.EqualValues(t, "134217728", meta.Properties()["read.split.target.size"])
+}
+
+func TestMetadataV3RejectsRequiredUnknownField(t *testing.T) {
+	const field = `{"id": 3, "name": "z", "required": true, "type": "long"}`
+	const requiredUnknown = `{"id": 3, "name": "z", "required": true, "type": "unknown"}`
+	data := strings.Replace(ExampleTableMetadataV3, field, requiredUnknown, 1)
+	require.NotEqual(t, ExampleTableMetadataV3, data)
+
+	_, err := ParseMetadataBytes([]byte(data))
+	require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+	require.ErrorContains(t, err, `unknown type field "z"`)
+}
+
+func TestMetadataV3RejectsInvalidHistoricalUnknownField(t *testing.T) {
+	const historical = `{"id": 1, "name": "x", "required": true, "type": "long"}`
+	for _, tt := range []struct {
+		name  string
+		field string
+		want  string
+	}{
+		{"required", `{"id": 1, "name": "x", "required": true, "type": "unknown"}`, "must be optional"},
+		{"initial default", `{"id": 1, "name": "x", "required": false, "type": "unknown", "initial-default": "value"}`, "must have null initial-default"},
+		{"write default", `{"id": 1, "name": "x", "required": false, "type": "unknown", "write-default": "value"}`, "must have null write-default"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			data := strings.Replace(ExampleTableMetadataV3, historical, tt.field, 1)
+			require.NotEqual(t, ExampleTableMetadataV3, data)
+			_, err := ParseMetadataBytes([]byte(data))
+			require.ErrorIs(t, err, iceberg.ErrInvalidSchema)
+			require.ErrorContains(t, err, tt.want)
+		})
+	}
 }
 
 func TestMetadataV3Parsing(t *testing.T) {
@@ -754,6 +794,56 @@ func TestMetadataEqualsIncludesStatistics(t *testing.T) {
 		StatisticsPath: "s3://bucket/partition-stats.parquet",
 	})
 	assert.False(t, base.Equals(&clone))
+}
+
+func TestMetadataEqualsNilGuards(t *testing.T) {
+	t.Run("typed nil metadata", func(t *testing.T) {
+		var (
+			nilV1 *metadataV1
+			nilV2 *metadataV2
+			nilV3 *metadataV3
+		)
+
+		cases := []struct {
+			name    string
+			nilMeta Metadata
+			nonNil  Metadata
+		}{
+			{name: "v1", nilMeta: nilV1, nonNil: &metadataV1{}},
+			{name: "v2", nilMeta: nilV2, nonNil: &metadataV2{}},
+			{name: "v3", nilMeta: nilV3, nonNil: &metadataV3{}},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				assert.True(t, tc.nilMeta.Equals(tc.nilMeta))
+				assert.False(t, tc.nilMeta.Equals(tc.nonNil))
+				assert.False(t, tc.nonNil.Equals(tc.nilMeta))
+				assert.False(t, tc.nonNil.Equals(nil))
+				assert.False(t, tc.nilMeta.Equals(nil))
+			})
+		}
+	})
+
+	t.Run("v1 nil singular schema", func(t *testing.T) {
+		schema := iceberg.NewSchema(0,
+			iceberg.NestedField{ID: 1, Name: "id", Type: iceberg.PrimitiveTypes.Int64, Required: true},
+		)
+		base := commonMetadata{
+			FormatVersion:   1,
+			CurrentSchemaID: 0,
+			SchemaList:      []*iceberg.Schema{schema},
+		}
+
+		a := &metadataV1{commonMetadata: base}
+		b := &metadataV1{commonMetadata: base}
+		withSchema := &metadataV1{Schema: schema, commonMetadata: base}
+
+		assert.True(t, a.Equals(a))
+		assert.True(t, a.Equals(b))
+		assert.False(t, a.Equals(withSchema))
+		assert.False(t, withSchema.Equals(a))
+	})
 }
 
 func TestMetadataV3Builder(t *testing.T) {
@@ -3135,4 +3225,183 @@ func TestPropertiesRoundTripToEmptyMap(t *testing.T) {
 	parsed, err := ParseMetadataBytes(raw)
 	require.NoError(t, err)
 	assert.NotNil(t, parsed.Properties(), "omitted properties must parse back to an empty map, not nil")
+}
+
+const exampleTableMetadataV4 = `{
+    "format-version": 4,
+    "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c1",
+    "location": "s3://bucket/test/location",
+    "last-sequence-number": 34,
+    "last-updated-ms": 1602638573590,
+    "last-column-id": 1,
+    "next-row-id": 1000,
+    "current-schema-id": 0,
+    "schemas": [{"type": "struct", "schema-id": 0, "fields": [{"id": 1, "name": "x", "required": true, "type": "long"}]}],
+    "default-spec-id": 0,
+    "partition-specs": [{"spec-id": 0, "fields": []}],
+    "last-partition-id": 999,
+    "default-sort-order-id": 0,
+    "sort-orders": [{"order-id": 0, "fields": []}],
+    "current-snapshot-id": null,
+    "snapshots": [],
+    "refs": {}
+}`
+
+func TestMetadataV4ReadOnly(t *testing.T) {
+	parsers := map[string]func([]byte) (Metadata, error){
+		"eager":    ParseMetadataBytes,
+		"deferred": ParseMetadataBytesDeferredSnapshots,
+	}
+
+	for name, parse := range parsers {
+		t.Run(name+" parses and round-trips", func(t *testing.T) {
+			meta, err := parse([]byte(exampleTableMetadataV4))
+			require.NoError(t, err)
+			assert.Equal(t, 4, meta.FormatVersion())
+			assert.EqualValues(t, 34, meta.LastSequenceNumber())
+			assert.EqualValues(t, 1000, meta.NextRowID())
+
+			raw, err := json.Marshal(meta)
+			require.NoError(t, err)
+			assert.Contains(t, string(raw), `"current-snapshot-id":null`)
+			again, err := ParseMetadataBytes(raw)
+			require.NoError(t, err)
+			assert.True(t, meta.Equals(again))
+		})
+
+		for _, keys := range []string{`"snapshots": `, `"Snapshots": `, `"snapshots": [], "Snapshots": `} {
+			t.Run(name+" rejects "+keys, func(t *testing.T) {
+				withSnapshot := strings.Replace(exampleTableMetadataV4, `"snapshots": []`,
+					keys+`[{"snapshot-id": 1, "timestamp-ms": 1, "sequence-number": 1, "root-manifest": "s3://a/b/root.parquet"}]`, 1)
+				_, err := parse([]byte(withSnapshot))
+				require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+				require.NotErrorIs(t, err, ErrInvalidMetadata)
+			})
+		}
+
+		withLocation := func(field string) []byte {
+			return []byte(strings.Replace(exampleTableMetadataV4, `"location": "s3://bucket/test/location",`, field, 1))
+		}
+		for _, tc := range []struct{ name, field, want string }{
+			{"omitted", ``, ""},
+			{"null", `"location": null,`, ""},
+			{"mixed case key", `"Location": "s3://bucket/test/location",`, "s3://bucket/test/location"},
+			{"file URI", `"location": "file:///warehouse/table",`, "file:///warehouse/table"},
+			{"literal percent", `"location": "s3://bucket/100%raw",`, "s3://bucket/100%raw"},
+		} {
+			t.Run(name+" round-trips location "+tc.name, func(t *testing.T) {
+				meta, err := parse(withLocation(tc.field))
+				require.NoError(t, err)
+				require.Equal(t, tc.want, meta.Location())
+
+				raw, err := json.Marshal(meta)
+				require.NoError(t, err)
+				var fields map[string]json.RawMessage
+				require.NoError(t, json.Unmarshal(raw, &fields))
+				if tc.want == "" {
+					require.NotContains(t, fields, "location")
+				}
+				again, err := parse(raw)
+				require.NoError(t, err)
+				require.Equal(t, tc.want, again.Location())
+				require.True(t, meta.Equals(again))
+			})
+		}
+
+		for _, tc := range []struct{ name, location string }{
+			{"empty", ""},
+			{"relative path", "warehouse/table"},
+			{"leading slash", "/warehouse/table"},
+			{"invalid scheme", "1bad:table"},
+		} {
+			t.Run(name+" rejects location "+tc.name, func(t *testing.T) {
+				_, err := parse(withLocation(`"location": "` + tc.location + `",`))
+				require.ErrorIs(t, err, ErrInvalidMetadata)
+				require.ErrorContains(t, err, `location must be absolute: "`+tc.location+`"`)
+			})
+		}
+
+		t.Run(name+" validates location before snapshots", func(t *testing.T) {
+			raw := withLocation(`"location": "warehouse/table",`)
+			raw = bytes.Replace(raw, []byte(`"snapshots": []`), []byte(`"snapshots": [{"snapshot-id": 1}]`), 1)
+			_, err := parse(raw)
+			require.ErrorIs(t, err, ErrInvalidMetadata)
+			require.NotErrorIs(t, err, iceberg.ErrNotImplemented)
+		})
+
+		t.Run(name+" rejects an empty cased location", func(t *testing.T) {
+			_, err := parse(withLocation(`"location": "s3://a", "Location": "",`))
+			require.ErrorIs(t, err, ErrInvalidMetadata)
+		})
+
+		t.Run(name+" rejects a non-string location", func(t *testing.T) {
+			_, err := parse(withLocation(`"location": 5,`))
+			require.ErrorIs(t, err, ErrInvalidMetadata)
+			var typeErr *json.UnmarshalTypeError
+			require.ErrorAs(t, err, &typeErr)
+		})
+
+		t.Run(name+" rejects v5 before validating location", func(t *testing.T) {
+			v5 := bytes.Replace(withLocation(`"location": "",`), []byte(`"format-version": 4`), []byte(`"format-version": 5`), 1)
+			_, err := parse(v5)
+			require.ErrorIs(t, err, ErrInvalidMetadataFormatVersion)
+		})
+	}
+
+	t.Run("v3 requires next-row-id", func(t *testing.T) {
+		_, err := ParseMetadataBytes([]byte(strings.Replace(ExampleTableMetadataV3, `"next-row-id": 1000,`, "", 1)))
+		require.ErrorIs(t, err, ErrInvalidMetadata)
+	})
+
+	for name, field := range map[string]string{
+		"next-row-id":          `"next-row-id": 1000,`,
+		"last-sequence-number": `"last-sequence-number": 34,`,
+	} {
+		t.Run("requires "+name, func(t *testing.T) {
+			_, err := ParseMetadataBytes([]byte(strings.Replace(exampleTableMetadataV4, field, "", 1)))
+			require.ErrorIs(t, err, ErrInvalidMetadata)
+		})
+	}
+
+	t.Run("rejects a negative next-row-id", func(t *testing.T) {
+		_, err := ParseMetadataBytes([]byte(strings.Replace(exampleTableMetadataV4, `"next-row-id": 1000,`, `"next-row-id": -5,`, 1)))
+		require.ErrorIs(t, err, ErrInvalidMetadata)
+	})
+
+	t.Run("format version 5 is invalid", func(t *testing.T) {
+		_, err := ParseMetadataBytes([]byte(strings.Replace(exampleTableMetadataV4, `"format-version": 4`, `"format-version": 5`, 1)))
+		require.ErrorIs(t, err, ErrInvalidMetadataFormatVersion)
+
+		v5 := strings.Replace(exampleTableMetadataV4, `"format-version": 4`, `"format-version": 5`, 1)
+		_, err = ParseMetadataBytes([]byte(strings.Replace(v5, `"snapshots": []`,
+			`"snapshots": [{"snapshot-id": 1, "timestamp-ms": 1, "sequence-number": 1}]`, 1)))
+		require.ErrorIs(t, err, ErrInvalidMetadataFormatVersion)
+
+		_, err = NewMetadataBuilder(5)
+		require.ErrorIs(t, err, iceberg.ErrInvalidFormatVersion)
+	})
+
+	t.Run("cannot create v4", func(t *testing.T) {
+		_, err := NewMetadataBuilder(4)
+		require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+	})
+
+	t.Run("cannot upgrade to v4", func(t *testing.T) {
+		v3, err := ParseMetadataBytes([]byte(ExampleTableMetadataV3))
+		require.NoError(t, err)
+		builder, err := MetadataBuilderFromBase(v3, "")
+		require.NoError(t, err)
+		require.ErrorIs(t, builder.SetFormatVersion(4), iceberg.ErrNotImplemented)
+	})
+
+	t.Run("cannot commit v4", func(t *testing.T) {
+		meta, err := ParseMetadataBytes([]byte(exampleTableMetadataV4))
+		require.NoError(t, err)
+		tbl := New(Identifier{"db", "t"}, meta, "", nil, nil)
+
+		tx := tbl.NewTransaction()
+		require.ErrorIs(t, tx.SetProperties(iceberg.Properties{"k": "v"}), iceberg.ErrNotImplemented)
+		_, err = tx.Commit(t.Context())
+		require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+	})
 }

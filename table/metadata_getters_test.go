@@ -23,7 +23,6 @@ import (
 	"testing"
 
 	"github.com/apache/iceberg-go"
-	iceinternal "github.com/apache/iceberg-go/internal"
 	"github.com/apache/iceberg-go/puffin"
 	"github.com/stretchr/testify/require"
 )
@@ -108,28 +107,20 @@ func TestMetadataGettersReturnDefensiveCopies(t *testing.T) {
 	nestedFields[0].InitialDefault.(iceberg.BinaryLiteral)[0] = 99
 	nestedFields[0].WriteDefault.(iceberg.FixedLiteral)[0] = 99
 
+	// Partition fields are only reachable through cloning accessors, so the
+	// remaining way to alter a returned spec is to replace it whole. That
+	// catches a getter returning shared storage, but not one returning a
+	// shallow copy: the deep clone in the spec getters is not covered here.
+	// PartitionSpec returns a value, so replacing its result cannot reach the
+	// metadata. Revisit this if a spec accessor ever exposes field storage.
 	partitionSpecs := metadata.PartitionSpecs()
-	partitionFields := partitionSpecs[0].FieldsRef(iceinternal.PartitionSpecRef{})
-	partitionFields[0].SourceIDs[0] = 99
-	partitionFields[0].Name = "mutated"
-
-	sourceFields := metadata.Specs[0].FieldsRef(iceinternal.PartitionSpecRef{})
-	require.Equal(t, []int{1}, sourceFields[0].SourceIDs)
-	require.Equal(t, "id", sourceFields[0].Name)
+	partitionSpecs[0] = iceberg.NewPartitionSpecID(99)
 
 	currentSchema := metadata.CurrentSchema()
 	currentSchema.ID = 100
-	defaultSpec := metadata.PartitionSpec()
-	defaultFields := defaultSpec.FieldsRef(iceinternal.PartitionSpecRef{})
-	defaultFields[0].SourceIDs[0] = 100
-	defaultFields[0].Name = "default-mutated"
 	byIDSpec := metadata.PartitionSpecByID(1)
 	require.NotNil(t, byIDSpec)
-	byIDFields := byIDSpec.FieldsRef(iceinternal.PartitionSpecRef{})
-	byIDFields[0].SourceIDs[0] = 101
-	byIDFields[0].Name = "by-id-mutated"
-	require.Equal(t, []int{1}, sourceFields[0].SourceIDs)
-	require.Equal(t, "id", sourceFields[0].Name)
+	*byIDSpec = iceberg.NewPartitionSpecID(101)
 
 	snapshots := metadata.Snapshots()
 	snapshots[0].ParentSnapshotID = new(int64)
