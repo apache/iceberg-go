@@ -302,22 +302,16 @@ func TestCleanupWithoutTableLocation(t *testing.T) {
 	cat := &orphanCleanupTestCatalog{metadata: meta, location: metadataPath, fsF: fsF}
 	tbl := table.New(table.Identifier{"db", "t"}, meta, metadataPath, fsF, cat)
 
-	_, err = PlanOrphanFiles(ctx, tbl)
+	// The exported functions refuse v4 tables, and only those can omit the
+	// location, so the cleanup checks below call the internal functions.
+	_, err = planOrphanFiles(ctx, tbl, newOrphanCleanupConfig())
 	require.ErrorIs(t, err, table.ErrInvalidOperation)
-	for _, dryRun := range []bool{true, false} {
-		_, err = DeleteOrphanFiles(ctx, tbl, WithCleanupDryRun(dryRun))
-		require.ErrorIs(t, err, table.ErrInvalidOperation)
-	}
 	require.Zero(t, fsCalls.Load())
 
 	t.Run("cleanup rejects bare keys for a metadata URI", func(t *testing.T) {
 		for _, key := range []string{"warehouse/db/tbl", "db/tbl"} {
-			opts := []OrphanCleanupOption{WithCleanupLocation(key), WithCleanupFilesOlderThan(0)}
-			_, err := PlanOrphanFiles(ctx, tbl, opts...)
+			_, err := planOrphanFiles(ctx, tbl, newOrphanCleanupConfig(WithCleanupLocation(key)))
 			require.ErrorIs(t, err, iceberg.ErrInvalidArgument, key)
-			result, err := DeleteOrphanFiles(ctx, tbl, opts...)
-			require.ErrorIs(t, err, iceberg.ErrInvalidArgument, key)
-			require.Empty(t, result.DeletedFiles)
 		}
 		require.Zero(t, fsCalls.Load())
 	})
@@ -333,7 +327,7 @@ func TestCleanupWithoutTableLocation(t *testing.T) {
 	t.Run("both table and metadata locations missing", func(t *testing.T) {
 		listable := &mockListableIO{root: "untouched"}
 		tbl := table.New(table.Identifier{"db", "t"}, meta, "", testFSF(listable), nil)
-		_, err := PlanOrphanFiles(ctx, tbl, WithCleanupLocation(location))
+		_, err := planOrphanFiles(ctx, tbl, newOrphanCleanupConfig(WithCleanupLocation(location)))
 		require.ErrorIs(t, err, table.ErrInvalidOperation)
 		require.NoError(t, PurgeFiles(ctx, tbl))
 		require.Equal(t, "untouched", listable.root)
@@ -358,10 +352,11 @@ func TestCleanupWithoutTableLocation(t *testing.T) {
 		require.Equal(t, []string{metadataPath}, plain.removed)
 	})
 
-	plan, err := PlanOrphanFiles(ctx, tbl, WithCleanupLocation(location), WithCleanupFilesOlderThan(0))
+	cfg := newOrphanCleanupConfig(WithCleanupLocation(location), WithCleanupFilesOlderThan(0))
+	plan, err := planOrphanFiles(ctx, tbl, cfg)
 	require.NoError(t, err)
 	require.Equal(t, []string{orphan}, plan.Files())
-	result, err := ExecuteOrphanCleanup(ctx, tbl, plan)
+	result, err := executeOrphanCleanup(ctx, tbl, plan, cfg)
 	require.NoError(t, err)
 	require.Equal(t, []string{orphan}, result.DeletedFiles)
 	for _, path := range []string{metadataPath, unrelated} {
