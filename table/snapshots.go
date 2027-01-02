@@ -299,13 +299,119 @@ type Snapshot struct {
 	FirstRowID        *int64   `json:"first-row-id,omitempty"` // V3: Starting row ID for this snapshot
 	AddedRows         *int64   `json:"added-rows,omitempty"`   // V3: Number of rows added by this snapshot
 	KeyID             *string  `json:"key-id,omitempty"`       // V3: Manifest list encryption key ID
+
+	// v4 stays unexported until v1, because the v4 spec can still change.
+	v4 snapshotV4Fields
 }
 
-// requireSnapshotManifestSource accepts the legacy v1 manifests array, even when empty.
-// A nil manifests array and an empty manifest-list do not identify any source.
-func requireSnapshotManifestSource(id int64, manifestList string, hasEmbeddedManifests bool) error {
-	if manifestList == "" && !hasEmbeddedManifests {
-		return fmt.Errorf("%w: snapshot %d requires manifest-list or manifests", ErrInvalidMetadata, id)
+// snapshotV4Fields are the snapshot fields added in v4. They have a type of
+// their own so that both snapshot decoders can embed it.
+type snapshotV4Fields struct {
+	// RootManifest is the location of the snapshot's root manifest, which
+	// replaces the manifest list in V4. It is kept as stored and may be relative
+	// to the table location.
+	RootManifest         string              `json:"root-manifest,omitempty"`
+	RootSizeInBytes      *int64              `json:"root-size-in-bytes,omitempty"`     // Size of the root manifest file
+	EncryptedKeyMetadata *string             `json:"encrypted-key-metadata,omitempty"` // Base64 key metadata of the root manifest
+	EncryptedByID        *string             `json:"encrypted-by-id,omitempty"`        // ID of the key that encrypts EncryptedKeyMetadata
+	ConstraintStatuses   *constraintStatuses `json:"constraint-statuses,omitempty"`    // Status of the table's constraints
+}
+
+// constraintStatuses lists, for each status, the IDs of the constraints that
+// have it for a snapshot. A constraint in none of the lists is unvalidated.
+type constraintStatuses struct {
+	Validated   []int `json:"validated,omitzero"`
+	Valid       []int `json:"valid,omitzero"`
+	Invalid     []int `json:"invalid,omitzero"`
+	Unvalidated []int `json:"unvalidated,omitzero"`
+}
+
+// equals reports whether both values list the same constraint IDs in the same
+// order. A nil list equals an empty one.
+func (c *constraintStatuses) equals(other *constraintStatuses) bool {
+	if c == nil || other == nil {
+		return c == other
+	}
+
+	return slices.Equal(c.Validated, other.Validated) &&
+		slices.Equal(c.Valid, other.Valid) &&
+		slices.Equal(c.Invalid, other.Invalid) &&
+		slices.Equal(c.Unvalidated, other.Unvalidated)
+}
+
+func (c *constraintStatuses) clone() *constraintStatuses {
+	if c == nil {
+		return nil
+	}
+
+	return &constraintStatuses{
+		Validated:   slices.Clone(c.Validated),
+		Valid:       slices.Clone(c.Valid),
+		Invalid:     slices.Clone(c.Invalid),
+		Unvalidated: slices.Clone(c.Unvalidated),
+	}
+}
+
+// checkManifestSource requires a snapshot to identify its manifests. The legacy
+// v1 manifests array counts even when empty; a nil array, an empty manifest-list
+// and an empty root-manifest do not.
+//
+// A snapshot does not know its table's format version, so this holds for any
+// version. checkNoV4Fields adds the rule for tables before v4.
+func (s *Snapshot) checkManifestSource() error {
+	invalid := func(problem string) error {
+		return fmt.Errorf("%w: snapshot %d %s", ErrInvalidMetadata, s.SnapshotID, problem)
+	}
+
+	hasOlderSource := s.ManifestList != "" || s.ManifestLocations != nil
+	if s.v4.RootManifest == "" {
+		switch {
+		case !hasOlderSource:
+			return invalid("requires manifest-list or manifests")
+		case s.hasRootManifestFields():
+			return invalid("has root manifest fields but no root-manifest")
+		}
+
+		return nil
+	}
+
+	switch {
+	case hasOlderSource:
+		return invalid("has both root-manifest and manifest-list or manifests")
+	// The spec requires root-size-in-bytes, but Iceberg Java does not write it.
+	case s.v4.RootSizeInBytes != nil && *s.v4.RootSizeInBytes <= 0:
+		return invalid("has a root-size-in-bytes that is not positive")
+	case s.SequenceNumber <= 0:
+		return invalid("with root-manifest requires a positive sequence-number")
+	case s.Summary == nil:
+		return invalid("with root-manifest requires summary")
+	case s.FirstRowID == nil || *s.FirstRowID < 0:
+		return invalid("with root-manifest requires a non-negative first-row-id")
+	case s.AddedRows == nil || *s.AddedRows < 0:
+		return invalid("with root-manifest requires a non-negative added-rows")
+	case s.v4.EncryptedByID != nil && s.v4.EncryptedKeyMetadata == nil:
+		return invalid("has encrypted-by-id without encrypted-key-metadata")
+	}
+
+	return nil
+}
+
+// hasRootManifestFields reports whether any v4 field that describes the root
+// manifest is set. constraint-statuses is not one: it may accompany a manifest-list.
+func (s *Snapshot) hasRootManifestFields() bool {
+	return s.v4.RootManifest != "" || s.v4.RootSizeInBytes != nil || s.v4.EncryptedKeyMetadata != nil ||
+		s.v4.EncryptedByID != nil
+}
+
+func (s *Snapshot) hasV4Fields() bool {
+	return s.hasRootManifestFields() || s.v4.ConstraintStatuses != nil
+}
+
+// checkNoV4Fields rejects v4 snapshot fields in a table before v4.
+func (s *Snapshot) checkNoV4Fields(formatVersion int) error {
+	if formatVersion < 4 && s.hasV4Fields() {
+		return fmt.Errorf("%w: snapshot %d has v4 fields in a format version %d table",
+			ErrInvalidMetadata, s.SnapshotID, formatVersion)
 	}
 
 	return nil
@@ -322,6 +428,7 @@ func (s *Snapshot) UnmarshalJSON(data []byte) error {
 		SnapshotID  *int64 `json:"snapshot-id"`
 		TimestampMs *int64 `json:"timestamp-ms"`
 		*Alias
+		snapshotV4Fields
 	}{Alias: &next}
 
 	if err := json.Unmarshal(data, &aux); err != nil {
@@ -335,8 +442,9 @@ func (s *Snapshot) UnmarshalJSON(data []byte) error {
 	}
 	// The pointer fields shadow Alias, so json.Unmarshal does not populate next.
 	next.SnapshotID, next.TimestampMs = *aux.SnapshotID, *aux.TimestampMs
+	next.v4 = aux.snapshotV4Fields
 
-	if err := requireSnapshotManifestSource(next.SnapshotID, next.ManifestList, next.ManifestLocations != nil); err != nil {
+	if err := (*Snapshot)(&next).checkManifestSource(); err != nil {
 		return err
 	}
 
@@ -357,7 +465,10 @@ func (s Snapshot) MarshalJSON() ([]byte, error) {
 		s.ManifestLocations = nil
 	}
 
-	data, err := json.Marshal((*Alias)(&s))
+	data, err := json.Marshal(struct {
+		*Alias
+		snapshotV4Fields
+	}{(*Alias)(&s), s.v4})
 	if err != nil {
 		return nil, err
 	}
@@ -397,8 +508,13 @@ func (s Snapshot) String() string {
 		schema = ", schema_id=" + strconv.Itoa(*s.SchemaID)
 	}
 
-	return fmt.Sprintf("%sid=%d%s%s, sequence_number=%d, timestamp_ms=%d, manifest_list=%s",
-		op, s.SnapshotID, parent, schema, s.SequenceNumber, s.TimestampMs, s.ManifestList)
+	source := "manifest_list=" + s.ManifestList
+	if s.v4.RootManifest != "" {
+		source = "root_manifest=" + s.v4.RootManifest
+	}
+
+	return fmt.Sprintf("%sid=%d%s%s, sequence_number=%d, timestamp_ms=%d, %s",
+		op, s.SnapshotID, parent, schema, s.SequenceNumber, s.TimestampMs, source)
 }
 
 func (s Snapshot) Equals(other Snapshot) bool {
@@ -438,6 +554,11 @@ func (s Snapshot) Equals(other Snapshot) bool {
 		s.TimestampMs == other.TimestampMs &&
 		s.ManifestList == other.ManifestList &&
 		manifestLocationsEqual &&
+		s.v4.RootManifest == other.v4.RootManifest &&
+		pointerEqual(s.v4.RootSizeInBytes, other.v4.RootSizeInBytes) &&
+		pointerEqual(s.v4.EncryptedKeyMetadata, other.v4.EncryptedKeyMetadata) &&
+		pointerEqual(s.v4.EncryptedByID, other.v4.EncryptedByID) &&
+		s.v4.ConstraintStatuses.equals(other.v4.ConstraintStatuses) &&
 		s.Summary.Equals(other.Summary)
 }
 
@@ -455,7 +576,15 @@ func (s Snapshot) ValidateRowLineage() error {
 	return nil
 }
 
+// Manifests returns the snapshot's manifests. It returns
+// [iceberg.ErrNotImplemented] for a v4 snapshot: iceberg-go cannot read root
+// manifests yet, and an empty result would make the snapshot's live files look
+// unreferenced to callers that delete files.
 func (s Snapshot) Manifests(ctx context.Context, fio iceio.IO) (_ []iceberg.ManifestFile, err error) {
+	if s.v4.RootManifest != "" {
+		return nil, fmt.Errorf("%w: reading root manifest %q of snapshot %d",
+			iceberg.ErrNotImplemented, s.v4.RootManifest, s.SnapshotID)
+	}
 	if s.ManifestList != "" {
 		f, err := fio.Open(ctx, s.ManifestList)
 		if err != nil {

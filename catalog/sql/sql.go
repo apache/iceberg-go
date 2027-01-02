@@ -1272,6 +1272,10 @@ func (c *Catalog) PurgeTable(ctx context.Context, identifier table.Identifier) e
 		return err
 	}
 
+	if err := internal.CheckPurgeSupported(ctx, tbl); err != nil {
+		return err
+	}
+
 	// Drop the table entry from the catalog first
 	err = c.DropTable(ctx, identifier)
 	if err != nil {

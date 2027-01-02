@@ -1071,6 +1071,23 @@ func TestHivePurgeTableSwallowsPurgeFilesError(t *testing.T) {
 	mockClient.AssertExpectations(t)
 }
 
+func TestHivePurgeTableRefusesRootManifest(t *testing.T) {
+	metadata, err := os.ReadFile("../../table/testdata/TableMetadataV4RootManifest.json")
+	require.NoError(t, err)
+	metadataLocation := filepath.Join(t.TempDir(), "v1.metadata.json")
+	require.NoError(t, os.WriteFile(metadataLocation, metadata, 0o644))
+
+	// The mock has no lock or DropTable, so dropping the table fails the test.
+	mockClient := &mockHiveClient{}
+	mockClient.On("GetTable", mock.Anything, "test_database", "test_table").
+		Return(hivePurgeTable(metadataLocation, filepath.Dir(metadataLocation)), nil)
+	hiveCatalog := NewCatalogWithClient(mockClient, iceberg.Properties{})
+
+	err = hiveCatalog.PurgeTable(t.Context(), TableIdentifier("test_database", "test_table"))
+	require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+	require.FileExists(t, metadataLocation)
+}
+
 func TestHivePurgeTableWithGCDisabled(t *testing.T) {
 	assert := require.New(t)
 	ctx := context.Background()

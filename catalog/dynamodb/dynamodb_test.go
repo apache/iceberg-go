@@ -20,6 +20,8 @@ package dynamodb
 import (
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"sync/atomic"
 	"testing"
 
@@ -127,4 +129,23 @@ func TestTransactionConflictClassification(t *testing.T) {
 	require.True(t, transactionConflict(&types.TransactionConflictException{}))
 	require.True(t, transactionConflict(&types.TransactionCanceledException{CancellationReasons: []types.CancellationReason{{Code: aws.String("TransactionConflict")}}}))
 	require.False(t, transactionConflict(&types.TransactionCanceledException{CancellationReasons: []types.CancellationReason{{Code: aws.String("ValidationError")}}}))
+}
+
+func TestPurgeTableRefusesRootManifest(t *testing.T) {
+	metadata, err := os.ReadFile("../../table/testdata/TableMetadataV4RootManifest.json")
+	require.NoError(t, err)
+	metadataLocation := filepath.Join(t.TempDir(), "v1.metadata.json")
+	require.NoError(t, os.WriteFile(metadataLocation, metadata, 0o644))
+
+	// The server only answers reads, so dropping the table fails the test.
+	server := tableMetadataServer(t, metadataLocation)
+	cfg := aws.Config{Region: "us-east-1", Credentials: aws.AnonymousCredentials{}}
+	cat, err := NewCatalog(t.Context(), "test", cfg, iceberg.Properties{"warehouse": t.TempDir()},
+		WithClientOptions(func(o *sdk.Options) { o.BaseEndpoint = aws.String(server.URL) }))
+	require.NoError(t, err)
+	t.Cleanup(func() { require.NoError(t, cat.Close()) })
+
+	err = cat.PurgeTable(t.Context(), table.Identifier{"db", "tbl"})
+	require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+	require.FileExists(t, metadataLocation)
 }

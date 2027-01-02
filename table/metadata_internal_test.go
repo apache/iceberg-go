@@ -3269,16 +3269,6 @@ func TestMetadataV4ReadOnly(t *testing.T) {
 			assert.True(t, meta.Equals(again))
 		})
 
-		for _, keys := range []string{`"snapshots": `, `"Snapshots": `, `"snapshots": [], "Snapshots": `} {
-			t.Run(name+" rejects "+keys, func(t *testing.T) {
-				withSnapshot := strings.Replace(exampleTableMetadataV4, `"snapshots": []`,
-					keys+`[{"snapshot-id": 1, "timestamp-ms": 1, "sequence-number": 1, "root-manifest": "s3://a/b/root.parquet"}]`, 1)
-				_, err := parse([]byte(withSnapshot))
-				require.ErrorIs(t, err, iceberg.ErrNotImplemented)
-				require.NotErrorIs(t, err, ErrInvalidMetadata)
-			})
-		}
-
 		withLocation := func(field string) []byte {
 			return []byte(strings.Replace(exampleTableMetadataV4, `"location": "s3://bucket/test/location",`, field, 1))
 		}
@@ -3326,7 +3316,7 @@ func TestMetadataV4ReadOnly(t *testing.T) {
 			raw = bytes.Replace(raw, []byte(`"snapshots": []`), []byte(`"snapshots": [{"snapshot-id": 1}]`), 1)
 			_, err := parse(raw)
 			require.ErrorIs(t, err, ErrInvalidMetadata)
-			require.NotErrorIs(t, err, iceberg.ErrNotImplemented)
+			require.ErrorContains(t, err, "location must be absolute")
 		})
 
 		t.Run(name+" rejects an empty cased location", func(t *testing.T) {

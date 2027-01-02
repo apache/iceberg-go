@@ -987,6 +987,9 @@ func (b *MetadataBuilder) addSnapshotInternal(snapshot *Snapshot, preserveUpdate
 		return nil
 	}
 
+	if err := snapshot.checkNoV4Fields(b.formatVersion); err != nil {
+		return err
+	}
 	if err := validateSnapshotManifestList(b.formatVersion, snapshot.SnapshotID, snapshot.ManifestList, snapshot.ManifestLocations != nil); err != nil {
 		return err
 	}
@@ -2333,7 +2336,6 @@ func preflightMetadataBytes(b []byte) (map[string]json.RawMessage, int, error) {
 	}
 
 	if formatVersion == 4 {
-		// Validate locations first so map iteration order cannot change the error.
 		for key, raw := range metadata {
 			if !strings.EqualFold(key, "location") {
 				continue
@@ -2345,12 +2347,6 @@ func preflightMetadataBytes(b []byte) (map[string]json.RawMessage, int, error) {
 			}
 			if location != nil && !locationScheme.MatchString(*location) {
 				return nil, 0, fmt.Errorf("%w: location must be absolute: %q", ErrInvalidMetadata, *location)
-			}
-		}
-		for key, raw := range metadata {
-			var snapshots []json.RawMessage
-			if strings.EqualFold(key, "snapshots") && json.Unmarshal(raw, &snapshots) == nil && len(snapshots) > 0 {
-				return nil, 0, fmt.Errorf("%w: reading snapshots of format version 4 tables", iceberg.ErrNotImplemented)
 			}
 		}
 	}
@@ -2567,12 +2563,9 @@ func (c *commonMetadata) PreviousFiles() iter.Seq[MetadataLogEntry] {
 	return slices.Values(c.MetadataLog)
 }
 
-func stringPointerEqual(left, right *string) bool {
-	if left == right {
-		return true
-	}
+func pointerEqual[T comparable](left, right *T) bool {
 	if left == nil || right == nil {
-		return false
+		return left == right
 	}
 
 	return *left == *right
@@ -2591,7 +2584,7 @@ func statisticsFileEqual(left, right StatisticsFile) bool {
 		left.StatisticsPath == right.StatisticsPath &&
 		left.FileSizeInBytes == right.FileSizeInBytes &&
 		left.FileFooterSizeInBytes == right.FileFooterSizeInBytes &&
-		stringPointerEqual(left.KeyMetadata, right.KeyMetadata) &&
+		pointerEqual(left.KeyMetadata, right.KeyMetadata) &&
 		slices.EqualFunc(left.BlobMetadata, right.BlobMetadata, blobMetadataEqual)
 }
 
@@ -2948,6 +2941,19 @@ func cloneSnapshot(snapshot Snapshot) Snapshot {
 		value := *snapshot.KeyID
 		clone.KeyID = &value
 	}
+	if snapshot.v4.RootSizeInBytes != nil {
+		value := *snapshot.v4.RootSizeInBytes
+		clone.v4.RootSizeInBytes = &value
+	}
+	if snapshot.v4.EncryptedKeyMetadata != nil {
+		value := *snapshot.v4.EncryptedKeyMetadata
+		clone.v4.EncryptedKeyMetadata = &value
+	}
+	if snapshot.v4.EncryptedByID != nil {
+		value := *snapshot.v4.EncryptedByID
+		clone.v4.EncryptedByID = &value
+	}
+	clone.v4.ConstraintStatuses = snapshot.v4.ConstraintStatuses.clone()
 	if snapshot.Summary != nil {
 		clone.Summary = &Summary{
 			Operation:  snapshot.Summary.Operation,
@@ -3297,6 +3303,9 @@ func (c *commonMetadata) checkSnapshots() error {
 			return fmt.Errorf("%w: duplicate snapshot ID %d", ErrInvalidMetadata, snapshot.SnapshotID)
 		}
 		seen[snapshot.SnapshotID] = struct{}{}
+		if err := snapshot.checkNoV4Fields(c.FormatVersion); err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -3790,7 +3799,11 @@ func (m *metadataV3) checkNextRowID() error {
 		return err
 	}
 
-	for _, snap := range m.SnapshotList {
+	return checkSnapshotFirstRowIDs(m.SnapshotList)
+}
+
+func checkSnapshotFirstRowIDs(snapshots []Snapshot) error {
+	for _, snap := range snapshots {
 		if snap.FirstRowID != nil && *snap.FirstRowID < 0 {
 			return fmt.Errorf("%w: snapshot %d has invalid first-row-id %d",
 				ErrInvalidMetadata, snap.SnapshotID, *snap.FirstRowID)
@@ -3873,16 +3886,23 @@ func (m *metadataV4) finishUnmarshal() error {
 
 // MarshalJSON omits an unset location and emits an unset current-snapshot-id as null.
 func (m metadataV4) MarshalJSON() ([]byte, error) {
+	snapshots, err := m.snapshotsForMarshal()
+	if err != nil {
+		return nil, err
+	}
+
 	type Alias metadataV4
 
 	return json.Marshal(&struct {
 		*Alias
-		Loc               string `json:"location,omitempty"`
-		CurrentSnapshotID *int64 `json:"current-snapshot-id"`
+		Loc               string     `json:"location,omitempty"`
+		CurrentSnapshotID *int64     `json:"current-snapshot-id"`
+		SnapshotList      []Snapshot `json:"snapshots,omitempty"`
 	}{
 		Alias:             (*Alias)(&m),
 		Loc:               m.Loc,
 		CurrentSnapshotID: m.CurrentSnapshotID,
+		SnapshotList:      snapshots,
 	})
 }
 
@@ -3892,6 +3912,9 @@ func (m *metadataV4) validate() error {
 	}
 
 	if err := checkNextRowIDValue(4, m.NextRowIDValue); err != nil {
+		return err
+	}
+	if err := checkSnapshotFirstRowIDs(m.SnapshotList); err != nil {
 		return err
 	}
 

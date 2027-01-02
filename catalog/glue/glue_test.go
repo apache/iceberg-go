@@ -920,6 +920,24 @@ func TestGluePurgeTableSwallowsPurgeFilesError(t *testing.T) {
 	mockGlueSvc.AssertExpectations(t)
 }
 
+func TestGluePurgeTableRefusesRootManifest(t *testing.T) {
+	metadata, err := os.ReadFile("../../table/testdata/TableMetadataV4RootManifest.json")
+	require.NoError(t, err)
+	metadataLocation := filepath.Join(t.TempDir(), "v1.metadata.json")
+	require.NoError(t, os.WriteFile(metadataLocation, metadata, 0o644))
+	glueTable := gluePurgeTable(metadataLocation)
+
+	// The mock has no DeleteTable, so dropping the table fails the test.
+	mockGlueSvc := &mockGlueClient{}
+	mockGlueSvc.On("GetTable", mock.Anything, mock.Anything, mock.Anything).
+		Return(&glue.GetTableOutput{Table: &glueTable}, nil)
+	glueCatalog := &Catalog{glueSvc: mockGlueSvc}
+
+	err = glueCatalog.PurgeTable(t.Context(), TableIdentifier("test_database", "test_table"))
+	require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+	require.FileExists(t, metadataLocation)
+}
+
 func TestGluePurgeTableWithGCDisabled(t *testing.T) {
 	assert := require.New(t)
 	ctx := context.Background()

@@ -19,13 +19,33 @@ package internal
 
 import (
 	"maps"
+	"os"
 	"testing"
 
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
+	"github.com/apache/iceberg-go/table"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+func TestCheckPurgeSupported(t *testing.T) {
+	load := func(file string) *table.Table {
+		data, err := os.ReadFile("../../table/testdata/" + file)
+		require.NoError(t, err)
+		meta, err := table.ParseMetadataBytes(data)
+		require.NoError(t, err)
+		require.NotEmpty(t, meta.Snapshots())
+
+		return table.New(table.Identifier{"db", "tbl"}, meta, "", nil, nil)
+	}
+
+	err := CheckPurgeSupported(t.Context(), load("TableMetadataV4RootManifest.json"))
+	require.ErrorIs(t, err, iceberg.ErrNotImplemented)
+	assert.ErrorContains(t, err, "cannot purge table db.tbl")
+
+	assert.NoError(t, CheckPurgeSupported(t.Context(), load("TableMetadataV2Valid.json")))
+}
 
 func TestGetUpdatedPropsAndUpdateSummary(t *testing.T) {
 	tests := []struct {
