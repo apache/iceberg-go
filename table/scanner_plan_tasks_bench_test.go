@@ -190,10 +190,9 @@ func planBufferedDataManifestTasks(
 	}
 
 	tasks := make([]FileScanTask, 0, len(entries.dataEntries))
-	dvSpecByID := dvSpecLookupForMetadata(scan.metadata)
 	for _, entry := range entries.dataEntries {
 		task, err := fileScanTaskForDataEntry(
-			entry, posDeleteIndex, dvIndex, eqDeleteIndex, dvSpecByID, schema)
+			entry, posDeleteIndex, dvIndex, eqDeleteIndex)
 		if err != nil {
 			return nil, err
 		}

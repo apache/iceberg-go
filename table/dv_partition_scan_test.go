@@ -162,7 +162,7 @@ func TestLocalScanValidatesDeletionVectorPartitionsAcrossSchemaPromotion(t *test
 			require.NoError(t, err)
 
 			tbl := New(Identifier{"db", "dv_partition"}, meta, "metadata.json",
-				func(context.Context) (iceio.IO, error) { return fs, nil }, nil)
+				func(context.Context) (iceio.IO, error) { return fs, nil }, &reqCapturingCatalog{metadata: meta})
 			for _, projected := range []bool{false, true} {
 				mode := "full"
 				if projected {
@@ -213,6 +213,14 @@ func TestLocalScanValidatesDeletionVectorPartitionsAcrossSchemaPromotion(t *test
 					require.ErrorIs(t, err, ErrInvalidMetadata)
 					require.ErrorContains(t, err, dvPath)
 					require.ErrorContains(t, err, dataPath)
+					tx := tbl.NewTransaction()
+					require.NoError(t, tx.NewRewrite(nil).DeleteFile(dvFile.Build()).Commit(ctx))
+					repaired, err := tx.Commit(ctx)
+					require.NoError(t, err)
+					tasks, err := repaired.Scan().PlanFiles(ctx)
+					require.NoError(t, err)
+					require.Len(t, tasks, 1)
+					require.Empty(t, tasks[0].DeletionVectorFiles)
 				})
 			}
 		})
