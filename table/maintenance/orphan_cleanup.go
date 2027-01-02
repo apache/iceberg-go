@@ -348,6 +348,7 @@ func rejectPlanOption(cfg *orphanCleanupConfig, name string) {
 // table, or load it with [table.FullSnapshotHistoryLoader]'s
 // LoadTableWithFullSnapshotHistory. Refresh keeps such a load complete, so
 // cleanup works even when a server override forces refs mode.
+// Format version 4 tables return iceberg.ErrNotImplemented.
 func DeleteOrphanFiles(ctx context.Context, tbl *table.Table, opts ...OrphanCleanupOption) (OrphanCleanupResult, error) {
 	cfg := newOrphanCleanupConfig(opts...)
 	if cfg.validationErr != nil {
@@ -380,6 +381,7 @@ func DeleteOrphanFiles(ctx context.Context, tbl *table.Table, opts ...OrphanClea
 // returned plan can be shown to a user and passed to ExecuteOrphanCleanup to
 // delete exactly that set. Like DeleteOrphanFiles, it requires GC enabled and
 // complete snapshot history; REST refs-only loads fail with table.ErrInvalidOperation.
+// Format version 4 tables return iceberg.ErrNotImplemented.
 func PlanOrphanFiles(ctx context.Context, tbl *table.Table, opts ...OrphanCleanupOption) (OrphanCleanupPlan, error) {
 	cfg := newOrphanCleanupConfig(opts...)
 	if cfg.validationErr != nil {
@@ -401,6 +403,7 @@ func PlanOrphanFiles(ctx context.Context, tbl *table.Table, opts ...OrphanCleanu
 // reload it before planning again.
 // Orphan cleanup is rejected when garbage collection is disabled via gc.enabled.
 // When REST loaded only snapshot refs, it returns table.ErrInvalidOperation.
+// Format version 4 tables return iceberg.ErrNotImplemented.
 func ExecuteOrphanCleanup(ctx context.Context, tbl *table.Table, plan OrphanCleanupPlan, opts ...OrphanCleanupOption) (OrphanCleanupResult, error) {
 	cfg := newExecutionOrphanCleanupConfig(opts...)
 	if cfg.validationErr != nil {
@@ -470,6 +473,11 @@ func validateOrphanCleanupTable(tbl *table.Table) error {
 	// their data appear unreferenced.
 	if tbl.SnapshotHistoryLimitedToRefs() {
 		return fmt.Errorf("%w: table snapshot history is incomplete under REST snapshot-loading-mode=refs; configure the catalog with snapshot-loading-mode=all and reload the table", table.ErrInvalidOperation)
+	}
+	// From v4 on, metadata may name files by paths relative to the table
+	// location. Until they are resolved, those files would look unreferenced.
+	if version := tbl.Metadata().FormatVersion(); version >= 4 {
+		return fmt.Errorf("%w: orphan cleanup of format version %d tables", iceberg.ErrNotImplemented, version)
 	}
 
 	return nil

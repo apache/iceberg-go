@@ -1035,6 +1035,8 @@ age is 72 hours.
 `snapshot-loading-mode=refs`. Refs-only metadata can omit snapshots whose
 files are still live. Both checks run before filesystem access. A refs-only
 error matches `table.ErrInvalidOperation` through `errors.Is`.
+Format version 4 tables are refused with `iceberg.ErrNotImplemented`, because
+their metadata may use relative paths, which cleanup does not resolve yet.
 
 Create the REST catalog with `snapshot-loading-mode=all` (or omit the
 property), for example using `rest.WithAdditionalProps`, then reload the
