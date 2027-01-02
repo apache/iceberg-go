@@ -450,6 +450,10 @@ func (c *Catalog) PurgeTable(ctx context.Context, identifier table.Identifier) e
 		return err
 	}
 
+	if err := internal.CheckPurgeSupported(ctx, tbl); err != nil {
+		return err
+	}
+
 	// For Hadoop catalog, physical files walk must run BEFORE deleting the table directory root
 	if purgeErr := maintenance.PurgeFiles(ctx, tbl); purgeErr != nil {
 		log.Printf("WARNING: failing to purge some files in Hadoop table %s: %v", identifier, purgeErr)

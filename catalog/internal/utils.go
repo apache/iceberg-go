@@ -299,6 +299,25 @@ func RejectUnlessConflict(err error) error {
 	return fmt.Errorf("%w: %w", table.ErrCommitRejected, err)
 }
 
+// CheckPurgeSupported returns [iceberg.ErrNotImplemented] if the table has a v4
+// snapshot with a root manifest. Its files cannot be listed yet, so a purge would
+// leave files behind with no metadata pointing to them. Call it before dropping
+// the table.
+func CheckPurgeSupported(ctx context.Context, tbl *table.Table) error {
+	for _, snapshot := range tbl.Metadata().Snapshots() {
+		// Only a root-manifest snapshot has neither of these. Skipping the others
+		// means Manifests reads no files here, so it needs no filesystem.
+		if snapshot.ManifestList != "" || snapshot.ManifestLocations != nil {
+			continue
+		}
+		if _, err := snapshot.Manifests(ctx, nil); err != nil {
+			return fmt.Errorf("cannot purge table %s: %w", strings.Join(tbl.Identifier(), "."), err)
+		}
+	}
+
+	return nil
+}
+
 // UpdateAndStageTable applies updates to the current table without writing
 // anything. Every error it returns matches table.ErrCommitRejected unless it
 // matches table.ErrCommitFailed. A nil registry uses the default FileIO registry.

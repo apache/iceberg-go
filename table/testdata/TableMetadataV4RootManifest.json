@@ -1,0 +1,42 @@
+{
+  "format-version": 4,
+  "table-uuid": "9c12d441-03fe-4693-9a96-a0705ddf69c1",
+  "location": "s3://bucket/test/location",
+  "last-sequence-number": 2,
+  "last-updated-ms": 1602638573590,
+  "last-column-id": 1,
+  "next-row-id": 15,
+  "current-schema-id": 0,
+  "schemas": [{"type": "struct", "schema-id": 0, "fields": [{"id": 1, "name": "x", "required": true, "type": "long"}]}],
+  "default-spec-id": 0,
+  "partition-specs": [{"spec-id": 0, "fields": []}],
+  "last-partition-id": 999,
+  "default-sort-order-id": 0,
+  "sort-orders": [{"order-id": 0, "fields": []}],
+  "current-snapshot-id": 2,
+  "snapshots": [
+    {
+      "snapshot-id": 1,
+      "sequence-number": 1,
+      "timestamp-ms": 1602638573000,
+      "manifest-list": "s3://bucket/test/location/metadata/snap-1.avro",
+      "summary": {"operation": "append"},
+      "schema-id": 0,
+      "first-row-id": 0,
+      "added-rows": 10
+    },
+    {
+      "snapshot-id": 2,
+      "parent-snapshot-id": 1,
+      "sequence-number": 2,
+      "timestamp-ms": 1602638573590,
+      "root-manifest": "s3://bucket/test/location/metadata/root-2.parquet",
+      "root-size-in-bytes": 4096,
+      "summary": {"operation": "append"},
+      "schema-id": 0,
+      "first-row-id": 10,
+      "added-rows": 5
+    }
+  ],
+  "refs": {"main": {"snapshot-id": 2, "type": "branch"}}
+}

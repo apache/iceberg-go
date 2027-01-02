@@ -1948,6 +1948,28 @@ func (s *HadoopCatalogTestSuite) TestPurgeTableRemovesTableRoot() {
 	s.False(exists)
 }
 
+func (s *HadoopCatalogTestSuite) TestPurgeTableRefusesRootManifest() {
+	ctx := context.Background()
+	ident := table.Identifier{"ns", "tbl"}
+	s.Require().NoError(os.Mkdir(filepath.Join(s.warehouse, "ns"), 0o755))
+
+	tbl, err := s.cat.CreateTable(ctx, ident, s.testSchema())
+	s.Require().NoError(err)
+
+	metadata, err := os.ReadFile("../../table/testdata/TableMetadataV4RootManifest.json")
+	s.Require().NoError(err)
+	s.Require().NoError(os.WriteFile(tbl.MetadataLocation(), metadata, 0o644))
+	dataPath := filepath.Join(s.cat.tableToPath(ident), "data", "file.parquet")
+	s.Require().NoError(os.MkdirAll(filepath.Dir(dataPath), 0o755))
+	s.Require().NoError(os.WriteFile(dataPath, []byte("data"), 0o644))
+
+	s.Require().ErrorIs(s.cat.PurgeTable(ctx, ident), iceberg.ErrNotImplemented)
+
+	_, err = s.cat.LoadTable(ctx, ident)
+	s.NoError(err, "the table must stay in the catalog")
+	s.FileExists(dataPath)
+}
+
 func (s *HadoopCatalogTestSuite) TestPurgeTableGCDisabledPreservesData() {
 	ctx := context.Background()
 	ident := table.Identifier{"ns", "tbl"}

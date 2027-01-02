@@ -2612,6 +2612,30 @@ func (s *SqliteCatalogTestSuite) TestPurgeTable() {
 	}
 }
 
+func (s *SqliteCatalogTestSuite) TestPurgeTableRefusesRootManifest() {
+	ctx := context.Background()
+	cat := s.getCatalogSqlite()
+	tblID := s.randomTableIdentifier()
+	s.Require().NoError(cat.CreateNamespace(ctx, catalog.NamespaceFromIdent(tblID), nil))
+	tbl, err := cat.CreateTable(ctx, tblID, tableSchemaNested)
+	s.Require().NoError(err)
+
+	metadata, err := os.ReadFile("../../table/testdata/TableMetadataV4RootManifest.json")
+	s.Require().NoError(err)
+	metadataPath := strings.TrimPrefix(tbl.MetadataLocation(), "file://")
+	s.Require().NoError(os.WriteFile(metadataPath, metadata, 0o644))
+	dataPath := filepath.Join(strings.TrimPrefix(tbl.Location(), "file://"), "data", "file.parquet")
+	s.Require().NoError(os.MkdirAll(filepath.Dir(dataPath), 0o755))
+	s.Require().NoError(os.WriteFile(dataPath, []byte("data"), 0o644))
+
+	s.Require().ErrorIs(cat.PurgeTable(ctx, tblID), iceberg.ErrNotImplemented)
+
+	_, err = cat.LoadTable(ctx, tblID)
+	s.NoError(err, "the table must stay in the catalog")
+	s.FileExists(metadataPath)
+	s.FileExists(dataPath)
+}
+
 func (s *SqliteCatalogTestSuite) TestPurgeTableGCDisabled() {
 	tests := []struct {
 		cat   *sqlcat.Catalog

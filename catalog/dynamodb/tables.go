@@ -337,6 +337,9 @@ func (c *Catalog) PurgeTable(ctx context.Context, ident table.Identifier) error 
 	if err != nil {
 		return err
 	}
+	if err := internal.CheckPurgeSupported(ctx, tbl); err != nil {
+		return err
+	}
 	if err := c.dropEntry(ctx, ident, entry); err != nil {
 		return err
 	}

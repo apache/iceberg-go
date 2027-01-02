@@ -287,6 +287,10 @@ type RegisterableCatalog interface {
 // Any file-deletion, directory walk, or listing errors encountered are logged
 // as warnings, and the operation succeeds (returns nil) so that the catalog drop
 // remains the single source of truth.
+//
+// Client-side catalogs return [iceberg.ErrNotImplemented] and leave the table
+// unchanged if it has a v4 snapshot with a root manifest, because iceberg-go
+// cannot list that snapshot's files yet.
 type PurgeableCatalog interface {
 	PurgeTable(ctx context.Context, identifier table.Identifier) error
 }
