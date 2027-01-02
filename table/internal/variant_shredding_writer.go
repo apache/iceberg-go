@@ -55,7 +55,7 @@ func canShredVariant(dt arrow.DataType) bool {
 	switch dt.ID() {
 	case arrow.BOOL, arrow.INT8, arrow.INT16, arrow.INT32, arrow.INT64,
 		arrow.FLOAT32, arrow.FLOAT64, arrow.STRING, arrow.BINARY, arrow.DATE32,
-		arrow.DECIMAL128: // pqarrow cannot serialize Decimal32/Decimal64
+		arrow.DECIMAL128: // shredded variant writer emits Decimal128 (not Decimal32/Decimal64)
 		return true
 	}
 

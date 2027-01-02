@@ -297,7 +297,7 @@ func TestShreddedVariantGoldenReassembly(t *testing.T) {
 func TestShreddedVariantRejectsInvalid(t *testing.T) {
 	for _, pq := range []string{
 		"case-040.parquet", "case-042.parquet", "case-087.parquet",
-		"case-128.parquet", "case-084-INVALID.parquet",
+		"case-127.parquet", "case-128.parquet", "case-084-INVALID.parquet",
 	} {
 		t.Run(pq, func(t *testing.T) {
 			require.Error(t, scanShreddedFixtureErr(t, pq),
@@ -309,8 +309,8 @@ func TestShreddedVariantRejectsInvalid(t *testing.T) {
 // arrow-go reads some spec-invalid / unsupported-type layouts that Java rejects.
 // This pins that documented leniency so a future tightening is flagged.
 func TestShreddedVariantArrowGoLeniency(t *testing.T) {
-	// 127/137: unsupported scalar typed_value with null data reassembles to null.
-	for _, pq := range []string{"case-127.parquet", "case-137.parquet"} {
+	// 137: unsupported scalar typed_value with null data reassembles to null.
+	for _, pq := range []string{"case-137.parquet"} {
 		t.Run(pq, func(t *testing.T) {
 			scanned := scanShreddedFixture(t, pq)
 			defer scanned.Release()

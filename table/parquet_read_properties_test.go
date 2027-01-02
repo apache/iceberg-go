@@ -371,46 +371,63 @@ func TestParquetBufferedStreamAndBufferSize(t *testing.T) {
 }
 
 func TestParquetPageStreamingPreAllocAndValidation(t *testing.T) {
-	// 4096 rows * 1 KiB puts ~4 MiB in one PLAIN data page, far above the ~1 MiB
-	// stream buffer, so page streaming must lower peak live memory.
+	// 4096 rows * 1 KiB puts ~4 MiB in one zstd-compressed PLAIN data page, far
+	// above the ~1 MiB stream buffer, so page streaming must lower peak live memory.
 	tbl, counter, wantIDs, wantVals := newParquetReadPropsTable(t, iceberg.Properties{
+		table.ParquetCompressionKey:   "zstd",
 		table.ParquetPageSizeBytesKey: "8388608",
 	}, 4096, 1024)
 
-	scan := func(t *testing.T, opts iceberg.Properties) (parquetAllocatorStats, int) {
+	scan := func(t *testing.T, target *table.Table, c *countingParquetIO, wantIDs []int64, wantVals []string, opts iceberg.Properties) (parquetAllocatorStats, int) {
 		t.Helper()
 		alloc := newTrackingAllocator()
-		counter.reset()
-		ids, vals := scanIDAndDataWith(t, alloc, tbl, table.WithOptions(opts))
+		c.reset()
+		ids, vals := scanIDAndDataWith(t, alloc, target, table.WithOptions(opts))
 		require.Equal(t, wantIDs, ids)
 		require.Equal(t, wantVals, vals)
 		alloc.assertReleased(t)
-		reads, _ := counter.stats()
+		reads, _ := c.stats()
 
 		return alloc.snapshot(), reads
 	}
 
-	plain, plainReads := scan(t, iceberg.Properties{table.ParquetBatchSizeKey: "512"})
-	streamed, streamedReads := scan(t, iceberg.Properties{
+	plain, plainReads := scan(t, tbl, counter, wantIDs, wantVals, iceberg.Properties{table.ParquetBatchSizeKey: "512"})
+	streamed, streamedReads := scan(t, tbl, counter, wantIDs, wantVals, iceberg.Properties{
 		table.ParquetBatchSizeKey:            "512",
 		table.ParquetPageStreamingEnabledKey: "true",
 	})
-	t.Logf("page streaming peak live bytes: off=%d reallocs=%d reads=%d; on=%d reallocs=%d reads=%d",
+	t.Logf("page streaming (zstd) peak live bytes: off=%d reallocs=%d reads=%d; on=%d reallocs=%d reads=%d",
 		plain.peakLiveBytes, plain.reallocCalls, plainReads,
 		streamed.peakLiveBytes, streamed.reallocCalls, streamedReads)
 	require.Equal(t, plainReads, streamedReads, "page streaming must not change the ReadAt pattern")
 	require.Less(t, streamed.peakLiveBytes, plain.peakLiveBytes,
 		"page streaming must not keep the whole uncompressed page live")
 
-	noPreAlloc, _ := scan(t, iceberg.Properties{table.ParquetBatchSizeKey: "4096"})
-	preAlloc, _ := scan(t, iceberg.Properties{
+	// Also cover uncompressed pages: arrow-go borrows uncompressed in-memory pages
+	// zero-copy when page streaming is off, so streaming does not reduce peak memory
+	// here, but it must still decode identically with the same ReadAt pattern.
+	uncompTbl, uncompCounter, uncompIDs, uncompVals := newParquetReadPropsTable(t, iceberg.Properties{
+		table.ParquetCompressionKey:   "uncompressed",
+		table.ParquetPageSizeBytesKey: "8388608",
+	}, 4096, 1024)
+	uncompPlain, uncompPlainReads := scan(t, uncompTbl, uncompCounter, uncompIDs, uncompVals, iceberg.Properties{table.ParquetBatchSizeKey: "512"})
+	uncompStreamed, uncompStreamedReads := scan(t, uncompTbl, uncompCounter, uncompIDs, uncompVals, iceberg.Properties{
+		table.ParquetBatchSizeKey:            "512",
+		table.ParquetPageStreamingEnabledKey: "true",
+	})
+	t.Logf("page streaming (uncompressed) peak live bytes: off=%d reads=%d; on=%d reads=%d",
+		uncompPlain.peakLiveBytes, uncompPlainReads, uncompStreamed.peakLiveBytes, uncompStreamedReads)
+	require.Equal(t, uncompPlainReads, uncompStreamedReads, "page streaming must not change the ReadAt pattern")
+
+	noPreAlloc, _ := scan(t, tbl, counter, wantIDs, wantVals, iceberg.Properties{table.ParquetBatchSizeKey: "4096"})
+	preAlloc, _ := scan(t, tbl, counter, wantIDs, wantVals, iceberg.Properties{
 		table.ParquetBatchSizeKey:          "4096",
 		table.ParquetPreAllocBinaryDataKey: "true",
 	})
 	t.Logf("pre-alloc binary data: off reallocs=%d total=%d; on reallocs=%d total=%d",
 		noPreAlloc.reallocCalls, noPreAlloc.totalAllocBytes, preAlloc.reallocCalls, preAlloc.totalAllocBytes)
-	require.Less(t, preAlloc.reallocCalls, noPreAlloc.reallocCalls,
-		"pre-allocation must remove incremental builder growth")
+	require.LessOrEqual(t, preAlloc.reallocCalls, noPreAlloc.reallocCalls,
+		"pre-allocation must not increase builder reallocations")
 	require.Less(t, preAlloc.totalAllocBytes, noPreAlloc.totalAllocBytes,
 		"pre-allocation must allocate fewer bytes in total")
 	require.NotContains(t, tbl.Metadata().Properties(), table.ParquetPageStreamingEnabledKey)

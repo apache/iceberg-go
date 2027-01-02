@@ -264,7 +264,7 @@ func TestAnalyzeArrayRoot(t *testing.T) {
 
 func TestDecimalArrowType(t *testing.T) {
 	// precision = intDigits + scale, clamped to 38; always Decimal128 (pqarrow
-	// maps it to INT32/INT64/FLBA by precision; Decimal32/64 are not writable).
+	// maps it to INT32/INT64/FLBA by precision).
 	cases := []struct {
 		intDigits, scale int
 		want             arrow.DataType
