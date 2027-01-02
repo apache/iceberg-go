@@ -139,17 +139,20 @@ func twoPassExpiration(meta *MetadataBuilder, cfg expireSnapshotsCfg, nowMs int6
 	}
 
 	var ids []int64
-	expired := make(map[int64]*expiredSnapshot)
 	unreferencedCutoff := nowMs - *cfg.maxSnapshotAgeMs
 	for _, snap := range meta.snapshotList {
 		if !keep[snap.SnapshotID] && (reachable[snap.SnapshotID] || snap.TimestampMs < unreferencedCutoff) {
 			ids = append(ids, snap.SnapshotID)
-			expired[snap.SnapshotID] = &expiredSnapshot{Snapshot: snap}
 		}
 	}
 	if len(ids) > 0 {
 		removal := NewRemoveSnapshotsUpdate(ids, cfg.postCommit)
-		removal.expired = expired
+		if cfg.postCommit {
+			removal.expired = make(map[int64]*expiredSnapshot, len(ids))
+			for _, id := range ids {
+				removal.expired[id] = &expiredSnapshot{Snapshot: *byID[id]}
+			}
+		}
 		updates = append(updates, removal)
 	}
 

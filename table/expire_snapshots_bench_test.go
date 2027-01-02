@@ -58,7 +58,7 @@ func BenchmarkPlanExpiration(b *testing.B) {
 			for i := 1; i < tc.branches; i++ {
 				meta.refs[fmt.Sprintf("dev-%d", i)] = SnapshotRef{Type: BranchRef, SnapshotID: history - int64(i)}
 			}
-			cfg := expireSnapshotsCfg{maxSnapshotAgeMs: new(int64(tc.ageHours) * hourMs)}
+			cfg := expireSnapshotsCfg{maxSnapshotAgeMs: new(int64(tc.ageHours) * hourMs), postCommit: true}
 			wantExpired := max(0, history-tc.ageHours-1)
 			b.ReportAllocs()
 			for b.Loop() {
@@ -69,7 +69,11 @@ func BenchmarkPlanExpiration(b *testing.B) {
 				if wantExpired == 0 && len(updates) == 0 {
 					continue
 				}
-				if len(updates) != 1 || len(updates[0].(*removeSnapshotsUpdate).SnapshotIDs) != wantExpired {
+				if len(updates) != 1 || wantExpired == 0 {
+					b.Fatalf("unexpected number of updates: %d", len(updates))
+				}
+				removal, ok := updates[0].(*removeSnapshotsUpdate)
+				if !ok || len(removal.SnapshotIDs) != wantExpired || len(removal.expired) != wantExpired {
 					b.Fatal("unexpected expiration plan")
 				}
 			}

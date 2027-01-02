@@ -671,7 +671,8 @@ func TestPlanExpirationUsesStagedSnapshotPositions(t *testing.T) {
 		require.Equal(t, i, index.positions[snap.SnapshotID])
 	}
 
-	updates, _, err := planExpiration(builder, expireSnapshotsCfg{maxSnapshotAgeMs: new(int64(0))}, next.TimestampMs)
+	cfg := expireSnapshotsCfg{maxSnapshotAgeMs: new(int64(0)), postCommit: true}
+	updates, _, err := planExpiration(builder, cfg, next.TimestampMs)
 	require.NoError(t, err)
 	require.Len(t, updates, 1)
 	removal := updates[0].(*removeSnapshotsUpdate)
