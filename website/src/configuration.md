@@ -777,7 +777,7 @@ settings, while position deletes always retain full `file_path` and `pos` bounds
 | `read.parquet.batch-size` | Arrow record-batch size used by the Parquet reader. |
 | `read.parquet.max-compressed-page-size-bytes` | Maximum compressed page body. Default: 64 MiB. |
 | `read.parquet.max-uncompressed-page-size-bytes` | Maximum uncompressed page body. Default: 256 MiB. |
-| `read.parquet.page-streaming-enabled` | Decode eligible PLAIN data pages larger than 1 MiB incrementally instead of materializing the whole uncompressed page. Default: `false`. |
+| `read.parquet.page-streaming-enabled` | Decode eligible compressed PLAIN data pages larger than 1 MiB incrementally instead of materializing the whole decompressed page. Uncompressed pages are already borrowed zero-copy without page streaming, so this setting helps compressed pages only. Default: `false`. |
 | `read.parquet.buffered-stream-enabled` | Read column chunks incrementally through a buffered stream instead of reading the whole chunk into memory at once. On object stores this issues one range request per buffer refill; use a MiB-sized `read.parquet.buffer-size-bytes` to avoid high request counts. Default: `false`. |
 | `read.parquet.buffer-size-bytes` | Initial read buffer size in bytes when `read.parquet.buffered-stream-enabled` is `true`. Default: 16 KiB (`16384`). |
 | `read.parquet.pre-alloc-binary-data` | Pre-allocate binary and string builder data buffers per batch using column chunk metadata. Default: `false`. |
