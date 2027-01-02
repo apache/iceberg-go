@@ -19,12 +19,20 @@ package main
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
 
+	"github.com/apache/arrow-go/v18/arrow"
+	"github.com/apache/arrow-go/v18/arrow/array"
+	"github.com/apache/arrow-go/v18/arrow/memory"
+	"github.com/apache/arrow-go/v18/parquet"
+	"github.com/apache/arrow-go/v18/parquet/pqarrow"
 	"github.com/apache/iceberg-go"
 	"github.com/apache/iceberg-go/catalog"
 	"github.com/apache/iceberg-go/table"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 type mockCatalogForCreate struct {
@@ -77,4 +85,42 @@ func TestRunCreateNamespaceUsesCanonicalLowercaseProps(t *testing.T) {
 	}, cat.createNamespaceProps)
 	assert.Equal(t, "Namespace db created successfully", out.lastText)
 	assert.NoError(t, out.lastErr)
+}
+
+func TestSchemaFromParquetFileNonUTCTimestamp(t *testing.T) {
+	mem := memory.NewCheckedAllocator(memory.DefaultAllocator)
+	defer mem.AssertSize(t, 0)
+
+	tsType := &arrow.TimestampType{Unit: arrow.Nanosecond, TimeZone: "America/New_York"}
+	arrowSchema := arrow.NewSchema([]arrow.Field{
+		{Name: "ts", Type: tsType, Nullable: false},
+	}, nil)
+	b := array.NewTimestampBuilder(mem, tsType)
+	b.Append(1_704_110_400_000_000_000)
+	col := b.NewArray()
+	b.Release()
+	defer col.Release()
+
+	rec := array.NewRecordBatch(arrowSchema, []arrow.Array{col}, 1)
+	defer rec.Release()
+	tbl := array.NewTableFromRecords(arrowSchema, []arrow.RecordBatch{rec})
+	defer tbl.Release()
+
+	path := filepath.Join(t.TempDir(), "non_utc_ts.parquet")
+	f, err := os.Create(path)
+	require.NoError(t, err)
+	require.NoError(t, pqarrow.WriteTable(
+		tbl, f, tbl.NumRows(),
+		parquet.NewWriterProperties(parquet.WithAllocator(mem)),
+		pqarrow.NewArrowWriterProperties(
+			pqarrow.WithAllocator(mem),
+			pqarrow.WithCoerceTimestamps(arrow.Microsecond),
+			pqarrow.WithStoreSchema(),
+		),
+	))
+
+	iceSchema, err := schemaFromParquetFile(path)
+	require.NoError(t, err)
+	require.Equal(t, 1, iceSchema.NumFields())
+	assert.Equal(t, iceberg.PrimitiveTypes.TimestampTz, iceSchema.Field(0).Type)
 }

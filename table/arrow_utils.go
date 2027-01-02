@@ -399,12 +399,10 @@ func (c convertToIceberg) Primitive(dt arrow.DataType) (result iceberg.NestedFie
 		if dt.Unit == arrow.Nanosecond {
 			if !c.downcastTimestamp {
 				switch {
-				case tblutils.IsUTCAlias(dt.TimeZone):
+				case dt.TimeZone != "":
 					result.Type = iceberg.PrimitiveTypes.TimestampTzNs
-				case dt.TimeZone == "":
-					result.Type = iceberg.PrimitiveTypes.TimestampNs
 				default:
-					panic(fmt.Errorf("%w: unsupported arrow type for conversion - %s", iceberg.ErrInvalidSchema, dt))
+					result.Type = iceberg.PrimitiveTypes.TimestampNs
 				}
 
 				return result
@@ -412,12 +410,10 @@ func (c convertToIceberg) Primitive(dt arrow.DataType) (result iceberg.NestedFie
 			slog.Warn("downcasting nanosecond timestamp to microsecond, precision loss may occur")
 		}
 
-		if tblutils.IsUTCAlias(dt.TimeZone) {
+		if dt.TimeZone != "" {
 			result.Type = iceberg.PrimitiveTypes.TimestampTz
-		} else if dt.TimeZone == "" {
-			result.Type = iceberg.PrimitiveTypes.Timestamp
 		} else {
-			panic(fmt.Errorf("%w: unsupported arrow type for conversion - %s", iceberg.ErrInvalidSchema, dt))
+			result.Type = iceberg.PrimitiveTypes.Timestamp
 		}
 	case *arrow.FixedSizeBinaryType:
 		result.Type = iceberg.MustFixedTypeOf(dt.ByteWidth)
@@ -1195,7 +1191,7 @@ func (a *arrowProjectionVisitor) castIfNeeded(field iceberg.NestedField, vals ar
 			vt, valok := vals.DataType().(*arrow.TimestampType)
 
 			if tgtok && valok && tt.TimeZone == "UTC" &&
-				tblutils.IsUTCAlias(vt.TimeZone) && tt.Unit == arrow.Microsecond {
+				vt.TimeZone != "" && tt.Unit == arrow.Microsecond {
 				if vt.Unit == arrow.Nanosecond && a.downcastNsTimestamp {
 					return floorTimestampNanosecondsToMicroseconds(
 						compute.GetAllocator(a.ctx), vals.(*array.Timestamp), tt)

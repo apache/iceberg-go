@@ -29,16 +29,6 @@ import (
 	"github.com/apache/iceberg-go"
 )
 
-// IsUTCAlias reports whether Iceberg accepts this Arrow time zone as UTC.
-func IsUTCAlias(zone string) bool {
-	switch zone {
-	case "UTC", "+00:00", "Etc/UTC", "Z":
-		return true
-	default:
-		return false
-	}
-}
-
 // normalizeParquetTimestampType widens millisecond timestamps and relabels
 // any non-empty time zone to UTC so Arrow filters and projections can compare
 // them to Iceberg's UTC timestamps (Arrow zoned timestamps already store UTC
